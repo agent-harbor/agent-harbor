@@ -1446,7 +1446,7 @@ concurrency cap, doubling up only after every eligible account has taken at leas
 
 Hard exclusions remove a candidate from consideration entirely:
 
-- `AccountStatus != Active`
+- `AccountStatus != Active`, or an account standing other than `active` (`MAS-AREQ8`)
 - `concurrent_sessions >= max_concurrent_per_account` (default 2)
 - inside the health-probe back-off window (`telemetry.next_verify_after > now`)
 - past `telemetry.expires_at`
@@ -2005,6 +2005,35 @@ requirements and are not mechanisms):
 
 <a id="mas-invariants"></a>
 
+#### Added requirement: an account's standing and its reason are recorded (`MAS-AREQ8`) `[status:proposed]`
+
+`MAS-AREQ8` was added on 2026-11-15 after the operator reported two accounts the provider had
+suspended for an expired payment (`simeon-paunov`, `zahary-karadjov-agent-harbor-dev`), one of them
+marked disabled in the vault with no reason, the other reading as an ordinary available account in
+the fleet view ([issue](../issues/2026-11-15-account-standing-has-no-recorded-reason.org)). It
+changes none of `MAS-AREQ1`..`MAS-AREQ7`.
+
+- **`MAS-AREQ8` — An account's standing and its reason are recorded**:
+  - _Outcome_: Every account has a durable standing: `active`, `suspended`, `payment_expired`,
+    `disabled`, `credential_revoked` or `unknown`, with a reason code, a secret-free detail, the
+    time it began (`since`) and its source (the provider's usage body, a `403` fault, the second
+    channel, or the operator). It is set from those sources automatically and by the operator, and
+    cleared only when the provider says the account is active again, never by a successful call to
+    another endpoint. A standing other than `active` is a hard exclusion of `MAS-INV1` stage 1,
+    distinct from a quota limit: it has no reset time, is never shown as "available in ...", and the
+    reason is the binding's `selection_reason` and the picker's `disabled.reason`. The standing is
+    shown by `ah credentials status` and `list`, the REST picker and the exporter, and an account
+    that is not active is excluded from the expiry preference of `MAS-AREQ7` and from the unspent
+    limits loss measure.
+  - _Measure_ (numbers proposed): (a) every account in the fleet registry whose provider answers
+    suspended, payment expired or disabled carries a non-`unknown` standing within one health
+    window of the first such answer; (b) zero bindings to an account whose standing is not
+    `active`; (c) zero accounts that read as available while their standing is not `active`.
+  - _Rationale_: a suspended account that reads as a quota limit or as available misleads the
+    operator and the planner, and a disabled mark without a reason cannot be audited or cleared.
+  - _Observation_: `ah_llm_proxy_account_standing{agent,account,state}` (1 for the current state),
+    the standing line of `ah credentials status`, the count of exclusions by reason.
+
 #### Design invariants (structural, must hold in any implementation)
 
 These are design, not requirements: they are the structural properties that the requirements and
@@ -2491,7 +2520,7 @@ proposed content. Nothing here is approved, no requirement text (`MAS-AREQ1`..`M
 changed (a measure that would need to change is listed as a
 [proposed amendment](#mas-reset-amendments)), no milestone exists, and no live call has been made:
 the code facts below were read from the source clone, the provider behavior they imply is
-unverified until the probes (still [on hold](#mas-probes)) and the operator say otherwise. Every
+unverified until the probes (Prometheus analyses; live provider calls stay [on hold](#mas-probes)) and the operator say otherwise. Every
 account, count and number in this section is an invented fixture.
 
 This section extends, and does not replace, the older design of
@@ -2887,8 +2916,8 @@ campaign owns the display.
 D2 ([research findings](#mas-research)) is that the AL8 parsers never read
 `rate_limit_reset_credits`. Supply needs that read first: fixing D2 for this field (capture of
 `available_count`, and later the list, with `as_of_ms`) is a prerequisite of everything above, and
-D2's issue file is not changed here. Probe P4 ([probes](#mas-probes)) stays **on hold**; when it
-runs it reads the count and, once OD-33 allows, the list (ids hashed, status and expiry only). **No
+D2's issue file is not changed here. Probe P4 ([probes](#mas-probes)) reads the count and, once OD-33 allows, the list
+(ids hashed, status and expiry only) from Prometheus, through the exporter series it adds, not from the provider. **No
 probe ever calls consume**, and none sends the reserve header. How a claim changes the schedule can
 only be learned from a claim the operator makes by hand (recorded passively, question 52), never
 from a probe.
@@ -4321,6 +4350,7 @@ days))`, and `O` the time from the target to the reset. While the account still 
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
 | `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor.                                                                                                                                                                                                                                                                                                                                                                                                  | AREQ7, CON3, INV2, INV4                 |
 | `MAS-INV29` | **The hub holds no state that cannot be derived from its database.** Everything the hub decides or remembers for planning, admission and claims (the planner owner and its `(owner, term, epoch)` lineage, the limit book, the admission owner and the opened-session ledger it serializes, the persisted claim idempotency ids, queue reservations) is a row of the database or a pure function of rows. A hub that is stopped, killed or replaced and restarted on the same database reaches the same decisions, so hub availability is database availability; a hub that shares its database with another learns of the other hub's changes through the database's change channel, holds each singleton job (the planner owner, the claim executor) under a database lease, and writes idempotently. | AREQ1, AREQ4, INV14, CON3, OD-13, OD-18 |
+| `MAS-INV30` | **Standing is a hard exclusion with a reason, never a quota limit.** An account whose standing is not `active` is removed at stage 1 of `MAS-INV1`; it has no `limited_until`, no reset time and no expiry boost, it is not counted as unspent quota, and every decision that skips it records the standing reason. A standing is cleared only by the provider saying `active` after its `since`, or by the operator.                                                                                                                                                                                                                                                                                                                                                                                   | AREQ8, INV1, INV2, CON3                 |
 
 - **E28 — Exponential overdue boost** ([design](#mas-expiry)). _Serves_ AREQ7. _Hypothesis_: an
   overdue boost that grows exponentially with the time past the depletion target, on a scale that
@@ -5143,7 +5173,7 @@ ANSWERED (2, 3, 6, 10, 22, 27, 40, 42, 44, 45), 33 are PARTLY answered and 4 are
 provider rule that is documented for one provider and only medium-low or unstated for another. Most "answered" ones are about what Agent Harbor stores or exposes today, which code
 settles; the provider semantics behind them are often only partly settled. The questions that only a
 live look at the operator's accounts can settle are turned into the read-only [probes](#mas-probes)
-below.
+below, read from Prometheus.
 
 ##### What research changed in the design
 
@@ -5223,30 +5253,46 @@ unchanged. No experiment became unnecessary.
 
 <a id="mas-probes"></a>
 
-##### Live probes for the manager (read-only except P8, nothing secret printed)
+##### Probes for the manager (read-only except P8, nothing secret printed)
 
-> **ON HOLD (2026-10-25): no live probe, P1 to P10, may run until the operator approves it.** Each
-> row below is marked `on hold, pending operator`. **P8 spends model requests and is NOT
-> approved.** It is also the experiment that would settle the cache hypothesis of `MAS-AREQ2`, so
-> that hypothesis stays unmeasured until the operator decides.
+> **Decision (operator, 2026-11-15): the probes read the fleet's Prometheus, not the providers.**
+> Prometheus on `high-mem-server.home.arpa:9090` keeps 15 days of the exporter's series
+> (`ah_llm_proxy_account_window_utilization_ratio`, `_window_reset_timestamp_seconds`,
+> `_live_sessions`, `_limited`, `_healthy`, scraped every minute). A probe that Prometheus can answer is
+> a read-only PromQL analysis (a script that takes a Prometheus URL and a time range, makes no
+> provider call and anonymizes account names); it needs no approval beyond the read. A probe that
+> Prometheus cannot answer names the metric the exporter must gain (name, labels, source) as a small
+> prerequisite; the collector then records the fact it already reads, so no probe calls a provider.
+> **A live provider call remains on hold, pending operator, and no probe makes one in this milestone.
+> P8 spends model requests and is NOT approved.** It is also the experiment that would settle the cache
+> hypothesis of `MAS-AREQ2`, so that hypothesis stays unmeasured until the operator decides.
+> **The Codex series gate every Codex analysis:** until they carry real data (the operator is having it
+> fixed; on 2026-11-15 the three Codex weekly utilization series read 0 for their whole retention),
+> the Codex rows of P1, P3, P4 and P9 and the claim-effect analysis wait, or fall back to the
+> operator's dates, the hub's limit history (AL18) and recorded snapshots.
 
-Each probe uses the account's own stored credential through a collector-class call (no model quota,
-AL-AREQ11), prints only the fields named, and never prints a token, cookie, passphrase, email or
-identifier. Account names in the output are the local registry names; replace them by `acct-1`,
-`acct-2` before the output is shared.
+No probe prints a token, cookie, passphrase, email or identifier, and none calls consume or sends
+the reserve header (`MAS-INV22`). Account names in the output are the local registry names; the
+scripts replace them by `acct-1`, `acct-2` before the output is shared.
 
-| ID  | Settles               | Probe                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| --- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| P1  | 4, 33, 39, 43, 45     | _On hold, pending operator._ For each Codex login: decode the stored id token locally and print `iat`, `exp` (numbers) and `chatgpt_plan_type`; read `last_refresh`; then one `GET wham/usage` and one `GET wham/accounts/check` with the login's own token and print `plan_type`, the number of accounts, each entry's `structure` and `plan_type`. A disagreement is a lower bound on lag; the ages show the refresh cadence.                                                                                                                                          |
-| P2  | 4, 34, 43             | _On hold, pending operator._ For each Claude login: print the key names of `claudeAiOauth`, `subscriptionType`, `rateLimitTier`, `scopes`, `expiresAt`; where `user:profile` is a scope, one `GET /api/oauth/profile`, printing the key names and the values of keys whose name ends in `type` or `tier` only. Compare with the stored label.                                                                                                                                                                                                                            |
-| P3  | 1, 2, 8, 19, 31       | _On hold, pending operator._ One `GET /api/oauth/usage` per Claude login: window key names, which are `null`, whether each `resets_at` is present, the `limits[]` `kind` and model display names, and each reset instant as UTC weekday, hour and minute. Repeat after a day on an idle account: a fixed weekly instant, and `five_hour: null` while idle, answer questions 31 and 19.                                                                                                                                                                                   |
-| P4  | 1, 11, 19, 24, 26, 31 | _On hold, pending operator._ For each Codex login: `limit_window_seconds` and `reset_at` of both windows, the `additional_rate_limits[]` entries (`metered_feature`, `limit_name`, `normal_model_slug`), `rate_limit_reset_credits.available_count`, and `GET wham/rate-limit-reset-credits` (count, status and expiry only; credit ids hashed; **never** the consume call, which no probe ever makes, and never the reserve header; the usage read is the passive one). Still on hold. Repeat for three days with no use to see whether the weekly reset instant moves. |
-| P5  | 1, 31, 32, 36         | _On hold, pending operator._ For each Gemini login: `loadCodeAssist` printing `currentTier.id`, `paidTier.id`, the tier `name`, the ids of `allowedTiers` and the `reasonCode` of `ineligibleTiers`; `retrieveUserQuota` printing `modelId`, `tokenType` and the UTC hour and minute of `resetTime`. For a Gemini API key: one `GET models` listing (ids only).                                                                                                                                                                                                          |
-| P6  | 35                    | _On hold, pending operator._ For an xAI API key: `GET /v1/models` ids. For a Grok login: the same call with the CLI's own base URL and bearer, and the key names of any account or settings endpoint that the Grok CLI itself calls on that host (found in its traffic or source; none is assumed here).                                                                                                                                                                                                                                                                 |
-| P7  | 5, 41                 | _On hold, pending operator._ None live without spending quota. Passive instead: record, for two weeks, `(status, error.type, error.code, model id, plan label)` of every 4xx or 429 through the proxy (account-limits work, question 22). No message text.                                                                                                                                                                                                                                                                                                               |
-| P8  | 29                    | **NOT APPROVED; on hold, pending operator. Not read-only: it spends a few small model requests; run it only with the operator's approval.** `just probe-account-cache-affinity` with two real accounts per provider (the existing RAR1 probe). Output: cache read and creation tokens of the first request after a switch.                                                                                                                                                                                                                                               |
-| P9  | 23, 24, 31            | _On hold, pending operator._ A read-only query of the local limits store: for each window the distinct `reset_at_ms` values reduced to UTC weekday and hour, and the count of observations where a fresh window appears while the old reset is more than 2 hours away. No account names in the output.                                                                                                                                                                                                                                                                   |
-| P10 | 12                    | _On hold, pending operator._ For one account for one day with Agent Harbor traffic only: compare the movement of `used_percent` with the sum of served tokens from `LlmRequest` events; the residual is background drain.                                                                                                                                                                                                                                                                                                                                                |
+| ID  | Settles               | Probe (source)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| --- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| P1  | 4, 33, 39, 43, 45     | _Exporter prerequisite, then Prometheus._ Per Codex login: the stored id token's `iat` and `exp`, its `chatgpt_plan_type`, and the plan the polled usage body and `wham/accounts/check` report, as `ah_llm_proxy_account_plan_info{agent,account,source,plan_type}` and `ah_llm_proxy_account_credential_issued_timestamp_seconds` / `_expiry_timestamp_seconds{agent,account,credential}`. The lag is the time between a plan change showing in one source and another. No live call.                                                                       |
+| P2  | 4, 34, 43             | _Exporter prerequisite, then Prometheus._ Per Claude login: `subscriptionType` and `rateLimitTier` from the collector's own profile read as `ah_llm_proxy_account_plan_info{source="oauth_profile",plan_type,tier}`, compared with the stored label. No live call.                                                                                                                                                                                                                                                                                           |
+| P3  | 1, 2, 8, 19, 31       | _Prometheus now._ The reset instant of each weekly window reduced to UTC weekday, hour and minute, per account (a fixed weekly instant), and whether `rolling_5h` is absent while an account is idle. Per-model windows are in the `other` bucket; a `kind` and model label on it is an exporter prerequisite.                                                                                                                                                                                                                                               |
+| P4  | 1, 11, 19, 24, 26, 31 | _Exporter prerequisite, then Prometheus._ Per Codex login: both windows' length and `reset_at` (the reset series; a `window_seconds` series is a prerequisite), `available_count` as `ah_llm_proxy_account_reset_credits_available{agent,account,source}` (source `usage_body` or `list`), and each credit's status and whether an expiry is present, ids hashed, as `ah_llm_proxy_account_reset_credit_expiry_timestamp_seconds{agent,account,credit}`. The list read is the collector's quota-free read once OD-33 allows it, not a probe. **No consume.** |
+| P5  | 1, 31, 32, 36         | _Exporter prerequisite, then Prometheus._ Per Gemini login: `currentTier`, `paidTier` and `allowedTiers` ids as `ah_llm_proxy_account_plan_info`, and one window series per quota bucket with its `resetTime` (the model id and token type as labels). For an API key the model list is `ah_llm_proxy_account_model_info{agent,account,model}`. No live call.                                                                                                                                                                                                |
+| P6  | 35                    | _Exporter prerequisite for the xAI model list (`ah_llm_proxy_account_model_info`); the Grok CLI's own account endpoints stay a live call, on hold, pending operator._ Prometheus has only the Grok `per_minute` window today.                                                                                                                                                                                                                                                                                                                                |
+| P7  | 5, 41                 | _Exporter prerequisite, then Prometheus, two weeks._ `ah_llm_proxy_requests_total` has only an `outcome` label. A counter `ah_llm_proxy_upstream_errors_total{agent,account,status,error_type,error_code,model,plan}` of every 4xx and 429 through the proxy is the prerequisite. No message text.                                                                                                                                                                                                                                                           |
+| P8  | 29                    | **NOT APPROVED; on hold, pending operator. Not read-only: it spends a few small model requests; run it only with the operator's approval.** `just probe-account-cache-affinity` with two real accounts per provider (the existing RAR1 probe). Output: cache read and creation tokens of the first request after a switch.                                                                                                                                                                                                                                   |
+| P9  | 23, 24, 31            | _Prometheus now._ For each window the distinct reset instants reduced to UTC weekday and hour, and the count of observations where a fresh window appears (utilization falls to near 0) while the old reset is more than 2 hours away. No account names in the output.                                                                                                                                                                                                                                                                                       |
+| P10 | 12                    | _Prometheus now, in part._ For one account for one day: the movement of `utilization_ratio` against the live sessions. The sum of served tokens needs `ah_llm_proxy_account_tokens_total{agent,account,direction}` (input, output, cache read, cache creation) from the `LlmRequest` events, a prerequisite; the residual is background drain.                                                                                                                                                                                                               |
+
+**Claim-effect analysis (Prometheus, after the Codex fix).** For each Codex account over the
+operator's recollected dates: every utilization fall that is not at the previous `reset_at`, with
+the `reset_at` before and after it. A `reset_at` that stays, moves later or moves earlier is
+`shift_none`, `shift_later` or `shift_earlier` of experiment `X13`. The operator's first supervised
+claim is observed the same way at the exporter's one-minute scrape.
 
 ##### Provider structure, as far as documents settle it
 
