@@ -1393,6 +1393,132 @@ async fn a_session_without_network_drives_no_browser() {
     );
 }
 
+/// Issue 2026-11-14 (an executor-launched session's browser network ignores
+/// the Extras clamp), measured: a stored session whose request allows the
+/// network gets the public network for its browser, although its launch may
+/// run the sandbox with none (an Extras clamp) or a host allowlist. Once the
+/// launch reports the narrowing (`POST /api/v1/browser-network`, as `ah agent
+/// start` does before the agent starts) the session drives no browser; the
+/// route never widens (a token is also the agent's), takes only the session
+/// token, and narrows only the calling session.
+#[tokio::test]
+async fn an_executor_launch_narrows_its_sessions_browser_network() {
+    let log = TestLog::new("an_executor_launch_narrows_its_sessions_browser_network");
+    let daemon = Daemon::start().await;
+    let grant = format!("browser-profile:{GRANTED}");
+    let sandbox = ah_config_types::sandbox::SandboxConfig {
+        allow_network: Some(true),
+        ..Default::default()
+    };
+    let (_, clamped) = daemon.session_with_sandbox(&[&grant], Some(sandbox.clone())).await;
+    let (_, other) = daemon.session_with_sandbox(&[&grant], Some(sandbox)).await;
+    let base = daemon.session_base.clone();
+    let instance = |token: String| {
+        let base = base.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("{base}/api/v1/browser-instances"))
+                .header("authorization", bearer(&token))
+                .json(&json!({ "profile": GRANTED }))
+                .send()
+                .await
+                .expect("call")
+        }
+    };
+    let narrow = |token: Option<String>, network: &str| {
+        let mut request = reqwest::Client::new()
+            .post(format!("{}/api/v1/browser-network", daemon.session_base))
+            .json(&json!({ "network": network }));
+        if let Some(token) = token {
+            request = request.header("authorization", bearer(&token));
+        }
+        request.send()
+    };
+
+    // Before the report: the stored request's network, the public one.
+    let before = instance(clamped.clone()).await;
+    log.check(
+        before.status().is_success(),
+        format!("before: {}", before.status()),
+    );
+    log.check(
+        daemon.hosts.calls.lock().unwrap().networks == vec![SessionBrowserNetwork::Public],
+        "without the report the browser gets the stored request's public network",
+    );
+    let _ = reqwest::Client::new()
+        .delete(format!(
+            "{}/api/v1/browser-instances/{GRANTED}",
+            daemon.session_base
+        ))
+        .header("authorization", bearer(&clamped))
+        .send()
+        .await;
+
+    // Widening, and a call without the session token, are refused.
+    let widen = narrow(Some(clamped.clone()), "public").await.expect("widen");
+    log.check(
+        widen.status() == reqwest::StatusCode::BAD_REQUEST,
+        format!(
+            "a session cannot widen its browser network: {}",
+            widen.status()
+        ),
+    );
+    let anonymous = narrow(None, "none").await.expect("anonymous");
+    log.check(
+        anonymous.status() == reqwest::StatusCode::UNAUTHORIZED
+            || anonymous.status() == reqwest::StatusCode::FORBIDDEN,
+        format!("the route takes the session token: {}", anonymous.status()),
+    );
+
+    let narrowed = narrow(Some(clamped.clone()), "none").await.expect("narrow");
+    log.check(
+        narrowed.status().is_success(),
+        format!("narrow: {}", narrowed.status()),
+    );
+    let after = instance(clamped.clone()).await;
+    let status = after.status();
+    let text = after.text().await.unwrap_or_default();
+    log.line(format!("after: {status} {text}"));
+    log.check(
+        status == reqwest::StatusCode::FORBIDDEN && text.contains("no network"),
+        format!("a narrowed session drives no browser: {status}"),
+    );
+    let run = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-runs", daemon.session_base))
+        .header("authorization", bearer(&clamped))
+        .json(&json!({ "profile": GRANTED, "script": "return 1", "timeout_ms": 1000 }))
+        .send()
+        .await
+        .expect("run");
+    log.check(
+        run.status() == reqwest::StatusCode::FORBIDDEN,
+        format!("nor runs a script: {}", run.status()),
+    );
+    // A later widening does not undo it.
+    let widen = narrow(Some(clamped.clone()), "public").await.expect("widen again");
+    log.check(
+        widen.status() == reqwest::StatusCode::BAD_REQUEST,
+        "still no widening",
+    );
+    let still = instance(clamped).await;
+    log.check(
+        still.status() == reqwest::StatusCode::FORBIDDEN,
+        "still narrowed",
+    );
+
+    // Another session keeps its own network.
+    let others = instance(other).await;
+    log.check(
+        others.status().is_success(),
+        format!("other: {}", others.status()),
+    );
+    log.check(
+        daemon.hosts.calls.lock().unwrap().networks
+            == vec![SessionBrowserNetwork::Public, SessionBrowserNetwork::Public],
+        "the host was not asked for the narrowed session",
+    );
+}
+
 /// Issue 2026-11-14 (instances outlive the session): a run whose session
 /// ends while its connection stays open is stopped promptly (the route
 /// watches the session, not only the call's start), and the instances an

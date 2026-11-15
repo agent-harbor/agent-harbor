@@ -35,6 +35,7 @@ pub mod branch_resource_intent;
 pub mod branch_resume;
 pub mod browser_handoffs;
 pub mod browser_hosts;
+pub mod browser_network;
 pub mod budget;
 pub mod cache_warmth;
 pub(crate) mod campaign_telemetry;
