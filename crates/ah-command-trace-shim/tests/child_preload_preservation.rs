@@ -40,6 +40,17 @@ const HELPER_ENV: &str = "AH_TEST_CHILD_PRELOAD_HELPER";
 const CHILD_PRELOAD_ENV: &str = "AH_TEST_CHILD_PRELOAD_VALUE";
 /// Where the child writes its report.
 const REPORT_ENV: &str = "AH_TEST_CHILD_PRELOAD_REPORT";
+/// When set, the parent puts the opt-out marker into the child's environment.
+const CHILD_OPT_OUT_ENV: &str = "AH_TEST_CHILD_OPT_OUT";
+/// The marker: a child whose environment carries it is started outside the
+/// shim (`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION`, the variable that already
+/// turns propagation off in a process that carries it). It is spelled out
+/// here: linking `stackable-hooks` into this binary would give the helper a
+/// second copy of the hooks beside the shim's, and they recurse into each
+/// other. The shim crate's unit test
+/// `the_disable_variable_is_the_hooks_leave_marker` ties the name to the
+/// constant the hooks read.
+const OPT_OUT_MARKER: &str = "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION";
 
 /// What the child reports for an environment without `LD_PRELOAD`.
 const UNSET: &str = "<unset>";
@@ -118,10 +129,13 @@ mod helper {
         };
         let preload = std::env::var_os(CHILD_PRELOAD_ENV);
         let mut env: Vec<CString> = std::env::vars_os()
-            .filter(|(key, _)| key != "LD_PRELOAD" && key != HELPER_ENV)
+            .filter(|(key, _)| key != "LD_PRELOAD" && key != HELPER_ENV && key != CHILD_OPT_OUT_ENV)
             .map(|(key, value)| entry(key, value))
             .collect();
         env.push(entry(HELPER_ENV.into(), "report".into()));
+        if std::env::var_os(CHILD_OPT_OUT_ENV).is_some() {
+            env.push(entry(OPT_OUT_MARKER.into(), "1".into()));
+        }
         if let Some(preload) = preload {
             env.push(entry("LD_PRELOAD".into(), preload));
         }
@@ -181,6 +195,12 @@ struct Report {
 /// Run the parent helper under the shim with a live recorder; it starts the
 /// child with `mode`, passing it `LD_PRELOAD=<child_preload>` (or none).
 fn run_case(mode: &str, child_preload: Option<&str>) -> Report {
+    run_case_with(mode, child_preload, false)
+}
+
+/// As [`run_case`]; `opt_out`: the parent marks the child as leaving the
+/// session ([`OPT_OUT_MARKER`] in the child's environment).
+fn run_case_with(mode: &str, child_preload: Option<&str>, opt_out: bool) -> Report {
     let shim = shim();
     let dir = tempfile::Builder::new().prefix("preload").tempdir().expect("temp dir");
     let socket = dir.path().join("rec.sock");
@@ -214,6 +234,9 @@ fn run_case(mode: &str, child_preload: Option<&str>) -> Report {
         .stderr(std::fs::File::create(&stderr_path).expect("stderr file"));
     if let Some(value) = child_preload {
         command.env(CHILD_PRELOAD_ENV, value);
+    }
+    if opt_out {
+        command.env(CHILD_OPT_OUT_ENV, "1");
     }
     let mut child = command.spawn().expect("spawn the helper under the shim");
     let deadline = Instant::now() + CASE_LIMIT;
@@ -350,4 +373,44 @@ fn posix_spawn_adds_the_shim_after_the_childs_preloads() {
 fn execve_without_a_preload_still_propagates_the_shim_alone() {
     let shim = shim();
     assert_child_preload("execve", None, &shim);
+}
+
+/// A child whose environment carries the opt-out marker runs without the shim,
+/// by any launch call, and keeps every other library its parent preloaded.
+/// Without it the shim is added (the cases above).
+///
+/// Issue: `issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org`.
+///
+/// @spec specs/Command-Execution-Tracing.md
+#[test]
+fn a_marked_child_gets_no_shim_and_keeps_its_other_preloads() {
+    let (libm, libc) = other_libraries();
+    let shim = shim();
+    for mode in ["execve", "posix_spawn"] {
+        // The shim among other libraries: it alone is removed.
+        let report = run_case_with(mode, Some(&format!("{libm}:{shim}:{libc}")), true);
+        assert_eq!(
+            report.preload,
+            format!("{libm}:{libc}"),
+            "{mode}: shim named"
+        );
+        assert!(
+            report.unmapped.is_empty(),
+            "{mode}: unmapped {}",
+            report.unmapped
+        );
+        // Other libraries only: not changed, and the shim is not added.
+        let report = run_case_with(mode, Some(&format!("{libm}:{libc}")), true);
+        assert_eq!(
+            report.preload,
+            format!("{libm}:{libc}"),
+            "{mode}: no shim named"
+        );
+        // The shim alone: the variable goes.
+        let report = run_case_with(mode, Some(&shim), true);
+        assert_eq!(report.preload, UNSET, "{mode}: shim alone");
+        // Nothing preloaded: the shim is not added.
+        let report = run_case_with(mode, None, true);
+        assert_eq!(report.preload, UNSET, "{mode}: no preload");
+    }
 }
