@@ -1,0 +1,47 @@
+#+TITLE: Test logs under .result/ are not ignored, so a test run blocks the pre-push gate
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-15, with BPP-M2l: .gitignore ignores .result/)
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 5d73fcff24e (bg-packaging), home-pc
+  :area: .gitignore; every writer of .result/ (Justfile test recipes, scripts/test_*.py, tests/electron_linux_release_channels.py, crates/ah-cli/src/milestone.rs and crates/ah-cli/tests/manager_configuration.rs)
+  :END:
+
+* Observed
+
+  Test recipes write their logs under =<repo>/.result/=: one log per test
+  under =.result/test-logs/<suite>/= (the Justfile comments of
+  =test-migration-range-check= and =test-git-hook-install=,
+  =tests/electron_linux_release_channels.py=), and =.result/fm1-tests/= for
+  two ah-cli tests (=crates/ah-cli/src/milestone.rs=,
+  =crates/ah-cli/tests/manager_configuration.rs=). Nothing ignored the
+  directory: =.gitignore='s =result= pattern (line 5, for Nix's =result=
+  links) does not match =.result=. After any of these tests ran, =git status=
+  listed =?? .result/=, and the workspace's pre-push gate
+  (=repro check --mode=pre-push=), which refuses a repository with
+  uncommitted changes, refused the push. On 2026-11-15 a reviewer had to
+  move the directory out of the checkout to push.
+
+* Expected
+
+  A test run leaves the tree clean. The workspace's pre-push gate treats an
+  untracked file as an uncommitted change (the workspace =AGENTS.md=,
+  "Consistency enforcement": "the pushed repo and its develop-set closure
+  must have no uncommitted changes"), so a directory that tests write by
+  design must be ignored, as =test-logs/=, =test-runs/= and =tmp/= already
+  are.
+
+* Resolution
+
+  =.gitignore= ignores =.result/=, under "Test run artifacts", with a comment
+  naming what writes there. The reviewer's moved copy was put back at
+  =.result/= intact (no directory existed there, so nothing was merged), and
+  =git status --ignored= lists =.result/= as ignored
+  (=git check-ignore -v .result/test-logs= names =.gitignore:17=). No
+  milestone or issue evidence path pointed at the moved location.
+
+* Related
+
+  - [[file:2026-10-12-a-review-run-directory-dirties-the-repository-it-reviews.org][A review run's directory dirties the repository it reviews]]: the same
+    effect on the same gate, from =ah review='s run directory.
