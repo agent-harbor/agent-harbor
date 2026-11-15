@@ -108,7 +108,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "3215dd64ec9dbe63f7cc4d897f8a4e2ebe29c5b4b5b8f72cfe074b824a0bc4b7";
+  expectedDependencyManifestFingerprint = "1a506287b5dc4881502a403b4c70dcb4cacd7f9d851249e27610eb9ca36868c2";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -210,7 +210,7 @@ let
     # it with the fingerprint whenever yarn.lock or any workspace dependency set
     # changes: `just repin-webui-deps` does both (it builds this with
     # lib.fakeHash and pins the reported value).
-    outputHash = "sha256-DnntB8UIvTpQp7bN/URyGf8ExlTIWOV/u1Ss6651BIE=";
+    outputHash = "sha256-FWaVc/HkrlvYlAwyGyhthC01jJCni3/yh7WcAJWlzrc=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------
