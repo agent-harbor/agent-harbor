@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (needs the human decision below)
+  :status: open (left to Session Analytics by the operator on 2026-11-15; needs the decision below)
   :recorded: 2026-11-14
   :observed_in: agent-harbor otel-export a09c30576 (= origin/agents) plus the uncommitted OpenTelemetry M7 working tree; code reading, Linux
   :area: crates/ah-analytics/src/cpu_io.rs (ratio_between, ratio_from_delta), crates/ah-analytics/tests/verification.rs, crates/ah-hang-diag/src/progress/, crates/ah-recorder/src/resource_sampler.rs

@@ -175,3 +175,72 @@ impl Connector {
         (status.code(), rest, stderr)
     }
 }
+
+/// The hand-authored finance fixtures in `tests/fixtures/finance/<file>`.
+///
+/// Each entry is a [`ah_mcp_connector::test_support::Fixture`] plus two
+/// provenance keys this loader requires and strips: `"hand_authored": true`
+/// (the exchange was written from the provider's public API documentation,
+/// not captured from a live account) and `"source"`, the `https` URL of the
+/// documentation page it was written from. A fixture without either fails the
+/// test, so no exchange of unknown origin can enter a suite.
+pub fn finance_fixtures(file: &str) -> ah_mcp_connector::test_support::FixtureSet {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/finance")
+        .join(file);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let mut entries: Vec<Value> = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("{} is not a JSON array: {error}", path.display()));
+    for entry in &mut entries {
+        let object = entry.as_object_mut().expect("each fixture is an object");
+        assert_eq!(
+            object.remove("hand_authored"),
+            Some(Value::Bool(true)),
+            "{}: every fixture is marked hand_authored: {object:?}",
+            path.display()
+        );
+        let source = object.remove("source").and_then(|source| source.as_str().map(str::to_string));
+        assert!(
+            source.as_deref().is_some_and(|source| source.starts_with("https://")),
+            "{}: every fixture cites its documentation page: {object:?}",
+            path.display()
+        );
+    }
+    ah_mcp_connector::test_support::FixtureSet::from_json(&Value::Array(entries).to_string())
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// The `[connector_policy]` tiers of the packaged Extension
+/// `ah-lib/extensions/<extension>/extension.toml`: read-only tools,
+/// write-gated tool names, forbidden tools.
+pub fn manifest_tiers(extension: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../ah-lib/extensions")
+        .join(extension)
+        .join("extension.toml");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let manifest: toml::Value = toml::from_str(&text).expect("the manifest is TOML");
+    let policy = &manifest["connector_policy"];
+    let names = |key: &str| -> Vec<String> {
+        policy
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| match item {
+                        toml::Value::String(name) => name.clone(),
+                        table => table["tool"].as_str().expect("a rule names its tool").to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (
+        names("read_only_tools"),
+        names("write_gated_tools"),
+        names("forbidden_tools"),
+    )
+}

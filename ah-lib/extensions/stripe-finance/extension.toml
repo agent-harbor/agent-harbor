@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `stripe-finance` Department SaaS Connector
+# (specs/Department-SaaS-Connectors.md, "Finance & Billing Connectors";
+# milestone M4 of milestones/2026-10-22-Department-SaaS-Connectors.milestones.org).
+#
+# The connector's MCP server is the `stripe` handler of the one
+# `ah-mcp-connector` binary (§ The connector server). Every launch puts it
+# behind the Connector Tool Gateway, which enforces [connector_policy]: read
+# tools run, write tools are held as `spend.approve` proposals, forbidden
+# tools are refused.
+#
+# Not declared yet, on purpose:
+# - `broker_only`: whether connector credentials are brokered is operator
+#   decision G, which may delete the field.
+# - [[trigger_adapters]]: the `Stripe-Signature` webhook waits on decision L
+#   (where deliveries are received and which process holds the signing
+#   secret), which may add a field to the adapter.
+# - a `service` key on [[credentials]]: decision H. Until it lands the vault
+#   entry is found by the credential name alone.
+#
+# Until credential brokering lands (M7d), a launch refuses this connector in
+# its default `write-gated` mode because its credential would reach the
+# sandbox in cleartext (operator decision C); `:access_mode=read-only` does not
+# change that, since the refusal is about the declared write tier.
+name = "stripe-finance"
+version = "1.0.0"
+title = "Stripe Finance & Billing Connector"
+description = "Read-only Stripe ledger, payouts, invoices, subscriptions, MRR, disputes and Radar telemetry, and write-gated refund, credit-note and dispute-evidence proposals."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/stripe-reconciliation.md"
+
+[[mcp_servers]]
+name = "stripe"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["stripe", "--mode", "${options.access_mode}"]
+
+[[credentials]]
+name = "stripe-restricted-key"
+kind = "api_key"
+scopes = [
+  "balance:read",
+  "balance_transactions:read",
+  "charges:read",
+  "customers:read",
+  "disputes:read",
+  "events:read",
+  "invoices:read",
+  "payouts:read",
+  "radar:read",
+  "subscriptions:read",
+]
+inject_as = { env = "STRIPE_API_KEY" }
+
+[[options]]
+key = "access_mode"
+type = "enum"
+enum = ["read-only", "write-gated"]
+default = "write-gated"
+label = "Connector access policy mode"
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/finance/inbox/stripe"
+label = "Workspace directory for ingested Stripe statements and dispute artifacts"
+
+[connector_policy]
+department = "finance"
+allowed_egress_hosts = ["api.stripe.com", "files.stripe.com"]
+shield_patterns = [
+  "stripe_live_key",
+  "iban",
+  "routing_number",
+  "crm_contact_pii",
+]
+read_only_tools = [
+  "stripe.balance.get",
+  "stripe.balance_transactions.list",
+  "stripe.customers.get",
+  "stripe.invoices.list",
+  "stripe.invoices.get",
+  "stripe.subscriptions.list",
+  "stripe.disputes.list",
+  "stripe.events.list",
+  "stripe.payouts.list",
+  "stripe.radar.early_fraud_warnings.list",
+]
+write_gated_tools = [
+  { tool = "stripe.refunds.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
+  { tool = "stripe.credit_notes.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
+  { tool = "stripe.disputes.submit_evidence", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/disputes" },
+]
+forbidden_tools = [
+  "stripe.payouts.create",
+  "stripe.transfers.create",
+  "stripe.accounts.delete",
+]
+
+[requires]
+mcp = true
+skills = true
+credentials = true
