@@ -979,3 +979,91 @@
 
    This commit is docs-only, which the hook never refuses, so the record lands
    even though the code cannot.
+
+** The draw on 4b39aa9426: eight of ten, and the two that are left are not this branch's
+
+   Both held fixes landed (from home-pc, where clippy also compiles the
+   Linux-gated module), and the draw on the new head moved the gate from
+   five red to two:
+
+   | context                                    | result                     |
+   |--------------------------------------------+----------------------------|
+   | Build devshell aarch64-darwin / x86_64-linux | SUCCESS                  |
+   | Build package aarch64-darwin               | SUCCESS                    |
+   | Deploy Docs site / WebUI / Website         | SUCCESS                    |
+   | lint                                       | SUCCESS                    |
+   | webui                                      | SUCCESS                    |
+   | Rust tests                                 | FAILURE (areq2 only)       |
+   | Build package x86_64-linux                 | FAILURE (exit 137)         |
+
+   The two cells this round was aimed at both passed. =ah-command-trace-server='s
+   stuck-process cell passed inside the 22142-test unit pass, and
+   =the_sha1_ceiling_is_asserted_at_the_bound= passed at 35.659 s where the
+   previous draw timed it out at 60.3 s. One green draw each, so this says the
+   fixes are not contradicted, not that they are proven; the L0 change is
+   argued from mechanism (the reads are bounded, so no clock may skip them)
+   rather than from the draw.
+
+*** areq2 did not miss the second this time -- it wedged
+
+    The one failing cell is =tmux_areq2_view_first_content_under_1s_private_tmux=,
+    and its failure mode changed. On 77b2e3b8d1 it *failed* at 4.76 s: the
+    view painted, too late. Here it *timed out* at 600.007 s, and nextest's
+    capture holds only:
+
+    #+begin_example
+      test tmux_areq2_view_first_content_under_1s_private_tmux has been running for over 60 seconds
+      (test timed out)
+    #+end_example
+
+    No panic, so no assertion message and no screen dump. That matters for
+    where the fault lies, because =time_until= is bounded -- it returns =Err=
+    once =started.elapsed() > timeout=, and both of the test's waits pass
+    30 s. Neither can account for 600 s. The unbounded waits are the calls
+    around them: =tmux.screen()= inside the poll loop (a =capture-pane= that
+    never returns if the tmux server wedges, so the loop never reaches its
+    own deadline check), =fixture.wait_for_session_id()=, and the
+    =.output()= on =session prompt=. Upstream =b191507c89= has already
+    replaced =.output()= with =.reliable_output()= in this file on =agents=,
+    which is evidence that this class of hang was met there too.
+
+    This is deliberately *not* fixed here. Bounding those waits would turn a
+    silent 600 s into a fast report, but it would not turn the check green,
+    and this file is the one the promotion's back-merge is already expected
+    to conflict in; more edits to it buy diagnosis at the cost of a harder
+    merge. It belongs in the AREQ2 decision below, not in this branch.
+
+    What it does change is the AREQ2 question's shape. "Load-flaky, so give
+    it quiet hardware" was a fair reading of a 4.76 s overshoot. It is not a
+    fair reading of a wedge: quiet hardware does not fix a =capture-pane=
+    that never returns. The branch that asserts the invariant the second is
+    there to protect -- content appears, and no later for a long recording
+    than a short one -- is now the better-supported of the two.
+
+*** Build package x86_64-linux has been failing on dev since 2026-10-27
+
+    Three consecutive draws, exit 137, in three different GARM containers.
+    The earlier reading of this -- too many heavy derivations sharing a
+    20 GiB container -- is wrong, and the log says so. Distinct derivations
+    in flight, by ten-minute bucket: 3, 6, 5, 4, 3, 3, 3, 2, 2, 1, 1. It
+    survived six and died at *one*. At 15:05:54 the only thing building was
+    =agent-harbor-cli=, in its closing burst of large leaf crates --
+    =ah-server=, =llm-api-proxy=, =ah-tui= compiling together.
+
+    So a single derivation exceeds the cap, and =--max-jobs= is not the
+    lever; cargo's own =-j=, which the derivation takes from
+    =NIX_BUILD_CORES= (6 here), is the only one this repository holds.
+    =scripts/nix-pkg-build.sh= runs a bare =nix build -L --no-link
+    --print-out-paths=, so =--cores= would have to be added there, and it
+    would multiply a build that already takes ~100 minutes.
+
+    And it is not this promotion's failure. The same job failed on =dev='s
+    own last full run (40530772341, 2026-10-27) with
+    "The self-hosted runner lost communication with the server" -- the
+    signature of the OOM killer taking the runner process rather than the
+    build. A required context has therefore been unpassable on =dev= for
+    three weeks, which is why #662 needed its one-time protection relax.
+    Raising the container's memory is an infra change and outside this
+    repository; lowering =--cores= is in it but costs every future build.
+    Either way the choice is the operator's, and it is not a choice this
+    branch can avoid by being more correct.
