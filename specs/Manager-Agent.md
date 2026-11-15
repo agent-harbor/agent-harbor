@@ -3094,6 +3094,126 @@ table; the other rows stand.
 | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | Codex | **Proxy-fed baseline** on the HTTP-only provider (26,469–27,357, half of the native fork's 53,296), while the journal is short. Its forks read only the system prefix, so its event cost grows with the journal; re-measure at the production journal size. Prefix normalization adds nothing live. Needs `ah` to put Codex on the HTTP provider for a held login, and an account pin. | Native fork (`exec fork --ephemeral`, forks read 95%), which wins once the journal is long |
 
+### Results (2026-11-14, part 4): cache parity with continuing forward
+
+The measurements `FM-AREQ35` asks for: each mechanism against the agent's own
+continue-forward reference (§ Continue forward: the reference), on the same
+journal and events, at the 12-entry journal and at a production-sized one of
+200 entries (a seed of about 49,000 tokens), three runs each. The runs of a
+cell agree to within about 1%, so a difference of a few percent between rows is
+real.
+
+**Method.** Claude Code 2.1.322 on `claude-sonnet-5-5`, through `ah claude`
+with one fleet account named by `--account` for every run, on the path
+`scripts/measure_manager_fork_live.py --path fleet-local`: `ah` runs a shim as
+Claude Code (`AH_CLAUDE_BINARY`), and the shim starts the test-only proxy
+between Claude Code and `ah`'s relay, which captures every request body. The
+runs were made one at a time, because two runs on one account share cache
+entries. Costs are in input-token equivalents, priced as in the 2026-11-13
+results. The steady-state column counts events 1 to 3 and the feed turns
+before each; it leaves out the seed's one-time write, which a long-running
+Manager pays once per baseline. The total column counts every call of a run
+of four events, the seed included.
+
+**Claude Code, 12 entries.**
+
+| Mechanism                                    | Events: read share | Per event, steady state | Per event, total | First event written | Later events written |
+| -------------------------------------------- | ------------------ | ----------------------- | ---------------- | ------------------- | -------------------- |
+| continue forward (the reference)             | 96%                | 4,266                   | 9,990 (warm)     | 3,646               | 40                   |
+| native fork                                  | 95%                | 4,036                   | 9,822            | 3,637               | 40                   |
+| proxy-fed baseline                           | 87%                | 1,951                   | 6,261            | 9,325               | 461                  |
+| proxy-fed baseline with prefix normalization | 87%                | 1,951                   | 6,271            | 9,344               | 461                  |
+| proxy-fed continue forward                   | 87%                | 2,157                   | 6,418            | 9,329               | 560                  |
+| session-file seeding                         | 91%                | 1,951                   | 8,234            | 6,188               | 461                  |
+| fresh spawn                                  | 60%                | 16,594                  | 17,243           | 9,326               | 7,972                |
+
+**Claude Code, 200 entries.**
+
+| Mechanism                        | Events: read share | Per event, steady state | Per event, total | First event written | Later events written |
+| -------------------------------- | ------------------ | ----------------------- | ---------------- | ------------------- | -------------------- |
+| continue forward (the reference) | 98%                | 11,082                  | 35,351           | 3,638               | 42                   |
+| native fork                      | 98%                | 9,994                   | 34,534           | 3,637               | 45                   |
+| proxy-fed baseline               | 79%                | 3,941                   | 27,510           | 48,838              | 469                  |
+| session-file seeding             | 80%                | 3,940                   | 29,471           | 45,665              | 469                  |
+| fresh spawn                      | 21%                | 95,557                  | 96,202           | 48,799              | 47,454               |
+
+- **The native fork reads the cache as continuing forward does,** at both
+  sizes: the same read share, the same first event to the token, and later
+  events that write only the question. It is 5–10% cheaper per event, since a
+  fork drops the earlier events' questions and answers that the reference keeps.
+- **The proxy-fed baseline and session-file seeding are at parity too.** Every
+  journal token is written once and read afterwards. Their lower read share
+  is where the write falls: their forks write the two entries fed since the
+  previous fork, which the reference writes in its feed turns. They are the
+  cheapest: per event in steady state, 2.2 times cheaper than the reference at
+  12 entries and 2.8 times at 200, because the reference and the native fork
+  read the whole prefix again on every feed turn.
+- **The "first fork misses" finding of the earlier parts is not a fork
+  defect.** The reference's own first event, a plain resume of the baseline,
+  read 16,440 tokens and wrote 3,638, exactly as the native fork's first fork
+  (16,439 / 3,637). The cached prefix stops just before the `# Environment`
+  system message that ends a session's first request; its text is identical
+  in every later request (bodies compared at the first differing byte), so the
+  provider treats a system message that ends a request differently from the
+  same message followed by a turn. Every baseline whose first request holds
+  the journal pays it once. The proxy-fed baseline does not: its first
+  request to reach the provider is already a resume.
+- **Prefix normalization changes nothing for Claude Code** (the same within
+  20 tokens): no divergence is left for it to rewrite.
+- **The fresh spawn is the one gap, and it grows with the journal.** Each spawn
+  reads only the system prompt and the reminders (12,926 tokens) and writes the
+  whole journal again, because Claude Code sends the journal and the question
+  as one text block and ends the request with the environment message. A
+  proxy rule that split the block at the journal's end would still leave the
+  environment message to be written on every event. The spawn reaches parity
+  only by resuming a seeded session, which is the native fork.
+
+**agy (Gemini, its default model)**, with the driver of part 1
+(`scripts/measure_manager_fork_agy.py`), three runs each. agy reports no cache
+writes, so uncached input is the parity measure; reads are priced at 0.1×.
+
+| Mechanism                                     | 12 entries: read share | 12: uncached per run | 200 entries: read share | 200: uncached per run | 200: per event |
+| --------------------------------------------- | ---------------------- | -------------------- | ----------------------- | --------------------- | -------------- |
+| continue forward (the reference)              | 82%                    | 8,600                | 94.6%                   | 8,915                 | 6,155          |
+| agy rewind                                    | 80%                    | 9,070                | 94.0%                   | 8,928                 | 5,724          |
+| agy in-process fork with prefix normalization | 78%                    | 10,390               | 93.0%                   | 10,489                | 6,110          |
+
+- **agy rewind is at parity:** at 200 entries its uncached input equals the
+  reference's to within 13 tokens. It is cheaper per event because a rewind
+  drops each event's question and answer, which the reference keeps.
+- **The in-process fork with prefix normalization leaves about 400 tokens per
+  event uncached** beyond the reference, the same at 12 and at 200 entries. The
+  divergence is therefore near the end of the fork's request, not in the
+  journal; it is not found yet. The cost per event is still level with the
+  reference's, since the fork carries no earlier events.
+
+**Recommended `ManagerSessionHost` mechanism for Claude Code (2026-11-14,
+part 4), for the operator to decide.** Costs being at parity, the choice is on
+other grounds.
+
+| Mechanism            | Cache                   | Cost per event (200 entries) | For                                                              | Against                                                           |
+| -------------------- | ----------------------- | ---------------------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------- |
+| native fork          | equal to the reference  | 9,994                        | no proxy stage; Claude Code's own fork; robust to agent upgrades | a real model turn per feed, each reading the whole prefix         |
+| proxy-fed baseline   | parity, each entry once | 3,941                        | cheapest; no model call per feed; forks run concurrently         | needs the proxy's feed stage, so depends on the proxy for feeding |
+| session-file seeding | parity, each entry once | 3,940                        | as cheap; no proxy stage                                         | writes Claude Code's private session format                       |
+
+This table replaces the Claude Code row of the part 2 recommendation; the
+other agents' rows stand until they are measured against their own reference.
+
+**Still open for `FM-AREQ35`.**
+
+- **Codex** cannot yet be measured at parity, because no Codex account can be
+  pinned (issues/2026-11-14-ah-codex-cannot-name-a-fleet-codex-account-and-ah-codex-disable-websockets-does-nothing-for-a-held-login.org).
+  That issue's second half now has its cause: `ah codex` decides on the
+  HTTP-only provider in `prepare_launch`, before it writes the held login's
+  placeholder `auth.json`, so the check never finds a ChatGPT token. The proxy-fed
+  forks' request bodies were also not all captured: the test-only proxy loses
+  an exchange still in flight when its child exits, so the byte comparison of
+  consecutive forks waits for a request log that survives the exit.
+- **agy's in-process fork** with prefix normalization: the remaining ~400
+  uncached tokens per event.
+- **claude-code-acp, goose and opencode** against their own reference.
+
 ## Comparison with OpenClaw
 
 The OpenClaw project pioneered the idea of AI agents maintaining persistent knowledge through markdown files (`CLAUDE.md`, memory banks). The Manager Agent takes this further:
