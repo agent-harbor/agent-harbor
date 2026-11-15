@@ -1,0 +1,41 @@
+#+TITLE: The usage summary carries no count of the main requests that finished since a context breakdown, so the WebUI cannot say "one request old, two, ..."
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 36012220323
+  :area: crates/ah-rest-api-contract/src/usage_summary.rs, specs/Session-Viewer-Status-Bar.md, webui/shared/src/viewmodel/context-breakdown-vm.ts
+  :END:
+
+* Observed
+
+  =specs/Session-Viewer-Status-Bar.md= § Context breakdown says a main request
+  that completes while the popup is open marks the endpoint's rows =stale= "(one
+  request old, two, ...)". The WebUI learns of completions only from the
+  usage-summary stream, whose frames carry =context.requestId= (the last
+  measurable main request) and no count of main requests. The stream coalesces
+  frames, so the number of requests that finished between the answer's request
+  and the latest one is not derivable. The WebUI popup therefore says that a
+  newer request finished, without a number.
+
+* Expected
+
+  The spec names a count. Not specified: whether the count is a field of the
+  summary or a figure the client derives. The WebUI holds no counting rule
+  (=specs/WebUI-PRD.md= § WPAR-AREQ2), and counting frames would be wrong under
+  coalescing. Proposed: add the number of main requests since a given request to
+  the summary (=context.mainRequestsSince= or a per-session ordinal of the last
+  main request, so the client subtracts the ordinal of the answer's request
+  from the endpoint's answer), or relax the spec to "stale" without a count for
+  the WebUI.
+
+* Evidence
+
+  =webui/shared/src/viewmodel/context-breakdown-vm.ts= (=view=, =readyView=);
+  =SessionUsageContext= in =js-libs/rest-client/src/types.ts=.
+
+* Related
+
+  Milestone M12b of
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=.

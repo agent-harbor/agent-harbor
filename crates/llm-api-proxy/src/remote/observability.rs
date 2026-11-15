@@ -250,6 +250,10 @@ pub struct RemoteStatus {
     /// The server verifier's last good answers (decision Q117); `None`
     /// (`null`) with a file verifier.
     pub verifier: Option<super::auth::VerifierStatus>,
+    /// The unspent-limits-loss counters (LOSS-AREQ1, milestone LSM2); not part
+    /// of the status document, only of the metrics exposition.
+    #[serde(skip)]
+    pub loss: super::loss_metrics::LossStatus,
 }
 
 /// The CA in use (all public: `proxy-ca.json` carries the same).
@@ -463,6 +467,8 @@ pub(crate) struct StatusSources<'a> {
     pub live_tokens: (usize, usize),
     /// The verifier's report ([`super::auth::DeviceTokenVerifier::status`]).
     pub verifier: Option<super::auth::VerifierStatus>,
+    /// The unspent-limits-loss feed (milestone LSM2).
+    pub loss: &'a super::loss_metrics::LossFeed,
 }
 
 /// Split `<agent>:<name>` ([`ah_account_limits::account_id`]).
@@ -628,6 +634,18 @@ impl RemoteStatus {
             })
             .collect();
 
+        // The unspent-limits-loss counters (milestone LSM2): computed from the
+        // hub's limit history, never from this proxy's memory.
+        let statuses: Vec<AccountStatus> = by_id.into_values().collect();
+        let loss = sources
+            .loss
+            .collect(&super::loss_metrics::LossInputs {
+                accounts: &statuses,
+                health: &accounts.book.health().records(),
+                now_ms,
+            })
+            .await;
+
         Self {
             service: "serve-remote",
             build: crate::build_info::BuildInfo::current(),
@@ -642,7 +660,7 @@ impl RemoteStatus {
                 open_connections: sources.live_tokens.1,
                 attached_shims,
             },
-            accounts: by_id.into_values().collect(),
+            accounts: statuses,
             bindings: accounts.bindings.snapshot(),
             switching: SwitchingStatus {
                 attached_shims,
@@ -653,6 +671,7 @@ impl RemoteStatus {
             },
             ingest: accounts.book.ingest_snapshot(),
             verifier: sources.verifier.clone(),
+            loss,
         }
     }
 }
@@ -1014,6 +1033,8 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
             .map(|verifier| (Vec::new(), verifier.stale_acceptances as f64)),
     );
 
+    super::loss_metrics::render_loss(&mut text, &status.loss);
+
     text.single(
         "ca_not_after_timestamp_seconds",
         MetricKind::Gauge,
@@ -1197,6 +1218,7 @@ mod tests {
                 stale_acceptances: 7,
                 unanswered_since: None,
             }),
+            loss: super::super::loss_metrics::LossStatus::default(),
         }
     }
 

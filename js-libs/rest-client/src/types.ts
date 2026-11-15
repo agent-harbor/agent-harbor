@@ -9968,3 +9968,197 @@ export interface UsageSummaryStreamHandlers {
   /** The connection broke; the browser reconnects by itself unless the stream is closed. */
   onError?: (closed: boolean) => void;
 }
+
+// =============================================================================
+// Context breakdown (specs/REST-Service/API.md § Context Breakdown;
+// specs/LLM-Request-Capture.md LRC-AREQ4; specs/WebUI-PRD.md WPAR-AREQ2)
+// Mirrors crates/ah-rest-api-contract/src/context_breakdown.rs and the
+// `ContextBreakdown*` schemas of public-repo/api/openapi.json (camelCase wire
+// form; `tests/context-breakdown.test.ts` fails when a field is added to or
+// removed from one side only). The component that holds the request's plaintext
+// computes every count; a client renders what the answer carries and never
+// counts, scales or prices anything itself.
+// =============================================================================
+
+/** The effective context window of the answer. */
+export interface ContextBreakdownWindow {
+  tokens: number;
+  /** `record`, `catalog` or `default`. */
+  source: string;
+}
+
+/** A token count. */
+export interface ContextBreakdownTokens {
+  tokens: number;
+}
+
+/** The tokenizer that produced the counts. */
+export type ContextBreakdownCountingMethod = 'tiktoken' | 'claude-legacy-bpe' | 'estimated';
+
+/** Why counts are estimates. */
+export type ContextBreakdownCountingReason =
+  | 'ok'
+  | 'proportional'
+  | 'no_tokenizer'
+  | 'unsupported_model'
+  | 'budget';
+
+/** How the counts were made. */
+export interface ContextBreakdownCounting {
+  method: ContextBreakdownCountingMethod;
+  /** Whether the counts are estimates (true for every method but `tiktoken`). */
+  estimated: boolean;
+  reason: ContextBreakdownCountingReason;
+  scale: number;
+}
+
+/** The four kinds of part of a prompt, in the order the answer lists them. */
+export type ContextBreakdownPartKind = 'system' | 'tools' | 'memory' | 'messages';
+
+/** One part of the prompt. */
+export interface ContextBreakdownPart {
+  kind: ContextBreakdownPartKind;
+  tokens: number;
+  estimated: boolean;
+}
+
+/** The tools part divided by source (`built-in`, or `mcp__<server>`). */
+export interface ContextBreakdownToolSet {
+  label: string;
+  tokens: number;
+  tools: number;
+}
+
+/** A one-based, inclusive range of lines. */
+export interface ContextBreakdownLineRange {
+  start: number;
+  end: number;
+}
+
+/** A file still in the context. */
+export interface ContextBreakdownFile {
+  path: string;
+  tokens: number;
+  /** Sorted, merged ranges; `null` or absent when the lines are unknown. */
+  ranges?: ContextBreakdownLineRange[] | null;
+  /** Whether more ranges existed than are listed. */
+  rangesTruncated?: boolean;
+  /** `read`, `edit`, `write`, `search`, `list`, `patch`, `mention`, `memory`. */
+  access: string[];
+  calls: number;
+  estimated: boolean;
+}
+
+/** The files the 200-entry or size bound left out. */
+export interface ContextBreakdownFilesOmitted {
+  count: number;
+  tokens: number;
+}
+
+/** The tool results no extractor attributes to a file. */
+export interface ContextBreakdownOtherToolResults {
+  tokens: number;
+  count: number;
+}
+
+/** One of the largest tool results or attachments, named by what it is and where, never by content. */
+export type ContextBreakdownLargestItem =
+  | { kind: 'toolResult'; tool: string; turn: number; tokens: number; estimated: boolean }
+  | { kind: 'attachment'; mediaType: string; turn: number; tokens: number; estimated: boolean };
+
+/** The cache lifetime in use. */
+export type ContextBreakdownCacheLifetime = '5m' | '1h' | 'default' | 'unknown';
+
+/** The request's cache shares and the state of its cache entry at the moment of the answer. */
+export interface ContextBreakdownCache {
+  readTokens: number;
+  write5mTokens: number;
+  write1hTokens: number;
+  writeDefaultTokens: number;
+  uncachedTokens: number;
+  lifetime: ContextBreakdownCacheLifetime;
+  /** The time left at `answeredAtMs`, a duration; absent when the lifetime is unknown. */
+  expiresInMs?: number;
+  expired: boolean;
+}
+
+/** What the cost was priced against. */
+export interface ContextBreakdownPriceBasis {
+  tableVersion: string;
+  model: string;
+}
+
+/** The context breakdown of one request (`GET /api/v1/sessions/{id}/context-breakdown`). */
+export interface ContextBreakdown {
+  sessionId: string;
+  requestId: string;
+  model: string;
+  /** When this answer was made, Unix ms, the holder's clock. */
+  answeredAtMs: number;
+  /** When the parts were counted. */
+  computedAtMs: number;
+  window: ContextBreakdownWindow;
+  prompt: ContextBreakdownTokens;
+  output: ContextBreakdownTokens;
+  counting: ContextBreakdownCounting;
+  parts: ContextBreakdownPart[];
+  toolSets: ContextBreakdownToolSet[];
+  /** At most 200, by descending tokens. */
+  files: ContextBreakdownFile[];
+  filesOmitted: ContextBreakdownFilesOmitted;
+  otherToolResults: ContextBreakdownOtherToolResults;
+  /** At most 10. */
+  largestItems: ContextBreakdownLargestItem[];
+  cache: ContextBreakdownCache;
+  /** Millionths of a dollar; absent, never 0, for an unpriced model. */
+  costIfColdMicroUsd?: number;
+  priceBasis?: ContextBreakdownPriceBasis;
+}
+
+/** The `code` of a context-breakdown error. */
+export type ContextBreakdownErrorCode =
+  | 'invalid_request_id'
+  | 'unauthorized'
+  | 'session_not_found'
+  | 'request_superseded'
+  | 'body_unavailable'
+  | 'unparseable_body'
+  | 'too_many_requests'
+  | 'holder_error'
+  | 'holder_unreachable'
+  | 'holder_timeout';
+
+/** Why a holder no longer has the body (`reason` of a `410`). */
+export type ContextBodyUnavailableReason =
+  | 'session_ended'
+  | 'evicted'
+  | 'too_large'
+  | 'not_captured';
+
+/** The fields of a context-breakdown Problem+JSON body beyond the standard ones. */
+export interface ContextBreakdownProblem {
+  code: ContextBreakdownErrorCode;
+  /** Why the body is unavailable (`410`). */
+  reason?: ContextBodyUnavailableReason | null;
+  /** The request the holder keeps (`409`). */
+  latestRequestId?: string | null;
+}
+
+/** The query of `GET /api/v1/sessions/{id}/context-breakdown`. */
+export interface ContextBreakdownQuery {
+  /** The request the caller wants: the latest `main` usage record's id. */
+  requestId?: string;
+  /** Recompute instead of answering from the holder's cache (at most once a minute per session). */
+  refresh?: boolean;
+}
+
+/** A refusal of the context-breakdown endpoint, read from an `ApiClientError`. */
+export interface ContextBreakdownRefusal {
+  /** The HTTP status; `0` when the request never got an answer. */
+  status: number;
+  code?: ContextBreakdownErrorCode;
+  reason?: ContextBodyUnavailableReason;
+  latestRequestId?: string;
+  /** Seconds until a `429` may be asked again, when the server said. */
+  retryAfterSeconds?: number;
+}
