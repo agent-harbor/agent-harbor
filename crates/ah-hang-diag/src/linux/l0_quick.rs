@@ -110,8 +110,12 @@ impl L0Classifier {
             return Err(DiagError::ProcessNotFound(pid));
         }
 
-        // Gather evidence (respecting budget)
-        let evidence = self.gather_evidence(pid, budget)?;
+        // Gather evidence. The budget is recorded, not enforced, here: L0's
+        // four sources are bounded `/proc` reads, so an expired clock does
+        // not change what can be read -- but a reading taken by a sampler
+        // that has already overrun should say so.
+        let mut evidence = self.gather_evidence(pid)?;
+        evidence.budget_overran = budget.is_expired();
 
         // Combine evidence into classification
         let classification = self.synthesize_classification(pid, evidence);
@@ -119,57 +123,47 @@ impl L0Classifier {
         Ok(classification)
     }
 
-    /// Gathers evidence from various sources within the budget.
+    /// Gathers L0's evidence: four short `/proc` reads for one process.
     ///
-    /// The process-state read is taken before the budget is consulted at all.
-    /// Every read here is one short `/proc` file read, but the budget is a
-    /// *wall clock* started before this call, and a host loaded enough to
-    /// spend L0's 200 ms between the two is exactly the host whose hangs most
-    /// need classifying. Gating the first read on that clock made the whole of
-    /// `L0Evidence` `None` there, and all-`None` evidence synthesizes to an
-    /// `Unknown` at confidence 0.0 with nothing recorded -- a reading
-    /// indistinguishable from a broken sampler, and one no later level can
-    /// repair, because `Unknown` never supersedes and L1 refines this same
-    /// classification. The state read cannot block and is the one the fallback
-    /// in `synthesize_classification` keys on, so it always happens; the
-    /// budget still curtails everything after it, which is what keeps L0 from
-    /// starting another read once its time is gone. The engine takes the same
-    /// care one level up, classifying the tree's first process before it
-    /// consults the clock (`index > 0 && budget.is_expired()`).
-    fn gather_evidence(
-        &self,
-        pid: u32,
-        budget: &DiagnosticBudget,
-    ) -> Result<L0Evidence, DiagError> {
-        // 1. Read process state. This is cheap, cannot block, and provides a
-        // useful fallback when syscall/wchan sampling races a short sleep or
-        // poll interval -- so it is never skipped, and so it is taken here, in
-        // the initializer, rather than assigned after it.
-        let mut evidence = L0Evidence {
+    /// None of these reads is gated on the budget, and that is deliberate.
+    /// Each is a single bounded read of a `procfs` file that cannot block --
+    /// `stat`, `wchan`, `syscall` and the type of fd 0 -- so the set has a
+    /// fixed cost that no host load turns into an unbounded wait. The budget,
+    /// by contrast, is a *wall clock* started before the engine walked the
+    /// process tree, so on a loaded host it can already be spent when L0
+    /// reaches its first read. Gating the reads on it made L0's verdict a
+    /// function of host load: the host whose hangs most need classifying is
+    /// exactly the one where L0 returned nothing.
+    ///
+    /// That mattered most for the one source that is usually the only one
+    /// available. `/proc/<pid>/syscall` requires ptrace-attach rights and is
+    /// `EPERM` for an ordinary observer (measured: 0 of 200 samples readable),
+    /// so for a lock-contended process the whole verdict rests on `wchan`
+    /// alone -- `futex_wait_queue` is what names `DeadlockOrContention`. With
+    /// that one read behind the clock, a loaded host demoted the verdict to
+    /// the process-state fallback, `WaitingForEvent`, and the category the
+    /// caller asked for simply vanished.
+    ///
+    /// The budget is still enforced, at the granularity where it means
+    /// something: the engine stops walking to the *next* process once the
+    /// clock is gone (`index > 0 && budget.is_expired()` in `engine::mod`).
+    /// Here it is only recorded, so a reading taken by an overrunning sampler
+    /// says so.
+    fn gather_evidence(&self, pid: u32) -> Result<L0Evidence, DiagError> {
+        let evidence = L0Evidence {
+            // Process state. Cheap, cannot block, and the fallback that
+            // `synthesize_classification` keys on when the sharper sources
+            // race a short sleep or polling interval.
             process_state: self.read_process_state_safe(pid),
+            // The sharpest source when it is readable at all, which for a
+            // process this observer may not ptrace is almost never.
+            syscall: self.read_syscall_safe(pid),
+            // Usually the only source that names the category. See above.
+            wchan: self.read_wchan_safe(pid),
+            // Distinguishes an interactive wait from a blocked one.
+            stdin_type: self.check_stdin_type(pid),
             ..Default::default()
         };
-
-        // 2. Read syscall info (most important for classification)
-        if !budget.is_expired() {
-            evidence.syscall = self.read_syscall_safe(pid);
-        } else {
-            evidence.budget_curtailed = true;
-        }
-
-        // 3. Read wchan info (supports syscall findings)
-        if !budget.is_expired() {
-            evidence.wchan = self.read_wchan_safe(pid);
-        } else {
-            evidence.budget_curtailed = true;
-        }
-
-        // 4. Quick stdin FD type check (important for interactive detection)
-        if !budget.is_expired() {
-            evidence.stdin_type = self.check_stdin_type(pid);
-        } else {
-            evidence.budget_curtailed = true;
-        }
 
         Ok(evidence)
     }
@@ -315,13 +309,14 @@ impl L0Classifier {
             evidence_strings.push("No syscall or wchan information available".to_string());
         }
 
-        // Say when the clock, rather than the process, is why the reading is
-        // thin: an `Unknown` with nothing behind it means a broken sampler,
-        // and this is what tells the two apart.
-        if evidence.budget_curtailed {
+        // Note a slow host. Every source above was read either way, so this
+        // does not qualify the verdict -- it records that a 200 ms clock was
+        // already spent by the time L0 sampled, which is worth knowing when
+        // reading any of the timings in this bundle.
+        if evidence.budget_overran {
             evidence_strings.push(format!(
-                "L0's {}ms budget expired before every source was read; this reading is \
-                 what could be sampled in the time left",
+                "L0 overran its {}ms budget before this reading was taken (host load); \
+                 every source was still read",
                 crate::budget::L0_BUDGET_MS
             ));
         }
@@ -354,10 +349,12 @@ struct L0Evidence {
     /// Type of stdin (fd 0), if readable.
     stdin_type: Option<FdType>,
 
-    /// Whether L0's wall-clock budget expired before some read was attempted.
-    /// Recorded so that a thin reading says it was cut short rather than
-    /// presenting itself as all the evidence there was.
-    budget_curtailed: bool,
+    /// Whether L0's wall-clock budget was already spent when this reading was
+    /// taken. It does not curtail the reading -- every source above is one
+    /// bounded `/proc` read -- but it tells the reader the host was slow
+    /// enough to exhaust a 200 ms clock, which is context for everything else
+    /// in the bundle.
+    budget_overran: bool,
 }
 
 /// Syscall evidence from /proc/[pid]/syscall.
@@ -461,7 +458,7 @@ mod tests {
             }),
             wchan: None,
             stdin_type: None,
-            budget_curtailed: false,
+            budget_overran: false,
         };
 
         let result = classifier.synthesize_classification(1234, evidence);
@@ -481,7 +478,7 @@ mod tests {
             }),
             wchan: Some("wait_woken".to_string()),
             stdin_type: Some(FdType::Tty),
-            budget_curtailed: false,
+            budget_overran: false,
         };
 
         let result = classifier.synthesize_classification(1234, evidence);
@@ -498,7 +495,7 @@ mod tests {
             syscall: None,
             wchan: None,
             stdin_type: None,
-            budget_curtailed: false,
+            budget_overran: false,
         };
 
         let result = classifier.synthesize_classification(1234, evidence);
@@ -522,7 +519,7 @@ mod tests {
             syscall: None,
             wchan: None,
             stdin_type: None,
-            budget_curtailed: false,
+            budget_overran: false,
         };
 
         let result = classifier.synthesize_classification(1234, evidence);
@@ -553,23 +550,39 @@ mod tests {
     /// the two apart: a live process still gets a named category, and the
     /// reading says the clock cut it short.
     #[test]
-    fn test_l0_budget_costs_the_optional_reads_not_the_reading() {
-        // Create an already-expired budget
-        let budget = DiagnosticBudget::new(Duration::ZERO);
+    fn test_an_expired_budget_does_not_change_what_l0_reads() {
         let classifier = L0Classifier::new();
-
-        // Note: This test uses the current process which exists
         let pid = std::process::id();
-        let classification = classifier.classify(pid, &budget).expect("classify");
 
-        assert_ne!(
-            classification.category,
-            BlockedCategory::Unknown,
-            "an expired budget must not erase the state read: {classification:?}"
+        let fresh = classifier.classify(pid, &DiagnosticBudget::l0()).expect("classify");
+        let starved = classifier
+            .classify(pid, &DiagnosticBudget::new(Duration::ZERO))
+            .expect("classify");
+
+        // The property the CI failures turned on: a sampler whose clock is
+        // already gone still takes the whole reading, because each source is
+        // one bounded `/proc` read. Deliberately not asserting that the two
+        // categories are equal -- this process is live and may genuinely
+        // change state between the samples, and a test that policed that
+        // would be the flake it is meant to prevent.
+        for (what, c) in [("fresh", &fresh), ("starved", &starved)] {
+            assert_ne!(
+                c.category,
+                BlockedCategory::Unknown,
+                "the {what} reading named nothing: {c:?}"
+            );
+            assert!(
+                !c.evidence.is_empty(),
+                "the {what} reading recorded no evidence: {c:?}"
+            );
+        }
+        assert!(
+            starved.evidence.iter().any(|line| line.contains("overran its")),
+            "a starved reading has to say the host was slow: {starved:?}"
         );
         assert!(
-            classification.evidence.iter().any(|line| line.contains("budget expired")),
-            "the reading has to say the clock cut it short: {classification:?}"
+            !fresh.evidence.iter().any(|line| line.contains("overran its")),
+            "an unstarved reading must not claim an overrun: {fresh:?}"
         );
     }
 
