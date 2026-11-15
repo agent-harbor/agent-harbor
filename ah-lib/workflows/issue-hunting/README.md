@@ -70,8 +70,9 @@ Shared:
 
 - `{{PROJECT}}` — the project's name
 - `{{CONFIRMER}}` — the agent and model that confirm
-- `{{BUDGET}}` — what the session may spend, in working time or session-hours. Time spent
-  stopped, for example by a usage limit, does not count
+- `{{BUDGET}}` — what the session may spend: working time or session-hours, and where the
+  cost is in tokens, a number of requests or of checks. Time spent stopped, for example by a
+  usage limit, does not count
 - `{{LEDGER_PATH}}` — the file the session keeps its ledger in
 
 `campaign.md` only:

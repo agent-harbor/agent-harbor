@@ -89,7 +89,8 @@ Use the record shape of [Recording-Issues.md](Recording-Issues.md), with these a
   below, and `:source:`, which says where the finding came from (the review or campaign and its
   date, or the module that was read).
 - `* Observed` holds the quotes. Each names its document and section heading, or its file and
-  symbol for code. Give a line number only together with the commit it refers to.
+  symbol for code. Give a line number only together with the commit it refers to. A statement
+  that something is absent, such as "no test covers this", says what was searched.
 - `* Expected` is what [Recording-Issues.md](Recording-Issues.md) asks for: cite the document
   that decides, or begin with "Not specified. Proposed:".
 - `* Evidence` says plainly that the finding was inferred from reading and that nothing was run,

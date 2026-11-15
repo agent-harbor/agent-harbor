@@ -38,7 +38,9 @@ repository lands work on. A search result is not a reading.
   lists and the registry it should match does not, the run is a search or a comparison over
   the documents.
 - **Quote.** Every citation names its document and section heading, or its file and symbol,
-  with the commit you read it at, and quotes the text word for word.
+  with the commit you read it at, and quotes the text word for word. A statement that
+  something is absent, such as "no test covers this" or "nothing specifies it", says what was
+  searched.
 - **Ground the expectation.** `expected` quotes the document that decides what should happen.
   If nothing decides it, it begins "Not specified. Proposed:".
 - **Plan the demonstration.** `confirmation_plan` says how someone who has only your record
