@@ -17526,3 +17526,31 @@ fn a_direct_launchs_browser_network_is_never_wider_than_its_sandbox() {
         &["mcp.example.invalid".to_string()]
     ));
 }
+
+/// The launcher pins the conversation a Claude Code launch names itself,
+/// started (`--session-id`, the Manager's proxy-fed baseline) or resumed in
+/// place, and a new one for a fork or any other agent.
+#[test]
+fn a_launch_keeps_the_conversation_its_arguments_name() {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &args(&["--session-id", ID])).as_deref(),
+        Some(ID)
+    );
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &args(&["--resume", ID])).as_deref(),
+        Some(ID)
+    );
+    assert_eq!(
+        launch_own_conversation(
+            AgentSoftware::Claude,
+            &args(&["--resume", ID, "--fork-session"])
+        ),
+        None
+    );
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Codex, &args(&["--session-id", ID])),
+        None
+    );
+}

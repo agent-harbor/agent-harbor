@@ -40,7 +40,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::io::{BufRead, IsTerminal as _, Write};
 
 /// Environment variable that supplies the vault passphrase non-interactively.
-pub const VAULT_PASSPHRASE_ENV: &str = "AH_VAULT_PASSPHRASE";
+pub use ah_vault::VAULT_PASSPHRASE_ENV;
 
 /// The name of the systemd encrypted credential that holds the vault
 /// passphrase on a headless custodian (decision Q75): the credential id of
@@ -196,19 +196,11 @@ pub fn prompt_passphrase(
     Ok(pass)
 }
 
+/// The passphrase the environment supplies: `AH_VAULT_PASSPHRASE`, else the
+/// file `AH_VAULT_PASSPHRASE_FILE` names ([`ah_vault::passphrase_from_environment`],
+/// shared with the REST server's credential stores).
 fn env_passphrase() -> Option<String> {
-    if let Some(pass) = non_empty(std::env::var(VAULT_PASSPHRASE_ENV).ok()) {
-        return Some(pass);
-    }
-    if let Some(path) = non_empty(std::env::var("AH_VAULT_PASSPHRASE_FILE").ok()) {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            let trimmed = raw.trim_end_matches(['\n', '\r']).to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-    }
-    None
+    ah_vault::passphrase_from_environment()
 }
 
 /// Unlock `vault` with the passphrase in the systemd credential

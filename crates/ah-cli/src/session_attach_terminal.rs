@@ -43,19 +43,23 @@ pub const CLOSE_LEADER: u8 = 0x1e;
 pub enum Command {
     /// `Ctrl+^ F10`: stop the session; the viewer follows until it ends.
     Close,
-    /// `Ctrl+^ ?`: open the command palette.
+    /// `Ctrl+^ h` or `Ctrl+^ ?`: open the command palette.
     Palette,
-    /// `Ctrl+^ F4`: open the AH TUI in this terminal, and come back here when
-    /// it exits.
+    /// `Ctrl+^ t` or `Ctrl+^ F4`: open the AH TUI in this terminal, and come
+    /// back here when it exits.
     SwitchTui,
 }
 
-/// Each leader command and the keys that name it. `F4` is named both ways a
-/// terminal sends it: SS3 (`ESC O S`, what tmux sends) and the xterm form the
-/// recorder re-encodes it to (`ESC [ 1 4 ~`).
+/// Each leader command and the keys that name it: the in-process viewer's
+/// mnemonic followers `h` and `t` (`specs/ah-agent-record.md` §6.0.5
+/// LRK-AREQ2), which the palette rows name, and the commands' own keys. `F4`
+/// is named both ways a terminal sends it: SS3 (`ESC O S`, what tmux sends)
+/// and the xterm form the recorder re-encodes it to (`ESC [ 1 4 ~`).
 const LEADER_COMMANDS: &[(&[u8], Command)] = &[
     (b"\x1b[21~", Command::Close),
     (b"?", Command::Palette),
+    (b"h", Command::Palette),
+    (b"t", Command::SwitchTui),
     (b"\x1bOS", Command::SwitchTui),
     (b"\x1b[14~", Command::SwitchTui),
 ];
@@ -1673,11 +1677,14 @@ mod tests {
         assert_eq!(scanner.scan(b"1~").command, Some(Command::Close));
     }
 
-    /// `Ctrl+^ ?` opens the palette, and `Ctrl+^ F4` switches to the AH TUI.
+    /// `Ctrl+^ h` and `Ctrl+^ ?` open the palette, and `Ctrl+^ t` and
+    /// `Ctrl+^ F4` switch to the AH TUI.
     #[test]
     fn palette_and_tui_commands() {
         let mut scanner = DetachScanner::default();
         assert_eq!(scanner.scan(b"\x1e?").command, Some(Command::Palette));
+        assert_eq!(scanner.scan(b"\x1eh").command, Some(Command::Palette));
+        assert_eq!(scanner.scan(b"\x1et").command, Some(Command::SwitchTui));
         assert_eq!(
             scanner.scan(b"\x1e\x1bOS").command,
             Some(Command::SwitchTui)

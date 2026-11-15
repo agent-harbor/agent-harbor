@@ -72,6 +72,10 @@ SyslogIdentifier=ah-enrollment-daemon
 
 Environment=RUST_LOG=info,ah_cli=debug
 Environment=XDG_RUNTIME_DIR=/run/agent-harbor
+# The daemon keeps its logs and state under $HOME/.local; the account's home
+# may be outside the writable state directory (ProtectSystem=strict), as the
+# NixOS module avoids by making the state directory the account's home.
+Environment=HOME=/var/lib/ah/enrollment-daemon
 Environment=PATH=/usr/local/bin:/home/agent/.local/bin:/usr/bin:/bin
 
 [Install]

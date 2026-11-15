@@ -98,6 +98,34 @@ fn version_entry(
     entry
 }
 
+/// What the native resume history matrix proves of a native-id entry it
+/// supports, as the entry's source: no AHR import exists for the agent, so
+/// the cell resumes a session the real agent itself created.
+const NATIVE_ID_RESUME_MATRIX_SOURCE: &str = "tests/e2e-tests/acp-client-runs-scenario \
+     resume_from_ahr_matrix.rs test_session_supervision_native_resume_history_matrix, \
+     native-id cell (the real binary resumes, through this recipe, the exact recorded id of a \
+     session it created against the mocked LLM, beside a decoy session; the first resumed \
+     request carries the prior turn)";
+
+/// The disposition of a native-id entry whose cell has not passed yet.
+const NATIVE_ID_CELL_NOT_PASSED: &str = "the native-id cell of \
+     test_session_supervision_native_resume_history_matrix has not passed on this version";
+
+/// A native entry for exactly the dev-shell `version` of an agent Agent
+/// Harbor writes no session for ([`Registry::native_id_resume_software`]):
+/// [`version_entry`] with the native-id cell as its source instead of the
+/// AHR-import one.
+fn native_id_version_entry(
+    entry: RecoveryCapability,
+    version: &str,
+    disposition: TestDisposition,
+) -> RecoveryCapability {
+    let mut entry = version_entry(entry, version, disposition);
+    entry.sources.pop();
+    entry.sources.push(s(NATIVE_ID_RESUME_MATRIX_SOURCE));
+    entry
+}
+
 /// Why no entry declares platforms yet.
 const NO_PLATFORM_EVIDENCE: &str = "no platform-scoped recovery evidence has been recorded";
 
@@ -171,6 +199,43 @@ pub enum Refusal {
     /// `refused:<refusal>`), so the launch was never promised supervision
     /// and recovery does not promise it afterwards (SS-7, SS-8).
     SelectionRefusedAtAdmission { selection: String },
+    /// The entry is no remote or attach-only strategy (SS-9: an Amp server
+    /// thread, an ACP adapter, a GUI or a cloud entry), so the remote
+    /// recovery decision does not apply to it.
+    NotRemoteStrategy { key: String },
+    /// The recorded identity is of another kind than the entry's durable
+    /// identity, so it cannot name the entry's remote thread, session or job.
+    RemoteIdentityKindMismatch {
+        key: String,
+        expected: IdentityKind,
+        recorded: IdentityKind,
+    },
+    /// The authoritative remote state has no thread, session or job with the
+    /// recorded identity. Nothing is created in its place (SS-9).
+    RemoteIdentityNotFound { key: String, id: String },
+    /// The recorded thread, session or job is terminal at the provider, so
+    /// there is nothing to attach to or continue.
+    RemoteStateTerminal { key: String, id: String },
+    /// The authoritative remote state does not name exactly the recorded
+    /// identity: several candidates match, or the provider reports another
+    /// id than the recorded one.
+    RemoteStateAmbiguous {
+        key: String,
+        id: String,
+        detail: String,
+    },
+    /// The provider cannot report the state of the recorded identity.
+    RemoteQueryUnsupported { key: String, reason: String },
+    /// The query of the authoritative remote state failed.
+    RemoteQueryFailed { key: String, reason: String },
+    /// The recorded thread or session awaits input, but the entry is not
+    /// `Supported` for continuing it (or is attach-only), so recovery does
+    /// not continue it.
+    RemoteContinuationUnsupported {
+        key: String,
+        id: String,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -233,6 +298,39 @@ impl std::fmt::Display for Refusal {
                 f,
                 "the launch recorded its capability selection as {selection:?}, so it was never \
                  promised supervision"
+            ),
+            Self::NotRemoteStrategy { key } => {
+                write!(f, "{key} is no remote or attach-only recovery strategy")
+            }
+            Self::RemoteIdentityKindMismatch {
+                key,
+                expected,
+                recorded,
+            } => write!(
+                f,
+                "the recorded identity is a {recorded:?}, but {key} is identified by a {expected:?}"
+            ),
+            Self::RemoteIdentityNotFound { key, id } => write!(
+                f,
+                "the provider of {key} has no {id:?}; recovery creates nothing in its place"
+            ),
+            Self::RemoteStateTerminal { key, id } => {
+                write!(f, "{id:?} of {key} is terminal at the provider")
+            }
+            Self::RemoteStateAmbiguous { key, id, detail } => write!(
+                f,
+                "the remote state of {key} does not name exactly {id:?}: {detail}"
+            ),
+            Self::RemoteQueryUnsupported { key, reason } => write!(
+                f,
+                "the provider of {key} cannot report the recorded state: {reason}"
+            ),
+            Self::RemoteQueryFailed { key, reason } => {
+                write!(f, "the remote state query of {key} failed: {reason}")
+            }
+            Self::RemoteContinuationUnsupported { key, id, reason } => write!(
+                f,
+                "{id:?} of {key} awaits input, but recovery does not continue it: {reason}"
             ),
         }
     }
@@ -572,6 +670,30 @@ impl Registry {
             .collect()
     }
 
+    /// The software whose own sessions are resumed by their recorded native
+    /// id, with no session Agent Harbor writes: the native CLI resumes by a
+    /// launch recipe ([`Self::native_resume`]), Agent Harbor has no session
+    /// writer for it (no AHR import, so [`Self::seeded_resume`] refuses it),
+    /// and the session's state is not held only by the vendor's server (a
+    /// remote thread is queried first, `specs/Agent-Session-Supervision.md`
+    /// SS-9). In `AgentSoftware::all()` order: the native-id cells of the
+    /// native resume history matrix, each of which proves the resume of a
+    /// session the agent itself created.
+    pub fn native_id_resume_software(&self) -> Vec<AgentSoftware> {
+        AgentSoftware::all()
+            .iter()
+            .copied()
+            .filter(|software| {
+                self.native_resume(*software).is_ok_and(|resume| {
+                    resume.capability.is_some_and(|capability| {
+                        capability.ahr_import.is_none()
+                            && capability.state_authority != StateAuthority::Remote
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Decide a supervised launch for a selection: only a `Supported` entry
     /// is admitted; otherwise the entry's incompatibility policy either
     /// refuses or offers explicit best-effort.
@@ -704,16 +826,30 @@ fn select_among<'a>(
             digest: executable_digest.clone(),
         });
     }
-    let version =
-        parse_agent_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
-            output: version_output.clone(),
-        })?;
+    let version = probe_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
+        output: version_output.clone(),
+    })?;
     let capability = entry_in_range(&probed, &version)?;
     Ok(Selection {
         capability,
         version,
         executable_digest: executable_digest.clone(),
         revision_id: capability.revision_id(),
+    })
+}
+
+/// The version a probe's output reports: `parse_agent_version` of the
+/// output, or, when it reads none, of the output with one full stop that
+/// ends a token removed. A version can end a sentence: GitHub Copilot CLI
+/// 1.0.40 answers `--version` with `GitHub Copilot CLI 1.0.40.`. Only one
+/// stop is removed, so `1.0.40..` and `1.0.` stay unreadable.
+fn probe_version(output: &str) -> Option<semver::Version> {
+    parse_agent_version(output).or_else(|| {
+        let stripped: Vec<&str> = output
+            .split_whitespace()
+            .map(|token| token.strip_suffix('.').unwrap_or(token))
+            .collect();
+        parse_agent_version(&stripped.join(" "))
     })
 }
 
@@ -980,6 +1116,7 @@ fn build_entries() -> Vec<RecoveryCapability> {
         acp_entry(AgentSoftware::Codex, "codex-acp"),
         codex_app_server(),
         copilot_native(),
+        copilot_native_1_0_40(),
         gemini_native(),
         gemini_native_0_40_1(),
         opencode_native(),
@@ -988,6 +1125,7 @@ fn build_entries() -> Vec<RecoveryCapability> {
         qwen_native(),
         qwen_native_0_23_4(),
         cursor_cli_native(),
+        cursor_cli_native_2026_9_28(),
         gui_entry(
             AgentSoftware::Cursor,
             "specs/3rd-Party-Agents/Cursor.md (GUI; no resume operation stated)",
@@ -1308,6 +1446,19 @@ fn copilot_native() -> RecoveryCapability {
     entry
 }
 
+/// Copilot CLI 1.0.40, the dev shell's: native-id resume only (operator
+/// decision 2026-11-15, `specs/Agent-Session-Supervision.md` SS-9). The
+/// classification's recipe, `copilot --resume <id>`, measured on 1.0.40 and
+/// proven by the native-id cell of the native resume history matrix
+/// (2026-11-15).
+fn copilot_native_1_0_40() -> RecoveryCapability {
+    native_id_version_entry(
+        copilot_native(),
+        "1.0.40",
+        supported_by_native_resume_history_matrix(),
+    )
+}
+
 fn gemini_native() -> RecoveryCapability {
     let software = AgentSoftware::Gemini;
     let mut entry = base(
@@ -1564,6 +1715,19 @@ fn cursor_cli_native() -> RecoveryCapability {
         s("specs/3rd-Party-Agents/Cursor-CLI.md (`cursor-agent --resume <chatId>`)"),
     ];
     entry
+}
+
+/// Cursor Agent CLI 2026.09.28 (`2026.09.28-64d2043`, read as 2026.9.28),
+/// the dev shell's: native-id resume only (operator decision 2026-11-15,
+/// SS-9).
+fn cursor_cli_native_2026_9_28() -> RecoveryCapability {
+    native_id_version_entry(
+        cursor_cli_native(),
+        "2026.9.28",
+        TestDisposition::Unproven {
+            reason: s(NATIVE_ID_CELL_NOT_PASSED),
+        },
+    )
 }
 
 fn goose_native() -> RecoveryCapability {
@@ -1937,6 +2101,67 @@ pub mod test_only {
             capability: None,
             id_format,
             recipe,
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe_version_tests {
+    use super::*;
+
+    fn probe(output: &str) -> ProbeOutcome {
+        ProbeOutcome::Succeeded {
+            version_output: output.to_string(),
+            executable_digest: format!("sha256:{}", "a".repeat(64)),
+        }
+    }
+
+    /// A version that ends a sentence is read without its full stop, and
+    /// only one stop is removed.
+    #[test]
+    fn a_sentence_final_version_is_read() {
+        assert_eq!(
+            probe_version("GitHub Copilot CLI 1.0.40.\nRun 'copilot update' to check for updates."),
+            Some(semver::Version::new(1, 0, 40))
+        );
+        assert_eq!(
+            probe_version("codex-cli 0.154.0"),
+            Some(semver::Version::new(0, 154, 0))
+        );
+        assert_eq!(probe_version("GitHub Copilot CLI 1.0.40.."), None);
+        assert_eq!(probe_version("GitHub Copilot CLI 1.0."), None);
+        assert_eq!(probe_version("1.0"), None);
+    }
+
+    /// Copilot CLI 1.0.40's real `--version` banner selects its entry; a
+    /// malformed one is refused as unreadable.
+    #[test]
+    fn copilot_banner_selects_its_entry() {
+        let registry = registry();
+        let selection = registry
+            .select_software(
+                AgentSoftware::Copilot,
+                Backend::NativeCli,
+                &probe("GitHub Copilot CLI 1.0.40.\nRun 'copilot update' to check for updates."),
+            )
+            .expect("the 1.0.40 banner selects");
+        assert_eq!(selection.version, semver::Version::new(1, 0, 40));
+        assert_eq!(
+            selection.capability.key.versions,
+            VersionRange::tested("1.0.40", "1.0.40")
+        );
+        for unreadable in ["GitHub Copilot CLI 1.0.40..", "GitHub Copilot CLI 1.0"] {
+            assert!(
+                matches!(
+                    registry.select_software(
+                        AgentSoftware::Copilot,
+                        Backend::NativeCli,
+                        &probe(unreadable)
+                    ),
+                    Err(Refusal::VersionUnreadable { .. })
+                ),
+                "{unreadable}"
+            );
         }
     }
 }

@@ -657,7 +657,18 @@ DESCRIPTION
   object of `--output-format json|stream-json`). An interactive TUI's byte
   stream, `codex exec --json` and an ACP launch are not read. The next action
   sends a reader to `--detail` when the final message was recovered, and to
-  the log (`--artifacts`) when it was not. The final message is never carried
+  the log (`--artifacts`) when it was not.
+
+  A run that ended `failed` or `interrupted` with a recorded failure reason
+  states that reason in the next action, ahead of everything above, and
+  names the log beside it: that reason is the answer to the question such a
+  run raises. An `interrupted` run's reason is worded as the end of an
+  execution that can be resumed, not as "it failed": a crash keeps its
+  failure reason (operator decisions of 2026-11-12,
+  [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 2), and is not a failure. A `stopped` or `cancelled` run states no
+  reason, because the error its signalled process tree ended with is the
+  stop's, not the run's. The final message is never carried
   in `session.finished`. Only the last 256 KiB of the log are read, the
   message keeps its last 200 lines and 16 KiB, and every escape sequence and
   control character other than newline and tab is removed from it both when it

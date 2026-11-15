@@ -7,8 +7,9 @@
 //! details the agent never sees.
 //!
 //! The store follows [`crate::session_credentials`]: the vault in the daemon's
-//! credential registry directory, unlocked with `AH_VAULT_PASSPHRASE` when the
-//! daemon was given one and with the OS keystore otherwise, opened, unlocked
+//! credential registry directory, unlocked with `AH_VAULT_PASSPHRASE` (or
+//! `AH_VAULT_PASSPHRASE_FILE`) when the daemon was given one and with the OS
+//! keystore otherwise, opened, unlocked
 //! and locked again for each operation so no unlocked session outlives it. A
 //! payment method is sealed with
 //! [`ah_vault::Vault::seal_payment_method`]: the vault's own envelope, local to
@@ -82,10 +83,11 @@ impl VaultPaymentMethods {
     }
 
     /// The store of a daemon whose credential registry lives in
-    /// `credentials_dir`, with the passphrase from `AH_VAULT_PASSPHRASE` if the
-    /// daemon's environment holds one.
+    /// `credentials_dir`, with the passphrase from `AH_VAULT_PASSPHRASE`, or the file
+    /// `AH_VAULT_PASSPHRASE_FILE` names, if the daemon's environment holds one
+    /// (`ah_vault::passphrase_from_environment`).
     pub fn from_environment(credentials_dir: PathBuf) -> Self {
-        Self::new(credentials_dir, std::env::var("AH_VAULT_PASSPHRASE").ok())
+        Self::new(credentials_dir, ah_vault::passphrase_from_environment())
     }
 
     fn unlocked(&self) -> Result<ah_vault::Vault, String> {

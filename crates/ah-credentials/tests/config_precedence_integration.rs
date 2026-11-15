@@ -56,6 +56,7 @@ fn every_credentials_key_the_reader_honours_passes_the_schema() {
         },
         selection_strategy: ah_credentials::SelectionStrategy::Balanced,
         proxy_auto_switch: true,
+        selection: Default::default(),
         minting: ah_credentials::vault_account::MintingConfig {
             on_demand_accounts: vec!["claude:work".to_string()],
         },
@@ -329,6 +330,7 @@ async fn test_ah_home_environment_override() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
@@ -374,6 +376,7 @@ async fn test_ah_home_custom_storage_path_precedence() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
@@ -419,6 +422,7 @@ async fn test_credentials_config_serialization() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
@@ -582,6 +586,7 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        selection: Default::default(),
         minting: Default::default(),
         base_config_dir: credentials_config.base_config_dir,
         ah_home_override: None,
@@ -605,4 +610,57 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
         "Test log file should exist at: {}",
         log_path.display()
     );
+}
+
+/// `MAS-AREQ7`: `[credentials.selection.overdue-boost]` passes the
+/// configuration schema in the spellings the operator writes it, and the
+/// schema (not only the reader) refuses an unknown key, a malformed duration
+/// and a non-positive scale, each naming the key.
+#[test]
+fn the_overdue_boost_table_is_in_the_configuration_schema() {
+    let accepted = serde_json::json!({ "credentials": { "selection": {
+        "max-concurrent-per-account": 2,
+        "overdue-boost": {
+            "agents": { "claude": { "target": "3d", "time-constant": "12h", "scale": 4000 } },
+            "accounts": { "claude:work": { "target": "1d12h" } }
+        }
+    } } });
+    let faults = config_core::loader::schema_faults(&accepted);
+    assert!(
+        faults.is_empty(),
+        "the schema rejects the overdue-boost table: {faults:?}"
+    );
+
+    for (what, layer) in [
+        (
+            "an unknown key",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "agents": { "claude": { "tau": "1d" } } } } } }),
+        ),
+        (
+            "a malformed duration",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "agents": { "claude": { "target": "two days" } } } } } }),
+        ),
+        (
+            "a zero scale",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "agents": { "claude": { "scale": 0 } } } } } }),
+        ),
+        (
+            "a negative scale",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "agents": { "claude": { "scale": -3 } } } } } }),
+        ),
+        (
+            "a per-account time constant",
+            serde_json::json!({ "credentials": { "selection": { "overdue-boost": {
+                "accounts": { "claude:work": { "time-constant": "1d" } } } } } }),
+        ),
+    ] {
+        assert!(
+            !config_core::loader::schema_faults(&layer).is_empty(),
+            "the schema must refuse {what}"
+        );
+    }
 }

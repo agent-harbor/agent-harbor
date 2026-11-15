@@ -90,9 +90,9 @@ const CONTEXT: &str = "30% ctx";
 /// rate, long idle (the request completed at the epoch's first millisecond).
 const COST: &str = "$0.18";
 const RATE: &str = "$0.00/h";
-const CAPTION: &str = "Ctrl+^ to execute AH commands";
-const CAPTION_SHORT: &str = "Ctrl+^ AH commands";
-const CAPTION_KEY: &str = "Ctrl+^";
+const CAPTION: &str = "Ctrl+6 to execute AH commands";
+const CAPTION_SHORT: &str = "Ctrl+6 AH commands";
+const CAPTION_KEY: &str = "Ctrl+6";
 
 /// The terminal-mode double of the switch: the live recorder never changes
 /// modes, and these tests never toggle.
@@ -567,7 +567,9 @@ fn leader_mode_row_still_names_the_switch() {
     let row = status_row(&mut session, 202);
     log.line(format!("{row:?}"));
     assert!(
-        row.starts_with("  ? All commands   F4 Switch to AH TUI   F10 Close session"),
+        row.starts_with(
+            "  h All commands   t Switch to AH TUI   c Context   $ Cost   F10 Close session"
+        ),
         "{row:?}"
     );
 }

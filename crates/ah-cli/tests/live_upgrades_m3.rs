@@ -378,7 +378,7 @@ fn attach_viewer_shows_the_leader_status_row() {
     let last = screen.lines().last().unwrap_or_default();
     log.note(&format!("last screen line: {last:?}"));
     assert!(
-        last.contains("Ctrl+^ to execute AH commands"),
+        last.contains("Ctrl+6 to execute AH commands"),
         "the status row must be the last line (see {}):\n{screen}",
         log.path().display()
     );
@@ -846,7 +846,7 @@ fn agent_output_does_not_draw_over_the_open_palette() {
     // A palette row with agent text cut into it is a row the agent drew over.
     let drawn_over = screen
         .lines()
-        .any(|line| line.contains("AGENT-LINE") && line.contains("  Ctrl+^ "));
+        .any(|line| line.contains("AGENT-LINE") && line.contains("  Ctrl+6 "));
     assert!(
         !drawn_over,
         "agent output drew over the open palette's rows (see {}):\n{screen}",
@@ -896,7 +896,7 @@ fn resize_during_f4_does_not_paint_over_the_tui() {
     let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
     log.note(&format!("screen during the TUI after a resize:\n{screen}"));
     assert!(
-        !screen.contains("Ctrl+^ to execute AH commands"),
+        !screen.contains("Ctrl+6 to execute AH commands"),
         "a resize during F4 painted the status row over the TUI (see {}):\n{screen}",
         log.path().display()
     );

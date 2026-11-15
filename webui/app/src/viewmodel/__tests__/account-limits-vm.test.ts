@@ -106,6 +106,11 @@ import {
   toSyncLine,
   toWindowMeterModel,
   windowFreshnessAt,
+  DAYS_TO_RESET_BUCKETS,
+  daysToResetBucket,
+  formatDaysToReset,
+  toExpiryModel,
+  weeklyExpiryOf,
 } from '../account-limits-vm';
 import { expirySeverity } from '../credentials-vm';
 
@@ -4024,5 +4029,118 @@ describe('a rolled-over window shows its reset time only (AL51)', () => {
       ).toEqual(vector.expected.provider.flatMap(group => group.accounts));
     }
     expect(rolledSeen).toBeGreaterThan(0);
+  });
+});
+
+// =============================================================================
+// MAS-AREQ7: the weekly reset and the unspent share
+// =============================================================================
+
+describe('weekly expiry (MAS-AREQ7)', () => {
+  interface ExpiryVector {
+    name: string;
+    windows: Partial<AccountLimitWindow>[];
+    expected: {
+      reset_at_ms: number;
+      unspent_share: number | null;
+      days_to_reset: number | null;
+      bucket: string;
+    } | null;
+  }
+  const vectorsFile = resolve(
+    process.cwd(),
+    '../../crates/ah-account-limits/tests/fixtures/expiry/vectors.json',
+  );
+  const shared = JSON.parse(readFileSync(vectorsFile, 'utf8')) as {
+    now_ms: number;
+    vectors: ExpiryVector[];
+  };
+
+  it('agrees with the server rule on every shared vector', () => {
+    expect(shared.vectors.length).toBeGreaterThanOrEqual(10);
+    for (const vector of shared.vectors) {
+      const windows = vector.windows.map(fields => window({ label: null, ...fields }));
+      const read = weeklyExpiryOf(windows, shared.now_ms);
+      if (vector.expected === null) {
+        expect(read, vector.name).toBeNull();
+        continue;
+      }
+      expect(read, vector.name).not.toBeNull();
+      expect(read!.resetAtMs, `${vector.name}: reset`).toBe(vector.expected.reset_at_ms);
+      if (vector.expected.unspent_share === null) {
+        expect(read!.unspentShare, `${vector.name}: unspent`).toBeNull();
+      } else {
+        expect(read!.unspentShare, `${vector.name}: unspent`).toBeCloseTo(
+          vector.expected.unspent_share,
+          9,
+        );
+      }
+      if (vector.expected.days_to_reset === null) {
+        expect(read!.daysToReset, `${vector.name}: days`).toBeNull();
+      } else {
+        expect(read!.daysToReset, `${vector.name}: days`).toBeCloseTo(
+          vector.expected.days_to_reset,
+          9,
+        );
+      }
+      expect(read!.bucket, `${vector.name}: bucket`).toBe(vector.expected.bucket);
+    }
+  });
+
+  it('buckets the days to the reset by the metric ranges', () => {
+    expect(DAYS_TO_RESET_BUCKETS).toEqual(['0-1', '1-2', '2-4', '4-7', 'unknown']);
+    for (const [days, bucket] of [
+      [0.01, '0-1'],
+      [1, '1-2'],
+      [2, '2-4'],
+      [4, '4-7'],
+      [9, '4-7'],
+      [0, 'unknown'],
+      [-1, 'unknown'],
+      [null, 'unknown'],
+      [Number.NaN, 'unknown'],
+    ] as const) {
+      expect(daysToResetBucket(days), String(days)).toBe(bucket);
+    }
+    expect(formatDaysToReset(3.5)).toBe('3d 12h');
+    expect(formatDaysToReset(0.25)).toBe('6h 0m');
+    expect(formatDaysToReset(0.01)).toBe('14m');
+  });
+
+  it('shows the weekly reset and the unspent share, from the weekly window only', () => {
+    const weeklyWindow = window({
+      window_kind: 'weekly',
+      used_percent: 30,
+      reset_at_ms: NOW + 3 * DAY + 12 * HOUR,
+      window_seconds: 604_800,
+    });
+    // The 5-hour window resets in an hour: it must not stand in for the weekly reset.
+    const fiveHourWindow = window({ used_percent: 90, reset_at_ms: NOW + HOUR });
+    const decided = account('claude:work', {}, [fiveHourWindow, weeklyWindow]);
+    const card = toAccountCardModel(decided, NOW, UTC);
+    expect(card.expiry.weekly?.bucket).toBe('2-4');
+    expect(card.expiry.weeklyResetLabel).toMatch(/^Weekly reset .+ \(in 3d 12h\)$/);
+    expect(card.expiry.unspentLabel).toBe('70% unspent');
+
+    // No weekly window: nothing is invented.
+    const without = toExpiryModel(
+      account('claude:no-weekly', {}, [fiveHourWindow]),
+      NOW,
+      UTC.clock,
+    );
+    expect(without.weekly).toBeNull();
+    expect(without.weeklyResetLabel).toBe('Weekly reset unknown');
+    expect(without.unspentLabel).toBe('unspent share unknown');
+    // A rolled-over window says so rather than a countdown to a passed reset.
+    const rolled = window({
+      window_kind: 'weekly',
+      used_percent: 0,
+      status: 'unknown',
+      freshness: 'rolled_over',
+      reset_at_ms: NOW - HOUR,
+    });
+    expect(
+      toExpiryModel(account('claude:rolled', {}, [rolled]), NOW, UTC.clock).weeklyResetLabel,
+    ).toBe('Weekly window rolled over');
   });
 });

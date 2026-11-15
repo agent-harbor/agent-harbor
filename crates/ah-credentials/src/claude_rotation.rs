@@ -389,6 +389,7 @@ mod tests {
                 ..AccountLimits::default()
             },
             concurrent_sessions: 0,
+            overdue_target_seconds: None,
         }
     }
 
@@ -673,6 +674,7 @@ mod tests {
                     limits: source.account_limits(&account),
                     account,
                     concurrent_sessions: 0,
+                    overdue_target_seconds: None,
                 }
             })
             .collect();

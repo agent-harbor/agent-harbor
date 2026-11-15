@@ -1047,6 +1047,17 @@ class Queue:
         self.last_landed_at = self.c.clock()
         self._lock_merges([m.merge for m in merged if m.merge != tip], tip)
 
+    def workspace_root(self) -> Path:
+        """The reprobuild workspace that holds the queue's checkout and record store.
+
+        ``repro workspace lock`` reads ``.repro/workspace-state.toml`` from its
+        working directory and does not search upward, so it runs here, not in
+        the checkout. The store is ``<workspace>/.repro/records``.
+        """
+
+        store = Path(self.c.store)
+        return store.parent.parent if store.parent.name == ".repro" else self.c.checkout.parent
+
     def _lock_merges(self, merges: Sequence[str], tip: str) -> None:
         """A lock record for each merge below the batch tip (the push recorded the tip).
 
@@ -1068,7 +1079,7 @@ class Queue:
             try:
                 self._git("checkout", "-q", "--detach", merge)
                 locked = subprocess.run(
-                    self.c.lock_command, cwd=self.c.checkout, env=self.c.env, capture_output=True, text=True, timeout=600, check=False
+                    self.c.lock_command, cwd=self.workspace_root(), env=self.c.env, capture_output=True, text=True, timeout=600, check=False
                 )
                 if locked.returncode != 0:
                     self.log(f"lock record for {merge[:12]} failed: {locked.stderr.strip()[-400:]}")

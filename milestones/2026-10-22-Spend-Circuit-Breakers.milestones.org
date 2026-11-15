@@ -2,9 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decides and approves the M2 spec amendments (the fail-open subscription_window_unknown rule first), then M2 is completed; then implement M3 — wire SpendEnforcer::check_turn_admission (pre-turn gate) and SpendLedgerStore::record_turn (post-turn settlement) into llm-api-proxy and ah-active-proxy.
-  :last_updated: 2026-11-07
-  :current_milestone: M3
+  :next_steps: M4 waits on operator approval of its six Spec Changes entries (all approval: pending), and on the operator's decision whether an SDK token reaches the team-owned sub-sessions of its own task (see M4 Outstanding Tasks); M3 waits on approval of its ah-spend-gate entry. M5 depends on M3 and M4, both partially_completed pending those approvals, so it does not start until they are completed.
+  :last_updated: 2026-11-15
+  :current_milestone: M5
+  :manager: @fm-mgr
   :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
   :END:
 
@@ -343,29 +344,32 @@
 
 ** M4: Manager Agent & Task Orchestration SDK Dispatch Gate and Soft Warnings
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2 M3
    :END:
 
 *** Deliverables
-    - [ ] Extend =crates/ah-rest-server/src/budget.rs= and =crates/ah-manager-agent= so =spawnSession=, =ask=, and Manager tool calls check =SpendEnforcer::check_dispatch_admission= across all hierarchical scopes (branch, campaign, role, department, org) combining committed spend and active sub-session reservations.
-    - [ ] Enrich =GET /api/v1/tasks/{taskId}/budget= (=sdk.budget()=) with hierarchical scope status, active soft warnings (=warning: { scope, window, usedPercent, remainingUsd, remainingTokens }=), and cache-hit efficiency stats.
-    - [ ] Inject a structured spend-warning notice into the Manager Agent's context reconstruction when any scope crosses =soft_warn_percent= (80%), guiding the Manager to avoid speculative forks and request a human budget top-up early.
-    - [ ] Coordinate campaign-wide pause when a campaign, role, department, or org ceiling trips: allow running sibling sub-sessions to finish their current turns, transition them to =PausedByBudget=, and mark pending SDK graph operations as =deferred= with =error: "budget_exhausted"=.
+    - [X] Extend =crates/ah-rest-server/src/budget.rs= and =crates/ah-manager-agent= so =spawnSession=, =ask=, and Manager tool calls check =SpendEnforcer::check_dispatch_admission= across all hierarchical scopes (branch, campaign, role, department, org) combining committed spend and active sub-session reservations.
+    - [X] Enrich =GET /api/v1/tasks/{taskId}/budget= (=sdk.budget()=) with hierarchical scope status, active soft warnings (=warning: { scope, window, usedPercent, remainingUsd, remainingTokens }=), and cache-hit efficiency stats.
+    - [X] Inject a structured spend-warning notice into the Manager Agent's context reconstruction when any scope crosses =soft_warn_percent= (80%), guiding the Manager to avoid speculative forks and request a human budget top-up early.
+    - [X] Coordinate campaign-wide pause when a campaign, role, department, or org ceiling trips: allow running sibling sub-sessions to finish their current turns, transition them to =PausedByBudget=, and mark pending SDK graph operations as =deferred= with =error: "budget_exhausted"=. The =PausedByBudget= transition itself lands in M5, per the Spec Changes entry for Boundary 2 item 3; everything else here is implemented and tested in M4.
 
 *** Verification
     - test_name: test_manager_dispatch_enforces_department_and_role_caps_with_reservations
       description: Concurrent spawnSession and ask calls against a role or department budget serialize admission, account for in-flight reservations, and return 429 budget_exhausted when remaining minus reserved is insufficient.
-      status: pending
+      status: passed
+      result: =nix develop --command env -u LD_PRELOAD just test-rust-package ah-rest-server --test-threads 8= =Summary [1043.289s] 3647 tests run: 3583 passed (2 slow), 64 failed, 9 skipped=; the test passes (log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/full2.log=). Every one of the 64 failures fails the same way on =c8403858946= (the base of this branch, a worktree run of exactly those 64 tests: =Summary [ 141.081s] 64 tests run: 0 passed, 64 failed=, log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/base.log=): hosted Postgres boot and RLS fixtures (46), approval surfaces (4), feedback-channel and other debug-build stack overflows (open issues =issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org= and =issues/2026-11-12-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org=), and environment-dependent tests. =e2e_gw_operation_contract_and_idempotency= overflows its stack on both trees once the loop driver is built (log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/basegw.log=); without it the baseline times out instead. Focused: =just test-rust-package-focused ah-rest-server -E 'binary(sdk_budget) | binary(evaluation_scheduler_rest) | binary(tenant_isolation) | binary(ep1_session_repository_layer) | test(spend_dispatch::) | test(task_graph::) | test(the_budget_refusal_does_not_set_the_size_of_server_error) | test(handlers::sessions::)' --test-threads 8= =Summary [  89.101s] 280 tests run: 280 passed=, log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/focused1.log=. Falsifying mutation run: with the department limits removed from =spend_dispatch::scope_caps=, the test fails at "room for one department reservation admits exactly one" (left 2, right 1); log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/mutant.log=. The file was restored byte for byte from a saved copy.
       file: crates/ah-rest-server/tests/sdk_budget.rs
-      vacuity_guard: Spawns two sub-sessions under a role daily cap with room for only one reservation and asserts one succeeds (201) and the second fails (429) with `scope: "role:implementer"`.
-      negative_control: Once the first sub-session completes with actual spend well below its initial reservation, a subsequent `spawnSession` that fits within the remaining actual budget succeeds.
-      falsifying_mutation: Checking only the task-local `TaskBudget` while ignoring the role or department rollup causes the second concurrent spawn to be erroneously admitted.
+      vacuity_guard: The task is in the =platform-engineering= team. Two concurrent =spawnSession= calls run under a department daily cap with room for one implementation reservation, and then under a role daily cap. Each time, exactly one is admitted (201). The other gets 429 =budget_exhausted= naming =department:platform-engineering= (then =role:implementation=), with =reserved= equal to the admitted sibling's reservation. While that sibling runs, an =ask= into the department is refused, naming the department, with the reservation counted.
+      negative_control: Once the sibling finishes it holds no reservation, and the same =ask= passes the spend checks. Once the role-phase session finishes with 10,000 tokens spent, well below its 120,000 reservation, a =spawnSession= that fits the remaining actual budget is admitted. Once committed spend fills the cap, the next spawn is refused.
+      falsifying_mutation: If only the task-local =TaskBudget= is checked, or the department or role rollup is ignored, the second concurrent spawn is admitted and the test fails. This was run for the department check (see =result=).
       allowed_mocks: None.
 
     - test_name: test_soft_warning_threshold_emits_once_and_informs_manager_context
       description: Crossing the 80% soft warning threshold emits exactly one SessionEvent::SpendWarning for that window epoch and populates the warning block in sdk.budget() and Manager context reconstruction.
-      status: pending
+      status: passed
+      result: =nix develop --command env -u LD_PRELOAD just test-rust-package ah-manager-agent --test-threads 8= =Summary [   3.778s] 132 tests run: 132 passed, 0 skipped=, the test among them. Log: =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/pkg-ah-manager-agent.log=.
+      note: This test settles turns through the real =ah_spend_gate::SpendGate= into a migrated SQLite ledger. It reads the warning block that =sdk.budget()= returns (=SpendGate::warning=) and checks that =PromptAssembler::assemble= appends the notice. Two tests cover the production paths end to end. =sdk_budget_reports_scope_status_soft_warning_and_cache_efficiency= (=crates/ah-rest-server/tests/sdk_budget.rs=) checks the HTTP body of =GET /api/v1/tasks/{taskId}/budget=: no =warning= at 79%; at 80%, =warning= is ={ scope: "role:implementation", window: "daily", usedPercent: 80, remainingTokens: 200000 }=, plus the =scopes= rows and the =cache= stats. =e2e_manager_turn_is_spend_gated_and_its_context_carries_the_soft_warning= (=crates/ah-rest-server/tests/evaluation_scheduler_rest.rs=) checks the server's evaluation scheduler, fed by ledger rows: no notice at 79%, the notice at 80%, and the Manager turn refused once its reservation no longer fits. Both pass in the focused and the full =ah-rest-server= runs (logs =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/focused1.log= and =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/full2.log=). The Manager-turn test also waits for the refused evaluation's record (an evaluated position, not delivered), so it cannot pass without the evaluation running.
       file: crates/ah-manager-agent/src/lib.rs
       vacuity_guard: Verifies that `sdk.budget()` returns `warning.usedPercent >= 80` and that three subsequent turns between 80% and 99% do not emit duplicate `SpendWarning` events.
       negative_control: At 79% utilization, no `SpendWarning` event is emitted and `warning` is `None`.
@@ -373,12 +377,83 @@
       allowed_mocks: None.
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - =ah_llm_cost::SpendEnforcer::check_dispatch_admission(&DispatchScope, &RoleReservation)= (=crates/ah-llm-cost/src/spend.rs=): committed + reserved + required against each cap's hard threshold, in exact u128 integers; the most used tripped cap is reported; an unpriced model is refused under a usd cap.
+    - =ah_spend_gate= (=crates/ah-spend-gate/src/lib.rs=): =SpendGate::committed_by_limit=, =admit_dispatch=, =warning=, =active_warning= and =BudgetWarning= (the =warning= block of =sdk.budget()= and of the Manager notice).
+    - =crates/ah-rest-server/src/spend_dispatch.rs= (new), the server's hierarchical gate:
+      - Limits are resolved from the file, org-DB and team-DB layers. Org caps come from the effective =[spend]= policy (calendar windows, the campaign's =per_campaign= default and the =per_branch= default). Department caps come from =[spend.departments.<team-slug>]= and role caps from =[[org.roles]]= budgets, each the minimum over the layers that declare it.
+      - The campaign's department is its task's owning team, keyed by slug (=TaskStore::department_keys= in =ah-local-db=, which maps every team-owned task of the organization in one query).
+      - Reservations are read across the whole organization (=read_scope=, one batched event-log read): every in-flight sub-session that a dispatch admitted holds =estimate - spent= against the org's, its role's and its department's calendar windows, and against its own campaign's =per_campaign= caps (=reservation_rows=).
+      - Every dispatch is also weighed against the =per_branch= caps of its role, its department and the org default for the new branch it starts (=ScopeCaps::branch_limits=).
+      - Admission is serialized per organization by =spend_lock=.
+      - =task_budget_report= builds the =scopes= rows (with a =per_branch= row per in-flight sub-session), the =warning= and the =cache= efficiency stats.
+      - =ManagerTurnAdmitter= implements =ah_manager_agent::spend::DispatchAdmitter= for Manager turns.
+    - =handlers/sdk.rs=:
+      - =admit_sub_session_in_task= (spawn, graph node, execution sessions) and =ask= run the hierarchical check after the task ceiling, under the org lock.
+      - =read_budget= returns =TaskBudgetReport=, the task-level snapshot flattened beside =scopes=, =warning= and =cache=, built from one batched event-log read.
+      - =advance_graph= pauses the campaign when a campaign, role, department or org cap refuses a node. The refused node and every =pending= node become =deferred= with =error: { error: "budget_exhausted", ... }= (=task_graph::mark_budget_deferred=, =defer_unstarted=). Running nodes are not stopped. A task-ceiling, =per_branch= or unpriced refusal defers only its own node.
+    - =crates/ah-rest-server/src/evaluation_scheduler.rs=: =ManagerItemEvaluator= admits every Manager turn through =ManagerTurnAdmitter= before the Manager is asked. The turn is a =manager=-role dispatch into the evaluated session's campaign. A refusal ends the evaluation as =Deferred("budget_exhausted: ...")= and nothing is delivered. An admission puts the campaign's soft warning, read from the ledger through =ah_spend_gate=, in =DecisionContext::spend_warning=.
+    - =ah-manager-agent=:
+      - =decision/context.rs= adds =DecisionContext::spend_warning=. =decision/prompt.rs= (=PromptAssembler::assemble=) appends the =# Spend notice= section last, so the cache prefix is unchanged.
+      - =spend.rs= (new): =spend_warning_notice=, =with_spend_warning=, =spend_warning_event= (=SessionEvent::SpendWarning=), the =DispatchAdmitter= trait and =LedgerDispatchAdmitter=. =ManagerAgentToolRegistry::set_dispatch_admitter= admits every registry tool call before it runs, and a refusal is =ToolError::BudgetExhausted=.
+    - =PausedByBudget= is not part of M4. Running siblings finish their current turn: they are not stopped, and the turn gate (M3) refuses their next one. Their transition to =PausedByBudget= and the consolidated approval item land in M5, as the Spec Changes entry for Boundary 2 item 3 records.
+    - =specs/Task-Orchestration-SDK.md= §"Spend budget" now points to the three enrichment fields that =Spend-Circuit-Breakers.md= defines.
+    - In the department case of =a_hierarchical_trip_defers_pending_graph_nodes_while_running_siblings_finish= the running sibling does not submit a result. An SDK token's team refinement is organization-level (=middleware/tenant.rs=), so the selected-team gate on session routes answers =404= for a session of a team-owned task, this task's own included. That behaviour predates M4 and is an open operator decision (Outstanding Tasks). The deliverable does not depend on it: the case still asserts that the node that fits runs, that the refused and pending nodes are deferred with =budget_exhausted= and no session, that the running sibling is not stopped and finishes, and that nothing starts after the pause.
+    - An =ask= and a Manager turn are weighed with their estimate at admission but hold no reservation while they run: an ask is recorded as a finished session once answered, and a Manager turn is not a sub-session.
+    - =crates/ah-spend-gate/tests/spend_gate.rs= =active_warning_reports_the_most_used_scope_in_its_soft_band_only= pins the soft band's edges (79.99% no warning, 80% a warning, the hard threshold a refusal and not a warning), the choice of the most used scope and the remainders.
+    - =crates/ah-rest-server/src/error.rs=: =ServerError::BudgetExhausted= now holds a =Box<BudgetRefusal>=. The refusal's four new fields (=scope=, =window=, =limit=, =spent=) made it 160 bytes, the largest variant. Every =ServerResult= temporary in the debug-build handler poll frames grew with it. That pushed two =ah-rest-server= tests that pass on =origin/agents= past their 2 MiB test-thread stack: =ep1_session_repository_layer test_task_repository_reaches_session_configuration= and =tenant_isolation test_single_user_mock_namespaces_partition_created_sessions=. A gdb frame walk placed the overflow on the =POST /api/v1/tasks= path, where =create_task_from_body='s frame is 470 KB. Boxed, =ServerError= is 96 bytes, and both tests pass. =error::tests::the_budget_refusal_does_not_set_the_size_of_server_error= pins this.
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 2 item 1 (check_dispatch_admission, "The check, exactly")
+      summary: The spec named only check_dispatch_admission(scope, role_reservation). It now gives the signature (&self, &DispatchScope, &RoleReservation) -> DispatchAdmission, with DispatchScope carrying the committed and reserved ScopeSpend rows, and gives the exact integer rule committed + reserved + required <= cap x hard_limit_percent / 100. The signature must be confirmed before templates-saas depends on it.
+      commits: 01cf7e2a095
+      approval: pending
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 2 item 1 ("The scopes a dispatch is weighed against", "Which reservations count")
+      summary: The spec did not say which windows a dispatch is checked against or whose reservations count. It now says: the org's calendar windows, the campaign's per_campaign window, and the calendar and per_campaign windows of the campaign's department (its task's owning team, keyed by the team's slug) and of the work's role. The per_branch caps of the role, the department and the org default apply to the new branch. Reservations are held by every unfinished sub-session that a dispatch admitted, anywhere in the organization, as estimate - spent floored at zero, against the org, role and department calendar windows. A reservation counts against per_campaign caps only within its own campaign. An ask and a Manager turn are weighed with their estimate at admission but hold no reservation while they run. Admission is serialized per organization by an in-process lock.
+      commits: 01cf7e2a095
+      approval: pending
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 2 item 1 ("A Manager turn")
+      summary: The spec did not say how a Manager turn is gated. It now says: the server's evaluation scheduler admits every Manager turn as a manager-role dispatch into the evaluated session's campaign. The turn needs the manager role's token estimate and no USD. A refusal defers the evaluation with budget_exhausted, the Manager is not asked and nothing is delivered. The DispatchAdmitter trait is the gate, and a ManagerAgentToolRegistry given one admits every tool call before the tool runs.
+      commits: 01cf7e2a095
+      approval: pending
+    - spec: specs/Spend-Circuit-Breakers.md, specs/Task-Orchestration-SDK.md
+      sections: Spend-Circuit-Breakers.md Boundary 2 item 2; Task-Orchestration-SDK.md "Spend budget"
+      summary: The spec listed only the warning's fields. It now says: the warning is the most used scope-window at or above its soft_warn_percent and below its hard threshold, and the notice is the last section of the Manager's decision prompt, under "# Spend notice", so the cache prefix is unchanged. sdk.budget() adds scopes (one { scope, window, sessionId?, unit, limit, spent, reserved, usedPercent, status } row per configured cap and per in-flight branch), warning (or null) and cache ({ cacheReadTokens, cacheWriteTokens, uncachedInputTokens, hitRatio }) beside the task-level snapshot. Task-Orchestration-SDK.md now points to these fields.
+      commits: 01cf7e2a095
+      approval: pending
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 2 item 3 (campaign-wide coordination, "What pauses the graph")
+      summary: PausedByBudget is M5. M4 implements only the coordination. A campaign, role, department or org cap that refuses a graph node defers that node and every pending node, each with the typed budget_exhausted error. Running nodes are not stopped and finish their current turn. A refusal by the task ceiling, by a per_branch cap or for an unpriced model defers only its own node. The PausedByBudget transition of running siblings and the consolidated approval item stay with M5.
+      commits: 01cf7e2a095
+      approval: pending
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Layered Precedence (role and department caps)
+      summary: The spec did not say how layers combine for role and department caps. It now says: each such cap, and its soft_warn_percent and hard_limit_percent, is the minimum over every layer that declares it. When no layer sets the thresholds, the org's effective thresholds apply. No layer can raise these caps, and pins do not change them.
+      commits: 01cf7e2a095
+      approval: pending
+
+*** Outstanding Tasks
+    - Operator approval of the six M4 Spec Changes entries (all approval: pending). The four deliverables and both Verification entries are complete; the status stays partially_completed until those entries are approved, after which it moves to completed.
+    - Operator decision: does an SDK token reach the team-owned sub-sessions of its own task? =specs/Task-Orchestration-SDK.md= §"Authentication and scope" authorizes a token for a session whose =task_id= is the token's task, while =specs/Organizations-and-Teams.md= §"Membership and Access" requires team membership for any team-owned resource, and an SDK token is no team member (its team refinement is organization-level). Today the session routes answer =404= for every session of a team-owned task, so its sub-sessions cannot =submitResult= or =readSession=. Neither spec decides which rule wins for SDK tokens.
 
 *** Key Source Files
-    - =crates/ah-rest-server/src/budget.rs= — hierarchical admission checks and =GET /api/v1/tasks/{taskId}/budget= response
-    - =crates/ah-rest-server/tests/sdk_budget.rs= — integration tests for hierarchical SDK budget enforcement
-    - =crates/ah-manager-agent/src/lib.rs= — Manager tool dispatch gate and soft-warning prompt injection
+    - =crates/ah-llm-cost/src/spend.rs=: =check_dispatch_admission=, =DispatchScope=, =RoleReservation=
+    - =crates/ah-spend-gate/src/lib.rs=: dispatch admission, committed spend per limit, =active_warning=, =BudgetWarning=
+    - =crates/ah-rest-server/src/spend_dispatch.rs=: hierarchical limits, org-wide reservations, per-branch caps, dispatch admission, the budget scope report, =ManagerTurnAdmitter=
+    - =crates/ah-rest-server/src/handlers/sdk.rs=: spawn, graph and ask admission; =read_budget=; the campaign pause in =advance_graph=
+    - =crates/ah-rest-server/src/task_graph.rs=: =mark_budget_deferred=, =defer_unstarted=
+    - =crates/ah-rest-server/src/evaluation_scheduler.rs=: Manager-turn admission and the spend warning in the decision context
+    - =crates/ah-rest-server/src/error.rs=: =ServerError::BudgetExhausted(Box<BudgetRefusal>)= and its size test
+    - =crates/ah-rest-server/src/budget.rs=: =BudgetRefusal= with =scope=, =window=, =limit=, =spent= and =contract_error()=; =spend_file_documents= (the raw layer documents the hierarchy reads)
+    - =crates/ah-local-db/src/models.rs=: =TaskStore::department_keys=
+    - =crates/ah-manager-agent/src/spend.rs=: warning notice, =SpendWarning= event, =DispatchAdmitter=, =LedgerDispatchAdmitter=
+    - =crates/ah-manager-agent/src/lib.rs=: =set_dispatch_admitter=, =ToolError::BudgetExhausted=, the soft-warning and admitter tests
+    - =crates/ah-manager-agent/src/decision/context.rs=, =decision/prompt.rs=: =spend_warning= in the context; the notice appended by =PromptAssembler=
+    - =crates/ah-rest-server/tests/sdk_budget.rs=: department, role and ask caps with reservations, other campaigns' reservations, per-branch caps, the =sdk.budget()= body, the campaign pause
+    - =crates/ah-rest-server/tests/evaluation_scheduler_rest.rs=: =e2e_manager_turn_is_spend_gated_and_its_context_carries_the_soft_warning=
+    - =crates/ah-spend-gate/tests/spend_gate.rs=: =active_warning_reports_the_most_used_scope_in_its_soft_band_only=
 
 ** M5: Graceful Pause (PausedByBudget), Smart Inbox Escalation & CLI/WebUI Budget Approval
    :PROPERTIES:

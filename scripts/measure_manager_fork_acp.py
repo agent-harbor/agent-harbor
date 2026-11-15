@@ -7,12 +7,15 @@
 proxy-fed baseline and prefix normalization).
 
 One ACP agent process holds a baseline session fed the Manager journal (the same
-journal and events as scripts/measure_manager_fork_live.py). Every event is a
-`session/fork` of the baseline (ACP unstable `session/fork`,
-https://agentclientprotocol.com/rfds/session-fork), asked the event's question.
+journal and events as scripts/measure_manager_fork_live.py).
 
-- `B`: the baseline's feed turns are real model turns.
-- `E`: the feed turns are answered by the locally run llm-api-proxy built with the
+- `continue-forward`: the reference (operator, 2026-11-14): the baseline answers each
+  event itself as its next turn, with no fork. Every other mechanism is judged
+  against it.
+- `native-fork`: every event is a `session/fork` of the baseline (ACP unstable
+  `session/fork`, https://agentclientprotocol.com/rfds/session-fork), asked the
+  event's question; the baseline's feed turns are real model turns.
+- `proxy-fed-baseline`: as `native-fork`, but the feed turns are answered by the locally run llm-api-proxy built with the
   TEST-ONLY `manager-feed-poc` feature (crates/llm-api-proxy/src/manager_feed_poc.rs),
   so no feed reaches the provider. Anthropic Messages agents only.
 - `--normalize` adds prefix normalization (crates/llm-api-proxy/src/manager_prefix_norm_poc.rs).
@@ -28,7 +31,7 @@ Nothing here reads, stores or prints a credential.
 
 Usage:
   measure_manager_fork_acp.py run --agent claude-code-acp --mechanism native-fork [--normalize] \
-      --proxy-bin BIN --out DIR
+      [--journal-entries N] --proxy-bin BIN --out DIR
   measure_manager_fork_acp.py report DIR...
 """
 
@@ -83,8 +86,27 @@ AGENTS: dict[str, dict[str, Any]] = {
         "env": {},
         "proxy_agent": "opencode",
     },
+    # OpenCode on a fleet account, through `ah opencode` (its relay to the fleet
+    # proxy, `--account` pinned from --account-file), without the local proxy:
+    # `ah`'s relay must not run inside another MITM. Usage is OpenCode's own
+    # (each `session/prompt` result).
+    "opencode-fleet": {
+        "argv": ["ah", "opencode", "--home-isolation", "host", "--no-sandbox",
+                 "{account}", "--", "acp"],
+        "proxy": None,
+        "env": {},
+        "proxy_agent": "opencode",
+    },
 }
 TURN_TIMEOUT = 300
+
+# claude-agent-acp merges `_meta.claudeCode.options` into the Claude Agent SDK's
+# options (acp-agent.js, 0.52.0). `strictMcpConfig` keeps the session to the MCP
+# servers the client names (none): the operator's own user-level servers connect
+# a few turns in and add their tools to the head of the prompt, which rewrites the
+# whole cache once at a moment that differs from session to session (measured
+# 2026-11-15: a continue-forward feed read 0 and wrote 43,897 tokens).
+SESSION_META = {"claudeCode": {"options": {"strictMcpConfig": True}}}
 
 
 class Run:
@@ -108,6 +130,19 @@ class Run:
             env["AH_TEST_MANAGER_NORMALIZE"] = "1"
             env["AH_TEST_MANAGER_NORMALIZE_LEDGER"] = str(self.out / "normalize-ledger.jsonl")
             env["AH_TEST_MANAGER_NORMALIZE_STATE"] = str(self.out / "normalize-state.json")
+        if spec["proxy"] is None:
+            account = (["--account", Path(self.args.account_file).read_text().strip()]
+                       if self.args.account_file else [])
+            argv = [part for arg in spec["argv"]
+                    for part in (account if arg == "{account}" else [arg])]
+            self.proc = subprocess.Popen(argv, cwd=self.work, env=env, stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE,
+                                         stderr=open(self.out / "agent-stderr.log", "wb"))
+            self.acp = Acp(self.proc, self.out / "acp.log")
+            init = self.acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}},
+                                 timeout=180)
+            (self.out / "acp-initialize.json").write_text(json.dumps(init, indent=2))
+            return
         command = [str(Path(self.args.proxy_bin).resolve()), "raw-tls-mitm-launch",
                    "--out-dir", str(self.out / "mitm"), "--origin", "192.0.2.1:443",
                    "--inherit-child-stdio", "--agent", spec["proxy_agent"], *spec["proxy"]]
@@ -148,9 +183,10 @@ class Run:
         return reply
 
     def run(self) -> None:
-        journal = [journal_entry(i) for i in range(1, SEED_ENTRIES + 1)]
-        next_entry = SEED_ENTRIES + 1
-        new = self.acp.call("session/new", {"cwd": str(self.work), "mcpServers": []}, timeout=120)
+        journal = [journal_entry(i) for i in range(1, self.args.journal_entries + 1)]
+        next_entry = self.args.journal_entries + 1
+        new = self.acp.call("session/new", {"cwd": str(self.work), "mcpServers": [],
+                                            **self.session_meta()}, timeout=120)
         (self.out / "acp-session-new.json").write_text(json.dumps(new, indent=2))
         baseline = new["sessionId"]
         self.turn("baseline", baseline, "\n\n".join([PREAMBLE, "Journal:", *journal]))
@@ -159,11 +195,19 @@ class Run:
                 for _ in range(FEEDS_BETWEEN_EVENTS):
                     self.turn("feed", baseline, journal_entry(next_entry))
                     next_entry += 1
+            if self.args.mechanism == "continue-forward":
+                self.turn(f"event{event}", baseline, event_question(event))
+                continue
             time.sleep(self.args.fork_delay)
             started = time.time()
             fork = self.acp.call("session/fork", {"sessionId": baseline, "cwd": str(self.work),
-                                                  "mcpServers": []}, timeout=120)["sessionId"]
+                                                  "mcpServers": [], **self.session_meta()},
+                                 timeout=120)["sessionId"]
             self.turn(f"fork{event}", fork, event_question(event), started)
+
+    def session_meta(self) -> dict[str, Any]:
+        """The `_meta` of `session/new` and `session/fork`, for claude-code-acp."""
+        return {"_meta": SESSION_META} if self.args.agent == "claude-code-acp" else {}
 
     def stop(self) -> None:
         try:
@@ -176,7 +220,7 @@ class Run:
 def cmd_run(args: argparse.Namespace) -> int:
     run = Run(args)
     mechanism = args.mechanism + ("+prefix-normalization" if args.normalize else "")
-    meta = {"agent": args.agent, "mechanism": mechanism, "path": "local", "seed_entries": SEED_ENTRIES,
+    meta = {"agent": args.agent, "mechanism": mechanism, "path": "local", "seed_entries": args.journal_entries,
             "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     (run.out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -199,7 +243,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def summarize(run: Path) -> dict[str, Any]:
     meta = json.loads((run / "meta.json").read_text())
     calls = [json.loads(line) for line in (run / "calls.jsonl").read_text().splitlines()]
-    events = [c for c in calls if c["role"].startswith("fork")]
+    events = [c for c in calls if c["role"].startswith(("fork", "event"))]
     upkeep = [c for c in calls if c not in events]
 
     def total(rows: list[dict[str, Any]], key: str) -> int:
@@ -215,7 +259,7 @@ def summarize(run: Path) -> dict[str, Any]:
             "event_read": total(events, "cache_read"), "event_write": total(events, "cache_write"),
             "event_uncached": total(events, "input"),
             "event_read_share": round(total(events, "cache_read") / max(prompt, 1), 3),
-            "first_fork": f"{first.get('cache_read')} / {first.get('cache_write')}",
+            "first_event": f"{first.get('cache_read')} / {first.get('cache_write')}",
             "upkeep_read": total(upkeep, "cache_read"), "upkeep_write": total(upkeep, "cache_write"),
             "equiv_events": round(equivalent(events)), "equiv_total": round(equivalent(calls)),
             "event_wall_ms_avg": int(total(events, "wall_ms") / max(len(events), 1))}
@@ -237,9 +281,13 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--agent", choices=sorted(AGENTS), required=True)
-    run.add_argument("--mechanism", choices=["native-fork", "proxy-fed-baseline"], required=True)
+    run.add_argument("--mechanism", choices=["continue-forward", "native-fork", "proxy-fed-baseline"],
+                     required=True)
     run.add_argument("--normalize", action="store_true")
+    run.add_argument("--journal-entries", type=int, default=SEED_ENTRIES,
+                     help="journal entries the baseline is seeded with")
     run.add_argument("--proxy-bin", required=True)
+    run.add_argument("--account-file", help="a file naming the fleet account (opencode-fleet)")
     run.add_argument("--out", required=True)
     run.add_argument("--request-log", action="store_true",
                      help="keep the proxy's request log (prompt bodies) in the run directory")

@@ -10,9 +10,13 @@
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
+pub mod account_bindings;
 pub mod account_health;
 pub mod account_limits;
 pub mod account_policy;
+// The five-hour (binding-window) admission gate, stage 2 of MAS-INV1
+// (milestone EWS8): pure functions the selection library calls.
+pub mod admission;
 pub mod amp_login;
 pub mod cdp_enrollment;
 pub mod cdp_login;
@@ -60,6 +64,7 @@ pub mod registry;
 pub mod remote_policy;
 // The replay reader of recorded proxy series (milestone EWS2): test support of
 // the expiry-weighted selection backtests, not part of the product.
+pub mod overdue_settings;
 #[cfg(any(test, feature = "test-support"))]
 pub mod replay;
 pub mod reset;
@@ -141,6 +146,7 @@ pub use login_posture::LoginBrowserPosture;
 pub use login_sender_profiles::{
     DeploymentProfileDefinition, LoginSenderProfile, LoginSenderProfiles, SenderProfileError,
 };
+pub use overdue_settings::{OverdueBoostSettings, OverdueSettingsError};
 pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
 pub use provider_login::{
     CodexLoginAdapter, ConsentPolicy, CopilotPatAdapter, CursorApiKeyAdapter,
@@ -168,7 +174,7 @@ pub use selection::{
     overdue_boost, plan_concentrate_to_unlock, plan_reset_spend, rank_load_fallback,
     reset_ordering_decided, reset_ordering_decided_with_tiers, reset_spend_priority, score_account,
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
-    select_assignments_with_tiers, select_permitted_fallback,
+    select_assignments_with_tiers, select_permitted_fallback, weekly_expiry,
 };
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,
