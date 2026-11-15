@@ -573,6 +573,23 @@ Tenth session (ux-hunt11, on m1, pin 21, 2026-11-14): the macOS UX hunt
   - An unnamed lease can still come from any session.
   - The Nov 7 and 8 `ah claude` processes are the manager's to handle;
     leave them alone.
-- **Next:** the lease fix per the reviewer's two points above, then
-  `ah session cost <id>`: it takes a path, and an id gives "No such file".
-  g37 stays parked.
+- **2026-11-15 (ux-hunt12, m1):**
+  - **Lease fix, landed** (spec 2c3d12d61e-equivalent commit "place sessions
+    past a lease that names no agent", then the fix, pushed with
+    `dd15510b26`): leases carry `recorder=<pid>` from acquire. An unnamed
+    lease of a recorder inside this recording's agent stays `unknown`; any
+    other recorder is passed over at once; a lease naming nothing gets an
+    injectable 30 s grace, cleared when the lease reads unheld or named.
+    Revert check: three positive tests red. A reviewer found no blocker; its
+    torn-read point (stale `agent=` tail) is fixed by padding the write.
+    Known, accepted: an older recorder's reader reads wrongly the new lease text
+    as "names no agent" (mixed builds only); a recorder reparented out of
+    its agent's tree reads as not nested.
+  - **`ah session cost <id>`, landed:** a bare word that is no existing file
+    resolves through `find_recording_for_session`; an unknown id says so.
+  - **Disk:** my cargo target hit 29 GB and tripped the 42 GiB free-disk
+    guard; I ran `just free-disk-space` on this checkout's own target only.
+  - **Leftover `ah claude` sessions from Nov 7/8/13** are still the
+    manager's to handle; I touched none.
+- **Next:** the queue has nothing else open. g37 stays parked; the hub side
+  of the usage-feed gap stays in the 2026-11-13 issue.

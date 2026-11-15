@@ -1,0 +1,53 @@
+#+TITLE: The macOS FSKit install recipes kill processes by name pattern
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: Justfile on bg-packaging (merge base b810922a7fd), read during the independent review of BPP-M2i; not run (the recipes are macOS only)
+  :area: Justfile: install-fskit-test-host, install-fskit-test-host-release, deploy-fskit-extension-dev, deploy-fskit-extension
+  :END:
+
+* Observed
+
+  Four recipes stop running copies of the app by pattern before they replace
+  it in =/Applications=:
+
+  - =install-fskit-test-host= and =install-fskit-test-host-release=:
+    =pkill -9 AgentHarborFSKitTestHost=;
+  - =deploy-fskit-extension-dev=: =pkill -9 AgentHarborFSKitTestHost= and
+    =pkill -9 -f "Agent Harbor.app/Contents/"=;
+  - =deploy-fskit-extension=: =pkill -9 -f "Agent Harbor.app/Contents/"= and
+    =pkill -9 AgentHarborFSKitTestHost=.
+
+  =pkill -f= matches the whole command line of every process of the user.
+  Any process whose arguments contain =Agent Harbor.app/Contents/= is killed
+  with SIGKILL: an agent session whose prompt or command line names that path,
+  an editor or a shell command that mentions it, a test of another worktree,
+  or the copy another session is running on purpose. The by-name form kills
+  every =AgentHarborFSKitTestHost= of the user, including ones another
+  worktree or session started. =docs/FSKit-Mounting-Guide.md= also tells
+  readers to run =pkill -9 -f AgentHarborFSKitExtension=.
+
+* Expected
+
+  The operator's rule for every process on the fleet hosts, tests and build
+  recipes included: kill only the PIDs you started, or their descendants, or
+  processes that carry your own per-run marker. Never =pkill= or =killall= by
+  program name, and never =pkill -f=. It is in the operator's fleet guide,
+  =docs/old-school-tmux-home-fleet-development.md= in his dotfiles, "Scoped
+  kills" (commit 5126e11, 2026-11-13, "scoped kills apply to test code too").
+  That commit records why: on 2026-11-13 a test's =pkill -f nothing= on
+  home-pc killed every agent session whose prompt contained the word.
+
+* Suggested direction
+
+  Find the processes to stop by what the recipe is about to replace: the
+  executable path of each process (on macOS, =proc_pidpath= through
+  =ps -o pid=,comm== or =lsof=, matched exactly against the bundle being
+  replaced), then quit the app through LaunchServices
+  (=osascript -e 'quit app id "<bundle id>"'=) and SIGKILL only the matched
+  PIDs that remain. Do not match on command-line text. The same applies to
+  the =docs/FSKit-Mounting-Guide.md= instruction.
+
+  Not changed here: recorded by the BPP-M2i review, whose scope is Linux.

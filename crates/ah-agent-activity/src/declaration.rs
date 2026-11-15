@@ -34,6 +34,14 @@ pub struct ResumeBehavior {
 pub enum DraftSource {
     /// The input row of the screen shows a one-row draft whole.
     Screen,
+    /// As `Screen`, and the agent may draw a suggestion after the prompt of its
+    /// empty input row in dim (faint, SGR 2) text (Claude Code). Dim text in
+    /// the input row is that suggestion, not typed text, so a reader given the
+    /// cells' attributes leaves it out of the draft
+    /// (`read_draft_undimmed`); one given only the text reads the row as
+    /// `Screen` does. Not measured against a real Claude Code: the
+    /// suggestion's appearance is modelled on dim-SGR rendering.
+    ScreenDimSuggestion,
     /// The agent keeps its draft only in memory and draws no edge that shows
     /// where its composer ends (codex), so the screen cannot show a draft
     /// whole: an empty composer is readable, anything else is not. The
@@ -126,7 +134,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         }),
         idle_prompt: "❯ ",
         prompt_frame: PromptFrame::Ruled,
-        draft: DraftSource::Screen,
+        draft: DraftSource::ScreenDimSuggestion,
         turn_end_report: Some("Stop hook"),
         // NI-M5: the task ledger, measured against real Claude Code 2.1.312
         // (tests/e2e-tests/acp-client-runs-scenario/tests/ni_m5_real_claude_lab.rs)

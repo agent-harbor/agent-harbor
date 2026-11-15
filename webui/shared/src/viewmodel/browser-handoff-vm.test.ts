@@ -12,9 +12,13 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   BrowserHandoffVM,
+  formatHandoffDuration,
   handoffResponseBody,
+  handoffTimings,
   handoffViewUrl,
   isBrowserHandoff,
+  isFinishedBrowserHandoff,
+  RECENT_HANDOFFS_MAX,
   type RoutedNotification,
 } from './browser-handoff-vm.js';
 
@@ -148,5 +152,84 @@ describe('BrowserHandoffVM', () => {
     vm.setNotifications([]);
     expect(vm.getState('a')).toBe('idle');
     expect(vm.getError('a')).toBeUndefined();
+  });
+});
+
+describe('handoff timings (BRW-AREQ2 measurements)', () => {
+  const raised = '2026-11-14T10:00:00Z';
+  const timing = (rows: ReturnType<typeof handoffTimings>, key: string) =>
+    rows.find(row => row.key === key)?.value;
+
+  it('formats durations in seconds, minutes and hours', () => {
+    expect(formatHandoffDuration(0)).toBe('0 s');
+    expect(formatHandoffDuration(45.4)).toBe('45 s');
+    expect(formatHandoffDuration(60)).toBe('1 min');
+    expect(formatHandoffDuration(185)).toBe('3 min 5 s');
+    expect(formatHandoffDuration(7200)).toBe('2 h');
+    expect(formatHandoffDuration(7800)).toBe('2 h 10 min');
+    expect(formatHandoffDuration(-5)).toBe('0 s');
+  });
+
+  it('counts the wait of a request nobody has taken', () => {
+    const rows = handoffTimings({ challenge_raised_at: raised }, new Date('2026-11-14T10:02:05Z'));
+    expect(rows.map(row => row.key)).toEqual(['requested']);
+    expect(timing(rows, 'requested')).toContain('waiting 2 min 5 s');
+  });
+
+  it("prefers the recorded durations and counts the person's time so far", () => {
+    const rows = handoffTimings(
+      {
+        challenge_raised_at: raised,
+        taken_over_at: '2026-11-14T10:00:30Z',
+        takeover_via: 'response',
+        challenge_to_takeover_secs: 31,
+      },
+      new Date('2026-11-14T10:01:30Z'),
+    );
+    expect(timing(rows, 'taken_over')).toBe('after 31 s (answered without the view)');
+    expect(timing(rows, 'person')).toBe('1 min so far');
+    expect(timing(rows, 'requested')).not.toContain('waiting');
+  });
+
+  it('says how a finished handoff ended and whether the flow completed', () => {
+    const rows = handoffTimings(
+      {
+        challenge_raised_at: raised,
+        finished_at: '2026-11-14T10:10:00Z',
+        outcome: 'timeout',
+        completed: false,
+      },
+      new Date('2026-11-14T11:00:00Z'),
+    );
+    expect(rows.map(row => row.key)).toEqual(['requested', 'finished']);
+    expect(timing(rows, 'finished')).toBe('Expired after 10 min · flow not completed');
+    expect(handoffTimings(undefined, new Date())).toEqual([]);
+  });
+
+  it('keeps the newest finished handoffs of the last day, at most a few', () => {
+    const finished = (id: string, at: string) =>
+      notification({
+        id,
+        state: 'completed',
+        created_at: at,
+        payload: {
+          title: id,
+          extras: {
+            answer_by: 'person',
+            handoff: { challenge_raised_at: at, finished_at: at, outcome: 'done' },
+          },
+        },
+      });
+    const rows = Array.from({ length: RECENT_HANDOFFS_MAX + 2 }, (_, i) =>
+      finished(`f${i}`, `2026-11-14T1${i}:00:00Z`),
+    );
+    rows.push(finished('old', '2026-11-12T10:00:00Z'));
+    rows.push(notification({ id: 'open' }));
+    expect(isFinishedBrowserHandoff(rows[0]!)).toBe(true);
+    expect(isFinishedBrowserHandoff(notification({ id: 'open' }))).toBe(false);
+    const vm = new BrowserHandoffVM();
+    vm.setNotifications([...rows, rows[0]!], new Date('2026-11-14T20:00:00Z'));
+    expect(vm.handoffs.map(h => h.id)).toEqual(['open']);
+    expect(vm.recent.map(h => h.id)).toEqual(['f6', 'f5', 'f4', 'f3', 'f2']);
   });
 });

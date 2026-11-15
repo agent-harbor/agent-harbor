@@ -45,6 +45,31 @@ def wait_for(label, predicate, children, timeout=20):
     raise RuntimeError(f"timed out waiting for {label}")
 
 
+def read_display_number(read_fd, timeout=20):
+    """The display number an X server started with `-displayfd` writes to `read_fd`.
+
+    The server writes the number and the newline separately (xserver
+    `os/connection.c`, `NotifyParentProcess`:
+    https://gitlab.freedesktop.org/xorg/xserver/-/blob/master/os/connection.c),
+    and exits with "Cannot write display number" if the second write fails. So
+    the whole line is read before the caller closes its end.
+    """
+    deadline = time.monotonic() + timeout
+    data = b""
+    while not data.endswith(b"\n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+            raise RuntimeError(f"private Xvfb did not publish a display number (read {data!r})")
+        chunk = os.read(read_fd, 64)
+        if not chunk:
+            break
+        data += chunk
+    number = data.decode().strip()
+    if not number.isdigit():
+        raise RuntimeError(f"invalid private display number: {number!r}")
+    return number
+
+
 def group_members(groups):
     result = []
     for stat in Path("/proc").glob("[0-9]*/stat"):
@@ -100,12 +125,7 @@ def verify(binary: Path, scratch: Path, logs: Path):
                           "-nolisten", "tcp", "-noreset", "-ac"], "xvfb", pass_fds=(write_fd,))
             os.close(write_fd)
             write_fd = -1
-            if not select.select([read_fd], [], [], 20)[0]:
-                raise RuntimeError("private Xvfb did not publish a display number")
-            number = os.read(read_fd, 64).decode().strip()
-            if not number.isdigit():
-                raise RuntimeError(f"invalid private display number: {number!r}")
-            env["DISPLAY"] = f":{number}"
+            env["DISPLAY"] = f":{read_display_number(read_fd)}"
         finally:
             os.close(read_fd)
             if write_fd >= 0:
