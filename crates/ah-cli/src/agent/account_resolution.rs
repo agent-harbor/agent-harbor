@@ -333,7 +333,48 @@ async fn resolve_account_noting(
             return Ok(ResolvedCredentials::Account(Box::new(account)));
         }
 
-        // Account not found - this is an error for explicit specification
+        // Account not found - this is an error for explicit specification.
+        // When the name belongs to another agent's account and the launch's
+        // agent is fixed (a label, or a launcher's narrowed bare name), say
+        // so: "not found" alone reads as a typo, and the operator's account
+        // exists.
+        if let Ok(LaunchAccount {
+            agent: Some(launched),
+            name,
+        }) = LaunchAccount::parse(account_name)
+        {
+            let other = registry
+                .all_accounts()
+                .await
+                .into_iter()
+                .find(|other| {
+                    other.agent != launched && (other.name == name || other.has_alias(&name))
+                })
+                .map(|other| other.agent);
+            if let Some(other) = other {
+                anyhow::bail!(
+                    "Account '{account_name}' not found. --account {name:?} names a {other} \
+                     account, and this launch needs a {launched} account: {launched} cannot \
+                     use another agent's credential, and the launch does not start {other} \
+                     instead. Pass one of {launched}'s accounts (`ah accounts list` shows \
+                     them), or launch {other}.{held}",
+                    held = if ah_credentials::held::account_agents_serving(launched)
+                        .contains(&other)
+                    {
+                        format!(
+                            " A held {other} login serves {launched} only through a remote \
+                             LLM proxy, never in a local launch.",
+                            other = other.cli_arg(),
+                            launched = launched.cli_arg(),
+                        )
+                    } else {
+                        String::new()
+                    },
+                    other = other.cli_arg(),
+                    launched = launched.cli_arg(),
+                );
+            }
+        }
         anyhow::bail!(
             "Account '{}' not found. Run 'ah credentials list' to see available accounts.",
             account_name

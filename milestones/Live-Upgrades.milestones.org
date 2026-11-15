@@ -1220,12 +1220,36 @@
       approval" and needs approval from a named person. The Codex sentence
       (§ Detecting a pending upgrade) now says the recheck may miss an upgrade
       (a safe false negative); the =eager= trigger acts on Codex like any agent.
-    - *Check before the fleet enables =eager=*: Codex (and OpenCode) reach a
-      checkpoint only with the takeover transport (=interactive_background=
-      enabled, not =mode = "monitor"=); Grok has no verified takeover harness.
-      Claude's input-clearing keys (Ctrl-E Ctrl-U) are unmeasured against the
-      lab's Claude: a wrong binding aborts the upgrade (=composer-not-cleared=),
-      it never submits text.
+    - *Check before the fleet enables =eager=* (each open item is a lab
+      measurement or a missing signal, recorded in
+      =issues/2026-11-14-live-upgrades-of-agents-other-than-claude-need-lab-measurements-and-a-sub-agent-signal.org=):
+      - Claude's input-clearing keys (Ctrl-E Ctrl-U) are unmeasured against the
+        lab's Claude: a wrong binding aborts the upgrade (=composer-not-cleared=),
+        it never submits text.
+      - Codex, Grok, OpenCode, agy and amp reach no =eager= checkpoint at all:
+        the takeover transport (=interactive_background= enabled, not =mode =
+        "monitor"=) makes their tool executions observable, but no declaration
+        but Claude Code's has a =sub_agent_report=, so =sub_agents= stays
+        unobservable (=sub_agents_block_the_checkpoint_of_every_agent_but_claude=,
+        =crates/ah-tui/src/activity_tree.rs=). Needed: a sub-agent signal per
+        agent (Codex has sub-agents: =/subagents=, =codex-rs/tui/src/slash_command.rs=).
+      - Only Claude declares =quit=. Codex: =/exit= is lab-measured as typed keys,
+        but its composer reads a one-write =/exit\r= as a paste burst (the Enter
+        inserts a newline): measure a delivery that submits, and the keys that
+        empty its composer. OpenCode: =/exit= is lab-measured as typed keys;
+        measure it as one write and its clearing keys (the =third-party/opencode=
+        clone is the archived Go project, not this OpenCode). Grok: the lab quit
+        with =Ctrl+q=, a key, which a =QuitCommand= line cannot carry; Grok has
+        no verified takeover harness either. agy: the lab quit with =Ctrl+C=
+        twice (keys), and its resume argv is still open (step 3). amp: no
+        turn-end signal.
+      - Codex's native id format is opaque, but =codex resume= reads a word
+        that is not a UUID as a session name; narrowing it refuses the
+        recovery of every recorded Codex session (migration rule), so it
+        awaits a decision.
+      - Gemini CLI, Copilot, Cursor CLI, qwen and goose have no live-upgrade
+        declaration (Live-Upgrades.md § Per-agent declarations names none), so
+        their sessions observe nothing and are never replaced.
     - Slice 3a (2026-11-11, session lu-m6c): =version_transition= events and
       epochs and the daemon reading =UpgradePrepared= / =RunnerReplacing= are
       built (see the deliverable above; amendments "LU-M6 slice 3a" are
@@ -1282,7 +1306,11 @@
       fleet viewers, the share/join viewer and the in-process TUI follower still
       end with their stream (their handling is not built).
     - Open from reviews / issues filed: a dim suggestion in Claude's empty composer may read as a draft;
-      a runner hosted as its own systemd unit refuses (=unit-hosted-runner=);
+      a runner hosted as its own systemd unit no longer refuses: it starts its
+      successor as a unit of its own, =ah-runner-<id>-<generation>=
+      (2026-11-14, branch =lu-m6-unit-runners=; spec amendment proposed,
+      awaiting approval); the first runner's own unit is still named
+      =ah-runner-<id>=, without the generation rule 1 asks for;
       the hand-off's sandbox, mounts and account fields stay empty (a
       sandboxed launch now refuses the hand-over, =sandbox-not-adoptable=,
       proposed amendment awaiting the operator; the account is
@@ -1292,6 +1320,31 @@
       does not exec the runner. =ah-tui= =forced_recorded_stop_signals_only_supervisor=
       times out (5 s fixture) in a full parallel run on a loaded host and
       passes alone.
+    - State on 2026-11-15 (session lu-m6c). Landed on =agents=: the e2e
+      fixes for a resumed Claude runner (=53a9d141fd=); AHR event indexes
+      allocated per session from the recording, so a delivered prompt and its
+      echo no longer share one (=c63fc48eb0=); slice 3c, the eager trigger
+      end to end against the real daemon (=f7f434d166=); the operator's
+      approval of the viewer-check, step-4 viewer and eager amendments
+      (=d5360eab2f=); the control bridge stopped, not aborted, at a hand-over
+      (=dde434e68f=); a sandboxed launch refused (=sandbox-not-adoptable=,
+      =046a005ea8=); unit-hosted runners handing over to a unit of their own
+      (=3cec18b445=); a dim suggestion left out of Claude's draft
+      (=27580faea0=). Not built, waiting on the operator: =--now= (issue
+      =2026-11-15-ah-upgrade-now-...=), the account a successor binds
+      (=2026-11-14-a-live-upgrade-hand-off-carries-no-account-selection-...=),
+      the Codex id format and the other agents' quits and sub-agent signal
+      (=2026-11-14-live-upgrades-of-agents-other-than-claude-...=), and the
+      three items already pending (exit 75 vs 0 after a rollback, the
+      partial-draft abort, late input ending a turn). Amendments still
+      "proposed": the step-4 argv rule, =sandbox-not-adoptable=, the unit
+      successor (with its divergence from rules 2 and 5), dim text in the
+      draft, the takeover-is-not-sufficient note, the Codex, OpenCode and
+      Grok-Build declaration notes, and the slice 3a/3b and other viewer-gap
+      paragraphs. Pre-existing failures seen on a clean tree:
+      =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native=,
+      =tmux_areq2=/=tmux_areq3= under load, the recorder-hijack test's leaked
+      daemon, =ds011_draft_card_text_entry= (issues filed).
     - Lab: =just test-rust-package-focused <crate> [--test <bin>] [-E filter]=
       (=--lib= for ah-cli and ah-rest-server lib runs); e2e harness
       =crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs=,

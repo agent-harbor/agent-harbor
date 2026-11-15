@@ -1,0 +1,458 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * Status-Row-And-Cost-Meter M12a, the task details page half: the cost,
+ * spending-rate and `N% ctx` chips of the info row, the cost popup and the
+ * context popup (WPAR-AREQ1, WPAR-AREQ2 of specs/WebUI-PRD.md; SVSB-AREQ3,
+ * SVSB-AREQ6 and SVSB-AREQ10 of specs/Session-Viewer-Status-Bar.md).
+ *
+ * What is real and what is not (specs/WebUI-Testing-Architecture.md
+ * "Programmable Mock Server"):
+ *
+ * - Real: the SSR WebUI in a real browser, and the mock REST server's real
+ *   `GET /api/v1/sessions/{id}/usage-summary` and `.../usage-summary/stream`
+ *   routes (the production handlers of `ah-rest-server`, which the mock mounts)
+ *   and its real `GET`/`PUT /api/v1/user/preferences`. The usage records are
+ *   the ones the Rust tests replay (`crates/ah-rest-server/tests/
+ *   usage_summary_fixture/mod.rs`, `resumed_session`: ten records, eight
+ *   requests), pushed into the seeded session through the mock-control
+ *   `push-events` surface, so every figure the page shows was computed by the
+ *   server's `ah_llm_cost`, and the literals below are the Rust fixture's
+ *   (608,200 micro-dollars is `$0.61`; 33,400 tokens of 1,000,000 is 3%; the
+ *   by-role, by-model and by-kind splits). Pushing a later record makes the
+ *   server send a new frame, which is how "a pushed frame changes the chips"
+ *   is exercised end to end.
+ * - Not covered here: the card chip and the dashboard half of the plan's
+ *   Playwright verification (deliverable 6 is not implemented: its data
+ *   mechanism is [status:proposed]); the hub with a remote proxy.
+ * - The rate is the cost of the trailing 5 minutes and so moves with the clock:
+ *   its exact figure is asserted by the Rust and unit tests, and here only its
+ *   shape and that the chip and the popup agree.
+ * - `AH_USER_PREFERENCES_PATH` keeps the mock's preferences file in the run's
+ *   directory (start-servers.sh), so the Show real cost writes below never reach
+ *   the developer's own file.
+ */
+
+import { expect, test, type Page } from '@playwright/test';
+
+import { TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
+
+const MINUTE = 60_000;
+
+/** `[input, cache read, 5-minute write, 1-hour write, output]` tokens of each replayed request. */
+const REQUESTS: Array<[string, string, string, number[]]> = [
+  ['req_01', 'main', 'claude-opus-5-5', [1_200, 0, 18_000, 0, 900]],
+  ['req_02', 'subagent', 'claude-sonnet-5-5', [3_000, 0, 9_000, 0, 2_000]],
+  ['req_03', 'main', 'claude-opus-5-5', [400, 18_000, 3_000, 0, 1_500]],
+  ['req_04', 'main', 'claude-opus-5-5', [900, 0, 0, 12_000, 300]],
+  ['req_05', 'compaction', 'claude-opus-5-5', [200, 12_000, 0, 0, 4_000]],
+  ['req_06', 'auxiliary', 'claude-haiku-4-5', [600, 0, 0, 0, 20]],
+  ['req_07', 'main', 'claude-opus-5-5', [1_000, 0, 30_000, 0, 700]],
+  ['req_08', 'main', 'claude-opus-5-5', [300, 30_000, 2_000, 0, 1_100]],
+];
+
+/** One `llm_usage` session event, as the remote proxy's record reaches the session. */
+function usageEvent(
+  id: string,
+  role: string,
+  model: string,
+  [input, read, w5, w1, output]: number[],
+  completedAtMs: number,
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    type: 'llm_usage',
+    requestId: id,
+    role,
+    model,
+    estimated: false,
+    source: 'remote-proxy',
+    account: 'work-api',
+    startedAtMs: completedAtMs - 20_000,
+    completedAtMs,
+    timestamp: completedAtMs,
+    usage: {
+      source: 'proxy_response',
+      inputTokens: input,
+      cacheReadInputTokens: read,
+      cacheCreationInputTokens: w5! + w1!,
+      cacheCreationEphemeral5mInputTokens: w5,
+      cacheCreationEphemeral1hInputTokens: w1,
+      outputTokens: output,
+    },
+    ...extra,
+  };
+}
+
+/** The replayed session: request `i` completes `i + 1` minutes after `now - 10 minutes`; req_07 and req_08 are then reported a second time by the transcript. */
+function replayedRecords(now: number) {
+  const start = now - 10 * MINUTE;
+  const records = REQUESTS.map(([id, role, model, tokens], index) =>
+    usageEvent(id, role, model, tokens, start + (index + 1) * MINUTE),
+  );
+  return [
+    ...records,
+    { ...records[6]!, source: 'transcript' },
+    { ...records[7]!, source: 'transcript' },
+  ];
+}
+
+/**
+ * A later request on a subscription plan (its response carried the plan's usage windows, so it
+ * has no real cost yet): 100,000 output tokens of `claude-opus-5-5` at 20 USD per million is
+ * `$2.00` of API-equivalent cost, 10% of the 1,000,000-token window, and marks the real
+ * figure approximate.
+ */
+function planRecord(now: number) {
+  return usageEvent('req_plan', 'main', 'claude-opus-5-5', [0, 0, 0, 0, 100_000], now - 10_000, {
+    account: 'max-plan',
+    windowHeaders: '{"anthropic-ratelimit-unified-5h-utilization":"0.4"}',
+  });
+}
+
+const RATE = /^~?\$\d+\.\d{2}\/h$/;
+
+test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2)', () => {
+  // The first visit to the task page compiles it on the dev server.
+  test.setTimeout(120_000);
+
+  let context: TestContext;
+  let sessionId: string;
+  let bareSessionId: string;
+  let now: number;
+
+  test.beforeEach(async ({ request }, testInfo) => {
+    const marker = `${testInfo.workerIndex}-${testInfo.testId.slice(0, 8)}-${Date.now()}`;
+    sessionId = `m12a-usage-${marker}`;
+    bareSessionId = `m12a-bare-${marker}`;
+    now = Date.now();
+    // The page's browser-side requests carry no tenant, so the mock serves them
+    // from its default tenant.
+    context = new TestContext(getMockApiBaseUrl(), 'default');
+    const session = (id: string, prompt: string) => ({
+      id,
+      status: 'running',
+      prompt,
+      startedAt: new Date(now - 11 * MINUTE).toISOString(),
+      agent: { type: 'claude', version: 'latest' },
+      runtime: { type: 'local' },
+    });
+    await context.setSessionsState([
+      session(sessionId, `Cost chips ${marker}`),
+      session(bareSessionId, `No usage source ${marker}`),
+    ]);
+    await context.pushEvents(sessionId, replayedRecords(now));
+    // The preference starts at the server's default for every test.
+    const reset = await request.put(`${getMockApiBaseUrl()}/api/v1/user/preferences`, {
+      data: { show_real_cost: true },
+    });
+    expect(reset.status()).toBe(200);
+  });
+
+  test.afterEach(async ({ request }) => {
+    await request.put(`${getMockApiBaseUrl()}/api/v1/user/preferences`, {
+      data: { show_real_cost: true },
+    });
+    await context.cleanup();
+  });
+
+  async function openPage(page: Page, id = sessionId) {
+    await page.goto(`/tasks/${id}`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 30_000,
+    });
+    await expect(page.getByTestId('task-details-header-info')).toBeVisible({ timeout: 30_000 });
+  }
+
+  const chip = (page: Page, id: 'cost' | 'rate' | 'context') =>
+    page.getByTestId(`status-chip-${id}`);
+
+  test('shows cost, spending rate and context in the info row in the status row order, with the Rust fixture figures', async ({
+    page,
+  }) => {
+    await openPage(page);
+    await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+    await expect(chip(page, 'context')).toHaveText('3% ctx');
+    await expect(chip(page, 'rate')).toHaveText(RATE);
+
+    // They are the info row's own children, after the health chips, in order.
+    const order = await page.getByTestId('task-details-header-info').evaluate(row => {
+      const children = [...row.querySelectorAll('[data-testid]')].map(
+        element => element.getAttribute('data-testid') ?? '',
+      );
+      const at = (id: string) => children.indexOf(id);
+      return {
+        health: at('task-health-chips'),
+        cost: at('status-chip-cost'),
+        rate: at('status-chip-rate'),
+        context: at('status-chip-context'),
+        isChild: ['cost', 'rate', 'context'].map(
+          id => document.querySelector(`[data-testid="status-chip-${id}"]`)?.parentElement === row,
+        ),
+      };
+    });
+    expect(order.cost).toBeGreaterThan(-1);
+    expect(order.cost).toBeLessThan(order.rate);
+    expect(order.rate).toBeLessThan(order.context);
+    if (order.health >= 0) expect(order.health).toBeLessThan(order.cost);
+    expect(order.isChild).toEqual([true, true, true]);
+    for (const id of ['cost', 'rate', 'context'] as const) {
+      await expect(chip(page, id)).toHaveJSProperty('tagName', 'BUTTON');
+    }
+  });
+
+  test('a click on the cost chip opens the popup with both figures, the rate, the sparkline and the breakdowns', async ({
+    page,
+  }) => {
+    await openPage(page);
+    await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+    await chip(page, 'cost').click();
+
+    const popup = page.getByTestId('cost-popup');
+    await expect(popup).toBeVisible();
+    await expect(chip(page, 'cost')).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.getByTestId('show-real-cost-checkbox')).toBeChecked();
+    await expect(page.getByTestId('show-real-cost-checkbox')).toBeFocused();
+    // Both figures, the shown one first; an API-key session's real figure is exact.
+    await expect(popup.getByTestId('cost-popup-figure-real')).toContainText('Real cost$0.61');
+    await expect(popup.getByTestId('cost-popup-figure-api-equivalent')).toContainText(
+      'API-equivalent cost$0.61',
+    );
+    await expect(popup.getByTestId('cost-popup-figure-real')).toContainText(
+      'API key: real = API-equivalent (8 requests)',
+    );
+    // The rate in both figures, and the sparkline of 1-minute buckets.
+    const rate = popup.getByTestId('cost-popup-rate');
+    await expect(rate).toContainText('Spending rate (last 5 min)');
+    await expect(rate.locator('dd').first()).toHaveText(RATE);
+    expect(
+      Number(await popup.getByTestId('cost-popup-sparkline').getAttribute('data-bucket-count')),
+    ).toBeGreaterThanOrEqual(10);
+    // The breakdowns, the Rust fixture's splits.
+    const byRole = popup.getByTestId('cost-popup-breakdown-1');
+    await expect(byRole).toContainText('Main conversation$0.48');
+    await expect(byRole).toContainText('Compaction$0.08');
+    await expect(byRole).toContainText('Subagents$0.05');
+    const byModel = popup.getByTestId('cost-popup-breakdown-0');
+    await expect(byModel).toContainText('claude-opus-5-5$0.56');
+    await expect(byModel).toContainText('claude-sonnet-5-5$0.05');
+    const byKind = popup.getByTestId('cost-popup-breakdown-2');
+    await expect(byKind).toContainText('Uncached input$0.02');
+    await expect(byKind).toContainText('Cache reads$0.01');
+    await expect(byKind).toContainText('5-minute cache writes$0.29');
+    await expect(byKind).toContainText('1-hour cache writes$0.10');
+    await expect(byKind).toContainText('Output$0.19');
+    await expect(popup.getByTestId('cost-popup-breakdown-3')).toContainText('work-api$0.61');
+  });
+
+  test('the rate chip opens the same cost popup', async ({ page }) => {
+    await openPage(page);
+    await expect(chip(page, 'rate')).toHaveText(RATE, { timeout: 20_000 });
+    await chip(page, 'rate').click();
+    await expect(page.getByTestId('cost-popup')).toBeVisible();
+  });
+
+  test('a pushed frame changes the chips without a reload', async ({ page }) => {
+    await openPage(page);
+    await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+    await expect(chip(page, 'context')).toHaveText('3% ctx');
+    const loadedAt = await page.evaluate(() => performance.timeOrigin);
+
+    await context.pushEvents(sessionId, [planRecord(Date.now())]);
+
+    // The new request is on a plan with no plan-cost estimate: the real figure is the
+    // API-equivalent one, marked approximate; it is 10% of the window.
+    await expect(chip(page, 'cost')).toHaveText('~$2.61', { timeout: 15_000 });
+    await expect(chip(page, 'context')).toHaveText('10% ctx');
+    await expect(chip(page, 'rate')).toHaveText(/^~\$\d+\.\d{2}\/h$/);
+    expect(await page.evaluate(() => performance.timeOrigin)).toBe(loadedAt);
+  });
+
+  test('toggling Show real cost changes both chips, writes the preference and survives a reload', async ({
+    page,
+    request,
+  }) => {
+    await context.pushEvents(sessionId, [planRecord(Date.now())]);
+    await openPage(page);
+    await expect(chip(page, 'cost')).toHaveText('~$2.61', { timeout: 20_000 });
+    await expect(chip(page, 'rate')).toHaveText(/^~\$/);
+
+    await chip(page, 'cost').click();
+    const checkbox = page.getByTestId('show-real-cost-checkbox');
+    await expect(checkbox).toBeChecked();
+    await checkbox.uncheck();
+    // Both chips switch to the API-equivalent figure at once, with no ~.
+    await expect(chip(page, 'cost')).toHaveText('$2.61');
+    await expect(chip(page, 'rate')).toHaveText(/^\$\d+\.\d{2}\/h$/);
+    // The alternative value is still shown in the popup, marked approximate.
+    await expect(page.getByTestId('cost-popup-figure-real')).toContainText('~$2.61');
+    await expect(page.getByTestId('cost-popup-figure-api-equivalent')).toContainText('$2.61');
+
+    // Written through the preferences API, read back from the server.
+    await expect
+      .poll(async () => {
+        const stored = await request.get(`${getMockApiBaseUrl()}/api/v1/user/preferences`);
+        return ((await stored.json()) as { show_real_cost?: boolean }).show_real_cost;
+      })
+      .toBe(false);
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 30_000,
+    });
+    await expect(chip(page, 'cost')).toHaveText('$2.61', { timeout: 20_000 });
+    await expect(chip(page, 'rate')).toHaveText(/^\$\d+\.\d{2}\/h$/);
+    await chip(page, 'cost').click();
+    await expect(page.getByTestId('show-real-cost-checkbox')).not.toBeChecked();
+
+    // And back on.
+    await page.getByTestId('show-real-cost-checkbox').check();
+    await expect(chip(page, 'cost')).toHaveText('~$2.61');
+  });
+
+  test('a viewer whose preference is not stored sees the real figure (negative control)', async ({
+    page,
+  }) => {
+    await context.pushEvents(sessionId, [planRecord(Date.now())]);
+    // The server answers an empty preferences document: nothing was ever chosen.
+    await context.expectRequest({
+      method: 'GET',
+      urlPattern: '/api/v1/user/preferences',
+      response: { status: 200, body: {} },
+    });
+    await openPage(page);
+    await expect(chip(page, 'cost')).toHaveText('~$2.61', { timeout: 20_000 });
+  });
+
+  test('Esc and a click outside close the popup', async ({ page }) => {
+    await openPage(page);
+    await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+
+    await chip(page, 'cost').click();
+    await expect(page.getByTestId('cost-popup')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('cost-popup')).toHaveCount(0);
+    await expect(chip(page, 'cost')).toBeFocused();
+
+    await chip(page, 'context').click();
+    await expect(page.getByTestId('context-popup')).toBeVisible();
+    await page.getByTestId('task-details-header-info').click({ position: { x: 2, y: 2 } });
+    await expect(page.getByTestId('context-popup')).toHaveCount(0);
+
+    // Keyboard: Enter on the focused chip opens it, and Tab stays inside the popup.
+    await chip(page, 'cost').focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('cost-popup')).toBeVisible();
+    await page.keyboard.press('Tab');
+    await expect(page.getByTestId('show-real-cost-checkbox')).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.getByTestId('show-real-cost-checkbox')).toBeFocused();
+  });
+
+  test('the context popup shows the usage rows', async ({ page }) => {
+    await openPage(page);
+    await expect(chip(page, 'context')).toHaveText('3% ctx', { timeout: 20_000 });
+    await chip(page, 'context').click();
+
+    const popup = page.getByTestId('context-popup');
+    await expect(popup).toBeVisible();
+    await expect(popup.getByTestId('context-popup-occupancy')).toHaveText(
+      '3% of 1M (33,400 tokens)',
+    );
+    const usage = popup.getByTestId('context-popup-usage');
+    await expect(usage).toContainText('Modelclaude-opus-5-5');
+    await expect(usage).toContainText('Cached30,000');
+    await expect(usage).toContainText('Written2,000');
+    await expect(usage).toContainText('Uncached300');
+    await expect(usage).toContainText('Output1,100');
+    await expect(popup.getByTestId('context-popup-compactions')).toContainText('#11% → 3%');
+  });
+
+  test('a session with no usage source shows no chip', async ({ page }) => {
+    await openPage(page, bareSessionId);
+    // The info row is there and the stream has answered; no chip is drawn.
+    await expect(page.getByTestId('task-details-header-info')).toBeVisible();
+    await page.waitForTimeout(3_000);
+    await expect(page.locator('[data-testid^="status-chip-"]')).toHaveCount(0);
+  });
+
+  test('opens one stream, makes no one-shot or polling request, and shows no dollar value outside the chips and popup', async ({
+    page,
+  }) => {
+    const usageRequests: string[] = [];
+    page.on('request', req => {
+      if (req.url().includes('/usage-summary')) usageRequests.push(new URL(req.url()).pathname);
+    });
+    await openPage(page);
+    await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+    // Past several rate frames (one per 2 seconds while the rate is not zero).
+    await page.waitForTimeout(7_000);
+    expect(usageRequests).toEqual([`/api/v1/sessions/${sessionId}/usage-summary/stream`]);
+
+    // WUI-AREQ1: the rest of the header and the page body hold no dollar figure.
+    const outside = await page.evaluate(() => {
+      // The page's text with the three chips taken out.
+      const copy = document.body.cloneNode(true) as HTMLElement;
+      copy.querySelectorAll('[data-testid^="status-chip-"]').forEach(element => element.remove());
+      copy.querySelectorAll('script, style').forEach(element => element.remove());
+      return copy.textContent ?? '';
+    });
+    expect(outside).not.toMatch(/\$\s?\d/);
+  });
+
+  for (const width of [1280, 768, 375]) {
+    test(`no chip overlaps another at ${width}px, and the popup stays on screen`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await openPage(page);
+      await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+
+      const boxes = await page.getByTestId('task-details-header-info').evaluate(row =>
+        [...row.children]
+          .filter(child => {
+            const rect = child.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          })
+          .map(child => {
+            const rect = child.getBoundingClientRect();
+            return {
+              id: child.getAttribute('data-testid') ?? child.tagName,
+              left: rect.left,
+              top: rect.top,
+              right: rect.right,
+              bottom: rect.bottom,
+            };
+          }),
+      );
+      // Vacuity guards: the three chips are among the measured boxes, with real size.
+      const chipIds = boxes.map(box => box.id).filter(id => id.startsWith('status-chip-'));
+      expect(chipIds).toEqual(['status-chip-cost', 'status-chip-rate', 'status-chip-context']);
+      for (let a = 0; a < boxes.length; a += 1) {
+        for (let b = a + 1; b < boxes.length; b += 1) {
+          const [one, two] = [boxes[a]!, boxes[b]!];
+          const disjoint =
+            one.right <= two.left + 0.5 ||
+            two.right <= one.left + 0.5 ||
+            one.bottom <= two.top + 0.5 ||
+            two.bottom <= one.top + 0.5;
+          expect(disjoint, `${one.id} and ${two.id} overlap at ${width}px`).toBe(true);
+        }
+      }
+
+      for (const id of ['cost', 'context'] as const) {
+        await chip(page, id).click();
+        const popup = page.getByTestId(`${id}-popup`);
+        await expect(popup).toBeVisible();
+        const box = (await popup.boundingBox())!;
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(width + 0.5);
+        await page.keyboard.press('Escape');
+        await expect(popup).toHaveCount(0);
+      }
+    });
+  }
+});

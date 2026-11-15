@@ -169,6 +169,8 @@ impl std::fmt::Debug for ManagerEvaluationSetup {
 #[derive(Clone, Default)]
 pub struct ManagerEvaluationSlot {
     inner: Arc<RwLock<Option<ManagerEvaluationSetup>>>,
+    /// Why the server could not start its Manager, when it tried.
+    refusal: Arc<RwLock<Option<String>>>,
 }
 
 impl ManagerEvaluationSlot {
@@ -181,6 +183,17 @@ impl ManagerEvaluationSlot {
     /// The installed setup, if any.
     pub fn get(&self) -> Option<ManagerEvaluationSetup> {
         self.inner.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    /// Record why the server could not start its Manager
+    /// (`crate::manager_fresh_spawn::install`).
+    pub fn refuse(&self, why: String) {
+        *self.refusal.write().unwrap_or_else(|poison| poison.into_inner()) = Some(why);
+    }
+
+    /// Why the server could not start its Manager, when it tried.
+    pub fn refusal(&self) -> Option<String> {
+        self.refusal.read().unwrap_or_else(|poison| poison.into_inner()).clone()
     }
 }
 
@@ -1198,7 +1211,9 @@ pub enum ManagerAgentUnresolved {
 /// ([`ServerConfig::manager_agent`](crate::config::ServerConfig::manager_agent)):
 /// no agent, an agent `--agent` does not accept, or one whose CLI is not
 /// installed. An agent that resolves is still no Manager while the server
-/// does not start a Manager session for it.
+/// was not told where its Manager sessions are made from
+/// ([`ServerConfig::manager_spawn`](crate::config::ServerConfig::manager_spawn)),
+/// or its Manager could not be started.
 pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
     use ah_core::agent_selection::NoManagerAgent;
     if state.config.manager_evaluation.get().is_some() {
@@ -1229,11 +1244,18 @@ pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
         Some(Ok(choice)) => EvaluationStatusReason::new(
             "manager_session_unavailable",
             Some(choice.agent.cli_arg().to_string()),
-            format!(
-                "`manager.agent` resolves to {}, but this server does not start a Manager \
-                 session yet",
-                choice.agent.cli_arg()
-            ),
+            if let Some(why) = state.config.manager_evaluation.refusal() {
+                format!(
+                    "`manager.agent` resolves to {}, but its Manager could not be started: {why}",
+                    choice.agent.cli_arg()
+                )
+            } else {
+                format!(
+                    "`manager.agent` resolves to {}, but this server was not told where to make \
+                     its Manager sessions from",
+                    choice.agent.cli_arg()
+                )
+            },
         ),
         None => EvaluationStatusReason::new(
             "manager_session_unavailable",
@@ -1252,11 +1274,13 @@ pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
 pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let Some(setup) = state.config.manager_evaluation.get() else {
         if let Some(reason) = evaluation_status(state).reason {
-            // A configuration the operator can fix is a warning; a server
-            // that starts no Manager session for a valid agent is how every
-            // server runs until that session is wired, which no operator can
-            // act on.
-            if reason.code == "manager_session_unavailable" {
+            // A configuration the operator can fix is a warning, and so is a
+            // Manager that could not be started; a server that was not told
+            // where to make Manager sessions from is how every daemon runs
+            // until that is wired, which no operator can act on.
+            if reason.code == "manager_session_unavailable"
+                && state.config.manager_evaluation.refusal().is_none()
+            {
                 tracing::info!(
                     code = %reason.code,
                     agent = reason.agent.as_deref().unwrap_or(""),

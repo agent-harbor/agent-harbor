@@ -169,7 +169,7 @@
   "version_boundaries": {
     "above_max": {
       "refused": {
-        "key": "opencode/native_cli@1.19.4..=1.19.4",
+        "key": "opencode/native_cli@1.19.4..=1.19.4, opencode/native_cli@1.14.31..=1.14.31",
         "refusal": "version_outside_range",
         "version": "1.19.5"
       },
@@ -185,7 +185,7 @@
     },
     "below_min": {
       "refused": {
-        "key": "opencode/native_cli@1.19.4..=1.19.4",
+        "key": "opencode/native_cli@1.19.4..=1.19.4, opencode/native_cli@1.14.31..=1.14.31",
         "refusal": "version_outside_range",
         "version": "1.19.3"
       },
@@ -193,7 +193,7 @@
     },
     "below_min_prerelease": {
       "refused": {
-        "key": "opencode/native_cli@1.19.4..=1.19.4",
+        "key": "opencode/native_cli@1.19.4..=1.19.4, opencode/native_cli@1.14.31..=1.14.31",
         "refusal": "version_outside_range",
         "version": "1.19.4-rc.1"
       },

@@ -1172,81 +1172,119 @@ synthesized turn is reported as provider output, as an LLM API call, or as model
 tool use. The ledger holds only what Agent Harbor wrote, never request content,
 so it is kept under every session trust class.
 
-### Journal-feed turns (Manager option E)
+### Journal-feed turns (Manager proxy-fed baseline)
 
-_Serves: [`FM-AREQ32`](Manager-Agent.md#fm-areq32-the-proxy-holds-a-manager-sessions-journal-feed-and-forwards-only-its-forks-real-turns)._
+_Serves: [`FM-AREQ32`](Manager-Agent.md#fm-areq32-the-proxy-holds-a-manager-sessions-journal-feed-and-forwards-only-its-forks-real-turns), [`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)._
 
-☐ Proposed (operator design, 2026-11-13; under evaluation in
-[Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
-option E). A Manager **baseline** session is fed each Manager Journal entry as a
-turn, and the proxy answers that turn itself with one fixed reply, without
-calling the provider. The baseline's conversation is thereby the journal and
-fixed replies only, and its in-process forks, whose requests the proxy
-forwards, all carry that prefix. The stage is part of the proxy in every mode,
-local or remote, which differ only in where a forwarded request goes
+◐ Production requirement for Claude Code (operator decision 2026-11-14,
+`FM-AREQ36`); the other agents' rows stay under evaluation in
+[Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation).
+A Manager **baseline** session is fed each Manager Journal entry as a turn, and
+the proxy answers that turn itself with one fixed reply, without calling the
+provider. The baseline's conversation is thereby the journal and fixed replies
+only, and its forks, whose requests the proxy forwards, all carry that prefix.
+The stage runs in the session's own capture proxy, the per-launch MITM
+(`raw-tls-mitm-launch`) that every launch's provider traffic passes, in local
+and in fleet mode alike: the two differ only in where a forwarded request goes
 ([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way)).
+The fleet proxy behind it never sees a feed turn.
 
-- **How entries arrive (operator design, 2026-11-13).** The proxy starts
-  `ah agent monitor` in the baseline session on the Manager Journal, as the
-  first-response monitor bootstrap starts it in any session
+- **Enabling.** The stage is off unless the launcher hands the session's
+  capture proxy a feed spec (`ah_domain_types::manager_feed::ManagerFeedSpec`,
+  wrapper option `--manager-feed <json>`), as it hands it the monitor
+  bootstrap. The Manager host asks for one per launch: the baseline's launch
+  names its role `baseline` and the conversation it starts (Claude Code's
+  `--session-id <uuid>`, which the host chooses); a fork's launch names role
+  `fork` and the baseline it forks. Both name the same `state_dir`, where the
+  stage keeps one small record per baseline (below). A spec that does not
+  parse or validate is logged and ignored, and the session runs as an
+  ordinary one: every request is forwarded.
+- **What is answered.** A request is a feed turn, and is answered, only when
+  all of these hold: the session was launched with role `baseline`; it is an
+  Anthropic Messages inference request (`POST …/v1/messages`; token counting
+  and every other endpoint are forwarded); its `X-Claude-Code-Session-Id`
+  names the spec's baseline conversation; and it carries no
+  `X-Claude-Code-Agent-Id`, which marks a sub-agent's request. The request's
+  content is never read to decide it. A fork is a launch of its own, with role
+  `fork`, and its requests name the fork's own new session id, so whatever a
+  fork sends is forwarded even though its history holds the baseline's feed
+  turns. Every request of the baseline session that is not on that endpoint,
+  or names another conversation, is forwarded as usual.
+- **How entries arrive.** The Manager host delivers each entry to the
+  baseline as a user turn: as a prompt to the resumed baseline, or as an
+  `ah agent monitor` notification where the baseline runs Claude Code's
+  `Monitor` stream tool (2.1.140–2.1.312), started by the first-response
+  monitor bootstrap
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
-  Each new journal entry reaches the agent as a monitor notification, and the
-  agent sends a request to act on it. No one prompts the baseline.
-- **What is answered.** Every request of the **baseline session** whose last
-  item is a monitor notification. The proxy tells the baseline from its forks
-  by session identity (Claude Code's `X-Claude-Code-Session-Id`), not by
-  content: a fork carries the baseline's notifications in its history, and
-  whatever a fork sends is forwarded.
-- **The reply takes no action.** It is fixed bytes per wire format: a minimal
-  assistant text, no tool use and no thinking. It is not empty, because some
-  agents reject an empty model response. It is recorded in the
-  synthesized-turn ledger like the monitor bootstrap, with
-  `origin: agent_harbor_synthesized`. The baseline's history is therefore the
-  journal, the notification events and these fixed replies.
-- **Agents.** This needs an agent that runs `ah agent monitor` as a stream
-  tool, which today is Claude Code (`Monitor`, 2.1.140–2.1.312). For an agent
-  without one, the server delivers each entry as a prompt carrying a feed
-  marker, read from the last user message only, and the proxy answers it in the
-  same way.
-- **Wires.** The stage reads Anthropic Messages and OpenAI Responses over
-  HTTP. On Responses the last user item is the last `input` item that is a
-  user message, skipping trailing `developer` and `system` messages as on
-  Messages; a `function_call_output` or any other last item is not a feed.
-  The reply is a Responses stream ending in `response.completed` with zero
-  usage. Codex's built-in `openai` provider sends Responses over a
-  WebSocket, in which a turn may carry only the items since its
-  `previous_response_id`, so the last item of one message is not the whole
-  turn's history. The stage therefore needs Codex on an HTTP-only provider, as
-  `ah` launches it when `AH_CODEX_DISABLE_WEBSOCKETS=1`
-  (`crates/ah-agents/src/codex.rs`). Answering on the WebSocket is not
-  specified.
+  Either way the turn the agent sends is answered by the rule above; the
+  proxy does not need to know which.
+- **The reply takes no action.** It is fixed bytes per wire format: the
+  assistant text `Noted.`, no tool use and no thinking, with zero usage and a
+  message id starting `msg_agentharbor_feed_`. It is not empty, because some
+  agents reject an empty model response. The response carries
+  `x-agent-harbor-synthesized: manager-feed`, and each answered turn is one
+  record in the session's synthesized-turn ledger
+  (`<out-dir>/synthesized-turns.jsonl`) with `origin:
+  agent_harbor_synthesized`, the turn's block count and the warm-up taken, never
+  a header or a body.
+- **Wires.** Production reads Anthropic Messages only, the wire of Claude Code,
+  the one agent this mechanism is decided for. The OpenAI Responses rule the
+  measurement build used for Codex (the last `input` item that is a user
+  message, skipping trailing `developer` and `system` messages; a reply ending
+  in `response.completed` with zero usage; HTTP only, since a Responses
+  WebSocket turn may carry only the items since its `previous_response_id`)
+  stays a measurement result until a Codex mechanism is decided.
 - **Unlike the bootstrap, a feed turn is not folded out of later requests.**
   The fork's requests must reach the provider carrying the fed entries and
   their fixed replies, so the provider sees an assistant turn the model did not
   write. This is the point of the design. It is the one place where Agent Harbor
   bytes stand as an assistant turn in an upstream request, and the ledger is how
   the request audit tells them from the model's own.
-- **Cache warming, optional.** Feed turns write no provider cache. A variant
-  forwards a feed request with `max_tokens: 1` so that the provider writes the
-  cache at that point, discards the provider's output and returns the fixed
-  reply. It costs one cache write of the entry and keeps Anthropic's 20-block
-  lookback within reach of the next fork. It applies to Anthropic only. OpenAI
-  caches every request's prefix itself and charges no cache write, so a warm
-  call would cost a full uncached prompt for an entry that the next fork
-  writes anyway.
+- **One account.** The provider's cache is per account, so the baseline and
+  every fork must use one. Because no feed turn reaches the fleet proxy, the
+  fleet proxy never sees a request naming the baseline's conversation, and the
+  conversation record of decision Q119
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md))
+  would otherwise not exist when the first fork asks to continue it. The
+  launcher therefore names the conversation a launch starts as well as one it
+  continues (`continues_native_session` for `--session-id <uuid>`, as for
+  `--resume <uuid>`), and the fleet proxy records the conversation against the
+  account it bound when it issues the capture session, not only when a
+  request names it. The baseline's launch thus records its account, every fork
+  lands on it, and each fork's launch refreshes the record. `--account` on
+  every launch remains the way to force one particular account.
+- **Cache warming at the lookback.** Feed turns write no provider cache, so a
+  fork writes the entries fed since the cache last reached the baseline's
+  history. Anthropic looks for an earlier cache entry only about 20 blocks
+  before a breakpoint
+  ([Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md)), and each fed entry
+  adds at least two blocks. The stage keeps, per baseline, in its `state_dir`
+  record, the block count of the baseline's history the provider last cached:
+  set by a fork's first forwarded request (the blocks before its question,
+  capped at what the baseline had been fed) and by a warm call. On a feed turn
+  whose blocks beyond that count exceed 20 minus the fork margin (5 by default:
+  the fixed reply and the fork's question), the stage first sends the request
+  to the provider with `max_tokens: 1` and without streaming, through the
+  session's normal forwarding path (its credential, account and shielding),
+  discards the output, records the call's status and usage in the ledger, and
+  then answers with the fixed reply. So a warm call happens only when about
+  seven entries have been fed without a fork. A warm call that fails is
+  recorded and the turn is still answered; the count is not advanced. Warming
+  is Anthropic-only: OpenAI caches every request's prefix itself and charges no
+  cache write.
 
-### Prefix normalization (Manager technique G)
+### Prefix normalization (Manager forks)
 
 _Serves: [`FM-AREQ34`](Manager-Agent.md#fm-areq34-each-agents-manager-session-mechanism-is-the-most-efficient-one-buildable)._
 
 ☐ Proposed (operator technique, 2026-11-14; under evaluation in
-[Manager Agent → How a Manager Session Is Made](Manager-Agent.md#g-proxy-prefix-normalization),
-technique G). The proxy rewrites the unstable details that a forked or resumed
+[Manager Agent → Prefix normalization](Manager-Agent.md#prefix-normalization-g)).
+The proxy rewrites the unstable details that a forked or resumed
 session puts early in its requests, such as agy's conversation ID in its system
 instruction or Claude Code's first-request `# Environment` message, back to the
 values the baseline sent, so that the fork reads the baseline's provider cache.
 The list of details, how a request is matched to its baseline, and the risks
-are in technique G. On the Responses wire the detail is Codex's message `id`:
+are in that section. On the Responses wire the detail is Codex's message `id`:
 each `codex exec fork` process gives its first developer message a new id
 with the same text. The stage gives a message the first id it saw for the same
 `prompt_cache_key`, role and content. Like the journal-feed stage, it is part of the proxy in

@@ -2,26 +2,33 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Measure the Manager session options against a REAL provider (milestone M12).
+"""Measure the Manager session mechanisms against a REAL provider (milestone M12).
 
-Each option serves one Manager journal and answers the same Manager events:
+Each mechanism serves one Manager journal and answers the same Manager events
+(specs/Manager-Agent.md § How a Manager Session Is Made):
 
-- A: spawn per event. A fresh `-p` session gets the preamble, the whole journal so far
-  and the event, in one message.
-- B: native fork. A baseline session is fed the journal with real turns (each feed is
-  answered by the model), and each event is a fork of the baseline:
-  Claude Code `--resume <id> --fork-session --no-session-persistence`, Codex
-  `exec fork <id> --ephemeral`.
-- E: as B, but the baseline's feed turns are answered by a locally run llm-api-proxy
-  built with the TEST-ONLY `manager-feed-poc` feature (crates/llm-api-proxy/src/
-  manager_feed_poc.rs), so no feed reaches the provider. `E-warm` is the variant
-  that sends each feed with `max_tokens: 1` before answering it, so that the
-  provider writes a cache entry.
+- `continue-forward`: the reference (operator, 2026-11-14). A baseline session is fed
+  the journal with real turns, and answers each event itself as its next turn, with no
+  fork. It reads the cache as well as any mechanism can, so every other mechanism is
+  judged against it.
+- `fresh-spawn`: a fresh `-p` session per event gets the preamble, the whole journal
+  so far and the event, in one message.
+- `native-fork`: a baseline fed with real turns (each feed answered by the model);
+  each event is a fork of the baseline: Claude Code `--resume <id> --fork-session
+  --no-session-persistence`, Codex `exec fork <id> --ephemeral`.
+- `proxy-fed-baseline`: as `native-fork`, but the baseline's feed turns are answered by
+  a locally run llm-api-proxy built with the TEST-ONLY `manager-feed-poc` feature
+  (crates/llm-api-proxy/src/manager_feed_poc.rs), so no feed reaches the provider.
+  `proxy-fed-baseline-warm` sends each feed with `max_tokens: 1` before answering it, so
+  that the provider writes a cache entry. `proxy-fed-continue-forward` is
+  `continue-forward` with proxy-answered feeds.
+- `session-file-reconstruction` and `session-file-seeding`: feeds appended to Claude
+  Code's own session file (run_session_file).
 
-`--normalize` adds technique G on the local path: the same TEST-ONLY build rewrites a
-fork's unstable prefix details back to its baseline's
-(crates/llm-api-proxy/src/manager_prefix_norm_poc.rs). Option D, agy's, is measured by
-scripts/measure_manager_fork_agy.py.
+`--normalize` adds prefix normalization on the local path: the same TEST-ONLY build
+rewrites a fork's unstable prefix details back to its baseline's
+(crates/llm-api-proxy/src/manager_prefix_norm_poc.rs). agy's in-process fork and rewind
+are measured by scripts/measure_manager_fork_agy.py.
 
 Paths:
 
@@ -32,32 +39,33 @@ Paths:
   the provider with the agent's own login. Claude Code reaches it through
   ANTHROPIC_BASE_URL. Usage comes from the agent's own JSON output, which reports
   the provider's usage of every request.
-- `fleet-local` (Codex): as `fleet`, `ah codex --account <name>`, but `ah` runs this
+- `fleet-local`: as `fleet`, `ah codex --account <name>`, but `ah` runs this
   script in place of Codex (`AH_CODEX_BINARY`), which starts the local proxy between
   Codex and `ah`'s relay:
 
-      codex exec -> local llm-api-proxy (E) -> ah relay -> fleet proxy -> ChatGPT
+      codex exec -> local llm-api-proxy (feed stage) -> ah relay -> fleet proxy -> ChatGPT
 
   `AH_CODEX_DISABLE_WEBSOCKETS=1` makes `ah` launch Codex on its HTTP-only ChatGPT
   provider (crates/ah-agents/src/codex.rs, `configure_no_websocket_provider`): the
   built-in provider speaks Responses over a WebSocket, which the feed stage does not
   read. Codex reaches the local proxy through HTTPS_PROXY, and trusts it through
   CODEX_CA_CERTIFICATE (`--inject-codex-ca`); the proxy reaches `ah`'s relay through
-  the HTTPS_PROXY and CA `ah` prepared. B on this path is E's baseline: the
-  WebSocket transport sends deltas (`previous_response_id`), so the `fleet` B row is
-  a different wire. Usage comes from Codex's own `--json` output.
+  the HTTPS_PROXY and CA `ah` prepared. `native-fork` on this path is the proxy-fed baseline's: the
+  WebSocket transport sends deltas (`previous_response_id`), so the `fleet` native-fork row
+  is a different wire. Usage comes from Codex's own `--json` output.
 
 Nothing here reads, stores or prints a credential: the agents use their own logins, or
 the fleet proxy's.
 
 Usage:
-  measure_manager_fork_live.py run --agent claude --option B --path fleet --out DIR
+  measure_manager_fork_live.py run --agent claude --mechanism native-fork --path fleet --out DIR
   measure_manager_fork_live.py report DIR...
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -70,7 +78,7 @@ from pathlib import Path
 from typing import Any
 
 FEED_MARKER = "MANAGER-JOURNAL-ENTRY"
-SEED_ENTRIES = 12
+SEED_ENTRIES = 12  # the default; --journal-entries sets a run's
 EVENTS = 4
 FEEDS_BETWEEN_EVENTS = 2
 CLAUDE_MODEL = "claude-sonnet-5-5"
@@ -135,8 +143,8 @@ def event_question(event: int) -> str:
 class Runner:
     """Runs one agent invocation on a path and returns its parsed result."""
 
-    def __init__(self, agent: str, path: str, option: str, out: Path, args: argparse.Namespace):
-        self.agent, self.path, self.option, self.out, self.args = agent, path, option, out, args
+    def __init__(self, agent: str, path: str, mechanism: str, out: Path, args: argparse.Namespace):
+        self.agent, self.path, self.mechanism, self.out, self.args = agent, path, mechanism, out, args
         self.work = out / "work"
         self.work.mkdir(parents=True, exist_ok=True)
         if not (self.work / ".git").exists():
@@ -171,13 +179,13 @@ class Runner:
                         "--child-env-template", "ANTHROPIC_BASE_URL={mitm_url}"]
         else:
             raise SystemExit(f"local path not wired for {self.agent}")
-        if self.option in ("E", "E-warm"):
+        if self.mechanism in PROXY_FED:
             env["AH_TEST_MANAGER_FEED_MARKER"] = FEED_MARKER
             env["AH_TEST_MANAGER_FEED_LEDGER"] = str(self.out / "feed-ledger.jsonl")
-            if self.option == "E-warm":
+            if self.mechanism == "proxy-fed-baseline-warm":
                 env["AH_TEST_MANAGER_FEED_WARM"] = "1"
         if self.args.normalize:
-            # Technique G: one state file across the run's proxy processes stands
+            # Prefix normalization: one state file across the run's proxy processes stands
             # in for the one proxy instance that sees the baseline and its forks.
             env["AH_TEST_MANAGER_NORMALIZE"] = "1"
             env["AH_TEST_MANAGER_NORMALIZE_LEDGER"] = str(self.out / "normalize-ledger.jsonl")
@@ -185,34 +193,38 @@ class Runner:
         return command + ["--", self.agent], env
 
     def fleet_local_wrapper(self, name: str, call_dir: Path) -> tuple[list[str], dict[str, str]]:
-        """`ah codex --account` with this script as Codex (module docs, `fleet-local`)."""
-        real = shutil.which("codex")
+        """`ah <agent> --account` with this script as the agent (module docs, `fleet-local`)."""
+        real = shutil.which(self.agent)
         if not real:
-            raise SystemExit("codex is not on PATH")
-        config = {"codex": str(Path(real).resolve()), "proxy_bin": str(Path(self.args.proxy_bin).resolve()),
-                  "call_dir": str(call_dir), "feed": self.option in ("E", "E-warm"),
+            raise SystemExit(f"{self.agent} is not on PATH")
+        config = {"agent": self.agent, "binary": str(Path(real).resolve()), "proxy_bin": str(Path(self.args.proxy_bin).resolve()),
+                  "call_dir": str(call_dir), "feed": self.mechanism in PROXY_FED,
                   "ledger": str(self.out / "feed-ledger.jsonl"), "normalize": self.args.normalize,
                   "normalize_ledger": str(self.out / "normalize-ledger.jsonl"),
                   "normalize_state": str(self.out / "normalize-state.json")}
         config_path = call_dir / "codex-shim.json"
         config_path.write_text(json.dumps(config, indent=2))
-        shim = self.out / "codex-shim.sh"
+        shim = self.out / f"{self.agent}-shim.sh"
         if not shim.exists():
-            shim.write_text(f"#!/bin/sh\nexec {sys.executable} {Path(__file__).resolve()} codex-inner \"$@\"\n")
+            shim.write_text(f"#!/bin/sh\nexec {sys.executable} {Path(__file__).resolve()} "
+                            f"{self.agent}-inner \"$@\"\n")
             shim.chmod(0o755)
         # No `--account` by default: `ah codex` cannot name a fleet Codex account
         # (issues/2026-11-14-ah-codex-cannot-name-a-fleet-codex-account-and-ah-codex-disable-websockets-does-nothing-for-a-held-login.org),
         # so the hub picks one per launch, as it did for the fleet B row.
         pin = (["--account", Path(self.args.account_file).read_text().strip()]
                if self.args.account_file else [])
-        env = {"AH_CODEX_BINARY": str(shim), "AH_CODEX_DISABLE_WEBSOCKETS": "1",
-               CODEX_SHIM_CONFIG_ENV: str(config_path)}
-        return ["ah", "codex", "--name", name, "--home-isolation", "host", "--no-sandbox",
+        if self.agent == "codex":
+            env = {"AH_CODEX_BINARY": str(shim), "AH_CODEX_DISABLE_WEBSOCKETS": "1"}
+        else:
+            env = {"AH_CLAUDE_BINARY": str(shim)}
+        env[CODEX_SHIM_CONFIG_ENV] = str(config_path)
+        return ["ah", self.agent, "--name", name, "--home-isolation", "host", "--no-sandbox",
                 *pin, "--"], env
 
     def call(self, role: str, agent_args: list[str]) -> dict[str, Any]:
         index = len(self.calls)
-        name = f"mfp-{self.option}-{self.agent}-{self.path}-{self.run_id}-{index:02d}-{role}".lower()
+        name = f"mfp-{SHORT[self.mechanism]}-{self.agent}-{self.path}-{self.run_id}-{index:02d}-{role}".lower()
         call_dir = self.out / f"call-{index:02d}-{role}"
         call_dir.mkdir(parents=True, exist_ok=True)
         wrapper, env = self.wrapper(name, call_dir)
@@ -251,7 +263,7 @@ def cmd_codex_inner(argv: list[str]) -> int:
     equivalent one."""
     config = json.loads(Path(os.environ[CODEX_SHIM_CONFIG_ENV]).read_text())
     if not argv or argv[0] in ("--version", "-V", "--help", "-h"):
-        os.execv(config["codex"], [config["codex"], *argv])
+        os.execv(config["binary"], [config["binary"], *argv])
     call_dir = Path(config["call_dir"])
     joined = " ".join(argv)
     transport = {"http_provider": "model_provider=\"agent_harbor_openai_http\"" in joined,
@@ -264,9 +276,16 @@ def cmd_codex_inner(argv: list[str]) -> int:
                  "relay_env": sorted(k for k in ("HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE") if k in os.environ)}
     auth = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
     try:
-        transport["auth_json_keys"] = sorted(json.loads(auth.read_text()).keys())
-    except (OSError, ValueError):
+        login = json.loads(auth.read_text())
+        transport["auth_json_keys"] = sorted(login.keys())
+        # Which ChatGPT account served the call, as a short hash only: the fleet
+        # proxy keeps a conversation's continuations on the account that served
+        # it (decision Q119), and this shows that it did.
+        account = (login.get("tokens") or {}).get("account_id") or login.get("chatgpt_account_id") or ""
+        transport["account_hash"] = hashlib.sha256(account.encode()).hexdigest()[:10] if account else None
+    except (OSError, ValueError, AttributeError):
         transport["auth_json_keys"] = None
+        transport["account_hash"] = None
     (call_dir / "transport.json").write_text(json.dumps(transport, indent=2))
     # `ah` adds its HTTP-only provider only when it can read a ChatGPT access token
     # from the auth.json it reads; for a login the fleet holds it does not (measured
@@ -282,15 +301,7 @@ def cmd_codex_inner(argv: list[str]) -> int:
     transport["provider"] = "ah" if transport["http_provider"] else SHIM_PROVIDER
     (call_dir / "transport.json").write_text(json.dumps(transport, indent=2))
     env = dict(os.environ)
-    if config["feed"]:
-        env["AH_TEST_MANAGER_FEED_MARKER"] = FEED_MARKER
-        env["AH_TEST_MANAGER_FEED_LEDGER"] = config["ledger"]
-    if config.get("normalize"):
-        # Technique G (rule `codex_item_id`): one state file across the run's proxy
-        # processes stands in for the one proxy instance that sees them all.
-        env["AH_TEST_MANAGER_NORMALIZE"] = "1"
-        env["AH_TEST_MANAGER_NORMALIZE_LEDGER"] = config["normalize_ledger"]
-        env["AH_TEST_MANAGER_NORMALIZE_STATE"] = config["normalize_state"]
+    shim_env(env, config)
     # The relay's CA: `ah` hands it to Codex as CODEX_CA_CERTIFICATE (the MITM
     # replaces that with its own CA for the child), and to other agents as SSL_CERT_FILE.
     relay_ca = os.environ.get("SSL_CERT_FILE") or os.environ.get("CODEX_CA_CERTIFICATE", "")
@@ -302,9 +313,48 @@ def cmd_codex_inner(argv: list[str]) -> int:
     for assignment in ("HTTPS_PROXY=http://{mitm_addr}", "https_proxy=http://{mitm_addr}",
                        "NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1"):
         command += ["--child-env-template", assignment]
-    command += ["--", config["codex"], *argv]
+    command += ["--", config["binary"], *argv]
     os.execve(command[0], command, env)
     return 0  # not reached
+
+
+def cmd_claude_inner(argv: list[str]) -> int:
+    """Run as Claude Code by `ah` (`fleet-local`): Claude Code under the local proxy.
+
+    `ah` points Claude Code at its relay with HTTPS_PROXY and the relay's CA with
+    NODE_EXTRA_CA_CERTS. The local proxy takes Claude Code's requests on
+    ANTHROPIC_BASE_URL, applies the feed stage and prefix normalization, and
+    forwards to api.anthropic.com through that relay, so every mechanism runs on
+    the account `ah` pinned and the request bodies are captured
+    (`<call>/mitm/requests.jsonl`)."""
+    config = json.loads(Path(os.environ[CODEX_SHIM_CONFIG_ENV]).read_text())
+    if not argv or argv[0] in ("--version", "-v", "--help", "-h"):
+        os.execv(config["binary"], [config["binary"], *argv])
+    env = dict(os.environ)
+    shim_env(env, config)
+    relay_ca = os.environ.get("NODE_EXTRA_CA_CERTS") or os.environ.get("SSL_CERT_FILE", "")
+    command = [config["proxy_bin"], "raw-tls-mitm-launch", "--out-dir", str(Path(config["call_dir"]) / "mitm"),
+               "--origin", "192.0.2.1:443", "--inherit-child-stdio", "--agent", "claude",
+               "--route", "127.0.0.1=https://api.anthropic.com", "--inject-node-extra-ca",
+               "--inject-curl-ca", "--child-env-template", "ANTHROPIC_BASE_URL={mitm_url}"]
+    if relay_ca:
+        command += ["--upstream-ca-cert", relay_ca]
+    command += ["--", config["binary"], *argv]
+    os.execve(command[0], command, env)
+    return 0  # not reached
+
+
+def shim_env(env: dict[str, str], config: dict[str, Any]) -> None:
+    """The test-only stages' variables for the proxy a shim starts."""
+    if config["feed"]:
+        env["AH_TEST_MANAGER_FEED_MARKER"] = FEED_MARKER
+        env["AH_TEST_MANAGER_FEED_LEDGER"] = config["ledger"]
+    if config.get("normalize"):
+        # One state file across the run's proxy processes stands in for the one
+        # proxy instance that sees the baseline and all its forks.
+        env["AH_TEST_MANAGER_NORMALIZE"] = "1"
+        env["AH_TEST_MANAGER_NORMALIZE_LEDGER"] = config["normalize_ledger"]
+        env["AH_TEST_MANAGER_NORMALIZE_STATE"] = config["normalize_state"]
 
 
 # Variables a parent session leaks into its children: its own proxy relay and CA,
@@ -372,7 +422,16 @@ def parse_agent_output(agent: str, text: str) -> dict[str, Any]:
     raise SystemExit(f"unknown agent {agent}")
 
 
-# --------------------------------------------------------------------------- options
+# --------------------------------------------------------------------------- mechanisms
+
+MECHANISMS = ["continue-forward", "proxy-fed-continue-forward", "fresh-spawn", "native-fork",
+              "proxy-fed-baseline", "proxy-fed-baseline-warm", "session-file-reconstruction",
+              "session-file-seeding"]
+PROXY_FED = ("proxy-fed-baseline", "proxy-fed-baseline-warm", "proxy-fed-continue-forward")
+# Short forms for run and session names, which the hub limits in length.
+SHORT = {"continue-forward": "cf", "proxy-fed-continue-forward": "pcf", "fresh-spawn": "fs",
+         "native-fork": "nf", "proxy-fed-baseline": "pf", "proxy-fed-baseline-warm": "pfw",
+         "session-file-reconstruction": "sfr", "session-file-seeding": "sfs"}
 
 
 def claude_args(prompt: str, *extra: str) -> list[str]:
@@ -383,11 +442,12 @@ def codex_args(sub: list[str], prompt: str) -> list[str]:
     return ["exec", *sub, "--json", "--skip-git-repo-check", prompt]
 
 
-def run_option(runner: Runner) -> None:
-    agent, option = runner.agent, runner.option
-    journal = [journal_entry(i) for i in range(1, SEED_ENTRIES + 1)]
-    next_entry = SEED_ENTRIES + 1
-    if option == "A":
+def run_mechanism(runner: Runner) -> None:
+    agent, mechanism = runner.agent, runner.mechanism
+    seed_entries = runner.args.journal_entries
+    journal = [journal_entry(i) for i in range(1, seed_entries + 1)]
+    next_entry = seed_entries + 1
+    if mechanism == "fresh-spawn":
         for event in range(EVENTS):
             if event:
                 for _ in range(FEEDS_BETWEEN_EVENTS):
@@ -399,10 +459,12 @@ def run_option(runner: Runner) -> None:
             else:
                 runner.call(f"event{event}", codex_args(["--ephemeral", "--sandbox", "read-only"], prompt))
         return
-    if option in ("C", "C-seed"):
-        run_option_c(runner, journal, next_entry, seed_in_file=option == "C-seed")
+    if mechanism.startswith("session-file"):
+        run_session_file(runner, journal, next_entry, seed_in_file=mechanism == "session-file-seeding")
         return
-    # B, E, E-warm: a baseline fed the journal, forked per event.
+    # The rest: a baseline fed the journal; each event is a fork of it, or, continuing
+    # forward, the baseline's own next turn.
+    forward = mechanism.endswith("continue-forward")
     seed = "\n\n".join([PREAMBLE, "Journal:", *journal])
     if agent == "claude":
         session = str(uuid.uuid4())
@@ -420,7 +482,14 @@ def run_option(runner: Runner) -> None:
                 else:
                     runner.call("feed", codex_args(["resume", session], entry))
         question = event_question(event)
-        if agent == "claude":
+        if forward:
+            # The event becomes part of the baseline's conversation, as an
+            # interactive Manager session's would.
+            if agent == "claude":
+                runner.call(f"event{event}", claude_args(question, "--resume", session))
+            else:
+                runner.call(f"event{event}", codex_args(["resume", session], question))
+        elif agent == "claude":
             runner.call(f"fork{event}", claude_args(question, "--resume", session, "--fork-session",
                                                     "--no-session-persistence"))
         else:
@@ -436,7 +505,7 @@ def claude_session_file(work: Path, session: str) -> Path:
 
 
 def append_fed_turn(path: Path, entry: str) -> None:
-    """Option C's feed: append one journal entry to the baseline's own session
+    """The session-file mechanisms' feed: append one journal entry to the baseline's own session
     file as a user turn with the fixed reply, without a model call.
 
     The two entries are cloned from the file's own records, so every field the
@@ -466,20 +535,20 @@ def append_fed_turn(path: Path, entry: str) -> None:
         session_file.write(json.dumps(user) + "\n" + json.dumps(reply) + "\n")
 
 
-def run_option_c(runner: Runner, journal: list[str], next_entry: int, seed_in_file: bool) -> None:
-    """Option C, on the agent's own file: the baseline is one real turn, which
+def run_session_file(runner: Runner, journal: list[str], next_entry: int, seed_in_file: bool) -> None:
+    """Session-file reconstruction, on the agent's own file: the baseline is one real turn, which
     makes Claude Code write its session file with its own environment records;
     each feed is appended to that file (append_fed_turn), at no token cost; each
     event is a process fork of the file, as in B.
 
-    `seed_in_file` (`C-seed`): the real turn carries only the preamble, and the
+    `seed_in_file` (session-file seeding): the real turn carries only the preamble, and the
     journal itself is appended to the file as one fed turn. Claude Code encodes
     its environment message differently in a session's first request than in a
-    resume (specs/Manager-Agent.md § G), so a seed sent in the first request is
+    resume (specs/Manager-Agent.md § Prefix normalization), so a seed sent in the first request is
     written to the cache once there and once more by the first fork. With the
     seed in the file, only resumes carry it, and the first fork writes it once."""
     if runner.agent != "claude":
-        raise SystemExit("option C is wired for Claude Code only")
+        raise SystemExit("the session-file mechanisms are wired for Claude Code only")
     session = str(uuid.uuid4())
     first = PREAMBLE if seed_in_file else "\n\n".join([PREAMBLE, "Journal:", *journal])
     runner.call("baseline", claude_args(first, "--session-id", session))
@@ -500,15 +569,15 @@ def run_option_c(runner: Runner, journal: list[str], next_entry: int, seed_in_fi
 def cmd_run(args: argparse.Namespace) -> int:
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    runner = Runner(args.agent, args.path, args.option, out, args)
-    option = args.option + ("+G" if args.normalize else "")
-    meta = {"agent": args.agent, "option": option, "path": args.path, "run_id": runner.run_id,
-            "seed_entries": SEED_ENTRIES, "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS,
+    runner = Runner(args.agent, args.path, args.mechanism, out, args)
+    mechanism = args.mechanism + ("+prefix-normalization" if args.normalize else "")
+    meta = {"agent": args.agent, "mechanism": mechanism, "path": args.path, "run_id": runner.run_id,
+            "seed_entries": args.journal_entries, "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
-    print(f"run {option} {args.agent} {args.path} -> {out}", flush=True)
+    print(f"run {mechanism} {args.agent} {args.path} -> {out}", flush=True)
     try:
-        run_option(runner)
+        run_mechanism(runner)
     except (RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"FAILED: {error}", flush=True)
         return 1
@@ -547,7 +616,8 @@ def codex_per_call(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def summarize(run: Path) -> dict[str, Any]:
     meta = json.loads((run / "meta.json").read_text())
     calls = [json.loads(line) for line in (run / "calls.jsonl").read_text().splitlines()]
-    if meta["agent"] == "codex" and meta["option"] != "A":
+    mechanism = meta.get("mechanism") or meta["option"]
+    if meta["agent"] == "codex" and mechanism not in ("fresh-spawn", "A"):
         calls = codex_per_call(calls)
     def total(rows: list[dict[str, Any]], key: str) -> int:
         return sum(row.get(key) or 0 for row in rows)
@@ -569,7 +639,8 @@ def summarize(run: Path) -> dict[str, Any]:
                      for w in extra)
         return value
     return {
-        **{k: meta[k] for k in ("option", "agent", "path")},
+        "mechanism": mechanism, "journal": meta.get("seed_entries"),
+        **{k: meta[k] for k in ("agent", "path")},
         "upkeep_input": total(upkeep, "input"),
         "fed_locally": len([c for c in upkeep if c["role"] == "feed" and not (c.get("prompt_tokens") or 0)
                             and meta["agent"] == "codex"]),
@@ -586,6 +657,7 @@ def summarize(run: Path) -> dict[str, Any]:
         "warm_read": sum(w.get("cache_read_input_tokens") or 0 for w in warm),
         "warm_write": sum(w.get("cache_creation_input_tokens") or 0 for w in warm),
         "equiv_events": round(equivalent(events, [])),
+        "equiv_per_event": round(equivalent(events, []) / max(len(events), 1)),
         "equiv_total": round(equivalent(calls, warm)),
     }
 
@@ -605,28 +677,30 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--agent", choices=["claude", "codex"], required=True)
-    run.add_argument("--option", choices=["A", "B", "C", "C-seed", "E", "E-warm"], required=True)
+    run.add_argument("--mechanism", choices=MECHANISMS, required=True)
+    run.add_argument("--journal-entries", type=int, default=SEED_ENTRIES,
+                     help="journal entries in the seed (12; about 200 is production-sized)")
     run.add_argument("--path", choices=["fleet", "local", "fleet-local"], required=True)
     run.add_argument("--out", required=True)
     run.add_argument("--proxy-bin", default="target/debug/llm-api-proxy")
     run.add_argument("--shim", default=None)
     run.add_argument("--call-timeout", type=int, default=600)
     run.add_argument("--normalize", action="store_true",
-                     help="local path: technique G, the proxy's prefix normalization (manager-feed-poc build)")
+                     help="local path: the proxy's prefix normalization (manager-feed-poc build)")
     run.add_argument("--account-file", default=None,
                      help="fleet path: a file naming the account every launch uses (never printed)")
     report = sub.add_parser("report")
     report.add_argument("runs", nargs="+")
     if sys.argv[1:2] == ["codex-inner"]:
         return cmd_codex_inner(sys.argv[2:])
+    if sys.argv[1:2] == ["claude-inner"]:
+        return cmd_claude_inner(sys.argv[2:])
     args = parser.parse_args()
     if args.command == "report":
         return cmd_report(args)
     if args.command == "run":
-        if args.option.startswith("E") and args.path == "fleet":
-            parser.error("option E needs the local proxy: path local or fleet-local (the feed stage is test-only)")
-        if args.path == "fleet-local" and args.agent != "codex":
-            parser.error("path fleet-local is wired for codex only")
+        if args.mechanism in PROXY_FED and args.path == "fleet":
+            parser.error("the proxy-fed mechanisms need the local proxy: path local or fleet-local (the feed stage is test-only)")
         if args.normalize and args.path == "fleet":
             parser.error("--normalize needs the local proxy: path local or fleet-local (the stage is test-only)")
         return cmd_run(args)

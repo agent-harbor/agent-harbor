@@ -1,0 +1,41 @@
+# xero-accounting — Agent Harbor Extension
+
+<!-- cspell:words xero -->
+
+The built-in Xero accounting connector
+([Department SaaS Connectors](../../../specs/Department-SaaS-Connectors.md),
+"Finance & Billing Connectors"). It gives a finance agent bank transactions
+(with currency and FX rate), invoices, currencies, tracking categories, aged
+payables and receivables, profit and loss and the balance sheet, and lets it
+_propose_ draft bills and draft credit notes for human approval.
+
+## Contents
+
+- `extension.toml` — the connector manifest: the `xero` MCP server
+  (`ah-mcp-connector xero --mode <access_mode>`), the `xero-oauth` credential
+  and the `[connector_policy]` tool tiers.
+- `skills/xero-bookkeeping.md` — how the agent ingests, reconciles and
+  proposes.
+
+## Tool tiers
+
+| Tier        | Tools                                                                                                                                |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Read-only   | connections, bank transactions, invoices, currencies, tracking categories, aged payables/receivables, profit and loss, balance sheet |
+| Write-gated | `xero.bills.create_draft`, `xero.credit_notes.create_draft` (`spend.approve`, amount `$.total_usd`)                                  |
+| Forbidden   | payments, bank transfers, batch payments                                                                                             |
+
+The token is sent only to `api.xero.com`.
+
+## Setup
+
+```sh
+ah credentials add --service xero --credential xero-oauth --kind oauth_subscription --client-id <ID>
+```
+
+## Current limits
+
+- A launch with this connector is refused while its credential would reach
+  the sandbox in cleartext (credential brokering, milestone M7d).
+- Approved proposals are held but not yet executed (M7e).
+- The `x-xero-signature` webhook trigger is not declared yet.

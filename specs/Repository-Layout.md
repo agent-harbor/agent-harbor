@@ -443,6 +443,7 @@ Privilege and egress brokers (cross-platform):
 - `ah lint` — `ah-cli` subcommand for AH `.status.org`, `.plan.org`, and `.milestones.org` files.
 - `ah-test-paths` — Resolves workspace build artifacts (sibling packages' binaries, cdylib shims) for integration tests that Cargo gives no `CARGO_BIN_EXE_<name>` for.
 - `ah-test-process-tree` — Tears down every process an integration test started (its roots' process groups, their descendants by parent links, and every process carrying the test's environment marker, with the process groups those lead) on success, failure, panic and test-runner termination signals (Unix).
+- `ah-test-private-daemon` — Gives an integration test's `ah` launches a local daemon of their own (pid file, sockets and database under the test's directory) and stops it on drop, by the pid it published, after checking that the process is the test's (its `AH_HOME`).
 - `ah-mixed-version-check` — **Bin** implementation-independent mixed-version QUIC probe client run against an exact release executor-gateway artifact (links only public wire types).
 - `ah-m0-hosted-cell-check` — **Bin** in-VM driver for the platform M0 minimal-hosted-cell multi-node NixOS test.
 - `ah-m5-failover-check` — **Bin** Durable-Execution-State-and-HA M5 harness driving the real stores against a shared Postgres for the two-replica failover NixOS test.

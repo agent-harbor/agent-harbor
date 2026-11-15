@@ -50,6 +50,7 @@ pub mod prompt;
 pub mod quota;
 pub mod session_cost;
 pub mod shell_words;
+pub mod side_calls;
 pub mod spend;
 pub mod surfaces;
 pub mod tokenizer_data;

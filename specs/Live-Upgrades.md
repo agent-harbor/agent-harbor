@@ -762,6 +762,21 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   itself loses nothing but that sentence. Its footer, indented like a draft's rows, can still make a draft
   of more than three extra rows read as unknown and block (an open item,
   LU-M5).
+  _Amendment (LU-M6 dim suggestion, proposed by the LU-M6 session; awaiting
+  approval):_ text the terminal draws dim (faint, SGR 2) in the input row of
+  an agent whose declaration's `draft` says so (`ScreenDimSuggestion`: Claude
+  Code, which can draw a suggestion after the prompt of an empty input line)
+  is that suggestion, not typed text, and is not part of the draft. The
+  runner takes the input row's cell attributes from the terminal model it
+  already keeps: an empty composer showing a suggestion reads as empty, at
+  the checkpoint and when the line is read back after it is cleared for the
+  quit (§ Stop and resume), and text typed before a dim tail is the draft
+  alone. The prompt and the composer's edges are found from the text
+  whatever its attributes, and an input row whose prompt glyph is itself dim
+  is not readable. Every other agent's input row is read as text (codex's
+  placeholder stays matched by `EmptyOnly`). The suggestion's appearance in a
+  real Claude Code is not measured yet; the rule is modelled on dim-SGR
+  rendering.
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the
@@ -856,6 +871,13 @@ from the code or the specs but not yet observed.
 >   and its sessions reach no `eager` checkpoint until one is verified. Codex
 >   and OpenCode reach one only with the takeover transport
 >   (`interactive_background` enabled, not `mode = "monitor"`).
+>   _Amendment (LU-M6 other agents, proposed by the LU-M6 session; awaiting
+>   approval):_ the takeover transport is necessary, not sufficient. No
+>   declaration but Claude Code's has a `sub_agent_report`, so `sub_agents`
+>   is unobservable for every other agent (§ Safe checkpoint) and their
+>   sessions reach no `eager` checkpoint with it either, until a sub-agent
+>   signal is declared and measured
+>   (`issues/2026-11-14-live-upgrades-of-agents-other-than-claude-need-lab-measurements-and-a-sub-agent-signal.org`).
 > - Only the native recorder runs the agent under the supervisor; the
 >   passthrough recorder has no tree to read, and observes neither class
 >   through it. macOS has no reader yet (`tool_executions` unobservable there
@@ -1532,11 +1554,13 @@ from, to }`. From this frame on, viewers draw the placeholder
      `resume-unsupported` (the runner's command is not an `ah <agent>
 --no-record` launch the resume argv can be derived from),
      `embedded-viewer` (the recorder draws its viewer in its own process: it
-     is the viewer, and a viewer is not replaced), `private-session-socket` (the
-     recorder is nested in another and serves a socket of its own) and
-     `unit-hosted-runner` (the runner is a transient `ah-runner-*` user
-     service, which would stop the successor with it: starting the successor
-     as a unit of its own is not built yet).
+     is the viewer, and a viewer is not replaced) and `private-session-socket` (the
+     recorder is nested in another and serves a socket of its own).
+     _Amendment (LU-M6 unit-hosted runners, proposed by the LU-M6 session;
+     awaiting approval):_ the reason `unit-hosted-runner` (the runner is a
+     transient `ah-runner-*` user service, which would stop a successor that
+     is its child) is withdrawn: such a runner starts its successor as a unit
+     of its own (step 4, "Where the program comes from"), so it is replaced.
      _Amendment (LU-M6 hand-off fields, proposed by the LU-M6 session;
      awaiting the operator):_ and `sandbox-not-adoptable` (the launch runs its
      agent in a sandbox, or whether it does cannot be told from the runner's
@@ -1638,6 +1662,32 @@ from, to }`. From this frame on, viewers draw the placeholder
      The successor is started with the detached-spawn primitive the daemon
      uses (`setsid`, no terminal, its log appended to the run directory), so it
      is in a process group of its own.
+     _Amendment (LU-M6 unit-hosted runners, proposed by the LU-M6 session;
+     awaiting approval):_ a runner that is itself a transient `ah-runner-*`
+     user service (§ Who starts the runner) starts its successor, and a
+     rollback runner, as a unit of its own instead, named for the new
+     runner's generation (`ah-runner-<session-id>-<runner_generation>`, rule
+     1 there), with its log appended to the same file. A child of the old
+     runner would be in the old runner's unit, and the user manager stops
+     everything in a unit when its main process exits
+     (`KillMode=control-group`), which the old runner does once the new one
+     has resumed. The unit is `Type=exec`, so `systemd-run` returns once the
+     new runner is executed. Its environment is the old runner's, without
+     the variables a detached spawn drops and without those the user manager
+     sets for the old unit (`INVOCATION_ID`, `JOURNAL_STREAM`, …). It is
+     passed as the unit's `EnvironmentFile`, in systemd's format, written
+     `0600` and exclusively into the runner manifests directory and deleted
+     by the old runner once `systemd-run` has returned. That is what the
+     first launch does too (`ah-cli`, `launch_detached_run_in_user_unit`),
+     and it **diverges from rule 2**: the file is not NUL-separated, not in
+     the session's run directory, not read and deleted by the runner, and a
+     value with a line break, or one that is not UTF-8, is left out. The
+     unit's name is not recorded in the runner manifest either (rule 5).
+     Both are open: `issues/2026-11-14-runner-units-pass-their-environment-and-name-against-rules-2-and-5.org`.
+     The old runner knows the new one by its unit and its main process's
+     start time, and stops it through the user manager (`systemctl --user
+kill`), never by pid or process group: the manager reaps a unit's main
+     process at once, so its pid can name another process.
    - **What is removed from the argv.** The launch is parsed with the `ah
 <agent>` command's own definition: its positional prompt and
      `--prompt-file <path>` are removed; every argument after `--` stays; the

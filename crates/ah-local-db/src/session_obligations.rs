@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Any, AnyPool, Row, Transaction};
 
 use crate::db_time::{conn_is_postgres, db_now_conn, db_now_plus_conn};
-use crate::dialect::portable_conn;
+use crate::dialect::{portable, portable_conn};
 use crate::resource_intents::ResourceIntentPlan;
 use crate::tenant::TenantContext;
 use crate::{Database, Error, Result};
@@ -1085,6 +1085,21 @@ struct ContinuationInsertOutcome {
     inserted: bool,
 }
 
+/// The environment variable through which a launch tells the allocator
+/// (`ah branch create --branch-id`) which SQLite ledger file holds the
+/// obligation that names the branch.
+///
+/// The obligation is committed to the ledger of the process that launches the
+/// session, and that ledger is the daemon's default database only when the
+/// launcher is the daemon's own server. The allocator is a separate process,
+/// so without this variable it could only look in the daemon's default
+/// database and would refuse every launch of a server that keeps its ledger
+/// elsewhere (`specs/Agent-Session-Supervision.md` section 3.1, rule 7). The
+/// value is a file path, never a credential, and only the `--branch-id` guard
+/// reads it, opening the file read-only. A launcher whose ledger is not a
+/// SQLite file does not set it.
+pub const WORKSPACE_RESERVATION_LEDGER_ENV: &str = "AH_WORKSPACE_RESERVATION_DB_PATH";
+
 /// Tenant-scoped SQLite/PostgreSQL obligation store.
 #[derive(Clone)]
 pub struct SessionObligationStore {
@@ -1326,6 +1341,169 @@ impl SessionObligationStore {
         ensure_admission_matches(admission, &stored)?;
         tx.commit().await?;
         Ok(stored)
+    }
+
+    /// Replace the provisional launch capsule of an obligation that was
+    /// admitted before its workspace existed with the final capsule that names
+    /// the realized working directory and the complete launch command
+    /// (`specs/Agent-Session-Supervision.md` section 3.1, rule 7).
+    ///
+    /// A launch whose workspace is allocated by the launch itself cannot know
+    /// its working directory, and therefore its capsule, until the workspace
+    /// exists; SS-1 still requires the obligation (with the branch it will own)
+    /// to be durable *before* that allocation. The obligation is therefore
+    /// admitted first with a provisional capsule, and the capsule is replaced
+    /// exactly once, here, while nothing that depends on it exists yet: the
+    /// phase is still `planned`, no allocation or launch fence has been issued,
+    /// and the activation payload set is unchanged (so no pin refers to the
+    /// provisional revision). The replacement is a compare-and-swap on
+    /// `provisional_revision`; an exact replay of the same final admission
+    /// returns the stored row.
+    ///
+    /// The capability the admission records (`capability_revision`,
+    /// `agent_version_constraint`) is part of the replacement: it is decided by
+    /// probing the agent binary in the environment the launcher is handed, and
+    /// neither exists before the workspace does, so the provisional admission
+    /// records only that nothing was probed. Every other field of the admission
+    /// must equal the stored obligation: this call changes the capsule, the
+    /// capability it carries and nothing else.
+    pub async fn bind_launch_capsule(
+        &self,
+        provisional_revision: &str,
+        admission: &NewSessionObligation,
+    ) -> Result<SessionObligation> {
+        require_non_empty("provisional_revision", provisional_revision)?;
+        admission.validate()?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        if !lock_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id).await? {
+            return Err(Error::generic(
+                "launch capsule binding source obligation does not exist",
+            ));
+        }
+        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
+            .await?
+            .ok_or_else(|| Error::generic("obligation vanished before capsule binding"))?;
+        if ensure_admission_matches(admission, &current).is_ok() {
+            // Exact replay of an already bound capsule.
+            tx.commit().await?;
+            return Ok(current);
+        }
+        let stored_capsule = current
+            .launch_capsule
+            .as_ref()
+            .ok_or_else(|| Error::generic("managed obligation has no launch capsule to bind"))?;
+        // Only the capsule may differ from the stored admission.
+        let mut expected = admission.clone();
+        expected.launch_capsule = stored_capsule.clone();
+        expected.capability_revision = current.capability_revision.clone().unwrap_or_default();
+        expected.agent_version_constraint =
+            current.agent_version_constraint.clone().unwrap_or_default();
+        ensure_admission_matches(&expected, &current)?;
+        if current.management_mode != ObligationManagementMode::Managed
+            || stored_capsule.revision != provisional_revision
+            || current.start_phase != StartPhase::Planned
+            || current.allocation_fence.is_some()
+            || current.launch_fence.is_some()
+            || current.desired_progress() != DesiredProgress::Progressing
+            || !matches!(
+                current.payload_pin_state,
+                PayloadPinState::Unpinned | PayloadPinState::NotRequired
+            )
+        {
+            return Err(Error::generic(
+                "only a progressing planned obligation with no fence and no payload pin may \
+                 have its provisional launch capsule replaced",
+            ));
+        }
+        if stored_capsule.runtime_payload != admission.launch_capsule.runtime_payload
+            || canonical_payload_identity_set(&stored_capsule.activation_payloads)
+                != canonical_payload_identity_set(&admission.launch_capsule.activation_payloads)
+        {
+            return Err(Error::generic(
+                "the final launch capsule must name the runtime payload the provisional capsule named",
+            ));
+        }
+        let capsule_json = serde_json::to_string(&admission.launch_capsule)?;
+        let activation_payload_identity =
+            serde_json::to_string(&admission.launch_capsule.activation_payloads)?;
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET launch_capsule_revision = ?, \
+                 launch_capsule_json = ?, activation_payload_identity = ?, \
+                 capability_revision = ?, agent_version_constraint = ?, updated_at = ?, \
+                 revision = revision + 1 \
+                 WHERE org_id = {org_bind} AND session_id = ? AND management_mode = 'managed' \
+                   AND desired_progress = 'progressing' AND start_phase = 'planned' \
+                   AND allocation_fence_nonce IS NULL AND launch_fence_nonce IS NULL \
+                   AND launch_capsule_revision = ? AND revision = ?"
+            ),
+        );
+        let changed = sqlx::query(&sql)
+            .bind(&admission.launch_capsule.revision)
+            .bind(&capsule_json)
+            .bind(&activation_payload_identity)
+            .bind(&admission.capability_revision)
+            .bind(&admission.agent_version_constraint)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(&admission.session_id)
+            .bind(provisional_revision)
+            .bind(as_i64(current.revision, "revision")?)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("bind launch capsule", &admission.session_id));
+        }
+        let bound = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
+            .await?
+            .ok_or_else(|| Error::generic("obligation vanished after capsule binding"))?;
+        ensure_admission_matches(admission, &bound)?;
+        tx.commit().await?;
+        Ok(bound)
+    }
+
+    /// The branches (ownership roots) that an *open* managed obligation names.
+    ///
+    /// This is the retention guard of a launch-allocated workspace: while the
+    /// obligation is not terminal the branch it names is not an abandoned
+    /// resource, even when the process that created it (the launcher, or the
+    /// daemon that ran `ah branch create`) is gone, because supervision may
+    /// still recover the session into it (`specs/Agent-Session-Supervision.md`
+    /// SS-2 and section 3.1, rule 7). Tenant-independent on purpose: the
+    /// resource reapers that consult it know a branch id, not a tenant. The
+    /// local daemon ledger is a single-tenant database; the hosted PostgreSQL
+    /// path reads it under its own row-level security.
+    pub async fn open_obligation_branch_ids(pool: &AnyPool) -> Result<Vec<String>> {
+        let sql = portable(
+            pool,
+            "SELECT DISTINCT branch_id FROM session_obligations \
+             WHERE management_mode = 'managed' AND desired_progress <> 'terminal' \
+               AND branch_id IS NOT NULL ORDER BY branch_id",
+        )
+        .await?;
+        sqlx::query(&sql)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|row| row.try_get::<String, _>("branch_id").map_err(Error::from))
+            .collect()
+    }
+
+    /// Whether an open managed obligation names `branch_id`
+    /// ([`Self::open_obligation_branch_ids`]).
+    pub async fn open_obligation_names_branch(pool: &AnyPool, branch_id: &str) -> Result<bool> {
+        let sql = portable(
+            pool,
+            "SELECT 1 AS named FROM session_obligations \
+             WHERE management_mode = 'managed' AND desired_progress <> 'terminal' \
+               AND branch_id = ? LIMIT 1",
+        )
+        .await?;
+        Ok(sqlx::query(&sql).bind(branch_id).fetch_optional(pool).await?.is_some())
     }
 
     /// Load the complete activation payload set and private release capability

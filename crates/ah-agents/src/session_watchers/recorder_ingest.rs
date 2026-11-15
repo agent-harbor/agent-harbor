@@ -264,7 +264,36 @@ pub struct NativeSessionWatchPlan {
     /// Set once the watcher follows the agent's main transcript and has read
     /// it to its end ([`Self::main_transcript_followed`]).
     main_followed: Arc<AtomicBool>,
+    /// When this recording first saw each held lease that names neither an
+    /// agent nor a recorder ([`Self::other_recordings`]). An entry lasts
+    /// only while the lease keeps reading so: it is removed as soon as the
+    /// lease reads unheld, names a recorder or names an agent, so a later
+    /// recording of the same lease path gets a grace of its own.
+    agentless_leases: std::sync::Mutex<HashMap<PathBuf, FirstSeenUnnamed>>,
+    /// How long a lease that names nothing counts as a recording still
+    /// starting ([`DEFAULT_AGENTLESS_LEASE_GRACE`]).
+    agentless_grace: Duration,
 }
+
+/// When a lease that names nothing was first seen so, and whether the
+/// passing of its grace has been logged.
+#[derive(Debug)]
+struct FirstSeenUnnamed {
+    at: std::time::Instant,
+    logged: bool,
+}
+
+/// How long a held lease that names neither an agent nor a recorder counts
+/// as a recording that is still starting. A recorder of this build writes its
+/// own pid into the lease the moment it takes it, so only a lease of an older
+/// recorder (or the instant inside a rewrite) reads so. Counting it as
+/// "starting" forever left every other recording of the workspace unable to
+/// place any session as its own: no transcript, so no transcript usage,
+/// `$0.00` and `0% ctx` on the status row (issues/2026-11-14-a-held-recorder-
+/// lease-that-never-names-its-agent-...). Past the grace such a lease is
+/// passed over. Injectable per plan ([`NativeSessionWatchPlan::
+/// with_agentless_lease_grace`]).
+const DEFAULT_AGENTLESS_LEASE_GRACE: Duration = Duration::from_secs(30);
 
 impl NativeSessionWatchPlan {
     /// Whether the watcher this plan starts follows the agent's main
@@ -280,6 +309,15 @@ impl NativeSessionWatchPlan {
     #[must_use]
     pub fn main_transcript_followed(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.main_followed)
+    }
+
+    /// Override how long a held lease that names neither an agent nor a
+    /// recorder counts as a recording still starting
+    /// ([`DEFAULT_AGENTLESS_LEASE_GRACE`]).
+    #[must_use]
+    pub fn with_agentless_lease_grace(mut self, grace: Duration) -> Self {
+        self.agentless_grace = grace;
+        self
     }
 
     /// The process the recorder started the agent as (the PTY child). The
@@ -329,16 +367,73 @@ impl NativeSessionWatchPlan {
                 Err(_) => others.unknown = true,
             }
             for path in paths.iter().filter(|path| !own.contains(path.as_path())) {
-                match held_lease_agent(path) {
-                    Ok(None) => {}
-                    Ok(Some(Some(pid))) => {
+                match held_lease(path) {
+                    Ok(None) => self.forget_unnamed_lease(path),
+                    Ok(Some(HeldLease {
+                        agent: Some(pid), ..
+                    })) => {
+                        self.forget_unnamed_lease(path);
                         others.agents.insert(pid);
                     }
-                    Ok(Some(None)) | Err(_) => others.unknown = true,
+                    Ok(Some(HeldLease {
+                        agent: None,
+                        recorder: Some(recorder),
+                    })) => {
+                        self.forget_unnamed_lease(path);
+                        // A recorder run inside this recording's agent will
+                        // name an agent that descends from ours: no session
+                        // of ours can be told from its, for as long as it
+                        // lives. Any other recording (an outer one, a
+                        // sibling) has an agent that is not ours or ours'
+                        // descendant, so the registry places the sessions
+                        // between us at once.
+                        let nested =
+                            self.agent_pid.is_none_or(|agent| descends_from(recorder, agent));
+                        others.unknown |= nested;
+                    }
+                    Ok(Some(HeldLease {
+                        agent: None,
+                        recorder: None,
+                    })) => others.unknown |= self.agentless_lease_still_starting(path),
+                    Err(_) => others.unknown = true,
                 }
             }
         }
         others
+    }
+
+    /// Whether the held lease at `path`, which names neither an agent nor a
+    /// recorder, may still be a recording starting: it is until the grace
+    /// after this recording first saw it so. A poisoned lock is read as
+    /// "still starting", the rule this replaces.
+    fn agentless_lease_still_starting(&self, path: &Path) -> bool {
+        let Ok(mut seen) = self.agentless_leases.lock() else {
+            return true;
+        };
+        let now = std::time::Instant::now();
+        let first = seen.entry(path.to_path_buf()).or_insert(FirstSeenUnnamed {
+            at: now,
+            logged: false,
+        });
+        let starting = now.duration_since(first.at) < self.agentless_grace;
+        if !starting && !first.logged {
+            first.logged = true;
+            info!(
+                lease = %path.display(),
+                "recorder session watcher: a recording of this workspace has held its lease \
+                 without naming an agent or a recorder past the grace; placing this \
+                 recording's sessions without it"
+            );
+        }
+        starting
+    }
+
+    /// Forget when `path` was first seen unnamed: it reads unheld or named
+    /// now, so a recording that holds it later is given a grace of its own.
+    fn forget_unnamed_lease(&self, path: &Path) {
+        if let Ok(mut seen) = self.agentless_leases.lock() {
+            seen.remove(path);
+        }
     }
 
     /// Whether this recording may follow `session_file`, a session no
@@ -1529,6 +1624,11 @@ impl NativeSessionOwnershipLease {
                 path: path.to_path_buf(),
                 file,
             };
+            // Name this recorder at once, replacing what a recording that
+            // held the file before left, so another recording can tell a
+            // lease of a recorder inside its agent from any other
+            // ([`HeldLease`]).
+            lease.write_text(&lease_text(Some(std::process::id()), None))?;
             match lease.refresh() {
                 Ok(()) => return Ok(lease),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1548,11 +1648,26 @@ impl NativeSessionOwnershipLease {
     /// Write `pid`, the recording's agent, into the lease file, replacing
     /// what it held ([`NativeSessionWatchPlan::other_recordings`]).
     fn record_agent(&self, pid: u32) -> io::Result<()> {
+        self.write_text(&lease_text(Some(std::process::id()), Some(pid)))
+    }
+
+    /// Replace the lease file's content with `text`. The text is written
+    /// over the old content before the file is cut to its length, so a
+    /// reader never sees the empty file that truncating first would leave.
+    fn write_text(&self, text: &str) -> io::Result<()> {
         use std::io::Write as _;
         let mut file = &self.file;
-        file.set_len(0)?;
+        // Blank out what a longer earlier text left past the new one in the
+        // same write, so a reader between the write and the cut never reads
+        // the earlier holder's `agent=` line as this recording's.
+        let old_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX).min(4096);
+        let mut bytes = text.as_bytes().to_vec();
+        if bytes.len() < old_len {
+            bytes.resize(old_len, b' ');
+        }
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(format!("{pid}\n").as_bytes())
+        file.write_all(&bytes)?;
+        file.set_len(text.len() as u64)
     }
 
     /// Set the lease file's access and modification times to now, so no
@@ -1743,11 +1858,52 @@ fn remove_unheld_companion_leases(companions: &CompanionLeases) {
 /// that gap, while a held lease is never removed whatever its age.
 const COMPANION_LEASE_QUIET_AGE: Duration = Duration::from_secs(60);
 
-/// Whether another recording holds the lease file at `path`, and the agent
-/// it names: `Ok(None)` when no one holds it (or it is gone), `Ok(Some(pid))`
-/// when someone does (`None` while it names no agent yet). The file is only
+/// What a held lease file says about the recording that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldLease {
+    /// The recorder process that took the lease: `None` for a lease of an
+    /// older recorder, or one read between the lock and the write.
+    recorder: Option<u32>,
+    /// The recording's agent, once it has started it.
+    agent: Option<u32>,
+}
+
+/// The text of a lease file: `recorder=<pid>` and `agent=<pid>` lines, each
+/// only once known. An older recorder wrote the agent's pid alone, which
+/// [`parse_lease_text`] still reads.
+fn lease_text(recorder: Option<u32>, agent: Option<u32>) -> String {
+    let mut text = String::new();
+    if let Some(pid) = recorder {
+        text.push_str(&format!("recorder={pid}\n"));
+    }
+    if let Some(pid) = agent {
+        text.push_str(&format!("agent={pid}\n"));
+    }
+    text
+}
+
+/// Read what [`lease_text`] (or an older recorder's bare agent pid) wrote.
+fn parse_lease_text(text: &str) -> HeldLease {
+    let mut held = HeldLease {
+        recorder: None,
+        agent: None,
+    };
+    for token in text.split_whitespace() {
+        if let Some(pid) = token.strip_prefix("recorder=") {
+            held.recorder = pid.parse().ok();
+        } else if let Some(pid) = token.strip_prefix("agent=") {
+            held.agent = pid.parse().ok();
+        } else if let Ok(pid) = token.parse() {
+            held.agent = Some(pid);
+        }
+    }
+    held
+}
+
+/// Whether another recording holds the lease file at `path`, and what it
+/// says: `Ok(None)` when no one holds it (or it is gone). The file is only
 /// opened for reading, never created.
-fn held_lease_agent(path: &Path) -> io::Result<Option<Option<u32>>> {
+fn held_lease(path: &Path) -> io::Result<Option<HeldLease>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1756,20 +1912,15 @@ fn held_lease_agent(path: &Path) -> io::Result<Option<Option<u32>>> {
     match file.try_lock_shared() {
         Ok(()) => {
             let _ = file.unlock();
-            Ok(None)
+            return Ok(None);
         }
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let mut text = String::new();
-            (&file).take(64).read_to_string(&mut text)?;
-            Ok(Some(text.trim().parse::<u32>().ok()))
-        }
-        Err(std::fs::TryLockError::Error(error)) if is_lock_contention(&error) => {
-            let mut text = String::new();
-            (&file).take(64).read_to_string(&mut text)?;
-            Ok(Some(text.trim().parse::<u32>().ok()))
-        }
-        Err(std::fs::TryLockError::Error(error)) => Err(error),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(error)) if is_lock_contention(&error) => {}
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
+    let mut text = String::new();
+    (&file).take(128).read_to_string(&mut text)?;
+    Ok(Some(parse_lease_text(&text)))
 }
 
 fn open_ownership_lock(path: &Path) -> io::Result<File> {
@@ -2046,6 +2197,8 @@ pub fn prepare_recorder_session_watcher_resuming(
         continued_session_id: None,
         agent_pid: None,
         main_followed: Arc::new(AtomicBool::new(false)),
+        agentless_leases: std::sync::Mutex::new(HashMap::new()),
+        agentless_grace: DEFAULT_AGENTLESS_LEASE_GRACE,
     })
 }
 
@@ -10202,6 +10355,370 @@ mod tests {
         );
         log.append("result=ok")?;
         Ok(())
+    }
+
+    /// The fixture of the unnamed-lease tests: a Claude config directory and
+    /// workspace, and the registry directory and project directory in it.
+    struct UnnamedLeaseFixture {
+        _temp: tempfile::TempDir,
+        workspace: PathBuf,
+        project: PathBuf,
+        registry: PathBuf,
+        watcher_env: Vec<(String, String)>,
+    }
+
+    impl UnnamedLeaseFixture {
+        fn new() -> Result<Self> {
+            let temp = tempfile::TempDir::new().context("create Claude fixture")?;
+            let workspace = temp.path().join("workspace");
+            let config = temp.path().join("claude-config");
+            let project = config.join("projects/project");
+            let registry = config.join("sessions");
+            for dir in [&workspace, &project, &registry] {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("create {}", dir.display()))?;
+            }
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 Claude config path")?,
+            )]);
+            Ok(Self {
+                _temp: temp,
+                workspace,
+                project,
+                registry,
+                watcher_env,
+            })
+        }
+
+        fn plan(&self) -> Result<NativeSessionWatchPlan> {
+            Ok(prepare_recorder_session_watcher(
+                &AgentType::ClaudeCode,
+                &self.watcher_env,
+                &self.workspace,
+            )?)
+        }
+
+        /// A session of `agent_pid`, registered and with a transcript.
+        fn session_of(&self, agent_pid: u32, content: &str) -> Result<()> {
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                self.registry.join(format!("{agent_pid}.json")),
+                serde_json::json!({ "pid": agent_pid, "sessionId": session_id }).to_string(),
+            )
+            .context("write a registry entry")?;
+            std::fs::write(
+                self.project.join(format!("{session_id}.jsonl")),
+                claude_user_message_with_lineage(
+                    &self.workspace,
+                    &session_id,
+                    false,
+                    None,
+                    content,
+                ),
+            )
+            .context("write a transcript")
+        }
+    }
+
+    /// Make the lease `plan` holds read as a lease of an older recorder,
+    /// which names neither a recorder nor an agent.
+    fn blank_lease(plan: &NativeSessionWatchPlan) -> Result<()> {
+        for lease in plan.ownership_locks.iter() {
+            lease.write_text("").context("blank a held lease")?;
+        }
+        Ok(())
+    }
+
+    /// Run a watcher of `agent_pid` under `grace` against `fixture`, with
+    /// `silent` (an unnamed lease) held, and return what it forwarded of its
+    /// own session in `window`.
+    async fn own_session_followed_beside(
+        fixture: &UnnamedLeaseFixture,
+        agent_pid: u32,
+        grace: Duration,
+        window: Duration,
+        extra_sessions: &[(u32, &str)],
+    ) -> Result<Vec<String>> {
+        let plan = fixture
+            .plan()?
+            .with_agentless_lease_grace(grace)
+            .with_agent_pid(Some(agent_pid));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+        fixture.session_of(agent_pid, "OWN-AGENT")?;
+        for (pid, content) in extra_sessions {
+            fixture.session_of(*pid, content)?;
+        }
+        let (seen, _) = forwarded_messages(&mut events, window).await;
+        stop.store(true, Ordering::Relaxed);
+        Ok(seen)
+    }
+
+    /// A recording of the workspace holds a lease of an older recorder, which
+    /// names neither a recorder nor an agent. It does not leave every other
+    /// recording without its own sessions: once the lease has read so for
+    /// the grace, the other recording places its session by the registry and
+    /// follows it. Before, the unnamed lease counted as "a recording starting
+    /// its agent" for as long as it lived (m1, 2026-11-14: no transcript
+    /// usage, `$0.00` and `0% ctx` on the status row).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_lease_that_never_names_its_agent_stops_blocking_others_after_the_grace()
+    -> Result<()> {
+        let log = RecorderIngestTestLog::new("agentless-lease-grace")?;
+        let fixture = UnnamedLeaseFixture::new()?;
+        let silent = fixture.plan()?;
+        blank_lease(&silent)?;
+        let agent = StandInAgent::start()?;
+        let seen = own_session_followed_beside(
+            &fixture,
+            agent.pid(),
+            Duration::from_secs(1),
+            Duration::from_secs(7),
+            &[],
+        )
+        .await?;
+        drop(silent);
+        log.append(format!("seen={seen:?}"))?;
+        anyhow::ensure!(
+            seen == ["OWN-AGENT"],
+            "a recording must follow its own registered session once an unnamed lease \
+             has outlived the grace: saw {seen:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The other side of the grace: before it has passed, an unnamed lease is
+    /// still a recording that may be starting its agent, and no session is
+    /// taken as this recording's.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_an_unnamed_lease_blocks_others_until_the_grace_passes() -> Result<()> {
+        let log = RecorderIngestTestLog::new("agentless-lease-before-grace")?;
+        let fixture = UnnamedLeaseFixture::new()?;
+        let silent = fixture.plan()?;
+        blank_lease(&silent)?;
+        let agent = StandInAgent::start()?;
+        let seen = own_session_followed_beside(
+            &fixture,
+            agent.pid(),
+            Duration::from_secs(600),
+            Duration::from_secs(4),
+            &[],
+        )
+        .await?;
+        drop(silent);
+        log.append(format!("seen={seen:?}"))?;
+        anyhow::ensure!(
+            seen.is_empty(),
+            "no session may be followed while an unnamed lease is within its grace: saw \
+             {seen:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A lease that names its recorder, not an agent yet, belongs to a
+    /// recording that is not nested in this one's agent (the stand-in is not
+    /// a descendant of anything the test started): its sessions cannot be
+    /// ours, so this recording places its own at once, with no grace to wait
+    /// out. A recorder of this build writes its pid into the lease when it
+    /// takes it, so this is every lease of a current recorder.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_lease_naming_an_unrelated_recorder_blocks_no_one() -> Result<()> {
+        let log = RecorderIngestTestLog::new("lease-naming-unrelated-recorder")?;
+        let fixture = UnnamedLeaseFixture::new()?;
+        // `fixture.plan()` names this test process as the recorder in its
+        // lease, and the stand-in agent started below is not its ancestor.
+        let other = fixture.plan()?;
+        let agent = StandInAgent::start()?;
+        let seen = own_session_followed_beside(
+            &fixture,
+            agent.pid(),
+            Duration::from_secs(600),
+            Duration::from_secs(5),
+            &[],
+        )
+        .await?;
+        drop(other);
+        log.append(format!("seen={seen:?}"))?;
+        anyhow::ensure!(
+            seen == ["OWN-AGENT"],
+            "an unnamed lease of an unrelated recorder must not hold back this \
+             recording's session: saw {seen:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The negative case: a recording started inside this recording's agent
+    /// holds a lease that names its recorder (a descendant of this agent) and
+    /// never an agent. After the grace this recording must still not take the
+    /// nested recording's session: it stays unplaceable, as before the grace
+    /// existed.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_an_outer_recording_never_takes_a_nested_recordings_session() -> Result<()> {
+        let log = RecorderIngestTestLog::new("outer-never-takes-nested")?;
+        let fixture = UnnamedLeaseFixture::new()?;
+        // The outer agent starts the nested recorder and the nested agent.
+        let pid_file = fixture.workspace.join("pids");
+        let outer_agent = StandInAgent(
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 120 & echo $! > \"$1\"; wait", "stand-in"])
+                .arg(&pid_file)
+                .spawn()
+                .context("start the outer stand-in agent")?,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let nested_pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            anyhow::ensure!(std::time::Instant::now() < deadline, "no nested process");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // The nested recorder holds the tuple's lease, names itself (a
+        // descendant of the outer agent) and never an agent.
+        let nested = fixture.plan()?;
+        for lease in nested.ownership_locks.iter() {
+            lease
+                .write_text(&lease_text(Some(nested_pid), None))
+                .context("name the nested recorder")?;
+        }
+        let seen = own_session_followed_beside(
+            &fixture,
+            outer_agent.pid(),
+            Duration::from_secs(1),
+            Duration::from_secs(6),
+            &[(nested_pid, "NESTED-AGENT")],
+        )
+        .await?;
+        drop(nested);
+        log.append(format!("seen={seen:?}"))?;
+        anyhow::ensure!(
+            !seen.iter().any(|message| message == "NESTED-AGENT"),
+            "an outer recording must not take a nested recording's session after the \
+             grace: saw {seen:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The first-seen time lasts only while the lease keeps reading unnamed:
+    /// a lease that reads unheld or named in between starts over, so a later
+    /// recording at the same path (or the blank instant of a rewrite) gets a
+    /// grace of its own instead of being passed over at once.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_later_unnamed_lease_at_the_same_path_gets_a_fresh_grace() -> Result<()> {
+        let fixture = UnnamedLeaseFixture::new()?;
+        let silent = fixture.plan()?;
+        blank_lease(&silent)?;
+        let agent = StandInAgent::start()?;
+        let grace = Duration::from_millis(600);
+        let plan = fixture
+            .plan()?
+            .with_agentless_lease_grace(grace)
+            .with_agent_pid(Some(agent.pid()));
+        anyhow::ensure!(plan.other_recordings().unknown, "within the grace");
+        std::thread::sleep(grace + Duration::from_millis(300));
+        anyhow::ensure!(!plan.other_recordings().unknown, "past the grace");
+
+        // The recording ends: the lease reads unheld, and a new recording
+        // takes it and is unnamed in its turn.
+        drop(silent);
+        anyhow::ensure!(!plan.other_recordings().unknown, "unheld lease");
+        let later = fixture.plan()?;
+        blank_lease(&later)?;
+        anyhow::ensure!(
+            plan.other_recordings().unknown,
+            "a later recording of the same lease path must get a grace of its own"
+        );
+
+        // A lease that names its agent in between starts over as well.
+        std::thread::sleep(grace + Duration::from_millis(300));
+        anyhow::ensure!(!plan.other_recordings().unknown, "past the second grace");
+        for lease in later.ownership_locks.iter() {
+            lease.record_agent(agent.pid()).context("name an agent")?;
+        }
+        let _ = plan.other_recordings();
+        for lease in later.ownership_locks.iter() {
+            lease.write_text("").context("blank again")?;
+        }
+        anyhow::ensure!(
+            plan.other_recordings().unknown,
+            "a lease that was named and is blank again gets a fresh grace"
+        );
+        Ok(())
+    }
+
+    /// A shorter text written over a longer one leaves nothing of the longer
+    /// one for a reader to find, even before the file is cut.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_shorter_lease_text_leaves_no_stale_agent_behind() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let lease = NativeSessionOwnershipLease::acquire(&temp.path().join("lease"))?;
+        lease.write_text(&lease_text(Some(12345), Some(67890)))?;
+        lease.write_text(&lease_text(Some(9), None))?;
+        let text = std::fs::read_to_string(&lease.path)?;
+        anyhow::ensure!(
+            parse_lease_text(&text)
+                == HeldLease {
+                    recorder: Some(9),
+                    agent: None
+                },
+            "stale text after a shorter write: {text:?}"
+        );
+        Ok(())
+    }
+
+    /// A lease file is read back as written, an older recorder's bare agent
+    /// pid is still an agent, and garbage names nothing.
+    #[test]
+    fn test_lease_text_round_trips_and_reads_the_older_format() {
+        for (recorder, agent) in [
+            (None, None),
+            (Some(7), None),
+            (Some(7), Some(9)),
+            (None, Some(9)),
+        ] {
+            assert_eq!(
+                parse_lease_text(&lease_text(recorder, agent)),
+                HeldLease { recorder, agent }
+            );
+        }
+        assert_eq!(
+            parse_lease_text("4242\n"),
+            HeldLease {
+                recorder: None,
+                agent: Some(4242)
+            }
+        );
+        assert_eq!(
+            parse_lease_text("recorder=x agent=\nnoise"),
+            HeldLease {
+                recorder: None,
+                agent: None
+            }
+        );
     }
 
     /// NI-M8: a session no session map names (no registry entry) is followed

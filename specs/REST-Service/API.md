@@ -2035,6 +2035,37 @@ part of the session event stream.
   `404` as above, `503` `holder_unreachable` for a local-MITM session whose
   records only its own device's daemon holds when the caller reached the hub.
 
+**As implemented (M12a).** `ah_rest_server::usage_summary` builds the summary and
+`handlers::usage_summary` serves both routes.
+
+- The records are the session's history (the store's events and its `events.ahr`) and the
+  records the hub holds for the session's remote proxy, pinned to the session's launcher on
+  record (or, for a session with no row, to the user they are bound to); a record in both
+  sources, or a transcript copy of a proxy record, is counted once by `requestId`. The
+  spending rate counts a session from its first request (`session_start_ms` is not given).
+- `usageSource` is `true` when the server holds a usage record of the session (or a gap
+  marker) or a remote proxy of the organization announced it for the caller, and `false`
+  otherwise; the native recorder's attached-before-any-record state is not visible to the
+  server.
+- `lineage` is omitted: the server holds no cost of the sessions a conversation continues.
+  `context.window.source` is `record` when the usage record carries its own context window,
+  else `catalog`, `one-million-variant` or `default`.
+- A caller the session's row rules admit (a member of the owning team; for a session no team
+  owns, an organization owner or operator, or any user of a deployment without organization
+  roles) reads
+  the same records the session event stream carries to that caller: the launcher's proxy
+  records, and none of another user's. The routes widen nothing for a session with a row; for a
+  session with no row only the user its records are bound to is admitted.
+- A shared view (`?view=shared`, `?st=`) gets `404`, as the usage records do on the session
+  event stream.
+- The stream follows the session's broadcaster (read-only), its `events.ahr` (checked for
+  growth every 250 ms) and the remote proxy's records; it publishes and writes nothing. It
+  closes without `end` when everything it followed has ended without the session ending (a
+  proxy binding removed for a session with no row), so the client reconnects and is admitted
+  afresh.
+- `503` `holder_unreachable` is not answered: the hub has no record of which sessions are
+  local-MITM, so it serves the records it holds.
+
 <a id="session-usage-summary-stream"></a>
 
 ##### The usage-summary stream
@@ -2068,8 +2099,10 @@ Frames:
 - `event: end`, `data`: `{"reason": "session_ended"}`, sent once after the
   final `summary` of a session in a terminal status; the server then closes the
   response, and a client that gets it does not reconnect.
-- a `: keep-alive` comment every 15 s, so a quiet stream (an idle session whose
-  rate has fallen to zero) is told from a dead one.
+- a `: keep-alive` comment every 15 s by default, so a quiet stream (an idle
+  session whose rate has fallen to zero) is told from a dead one. The period is
+  the server setting `usage-summary.keep-alive-millis`
+  ([Configuration.md](../Configuration.md)); the stream tests set it short.
 
 **Connect and reconnect.** The first frame is a `summary` sent at once, whatever
 the session is doing. Frames carry no `id`, a `Last-Event-ID` header is
@@ -2168,7 +2201,7 @@ Task-level lifecycle control fans out to every active session belonging to the t
 - `POST /api/v1/tasks/{id}/stop` → `POST /api/v1/sessions/{sessionId}/stop` (graceful) for every active session.
 - `DELETE /api/v1/tasks/{id}` → `DELETE /api/v1/sessions/{sessionId}` (immediate cancel) for every active session.
 
-A stop or cancel is honoured at every point of a session's launch, not only once its agent runs. A session stopped or cancelled while `queued` is never claimed; one stopped or cancelled after the executor claimed it — while it is `provisioning`, or once it reads `running` but before its agent process is started — ends `stopped` or `cancelled`, its provisioned workspace is released, and its agent is never started. A stop or cancel that arrives while the executor is spawning the agent waits for the spawn and then stops the started agent.
+A stop or cancel is honoured at every point of a session's launch, not only once its agent runs. A session stopped or cancelled while `queued` is never claimed; one stopped or cancelled after the executor claimed it — while it is `provisioning`, or once it reads `running` but before its agent process is started — ends `stopped` or `cancelled`, its provisioned workspace is released, and its agent is never started. A stop or cancel that arrives while the executor is spawning the agent waits for the spawn and then stops the started agent. The spawn and the registration of the started agent do not depend on the task or request that began the launch: when that is abandoned after the agent started (a shutdown, a timeout, an aborted task), the agent is still registered, so a later stop or cancel finds it and returns only after the agent's process tree is retired.
 
 The release of a provisioned workspace does not depend on the memory of the executor that provisioned it. The executor records the workspace's cleanup token on the session record, in the same write that records the workspace's mount path and before the agent starts (a hand-over to a continuation moves it; a successful release clears it), so a stop or cancel that reaches the server after it restarted still releases the workspace. On start the executor reconciles the records: it finishes the release of every session already `stopped` or `cancelled` whose record still holds a token — a release the restart interrupted — and keeps every other session's token, so a `completed` or `failed` session keeps its workspace across a restart, as it does without one, until a stop or cancel.
 
@@ -2996,6 +3029,8 @@ them identically:
   Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-AREQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status, what it learns of the agent (a model selected after launch, a version detected late), or the session's upgrade state changes. Served by a single-user server; a multi-tenant server answers `404`.
 
   Required request header `X-AH-Device-Id`: the calling machine's device id (the one `ah` keeps for this machine, as for account-limit batches). It is the session's **origin**: the first registration of `{id}` records it, and every later registration and every `recording/append` and `recording/finalize` of the session must name the same one. The device id is a label the caller declares, not a credential: on a single-user server the credential already carries the user's whole authority, and the origin keeps the sessions of the user's machines apart (one machine's daemon does not overwrite or answer for another's); it does not authenticate the machine.
+
+  The first registration also records the session's **launcher on record**: the user it is authenticated as (none for a credential without a user, such as a single-user server's owner key). A direct session has no task, so this is whose remote-proxy usage records the session takes and serves (`POST /api/v1/llm-proxy/usage`, LRC-AREQ1); the registering machine's device token is issued by the same user. A re-registration never changes it.
 
   Request — only what the server needs to list the session; no working directory, prompt, repository or environment:
 
@@ -6955,7 +6990,8 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   capture session is bound to, as the proxy authenticated it; the item's owner is
   that token's issuing user (or, for a token issued without a user, its device).
   For a session the hub holds a row for, only an item of the session's launcher
-  on record (the creator of its task) is taken; it replaces a binding anyone else
+  on record (the creator of its task; for a direct session, the user its first
+  registration was authenticated as) is taken; it replaces a binding anyone else
   made before the row existed, and that binding's records are dropped. A session
   with no row is bound
   to the owner of its first item, for a day after that owner's last item. Not

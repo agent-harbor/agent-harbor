@@ -88,9 +88,6 @@ pub const ABORT_EMBEDDED_VIEWER: &str = "embedded-viewer";
 /// Abort reason: the recorder serves a session socket of its own because it
 /// is nested in another recording; a successor could not take that over.
 pub const ABORT_PRIVATE_SOCKET: &str = "private-session-socket";
-/// Abort reason: the runner is a transient user service, which would stop the
-/// successor with it.
-pub const ABORT_UNIT_HOSTED: &str = "unit-hosted-runner";
 /// Abort reason: the launch runs in a sandbox, which the new runner's launch
 /// would provision again instead of adopting (`specs/Live-Upgrades.md` §
 /// Stop and resume, step 4): no sandbox backend can be adopted yet, and a

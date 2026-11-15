@@ -1,0 +1,109 @@
+#+TITLE: A weekly reading whose reset has passed gets the full overdue boost and ranks as the earliest reset
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 883b69fdd9
+  :area: crates/ah-credentials/src/selection.rs, crates/llm-api-proxy/src/remote/selection.rs
+  :END:
+
+* Observed
+
+  =ah_credentials::overdue_boost= takes the weekly reading as it is. When the
+  reading's =reset_at= is already in the past (the account served nothing since
+  its window rolled over, so the limit book still holds the last reading of the
+  old window), the time past the target exceeds =O=. The exponent is capped at
+  =O= (=past_target.min(until_reset_from_target)=), so the boost is the full
+  =B= (=PolicyWeights::overdue_scale=, 2,500 or more by default): the largest
+  boost any candidate can have.
+
+  =counted_weekly_reset=, the key of =rank_load_fallback=, returns the same
+  passed =reset_at= while the stale share is at or above the 2% floor. A passed
+  reset is earlier than every live one, so the account ranks first among the
+  equally loaded accounts of the load fallback.
+
+  Neither caller drops the reading first. The proxy host builds its candidates
+  from =LimitSnapshotSource::account_limits=, whose =weekly= field is the
+  stored row as it is (=InMemoryLimitSnapshots::window=,
+  =StoreLimitSnapshots::window=); only the held-limit fields check the reset
+  against the clock.
+
+  The account the boost puts first is in fact at the start of a fresh weekly
+  window: 100% unspent, seven days from its next reset. That is the account
+  =MAS-AREQ7= says should come last.
+
+* Expected
+
+  =specs/Credentials-Management.md=, =MAS-INV4= (Fail open on missing
+  information): "Missing, stale, unparsable, unauthorized or contradictory
+  input makes a mechanism contribute its documented neutral value". A weekly
+  reading whose window has already reset describes a window that no longer
+  exists, which makes it stale input. =MAS-INV28= gives the boost's neutral
+  value as 0.
+
+  The spec is not explicit enough to call this settled.
+  § Expiry-weighted ordering says the boost is "=B= at the reset" and that
+  "=exp= is evaluated on =o <= O=". =MAS-INV28= lists the neutral cases (no
+  weekly reading, before the target, below the floor) and does not list a
+  passed reset. A literal reading of the design text gives =B= past the reset,
+  and =MAS-INV4= gives 0. Both readings of what the input means give 0 rather
+  than =B=: treating it as stale gives the neutral value, and treating the
+  window as rolled over puts it before the target of the new window. Only the
+  cap applied to a stale window gives =B=.
+
+* Evidence
+
+  - Code: =overdue_boost= and =counted_weekly_reset= / =rank_load_fallback= in
+    =crates/ah-credentials/src/selection.rs= (sha256 =9ec56224…=, as EWS4
+    landed it); =LimitSnapshotSource::account_limits= in
+    =crates/ah-credentials/src/account_limits/snapshot.rs=.
+  - Measured: =test_sel_p_s31_the_expiry_preference_only_reorders=
+    (=crates/ah-credentials/tests/expiry_simulation_properties.rs=, EWS6) runs
+    half its seeds with =Telemetry::UntilUsed=, which keeps an idle account's
+    last reading past its reset. Over seeds 0 to 63 it counted 584 candidate
+    readings with a passed reset. Its reference formula caps =o= at =O= the
+    same way, so it agrees with the library that each of them scores =B=. The
+    property checks the bound, not neutrality.
+  - The recording shows the input occurs: the EWS2 fixture has end-of-window
+    readings that still carry the passed reset (the EWS2 notes in
+    =milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org=: "a
+    reading 30 seconds after the reset that still carries the passed reset
+    says 0.70"), and every Codex weekly reading carries a reset a few minutes
+    in the past.
+  - Inferred, not measured on the fleet: how often the proxy has bound a
+    session because of a passed reset. The proxy logs "the weekly reset
+    ordering decided the session's account" with =decided_by=, but it does not
+    record whether the reset it read had passed.
+
+* Suggested direction
+
+  The spec decides, then the code follows it. There are three options:
+
+  1. Treat a weekly reading whose =reset_at= is at or before =now= as stale.
+     The boost is then 0 and =counted_weekly_reset= is =None=, which is
+     =MAS-INV4= taken literally. It is a two-line change in each function, and
+     a SEL-T-521 case would cover it.
+  2. Roll the window forward: the reset becomes =reset_at + window=, the share
+     becomes unknown, and the boost is 0 because the new window is before its
+     target. This is more faithful to the provider. It infers a reset the
+     provider never reported, though, and the shipped code does not do that
+     anywhere else.
+  3. Keep =B=, and add a sentence to the design saying so. Nothing in
+     =MAS-AREQ7= argues for it.
+
+  Whichever option the spec picks, =MAS-INV28= should list the case beside the
+  other neutral ones, and =SEL-P-S31= then checks it.
+
+* Related
+
+  - =specs/Credentials-Management.md= § Expiry-weighted ordering,
+    =MAS-INV4=, =MAS-INV28=.
+  - =specs/Account-Selection-Test-Strategy.md= =SEL-P-S31=, =SEL-T-521=,
+    =MUT-92=.
+  - =issues/2026-11-14-a-codex-reset-after-seconds-of-0-is-read-as-a-reset-at-the-observation-instant.org=:
+    the Codex readers produce weekly readings whose reset is already past at
+    the time they are observed. Every such reading with utilization 0 would
+    score =B= here.
+  - =milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org= EWS3
+    (the boost), EWS4 (the load-fallback tie-break), EWS6 (the spec note).

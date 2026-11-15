@@ -14,10 +14,11 @@
 //! workspace ([`ManagerContextSource`]), the same way whatever the
 //! mechanism, and hands them to a [`ManagerSessionHost`], which decides how
 //! a session comes to hold them and how one is ended. The mechanism is
-//! chosen per agent (operator decision, 2026-11-14): a fresh session given
-//! the seed, a native fork, a reconstruction, an agent's RPC or a baseline
-//! held by the LLM proxy, whichever is the most efficient built for the
-//! Manager's agent. [`ManagerMechanisms`] holds the hosts built for each
+//! chosen per agent (operator decisions, 2026-11-14): a fresh spawn given
+//! the seed, a native fork, session-file seeding, an agy in-process fork or
+//! rewind, or a proxy-fed baseline. Every mechanism must reach the same
+//! caching results, so the choice is not made on cost. [`ManagerMechanisms`]
+//! holds the hosts built for each
 //! agent, and the Manager uses the first one its agent declares
 //! ([`ManagerAgent::declared`]); an agent with none cannot run the Manager
 //! (§ The seed, "how a mechanism gets its seed", "which mechanism an agent

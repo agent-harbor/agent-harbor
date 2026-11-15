@@ -4753,6 +4753,13 @@ test-background-process-gui:
 test-linux-appimage-background image:
     @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" "{{image}}"
 
+# The AppImage through its own type-2 runtime against a real systemd --user, in an
+# ephemeral Incus Ubuntu container this recipe creates and deletes (FUSE and
+# extract-and-run login starts; specs/Agent-Harbor-GUI.md, "Real runtime").
+# `previous`: an image of the previous build, to test the migration of its unit.
+test-linux-appimage-runtime-incus image previous="":
+    @python3 "{{root-dir}}/tests/linux_appimage_runtime_incus.py" "{{image}}" {{ if previous == "" { "" } else { "--previous-image " + quote(previous) } }}
+
 # The actual portable helper registers its tray with no Nix store or host libs.
 test-linux-background-runtime package:
     @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" --helper-package "{{package}}"
@@ -4864,6 +4871,20 @@ test-ah-lint-gate:
 # nix-env.sh; one log per test under .result/test-logs/git-hook-install/.
 test-git-hook-install:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks
+
+# The landing queue for `agents` (scripts/land_queue.py): real git
+# repositories, two concurrent queue instances, races, R1-R3, conflicts, red
+# attribution, timeouts and restarts with a recording gate; then the real
+# clippy gate in the gate tests' seven-crate fixture (docs-only skip, crate
+# change linted, a crate broken through a dependency it never touched, a lost
+# race that reuses the passed tree).
+test-land-queue:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+
+# What the landing queue did with your registered branch: its last landing
+# and recent bounces, read from the workspace record store.
+land-status *args:
+    cd "{{root-dir}}" && python3 scripts/land_queue.py status {{args}}
 
 # DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
 # pull requests into dev and stable and in the merge queue, directly (no SKIP),

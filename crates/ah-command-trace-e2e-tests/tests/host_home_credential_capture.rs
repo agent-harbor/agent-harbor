@@ -21,6 +21,14 @@
 //! - Credentials are fake, and HOME (`HOME` and `_AH_TEST_HOME`) and `AH_HOME`
 //!   are temporary directories.
 //!
+//! A recorded launch starts the local daemon when none answers, and that
+//! daemon has no idle timeout. Each [`World`] therefore gives its launches a
+//! daemon of their own (`ah_test_private_daemon::private_daemon_env`: the pid
+//! file, control socket, socket directory and database under the world's
+//! directory) and stops it when the world is dropped, pass or fail, by the pid
+//! it published, after checking that the process is that world's daemon
+//! (`AH_HOME` in its environment).
+//!
 //! Unix only: every scenario here is a Unix test (the launcher's PTY and the
 //! command-trace shim), so off Unix the file has no tests and is compiled out.
 
@@ -193,6 +201,10 @@ fn credentials_agent(launcher: &str) -> ah_credentials::AgentSoftware {
 /// A launch's isolated world: a git workspace, a temporary HOME and
 /// `AH_HOME`, and the stand-in agent with its logs.
 struct World {
+    /// Stops the daemon this world's launches started. Declared first, so it
+    /// is dropped, and the daemon stopped, before the directory it lives in
+    /// is removed.
+    _daemon: ah_test_private_daemon::PrivateDaemonStop,
     _temp: tempfile::TempDir,
     workspace: PathBuf,
     home: PathBuf,
@@ -282,6 +294,7 @@ impl World {
             None => fake,
         };
         Self {
+            _daemon: ah_test_private_daemon::PrivateDaemonStop::new(&ah_home),
             _temp: temp,
             workspace,
             home,
@@ -425,9 +438,20 @@ impl World {
         args
     }
 
-    /// The launch environment: isolation, no inherited capture overrides or
-    /// provider endpoints, the dev-tree capture helpers, plus `extra`.
+    /// The launch environment: isolation (this world's own daemon included),
+    /// no inherited capture overrides or provider endpoints, the dev-tree
+    /// capture helpers, plus `extra`.
     fn launch_env(&self, extra: &[(&str, String)]) -> (Vec<(String, String)>, Vec<&'static str>) {
+        // The daemon a launch starts: its pid file, sockets and database under
+        // this world's directory, so `_daemon` finds and stops it, and it is
+        // never the caller's. `HOME` is the world's own, set below (the same
+        // `<root>/home`).
+        let root = self.ah_home.parent().expect("AH_HOME lies in the world's directory");
+        let (daemon_set, daemon_removed): (Vec<_>, Vec<_>) =
+            ah_test_private_daemon::private_daemon_env(root, &self.ah_home)
+                .into_iter()
+                .filter(|(name, _)| *name != "HOME")
+                .partition(|(_, value)| value.is_some());
         let mut set = vec![
             ("HOME".to_string(), self.home.display().to_string()),
             ("_AH_TEST_HOME".to_string(), self.home.display().to_string()),
@@ -442,8 +466,13 @@ impl World {
             ),
             ("NO_COLOR".to_string(), "1".to_string()),
         ];
+        set.extend(
+            daemon_set
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.to_string(), value?.display().to_string()))),
+        );
         set.extend(extra.iter().map(|(key, value)| ((*key).to_string(), value.clone())));
-        let removed = vec![
+        let mut removed = vec![
             "AH_REQUEST_CAPTURE",
             "AH_REQUEST_CAPTURE_ACTIVE",
             "AH_REQUEST_CAPTURE_ROUTES",
@@ -475,6 +504,7 @@ impl World {
             "XDG_CACHE_HOME",
             "XDG_DATA_HOME",
         ];
+        removed.extend(daemon_removed.into_iter().map(|(name, _)| name));
         (set, removed)
     }
 }

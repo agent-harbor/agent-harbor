@@ -24,7 +24,8 @@ use crate::rest_cli::{print_json, write_stdout};
 /// Arguments of `ah session cost`.
 #[derive(Args, Debug, Clone)]
 pub struct SessionCostArgs {
-    /// The AHR recording of the session to report on.
+    /// The AHR recording of the session to report on: its path, or the id of
+    /// a session recorded on this machine.
     pub recording: PathBuf,
     /// A price table to use instead of the one built into this binary (TOML,
     /// the format of `crates/ah-llm-cost/data/price-table.toml`).
@@ -39,6 +40,38 @@ pub struct SessionCostArgs {
     /// `daemon.sqlite` under `AH_HOME` or the platform data directory).
     #[arg(long, value_name = "PATH")]
     pub limits_db: Option<PathBuf>,
+}
+
+/// The recording `arg` names: the file itself when it exists, else, for a
+/// bare word that is no path (a session id), the recording the local
+/// recordings directory holds for that session (`find`). Anything path-like
+/// that does not exist is left for the reader to report.
+pub fn resolve_recording(
+    arg: &Path,
+    find: impl FnOnce(&str) -> Result<Option<PathBuf>>,
+) -> Result<PathBuf> {
+    if arg.is_file() {
+        return Ok(arg.to_path_buf());
+    }
+    // A trailing separator (`abc/`) names a directory, not an id.
+    let text = arg.to_string_lossy();
+    if text.ends_with('/') || text.ends_with('\\') {
+        return Ok(arg.to_path_buf());
+    }
+    let mut parts = arg.components();
+    let id = match (parts.next(), parts.next(), arg.extension()) {
+        (Some(std::path::Component::Normal(word)), None, None) => word.to_str(),
+        _ => None,
+    };
+    let Some(id) = id else {
+        return Ok(arg.to_path_buf());
+    };
+    find(id)?.with_context(|| {
+        format!(
+            "no recording of session `{id}` on this machine (looked in the local recordings \
+             directory); pass the path of an AHR recording instead"
+        )
+    })
 }
 
 /// The session events a recording carries.
@@ -121,7 +154,10 @@ pub async fn run(args: SessionCostArgs, json: bool) -> Result<()> {
         }
         None => PriceTable::builtin()?,
     };
-    let events = session_events_from_ahr(&args.recording)?;
+    let recording = resolve_recording(&args.recording, |id| {
+        ah_core::AgentExecutor::find_recording_for_session(id)
+    })?;
+    let events = session_events_from_ahr(&recording)?;
     let quotas = account_quotas(args.accounts_file.as_deref(), args.limits_db.as_deref()).await?;
     let report = ah_analytics::session_cost_report(&events, &table, &quotas);
     if json {
@@ -201,4 +237,60 @@ pub fn render_text(report: &SessionCostReport) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    fn never(_: &str) -> Result<Option<PathBuf>> {
+        panic!("an existing path must not be looked up as an id")
+    }
+
+    #[test]
+    fn test_an_existing_file_is_used_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(resolve_recording(&file, never).unwrap(), file);
+    }
+
+    #[test]
+    fn test_a_bare_session_id_resolves_to_its_local_recording() {
+        let found = PathBuf::from("/rec/abc/recording.ahr");
+        let got = resolve_recording(Path::new("abc-123"), |id| {
+            assert_eq!(id, "abc-123");
+            Ok(Some(found.clone()))
+        })
+        .unwrap();
+        assert_eq!(got, found);
+    }
+
+    #[test]
+    fn test_an_unknown_session_id_says_so_instead_of_no_such_file() {
+        let error = resolve_recording(Path::new("abc-123"), |_| Ok(None)).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("no recording of session `abc-123`"), "{text}");
+        assert!(!text.contains("No such file"), "{text}");
+    }
+
+    #[test]
+    fn test_a_path_like_argument_that_does_not_exist_is_left_to_the_reader() {
+        for arg in [
+            "missing.ahr",
+            "dir/abc",
+            "./abc",
+            "/abs/abc",
+            "..",
+            ".",
+            "abc/",
+            "",
+        ] {
+            assert_eq!(
+                resolve_recording(Path::new(arg), never).unwrap(),
+                PathBuf::from(arg),
+                "{arg}"
+            );
+        }
+    }
 }

@@ -149,6 +149,16 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       readCenterView: () => readCenterViewPreference(),
       writeCenterView: view => writeCenterViewPreference(view),
     },
+    statusChips: {
+      readShowRealCost: async () => (await apiClient.getUserPreferences()).show_real_cost,
+      writeShowRealCost: async value => {
+        await apiClient.updateUserPreferences({ show_real_cost: value });
+      },
+      openStream: (sessionId, handlers) => {
+        const source = apiClient.subscribeToSessionUsageSummary(sessionId, handlers);
+        return () => source.close();
+      },
+    },
     router: {
       routeId: () => params['id'],
       navigate: path => navigate(path),

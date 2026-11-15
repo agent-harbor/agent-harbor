@@ -610,6 +610,11 @@ A loop that has ended for good does not count, although its row stays: an
 identity the server refused with no recovery left, or a self-enrollment the
 tenant's policy withholds. Otherwise one refusal would keep the daemon up for
 ever.
+A **declared** enrollment (`[servers.<name>] enroll = true`,
+[Self-Hosted-Fleet.md §3.2.1](Self-Hosted-Fleet.md#321-headless-enrollment-through-the-per-user-daemon))
+holds the daemon up too, connected or not, while
+`daemon.accept-remote-tasks` is true: this daemon is what retries it, and an
+idle exit is a successful one the service manager does not restart.
 That enrollment is the user's statement that work may be placed on this
 machine (the "Accept remote tasks" mode, _The mode matrix_), and a daemon that
 idled out would take the machine out of the user's fleet without anyone asking.
@@ -1536,13 +1541,29 @@ The full mechanism — self-minted bootstrap token, stable device identity,
 `source = "auto"` rows, the `executor.self_enroll` permission, and the presence
 semantics for a machine that sleeps — is normative in
 [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine).
+A host's configuration may also **declare** the enrollment instead of a person
+signing in: a `[servers.<name>]` entry with `enroll = true` and an
+`api_key_file`. The daemon then signs in itself by exchanging the key, at the
+start of a pass, and keeps the session and the enrollment for as long as the
+declaration stands
+([Self-Hosted-Fleet.md §3.2.1](Self-Hosted-Fleet.md#321-headless-enrollment-through-the-per-user-daemon)).
+This is how a headless host stays enrolled with the one standard service and
+no unit of its own.
 What belongs here is the daemon-side lifecycle:
 
 1. **On start**, after the REST/control/task-manager listeners are bound, the
    daemon runs a **fleet-reconciliation pass** on a background task: for each
-   platform session in the login store, ensure an `auto` enrollment row exists
-   and its connection loop is up; for each `auto` row with no matching session
-   (the user logged out), disconnect it and wipe its identity material.
+   declared enrollment with no session in the login store, sign in with its
+   API key; for each platform session in the login store, ensure an `auto`
+   enrollment row exists and its connection loop is up; for each `auto` row
+   with no matching session and no declaration (the user logged out),
+   disconnect it and wipe its identity material. Two sessions that reach one
+   hub under two URLs hold one executor; only one of their rows is run, and
+   the other is parked with a diagnostic
+   ([Executor-Enrollment.md §2.4.4](Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)).
+   A daemon that started with a
+   declared enrollment also retries the pass on its own, with back-off, while
+   that enrollment is not established.
 2. **On `ah login` / `ah logout`**, the CLI pokes the daemon's control socket
    with a `ReconcileFleet` RPC so the change takes effect immediately instead of
    at the next daemon start. If no daemon is running, `ah login` spawns one —
@@ -1699,11 +1720,17 @@ and `--at-startup` reads the setting before anything else:
   launches the app or an `ah` command, which spawns a daemon on demand as it
   always does.
 - **On**: the service starts the daemon, which enrolls the machine
-  (_Automatic fleet enrollment_) when a platform session exists and
-  `daemon.accept-remote-tasks` allows it.
+  (_Automatic fleet enrollment_) when a platform session exists, or the
+  configuration declares the enrollment, and `daemon.accept-remote-tasks`
+  allows it.
 
 `ah login` does not change the setting: signing in is a separate gesture from
-choosing to run at startup.
+choosing to run at startup. Neither does a declared enrollment: a headless
+host's configuration sets `daemon.autostart = true` beside the declaration (a
+deployment module writes both into the managed file, [Configuration.md
+§ The managed layer](Configuration.md#the-managed-layer)). The startup service
+of a host that declares an enrollment with the setting off still exits, and
+says on standard error that the declaration needs it.
 
 The user changes the setting at any time, from the GUI or TUI settings or the
 CLI, and the change takes effect without reinstalling anything:

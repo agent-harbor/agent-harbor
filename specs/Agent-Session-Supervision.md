@@ -95,6 +95,13 @@ and a redacted `LaunchCapsule`. A crash after that commit leaves recoverable
 intent. AH must never create an untracked execution and attempt to record it
 afterward.
 
+A workspace the launch allocates for itself (an isolated working copy, a
+branch) is such an allocation. Before the workspace exists the launch cannot
+know its path, and so cannot know its complete capsule. It therefore commits the
+obligation first, naming the branch the workspace will be created as, with a
+provisional capsule, and replaces that capsule once the workspace exists and
+before anything else is allocated (section 3.1, rule 7).
+
 The obligation covers sessions started by AH task, ask, direct agent, TUI,
 REST, ACP, GUI-automation, and cloud-job surfaces. Every surface must use the
 same library-owned admission and start transaction. A process launched directly
@@ -355,7 +362,8 @@ events, API projections, and recovery messages never expose secret values.
 
 The runtime or installed-version payload named by an open obligation is a live
 resource reference. Activation cleanup cannot remove it until the obligation is
-terminal or a compatible migration has atomically replaced the reference.
+terminal or a compatible migration has atomically replaced the reference. The
+payload is the runtime the launching process loaded (section 3.1, rule 8).
 The recorded agent executable is a live reference in the same way wherever
 Agent Harbor can hold it (a Nix GC root for a store path; self-updating and
 `npm -g` installs cannot be held, and Live-Upgrades.md says what a restart
@@ -398,8 +406,10 @@ so no adapter invents its own:
    decided here: it is an open requirement of M1. Until it is decided nothing
    is retained, and a recovery that needs the credential finds none, which is
    the missing-credential case of SS-3.
-4. **Order.** The adapter commits the obligation and capsule and pins the
-   runtime payload; commits the allocation fence and the `allocated` phase;
+4. **Order.** The adapter commits the obligation and capsule (for a launch that
+   allocates its own workspace, the obligation first and the final capsule once
+   the workspace exists: rule 7) and pins the runtime payload; commits the
+   allocation fence and the `allocated` phase;
    re-prepares the command independently and requires it to equal the
    committed capsule; then consumes the one-shot launch fence and spawns in the
    same step. A failure before the fence is consumed starts nothing. A failure
@@ -416,6 +426,76 @@ so no adapter invents its own:
 6. **Scope.** The start sequence covers a session's first launch. A relaunch
    after a stop, interruption or resume is a recovery attempt under a recovery
    claim (section 4), not a second start.
+7. **Workspace.** A launch that allocates its own workspace names the workspace
+   before it exists and keeps naming it while the obligation is open:
+   - The branch id is derived from the session id, so a retry names the same
+     branch. The obligation records it as both `branch_id` and owner identity
+     (the branch is the ownership root), and the allocator is handed the same
+     id. The allocator accepts a handed id only if an open obligation names it,
+     and it looks for that obligation in the ledger the launch committed it to,
+     not in a ledger of its own choosing. The launcher says which ledger that
+     is. When the ledger is a SQLite file, the launcher sets
+     `AH_WORKSPACE_RESERVATION_DB_PATH` to the file's path in the environment
+     of the allocator process, and the allocator opens the file read-only. A
+     launcher that sets nothing is the daemon's own server, whose ledger is the
+     daemon's default database. The path is not a credential, and it never goes
+     on a command line. The allocator refuses an id that the named ledger does
+     not name, before it allocates anything. That covers another session's id,
+     an id no launch reserved and an obligation that is already terminal. A
+     launcher whose ledger is not a SQLite file (PostgreSQL, or in memory)
+     cannot name it to another process. Its allocator accepts only an id that
+     the daemon's default database names, so such a server cannot allocate a
+     workspace this way until the hosted ledger path (milestone M4) gives the
+     allocator a way to reach that ledger.
+   - Before the allocator runs, the adapter commits the obligation with a
+     _provisional_ capsule: everything known without the workspace, with
+     `workspaceBinding` = `provisional`, no arguments, and as working directory
+     the directory the workspace is derived from. Nothing is launched from a
+     provisional capsule.
+   - After the allocator returns, the adapter replaces the provisional capsule
+     exactly once, by compare-and-swap on its revision, with the final capsule:
+     `workspaceBinding` = `bound`, `workspaceBranchId` = the branch, the realized
+     working directory and the complete command. The swap is permitted only while
+     the obligation is `progressing`, `planned`, without an allocation or launch
+     fence and without a payload pin, and only to a capsule that is not itself
+     provisional; the database enforces this, so no writer can replace a capsule
+     a second time, and it changes nothing else: the obligation, its
+     start-effect root and its runtime payload are those the provisional
+     capsule named. The one other change is the capability the launch records
+     (revision, version constraint and selection, section 6): it comes from
+     probing the agent binary in the environment the launcher is handed, which
+     does not exist before the workspace does, so the provisional capsule
+     records that nothing was probed and recovery never relaunches from it. An
+     exact replay returns the stored obligation.
+   - An obligation that names a branch protects it for as long as the
+     obligation is open, against two reapers. The death of the process that
+     created or owned the workspace, a launcher or the daemon that ran the
+     allocator, does not make it an abandoned resource: the owner-death teardown
+     of a session-owned workspace and the leak collector leave a branch that an
+     open obligation names. Only the obligation becoming terminal returns the
+     branch to the ordinary rules. Reclaiming the branch of an obligation that
+     stays open (a provisional capsule never bound, a failed allocation) is
+     reconciliation (section 4), not owner-death teardown, and it is delivered
+     by milestone M5. Until then it does not happen: such an obligation stays
+     open and `planned`, and its branch stays, until an authorized action
+     closes the obligation. The salvage reaper of the resource-intent
+     reconciler does not yet consult the obligation, so the protection above
+     does not extend to it.
+   - A failed allocator leaves the obligation open and `planned`, with no
+     fence: it starts nothing, and nothing can start the session from it.
+8. **Runtime payload.** The payload a launch pins is the runtime the launching
+   process loaded: the version of the activation store (or the immutable package
+   root) its `AH_RUNTIME_ROOT` names, not whichever runtime the store's current
+   pointer names when the launch happens. A daemon that still runs version 1
+   after an activation made version 2 current starts sessions that run version
+   1, and it is version 1 that their obligations keep alive. Only a process that
+   names no loaded runtime falls back to the current activation.
+   `AH_DAEMON_PAYLOAD_VERSION` is a fingerprint of the daemon executable.
+   Whatever starts a daemon computes it, for source-built daemons as well, so it
+   is not an installed-runtime marker, and a process with no other marker is an explicit
+   development/source runtime. A process with an installed marker and an
+   incomplete installation (a loaded runtime root and no activation store, or an
+   activation store with no usable runtime) launches nothing.
 
 ## 4. Reconciliation and exclusive recovery
 

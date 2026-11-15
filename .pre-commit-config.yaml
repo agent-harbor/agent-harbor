@@ -61,6 +61,21 @@ repos:
         fail_fast: true
         stages: [pre-push]
 
+      # A branch registered with the landing queue lands through the queue,
+      # which is the only writer of `agents` once the repository's landing
+      # mode is `queue`: this refuses a push to `agents` from such a branch,
+      # and a push that rewrites it (rule R1). It reads the workspace record
+      # store (.repro/records) and lets the push through when there is none.
+      # metacraft-dev-guidelines policies/agents-landing-queue.md §1, §2.
+      - id: landing-queue-check
+        name: a registered branch lands through the landing queue
+        entry: python3 scripts/land_queue.py pre-push-check
+        language: system
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
+        stages: [pre-push]
+
       # ========================================================================
       # Cargo dependency ordering
       # ========================================================================
@@ -87,6 +102,8 @@ repos:
         # Retain vendor and exact root lockfile exclusions. The pinned Yarn
         # executable is checked by path, size and digest in the shared hook;
         # excluding its directory would also admit unreviewed executable bytes.
+        # The generated OpenAPI schema is checked by path and by equality with
+        # the generator's current output (verify-large-file-guard).
         exclude: (^third_party/detours-rs/|^yarn\.lock$)
         stages: [pre-commit, pre-push, manual]
         types: [file]
@@ -126,6 +143,17 @@ repos:
         # fixtures spawn their subprocesses with; weakening it would
         # re-expose the host repository, so it belongs in this list too.
         files: ^(?:\.gitattributes|\.pre-commit-config\.yaml|scripts/(?:hooks/check-crlf|test_check_crlf|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-large-file-guard
+        name: verify the large-file guard
+        # The guard accepts the generated OpenAPI schema by its exact path and
+        # by equality with the generator's output, and nothing else over the
+        # limit. The tests run the hook against a throwaway root with an
+        # injected generator, so they never build the crate.
+        entry: python3 -m unittest scripts.test_check_added_large_files
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/(?:check-added-large-files|cargo_disk_guard)|test_check_added_large_files)\.py)$
         pass_filenames: false
 
       - id: cargo-lock-is-locked
@@ -402,20 +430,6 @@ repos:
           exec python3 scripts/check_rust_gates_locked.py'
         language: system
         files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/hooks/.*\.py)$
-        pass_filenames: false
-
-      - id: verify-test-recipes-use-runner
-        name: verify Justfile test recipes run through run-test-suite.sh
-        # A bare `cargo nextest run` in a recipe is refused by the nextest
-        # resource guard, and a bare `cargo test` silently skips the runner's
-        # per-worktree isolation, disk pre-flight and leak checks. ~30 recipes
-        # had drifted into one shape or the other; this keeps them routed. The
-        # shell walker is shared with verify-rust-gates-locked, hence its files.
-        entry: >-
-          bash -c 'python3 -m unittest scripts/test_check_test_recipes_use_runner.py &&
-          exec python3 scripts/check_test_recipes_use_runner.py'
-        language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_(?:test_recipes_use_runner|rust_gates_locked)\.py)$
         pass_filenames: false
 
       - id: verify-cache-substitution-check
@@ -814,6 +828,18 @@ repos:
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-land-queue
+        name: verify the landing queue
+        # The queue is the only writer of `agents` in `queue` mode; a defect
+        # lands an ungated tree or drops work. The tests run real git
+        # repositories: two concurrent queue instances, races, R1-R3,
+        # conflicts, red attribution, timeouts and restarts. The real-gate
+        # class runs clippy and is left to `just test-land-queue`.
+        entry: python3 -m unittest scripts.test_land_queue.QueueTests scripts.test_land_queue.DiagnosticsTests scripts.test_land_queue.GitHubAppTests
+        language: system
+        files: ^scripts/(?:land_queue|test_land_queue|hook_test_env)\.py$
         pass_filenames: false
 
       - id: verify-clippy-hook-preload

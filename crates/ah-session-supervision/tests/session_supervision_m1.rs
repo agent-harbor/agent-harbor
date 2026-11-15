@@ -373,6 +373,47 @@ fn test_session_supervision_installed_runtime_requires_current_activation() -> R
     Ok(())
 }
 
+/// Section 3.1 rule 8: the payload is the loaded runtime, not the current
+/// pointer; the daemon payload fingerprint alone installs nothing.
+#[test]
+fn test_session_supervision_runtime_binds_loaded_version_not_current() -> Result<()> {
+    let log = TestLog::new("test_session_supervision_runtime_binds_loaded_version_not_current");
+    let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock();
+    let _restore = RuntimeEnvironmentRestore::clear();
+
+    // The fingerprint of a source-built daemon is not an installed marker.
+    RuntimeEnvironmentRestore::set("AH_DAEMON_PAYLOAD_VERSION", "0.0.0|bin:/x:1:2:3:4:5");
+    let source = resolve_current_managed_runtime("fingerprint-session", "ah-runtime")?;
+    assert!(source.store().is_none() && source.payloads().is_empty());
+
+    let directory = tempfile::tempdir()?;
+    let store = ActivationStore::open(directory.path())?;
+    let mut roots = Vec::new();
+    for name in ["rt-v1", "rt-v2"] {
+        let version = VersionId::new(name)?;
+        roots.push(store.stage_version(version.clone())?.commit()?);
+        store.activate_version(&version)?;
+    }
+    RuntimeEnvironmentRestore::set("AH_ACTIVATION_STORE", directory.path());
+    // No loaded root: the current activation (v2).
+    let current = resolve_current_managed_runtime("current-session", "ah-runtime")?;
+    assert_eq!(current.payloads()[0].version, "rt-v2");
+    // A loaded v1 while v2 is current pins v1.
+    RuntimeEnvironmentRestore::set("AH_RUNTIME_ROOT", &roots[0]);
+    let loaded = resolve_current_managed_runtime("loaded-session", "ah-runtime")?;
+    assert_eq!(loaded.payloads().len(), 1);
+    assert_eq!(loaded.payloads()[0].version, "rt-v1");
+    assert_eq!(
+        std::path::Path::new(&loaded.payloads()[0].root),
+        roots[0].as_path()
+    );
+    // A loaded version the store does not hold is not silently replaced.
+    RuntimeEnvironmentRestore::set("AH_RUNTIME_ROOT", directory.path().join("versions/ghost"));
+    assert!(resolve_current_managed_runtime("ghost-session", "ah-runtime").is_err());
+    log.record("loaded runtime bound; fingerprint alone is development");
+    Ok(())
+}
+
 fn admission(
     session_id: &str,
     state: SessionObligationState,

@@ -6,6 +6,8 @@
  *
  * This package provides tools for reading and writing .milestones.org files,
  * which are used to track progress on multi-milestone projects in Agent Harbor.
+ * Reading runs the `oq` CLI (https://github.com/agent-harbor/oq), which must be
+ * on `PATH` or named by `AH_OQ_BIN`; see `./oq.ts`.
  *
  * @example
  * ```typescript
@@ -55,6 +57,7 @@ export { StatusFileParseError } from './types.js';
 // Re-export parser functions
 export type { ParseStatusFileOptions } from './parser.js';
 export {
+  MILESTONES_SCHEMA_ASSET,
   parseStatusFile,
   parseStatusFileFromPath,
   getCurrentMilestone,
@@ -65,6 +68,19 @@ export {
   areAllTestsPassing,
   isMilestoneReady,
 } from './parser.js';
+
+// Re-export the oq CLI adapter (also used by @agent-harbor/workflow-sdk)
+export type { OqOptions, OqDiagnostic, OqValidation, AhLibAssetOptions } from './oq.js';
+export {
+  OQ_BIN_ENV,
+  OqError,
+  OqNotFoundError,
+  oqQuery,
+  oqValidate,
+  resolveAhLibAsset,
+  resolveOqCommand,
+  withTemporaryOrgFile,
+} from './oq.js';
 
 // Re-export writer functions
 export {

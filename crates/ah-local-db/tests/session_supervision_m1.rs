@@ -1995,6 +1995,197 @@ async fn test_session_supervision_legacy_explicit_model_remains_readable() -> Re
     result.with_context(|| log.hint())
 }
 
+/// SS-1 and `specs/Agent-Session-Supervision.md` section 3.1, rule 7: the
+/// obligation of a launch that allocates its own workspace is committed, naming
+/// the branch, before the workspace exists; its provisional capsule is replaced
+/// exactly once by the final one, by compare-and-swap, before any fence or pin
+/// depends on it, and the retention guard (`open_obligation_*`) names the
+/// branch for exactly as long as the obligation is open.
+#[tokio::test]
+async fn test_session_supervision_workspace_intent_capsule_binds_once_before_any_fence()
+-> Result<()> {
+    let log = TestLog::new(
+        "test_session_supervision_workspace_intent_capsule_binds_once_before_any_fence",
+    );
+    let result: Result<()> = async {
+        for (backend, db) in databases(&log).await? {
+            let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+            let activation = TestActivation::new()?;
+            let session_id = unique(&format!("workspace-intent-{backend}"));
+            let branch = format!("branch-{}", unique("intent"));
+
+            // The intent: the obligation names the branch, the capsule is
+            // provisional (the working directory is the source directory).
+            let mut provisional = activation.bind(admission(
+                &session_id,
+                nonterminal_state(
+                    &session_id,
+                    0,
+                    DesiredProgress::Progressing,
+                    ObservedExecution::Absent,
+                ),
+            ));
+            provisional.branch_id = Some(branch.clone());
+            provisional.owner_id = Some(branch.clone());
+            provisional.launch_capsule.revision = format!("capsule:{session_id}:provisional");
+            provisional.launch_capsule.working_directory = "/source/project".to_string();
+            provisional.launch_capsule.arguments = Vec::new();
+            provisional
+                .launch_capsule
+                .policy_settings
+                .insert("workspaceBinding".to_string(), "provisional".to_string());
+            let provisional_revision = provisional.launch_capsule.revision.clone();
+            let admitted = store.admit_start(&provisional).await?;
+            assert_eq!(admitted.branch_id.as_deref(), Some(branch.as_str()));
+            assert_eq!(admitted.start_phase, StartPhase::Planned);
+
+            // The retention guard names the branch while the obligation is open.
+            assert!(
+                SessionObligationStore::open_obligation_names_branch(db.pool(), &branch).await?,
+                "{backend}: an open obligation protects the branch it names"
+            );
+            assert!(
+                !SessionObligationStore::open_obligation_names_branch(db.pool(), "branch-other")
+                    .await?
+            );
+            assert!(
+                SessionObligationStore::open_obligation_branch_ids(db.pool())
+                    .await?
+                    .contains(&branch)
+            );
+
+            // The final capsule: the realized working directory and command.
+            let mut final_admission = provisional.clone();
+            final_admission.launch_capsule.revision = format!("capsule:{session_id}:final");
+            final_admission.launch_capsule.working_directory = "/branches/workspace".to_string();
+            final_admission.launch_capsule.arguments = vec![
+                "launch".to_string(),
+                "--cwd".to_string(),
+                "/branches/workspace".to_string(),
+            ];
+            final_admission
+                .launch_capsule
+                .policy_settings
+                .insert("workspaceBinding".to_string(), "bound".to_string());
+            // The capability is probed in the launcher's environment, which
+            // exists only now: the final admission may carry a different one.
+            final_admission.capability_revision = "capability:probed".to_string();
+            final_admission.agent_version_constraint = "=9.9.9".to_string();
+
+            // Refused: another branch, another runtime payload, a stale
+            // expected revision. None of them changes the stored capsule.
+            let mut other_branch = final_admission.clone();
+            other_branch.branch_id = Some("branch-other".to_string());
+            other_branch.owner_id = Some("branch-other".to_string());
+            assert!(
+                store.bind_launch_capsule(&provisional_revision, &other_branch).await.is_err(),
+                "{backend}: binding cannot move the obligation to another branch"
+            );
+            let mut other_payload = final_admission.clone();
+            other_payload.launch_capsule.activation_payloads[0].version = "agent-v2".to_string();
+            assert!(
+                store.bind_launch_capsule(&provisional_revision, &other_payload).await.is_err(),
+                "{backend}: binding cannot change the runtime payload"
+            );
+            assert!(
+                store
+                    .bind_launch_capsule("capsule:not-the-provisional", &final_admission)
+                    .await
+                    .is_err(),
+                "{backend}: the swap is conditional on the provisional revision"
+            );
+            let unchanged = store.get(&session_id).await?.context("obligation")?;
+            assert_eq!(
+                unchanged.launch_capsule.as_ref(),
+                Some(&provisional.launch_capsule)
+            );
+
+            // The bind replaces the capsule, nothing else, and replays.
+            let bound = store.bind_launch_capsule(&provisional_revision, &final_admission).await?;
+            assert_eq!(
+                bound.launch_capsule.as_ref(),
+                Some(&final_admission.launch_capsule)
+            );
+            assert_eq!(
+                bound.capability_revision.as_deref(),
+                Some("capability:probed"),
+                "{backend}: the bind records the probed capability"
+            );
+            assert_eq!(bound.agent_version_constraint.as_deref(), Some("=9.9.9"));
+            assert_eq!(bound.obligation_id, admitted.obligation_id);
+            assert_eq!(bound.branch_id, admitted.branch_id);
+            assert_eq!(bound.start_phase, StartPhase::Planned);
+            assert_eq!(bound.revision, admitted.revision + 1);
+            let replayed =
+                store.bind_launch_capsule(&provisional_revision, &final_admission).await?;
+            assert_eq!(
+                replayed.revision, bound.revision,
+                "{backend}: an exact replay writes nothing"
+            );
+
+            // Pins and the allocation fence follow the final capsule, and the
+            // fence closes the swap for good.
+            let receipt = store
+                .pin_persisted_payloads(&activation.store, &session_id, &activation.payloads)
+                .await?;
+            let (_, fence) = store.issue_allocation_fence(&final_admission, Some(&receipt)).await?;
+            assert!(fence.is_some());
+            let mut later = final_admission.clone();
+            later.launch_capsule.revision = format!("capsule:{session_id}:later");
+            assert!(
+                store
+                    .bind_launch_capsule(&final_admission.launch_capsule.revision, &later)
+                    .await
+                    .is_err(),
+                "{backend}: no capsule swap once an allocation fence exists"
+            );
+
+            // A terminal obligation no longer protects its branch.
+            let closed_session = unique(&format!("workspace-intent-closed-{backend}"));
+            let closed_branch = format!("branch-{}", unique("closed"));
+            let mut closed = activation.bind(admission(
+                &closed_session,
+                nonterminal_state(
+                    &closed_session,
+                    0,
+                    DesiredProgress::Progressing,
+                    ObservedExecution::Absent,
+                ),
+            ));
+            closed.branch_id = Some(closed_branch.clone());
+            closed.owner_id = Some(closed_branch.clone());
+            store.admit_start(&closed).await?;
+            assert!(
+                SessionObligationStore::open_obligation_names_branch(db.pool(), &closed_branch)
+                    .await?
+            );
+            let terminal = authorized_terminal_state(
+                &closed_session,
+                0,
+                ObservedExecution::Absent,
+                TerminalActionKind::Cancel,
+            );
+            assert!(store.commit_terminal(&terminal, 0).await?);
+            assert!(
+                !SessionObligationStore::open_obligation_names_branch(db.pool(), &closed_branch)
+                    .await?,
+                "{backend}: a terminal obligation releases the branch to the ordinary reapers"
+            );
+            assert!(
+                !SessionObligationStore::open_obligation_branch_ids(db.pool())
+                    .await?
+                    .contains(&closed_branch)
+            );
+            log.record(format!(
+                "{backend}: workspace intent binds once, retention guard follows"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
 #[tokio::test]
 async fn test_session_supervision_obligation_store_round_trip() -> Result<()> {
     let log = TestLog::new("test_session_supervision_obligation_store_round_trip");

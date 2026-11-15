@@ -620,6 +620,9 @@ pub(crate) fn layer_origin(
     let path = |path: &std::path::Path| path.display().to_string();
     match scope {
         Scope::System => Some(path(&resolved.paths.system)),
+        Scope::Managed => {
+            config_core::paths::managed_config_path(&resolved.paths.system).map(|p| path(&p))
+        }
         Scope::User => Some(path(&resolved.paths.user)),
         Scope::Repo => resolved.paths.repo.as_deref().map(path),
         Scope::RepoUser => resolved.paths.repo_user.as_deref().map(path),

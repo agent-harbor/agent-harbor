@@ -1,15 +1,18 @@
 ---
 status: Draft
-last_updated: 2026-10-11
+last_updated: 2026-11-15
 ---
 
 # The Spec Index Agent — which specs matter for a task
 
-> **Status:** ☐ Proposed; not implemented. Under [`FM-AREQ22`](Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal),
-> the Spec Index artifact is unified into the **Workspace Index (`.ah/workspace-index.md`)** and
-> held directly inside the [Manager Agent's cached prefix](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
-> (kept live via `ah agent monitor` diff hunks), eliminating the need for a separate `@spec-index`
-> oracle session for Manager decisions while preserving the maintainer and index artifact below.
+> **Status:** ◐ Partially implemented. Under [`FM-AREQ22`](Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal),
+> the Spec Index artifact is unified into the **[Workspace Index](#workspace-index)
+> (`.ah/workspace-index.md`)**, which Managers read directly in their
+> [cached prefix](Manager-Agent.md#the-managers-three-part-context-the-seed-and-the-zero-compaction-rolling-restart),
+> so Manager decisions need no separate `@spec-index` oracle session. ✓ Its
+> deterministic generator, [`ah spec bootstrap-index`](#ah-spec-bootstrap-index), is
+> implemented (`crates/ah-cli/src/spec/bootstrap_index.rs`). ☐ The optional oracle
+> (maintainer, oracle and `ah spec ask` below) remains proposed and is not implemented.
 
 ## Summary
 
@@ -30,7 +33,83 @@ It has two parts:
 - the **oracle**, a synthetic session that has read the index and answers questions
   in short-lived forks.
 
+## Workspace Index
+
+The committed workspace-root Workspace Index combines repository overview and
+specification discovery in the single file configured by
+`manager_agent.context.workspace-index-path` (default `.ah/workspace-index.md`). It
+is distinct from the optional oracle's server-held `spec-index` materialization
+described below. Managers consume the Workspace Index directly. An optional oracle
+may still use its own materialization; bootstrapping the Workspace Index does not
+create or contact an oracle or server.
+
+The bootstrap generator reads the workspace root repository and repositories nested
+beneath it. A repository is a directory containing a `.git` directory or Git
+worktree/submodule `.git` file; the explicitly selected workspace root is included
+even when it lacks Git metadata. Repository discovery walks real directories, skips
+symlinks and `.git`, `.repo`, `.repro`, `.direnv`, `.yarn`, `node_modules`,
+`target`, `vendor`, and cache/build-output directories, and never descends into an
+object store. Each discovered repository owns its root `README*` files plus Markdown
+files recursively under its `specs/` and `ah-lib/specs/` directories. A nested
+repository's files belong only to that nested repository. Readable Markdown
+specifications are indexed once by workspace-relative path; unrelated filesystem
+content is never indexed.
+
+Output is deterministic UTF-8 Markdown, grouped by repository and ordered by
+workspace-relative path, with no generated timestamp, absolute host path, model
+call, or server dependency. Part 1 begins with
+`# Part 1 — Workspace & Project Overview`, describes each repository using its
+README title and first prose paragraph when available, and links its README
+sources. Part 2 begins with `# Part 2 — Specification Index`, links every
+discovered specification once, and summarizes it from its heading and first prose
+paragraph when available. Markdown destinations are escaped for spaces and
+punctuation and are relative to the actual index output directory. A repository
+without README or specs remains visible in Part 1.
+
+## ah spec bootstrap-index
+
+```text
+ah spec bootstrap-index [OPTIONS]
+
+DESCRIPTION: Generate or refresh the workspace's deterministic Workspace Index
+and initialize its Manager Journal standing state.
+
+OPTIONS:
+  --workspace <path>   Workspace root to scan; default: the effective --repo
+                       directory, otherwise the current working directory.
+  --output <path>      Index output file; relative paths resolve from workspace
+                       root. Default: manager_agent.context.workspace-index-path.
+```
+
+The effective configuration uses the CLI's ordinary layered configuration
+resolution. The command leaves positional `ah spec <target>` and `ah spec status`
+behavior unchanged. An explicit `--output` may point outside the workspace. It
+creates missing output parent directories and writes the index through a
+same-directory temporary file and atomic rename after discovery and rendering
+succeed. An invalid workspace, unreadable owned input, failed directory traversal,
+malformed UTF-8 input, or unwritable output fails with a nonzero result naming the
+relevant path; a failure never replaces an existing index with partial output.
+Symlinks are not followed during discovery. An existing index output symlink is
+rejected.
+
+The standing-state location is
+`<manager_agent.context.manager-journal-dir>/standing-state.org`, resolved from the
+workspace root. If absent, the command creates it exclusively with a single
+`* Standing State` headline, a complete `:PROPERTIES:` drawer containing
+`:SCOPE: fleet` and `:REFS: <workspace-relative-index-coordinate>`, and a short
+initial body pointing to the generated index; the actual runtime-resolved
+manager-journal schema validates it before writing. The command never rewrites an
+existing standing-state file, timestamped entry, or manual journal state. If
+initial standing-state creation fails, the command reports failure rather than
+claiming successful initialization. Existing standing state is retained byte for
+byte on refresh. Both outputs are validated and prepared before either is
+published, with no transaction guarantee across the two filesystem writes.
+
 ## The Index
+
+This section describes the **optional oracle's materialized index**, which is not
+the [Workspace Index](#workspace-index) that Managers read and
+`ah spec bootstrap-index` generates.
 
 One Markdown file per workspace covering every spec in every enrolled repository:
 path, status, a dense summary of what the spec governs, and the terms and

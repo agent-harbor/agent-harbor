@@ -1,0 +1,31 @@
+#+TITLE: The mock-cloud AWS lane gives up before a loaded host reaches RunInstances
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 40b20b07df (clean) and with the NSP9 diff, nixos-ci-bare-003 at a load average of 80 to 100
+  :area: tests/mock-cloud/lib.sh (scenario_launch, LAUNCH_TIMEOUT)
+  :END:
+
+* Observed
+
+  =tests/mock-cloud/run.sh aws= (=AH_BIN= set to a debug =ah=) failed with
+  "Moto has no instances; RunInstances wire-shape not received" three times:
+  twice with the NSP9 build and once with a clean 40b20b07df build. The
+  captured =ah= output was empty each time. =scenario_launch= bounds the
+  launch at =MOCK_LAUNCH_TIMEOUT=, 15 s by default; with
+  =MOCK_LAUNCH_TIMEOUT=120= the same NSP9 binary passed (Moto recorded the
+  instance and the BI1 carrier round-tripped in its =UserData=).
+
+  So on a loaded host a debug =ah= does not reach the =RunInstances= call
+  within 15 s, the launch is killed, and the lane reports a missing request
+  as if the adapter had never sent it.
+
+* Expected
+
+  The lane tells "the adapter did not send the request" apart from "the
+  launch ran out of time": either it waits until the launch has passed the
+  create step (or failed) rather than for a fixed 15 s, or it reports the
+  timeout as a timeout. A missing request should not be reported when the
+  launch never got that far.
