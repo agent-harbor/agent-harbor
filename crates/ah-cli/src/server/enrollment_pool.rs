@@ -1317,10 +1317,14 @@ async fn run_enrollment_task(
             PreConnectRenewal::Dial => {}
             // Identity-Lifetimes.md §2 rule 4: the server will not renew this
             // serial, and an expired certificate is refused by the hub's TLS,
-            // so neither the renewal nor the dial is worth repeating. This is
-            // the same refused identity the `IdentityRefused` arm handles, met
-            // before the dial instead of after it.
-            PreConnectRenewal::Refused(reason) => {
+            // so a pool that can re-mint its own identity treats the refusal
+            // as final for the serial and recovers as the `IdentityRefused`
+            // arm does, met before the dial instead of after it. A pool that
+            // cannot re-mint (an operator row) does not end the enrollment on
+            // it: the same refusal answers causes the holder can remove (a
+            // client clock outside the proof's freshness window), so it backs
+            // off like any other failed renewal of an expired SVID, below.
+            PreConnectRenewal::Refused(reason) if config.remint.is_some() => {
                 match recover_refused_identity(
                     &name,
                     &entry,
@@ -1341,18 +1345,33 @@ async fn run_enrollment_task(
                     RecoveryDecision::Paused => continue,
                 }
             }
-            // The renewal could not run and the certificate has expired. The
-            // hub's TLS refuses an expired client certificate, and TLS 1.3
-            // reports that only after the client's half of the handshake is
-            // done, so the dial would look like a dropped `Hello` and be retried
-            // at the first backoff step. Back off along the schedule instead;
-            // the next attempt renews again.
-            PreConnectRenewal::ExpiredUnrenewed(reason) => {
-                let mut s = status.write().await;
-                s.state = RuntimeState::Lost;
-                s.record_error(reason);
-                s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
-                drop(s);
+            // The renewal could not run, or was refused to a pool that cannot
+            // re-mint, and the certificate has expired. The hub's TLS refuses
+            // an expired client certificate, and TLS 1.3 reports that only
+            // after the client's half of the handshake is done, so the dial
+            // would look like a dropped `Hello` and be retried at the first
+            // backoff step. Back off along the schedule instead; the next
+            // attempt renews again.
+            PreConnectRenewal::Refused(reason) | PreConnectRenewal::ExpiredUnrenewed(reason) => {
+                {
+                    let mut s = status.write().await;
+                    // A pause that landed during the renewal is the operator's
+                    // decision and outranks this task's view of the connection
+                    // (as in `recover_refused_identity`).
+                    if !matches!(s.state, RuntimeState::Paused) {
+                        s.state = RuntimeState::Lost;
+                    }
+                    s.record_error(reason);
+                    s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
+                }
+                // The hub spends a renewal proof under its signing second
+                // (serial, organization, `signed_at` in whole seconds) before
+                // it rotates the SVID, so a proof spent by a renewal that then
+                // failed with a 5xx makes a retry signed within the same
+                // second a replay, refused with the same `renewal_refused` a
+                // superseded serial gets. Waiting into the next second keeps a
+                // transient failure from being read as a final refusal.
+                wait_for_next_signing_second().await;
                 attempt = attempt.saturating_add(1);
                 back_off_before_next_attempt(&config, attempt, &status, &notify_reload).await;
                 continue;
@@ -1535,6 +1554,18 @@ async fn run_enrollment_task(
 
 /// Wait out the reconnect schedule's delay for `attempt` (§6.7.1), waking
 /// early on a reload.
+/// Sleep until the wall clock's next whole second, so the next SVID renewal
+/// proof is signed at a later `signed_at` than the one just spent
+/// (`svid_renewal::RenewableIdentity::renew` signs whole seconds; the hub keys
+/// spent proofs on them, `handlers/executor_enrollment.rs`).
+async fn wait_for_next_signing_second() {
+    let into_second = chrono::Utc::now().timestamp_subsec_millis();
+    let remaining = 1_000_u64.saturating_sub(u64::from(into_second.min(999)));
+    // A few milliseconds past the boundary, so a clock read at exactly the
+    // boundary on the other side is still in the next second.
+    tokio::time::sleep(Duration::from_millis(remaining + 5)).await;
+}
+
 async fn back_off_before_next_attempt(
     config: &PoolConfig,
     attempt: usize,
@@ -2304,9 +2335,11 @@ enum PreConnectRenewal {
     /// enrollment renews, or the renewal failed but the SVID is still valid.
     Dial,
     /// The SVID has expired and the server refused to renew it
-    /// ([`crate::server::svid_renewal::RenewalRefused`]). Final for the serial:
-    /// the caller treats the identity as refused, renews nothing more and does
-    /// not dial with it. Carries the reason for the status surface.
+    /// ([`crate::server::svid_renewal::RenewalRefused`]). Never dialed with. A
+    /// pool that can re-mint treats it as final for the serial and re-mints;
+    /// one that cannot backs off and asks again, as for
+    /// [`Self::ExpiredUnrenewed`] (Identity-Lifetimes.md §2 rule 4). Carries
+    /// the reason for the status surface.
     Refused(String),
     /// The renewal failed for a reason a later attempt may not meet (the server
     /// unreachable, a 5xx) and the SVID has expired, so the hub would refuse the
@@ -2323,8 +2356,9 @@ enum PreConnectRenewal {
 /// A failed renewal of an SVID that is still valid is logged and the attempt
 /// goes ahead. An expired SVID whose renewal failed is not dialed with
 /// ([`PreConnectRenewal`]): the hub's TLS refuses an expired client
-/// certificate, and the server's refusal to renew it is final for that serial
-/// (rule 4: "the key of an expired, superseded certificate renews nothing").
+/// certificate, and the server's refusal to renew it is told apart from a
+/// renewal that could not run (rule 4: "the key of an expired, superseded
+/// certificate renews nothing").
 async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) -> PreConnectRenewal {
     let org_id = derive_hello_identity(entry).await.org_id;
     let Some(identity) = renewable_identity(entry, &org_id) else {
@@ -2366,8 +2400,7 @@ async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) -> PreConnect
             enrollment = %name,
             serial = %refused.serial_hex,
             error = %refused,
-            "the server refused to renew this enrollment's expired SVID; not renewing or \
-             presenting that serial again"
+            "the server refused to renew this enrollment's expired SVID; not presenting it"
         );
         return PreConnectRenewal::Refused(format!("SVID renewal refused: {refused}"));
     }

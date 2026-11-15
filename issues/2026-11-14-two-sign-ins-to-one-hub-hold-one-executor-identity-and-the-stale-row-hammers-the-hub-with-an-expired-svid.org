@@ -122,3 +122,41 @@
   spawning one) to drop the loop. The =macbook-2012.home.arpa= row keeps its unbounded SVID
   and is not re-minted. =--json= reports =session_removed= and
   =fleet_enrollments_removed=; both should name the =.local= session and row.
+
+* Review follow-up (fixed in the second commit)
+
+  - A refused renewal is final only for a pool that can re-mint (auto rows).
+    An operator row backs off and asks again: the hub's =401 renewal_refused=
+    also answers a client clock outside the proof's freshness window, and
+    rule 4 keeps an expired, unrevoked identity non-terminal. Ending operator
+    rows on it would have been a policy change that no one approved.
+  - The hub spends a renewal proof under its whole-second =signed_at= before
+    it rotates the SVID (=handlers/executor_enrollment.rs=). After a 5xx, a
+    retry signed in the same second was refused as a replay, and a re-minting
+    pool read that as final. A failed renewal of an expired SVID now waits
+    into the next second before the next attempt.
+  - The no-dial back-off no longer overwrites a =Paused= state.
+
+* Follow-ups (not fixed here)
+
+  - *An expired identity the pool cannot renew still dials about once a
+    second.* This is a non-SPIFFE identity or one with no =bootstrap_source=:
+    =renew_before_connect= returns =Dial=, the hub's TLS alert 45 surfaces as
+    a non-persistent =HandshakeFailed=, and =attempt= resets to 1
+    (=enrollment_pool.rs=). Either check the leaf's expiry before every dial,
+    or classify alert 45 (certificate expired) as persistent.
+  - *A Hello-time "issuance row has expired" refusal ends the task instead of
+    renewing and retrying.* This is what makes
+    =executor_gateway_org_lease::a_local_daemon_kept_away_past_its_svid_lifetime_renews_and_reconnects_as_itself=
+    fail on the base commit (f070ae0c17) as well as with this fix: there were
+    three issuances and four dials, and the fourth dial presented a freshly
+    renewed 3 s SVID that had expired by the time =Hello= was checked. The
+    pool classifies that as =IdentityRefused=, and =PoolConfig::new= has no
+    re-mint, so the task ends. Rule 4 asks for renewal there. The test's 3 s
+    lifetime is also too tight for a loaded host.
+  - *A parked row's in-flight redemption can still become the newest
+    issuance.* Its token is withdrawn when it is parked, but a redemption
+    already in flight can complete afterwards. The next reconcile pass flips
+    the keeper once. Reconcile runs only at start, login, logout and the
+    declared-enrollment retry, so until then the pool can keep the stale
+    choice. That is harmless while the superseded SVID is unexpired.

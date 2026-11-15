@@ -30,7 +30,11 @@
 //! asks, which a real server would not count for the test. The pool's
 //! connector is a stub that records dials and never connects: these tests
 //! decide which rows the pool runs and whether a row dials at all, and a real
-//! QUIC access point adds nothing to either answer. Everything else (the
+//! QUIC access point adds nothing to either answer. The pool's re-mint
+//! recovery is `CountingRemint`, which counts calls and always fails
+//! transiently: the tests assert only that a refused serial is answered with a
+//! re-mint rather than a renewal or a dial, and the real self-enroll re-mint is
+//! covered end to end in `fleet_connect_m3.rs`. Everything else (the
 //! registry, the session store, the identity files, the pool's supervisor and
 //! renewal code) is the production code against a real temporary directory.
 //!
@@ -1274,21 +1278,27 @@ async fn test_a_second_sign_in_to_one_hub_parks_the_older_row_without_reminting_
 // =============================================================================
 
 /// A stand-in for the hub's `POST /api/v1/executors/enroll` that answers every
-/// SVID renewal with `status` and counts the requests. Mocked because the
+/// SVID renewal with `status` and records each proof's `signed_at`. Mocked
+/// because the
 /// behaviour under test is the enrollment's reaction to the answer, and the
 /// real hub's reasons for a `401 renewal_refused` (a superseded serial) are
 /// covered by `hosted_an_expired_superseded_svid_renews_nothing`.
 async fn start_renewal_refuser(
     status: axum::http::StatusCode,
-) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let renewals = Arc::new(AtomicUsize::new(0));
-    let counted = renewals.clone();
+) -> (
+    SocketAddr,
+    Arc<std::sync::Mutex<Vec<i64>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let renewals = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = renewals.clone();
     let app = Router::new().route(
         "/api/v1/executors/enroll",
-        post(move || {
-            let counted = counted.clone();
+        post(move |Json(body): Json<serde_json::Value>| {
+            let recorded = recorded.clone();
             async move {
-                counted.fetch_add(1, Ordering::SeqCst);
+                let signed_at = body["proof"]["signed_at"].as_i64().unwrap_or(i64::MIN);
+                recorded.lock().expect("renewals lock").push(signed_at);
                 (
                     status,
                     Json(json!({ "error": "renewal_refused", "detail": "the SVID renewal was refused" })),
@@ -1331,7 +1341,7 @@ async fn run_expired_enrollment(
     recovery: Option<Arc<CountingRemint>>,
     window: Duration,
 ) -> Result<(
-    usize,
+    Vec<i64>,
     Vec<String>,
     ah_cli::server::enrollment_pool::EnrollmentRuntimeStatus,
 )> {
@@ -1374,7 +1384,8 @@ async fn run_expired_enrollment(
     pool.shutdown().await;
     server.abort();
     let dials = connector.dials.lock().expect("dials lock").clone();
-    Ok((renewals.load(Ordering::SeqCst), dials, status))
+    let renewals = renewals.lock().expect("renewals lock").clone();
+    Ok((renewals, dials, status))
 }
 
 /// Identity-Lifetimes.md §2 rule 4: "the key of an expired, superseded
@@ -1384,23 +1395,27 @@ async fn run_expired_enrollment(
 /// both before every reconnect attempt: the hub logged a refused renewal and a
 /// refused handshake about once a second per stale row.
 ///
-/// Without a re-mint recovery (an operator row) the enrollment ends, as §6.7.1
-/// ends a revoked one. With one (the per-user daemon's auto rows) the episode
-/// re-mints under its own rate limit and still never redials the dead serial.
+/// With a re-mint recovery (the per-user daemon's auto rows) the refusal is
+/// final for the serial: the episode re-mints under its own rate limit and
+/// never renews or redials the dead serial. Without one (an operator row) the
+/// enrollment still never presents the expired certificate, but it does not
+/// end either: rule 4 keeps an expired, unrevoked identity non-terminal, and
+/// the same refusal answers a client clock outside the proof's freshness
+/// window, which the operator can fix. It backs off and asks again.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_refused_svid_renewal_is_final_for_that_serial() -> Result<()> {
     let log = TestLog::create("test_a_refused_svid_renewal_is_final_for_that_serial");
-    let window = Duration::from_millis(1500);
+    let window = Duration::from_millis(3000);
 
     let (renewals, dials, status) =
         run_expired_enrollment(axum::http::StatusCode::UNAUTHORIZED, None, window).await?;
     log.record(format!(
-        "no recovery: renewals={renewals} dials={dials:?} status={status:?}"
+        "no recovery: renewals={renewals:?} dials={dials:?} status={status:?}"
     ));
-    assert_eq!(
-        renewals,
-        1,
-        "a refused renewal must not be asked again for the same serial; {}",
+    assert!(
+        renewals.len() >= 2,
+        "without a re-mint the enrollment keeps asking at its backoff, not ending; \
+         renewals={renewals:?}; {}",
         log.context()
     );
     assert!(
@@ -1409,9 +1424,10 @@ async fn test_a_refused_svid_renewal_is_final_for_that_serial() -> Result<()> {
         log.context()
     );
     assert!(
-        status.svid_revoked
+        !status.svid_revoked
             && status.last_error.as_deref().is_some_and(|error| error.contains("renewal")),
-        "the refusal must be recorded on the status surface; status={status:?}; {}",
+        "the refusal must be recorded on the status surface, not as a revocation; \
+         status={status:?}; {}",
         log.context()
     );
 
@@ -1424,12 +1440,12 @@ async fn test_a_refused_svid_renewal_is_final_for_that_serial() -> Result<()> {
     .await?;
     let remints = recovery.remints.load(Ordering::SeqCst);
     log.record(format!(
-        "with recovery: renewals={renewals} dials={dials:?} remints={remints} status={status:?}"
+        "with recovery: renewals={renewals:?} dials={dials:?} remints={remints} status={status:?}"
     ));
     assert_eq!(
-        renewals,
+        renewals.len(),
         1,
-        "the recovering pool must not renew the refused serial again either; {}",
+        "the recovering pool must not renew the refused serial again; renewals={renewals:?}; {}",
         log.context()
     );
     assert!(
@@ -1453,21 +1469,32 @@ async fn test_a_refused_svid_renewal_is_final_for_that_serial() -> Result<()> {
 /// done, the failure looked like a dropped `Hello` and was redialled at the
 /// first backoff step, about once a second, forever. The enrollment must not
 /// dial, and must walk the reconnect schedule.
+///
+/// Each retry must also sign its proof in a later second than the last: the
+/// hub spends a proof under its whole-second `signed_at` before it rotates the
+/// SVID, so a retry after a 5xx signed within the same second is refused as a
+/// replay with the `renewal_refused` a superseded serial gets, which a
+/// re-minting pool would read as final.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_an_expired_svid_that_cannot_be_renewed_is_not_presented() -> Result<()> {
     let log = TestLog::create("test_an_expired_svid_that_cannot_be_renewed_is_not_presented");
     let (renewals, dials, status) = run_expired_enrollment(
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         None,
-        Duration::from_millis(1500),
+        Duration::from_millis(4500),
     )
     .await?;
     log.record(format!(
-        "renewals={renewals} dials={dials:?} status={status:?}"
+        "renewals={renewals:?} dials={dials:?} status={status:?}"
     ));
     assert!(
-        renewals >= 2,
-        "a transient renewal failure is retried; renewals={renewals}; {}",
+        renewals.len() >= 2,
+        "a transient renewal failure is retried; renewals={renewals:?}; {}",
+        log.context()
+    );
+    assert!(
+        renewals.windows(2).all(|pair| pair[0] < pair[1]),
+        "every retry must sign its proof in a later second; signed_at={renewals:?}; {}",
         log.context()
     );
     assert!(
