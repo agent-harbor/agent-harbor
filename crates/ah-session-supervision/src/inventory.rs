@@ -467,7 +467,7 @@ macro_rules! supported {
 pub const AGENT_RECOVERY_INVENTORY: &[AgentRecoveryInventoryEntry] = &[
     supported!(Codex, "codex/native_cli@0.154.0..=0.154.0"),
     supported!(Claude, "claude/native_cli@2.1.312..=2.1.312"),
-    unproven!(Copilot),
+    supported!(Copilot, "copilot/native_cli@1.0.40..=1.0.40"),
     supported!(Gemini, "gemini/native_cli@0.40.1..=0.40.1"),
     supported!(Opencode, "opencode/native_cli@1.14.31..=1.14.31"),
     supported!(Qwen, "qwen/native_cli@0.23.4..=0.23.4"),

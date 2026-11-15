@@ -38,6 +38,7 @@
 #![warn(missing_docs)]
 
 pub mod device;
+pub mod environment;
 pub mod error;
 pub mod hex;
 pub mod keystore_prompt;
@@ -57,6 +58,9 @@ pub use device::{
     EnrollmentRequest, EnrollmentUpload, Fingerprint, GeneratedDevice, PassphraseBackend,
     PendingDeviceEnrollment, ThisDevice, UnlockBackend, generate_device, new_enrollment_request,
     sign_device_invite, verify_device_invite,
+};
+pub use environment::{
+    VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV, passphrase_from_environment,
 };
 pub use error::{Result, VaultError};
 pub use object::{

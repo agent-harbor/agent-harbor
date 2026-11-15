@@ -149,9 +149,18 @@ fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
     vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("F4"));
     vm.switch_affordance_short = ah_tui::switchable::switch_label_to_activity_short();
     vm.live_status = Some(LiveStatusRow {
-        leader_caption: ah_tui::live_keys::leader_caption(&keymap),
-        leader_caption_short: ah_tui::live_keys::leader_caption_short(&keymap),
-        leader_key: ah_tui::live_keys::leader_caption_key(&keymap),
+        leader_caption: ah_tui::live_keys::leader_caption(
+            &keymap,
+            ah_tui::live_keys::LeaderForm::Plain,
+        ),
+        leader_caption_short: ah_tui::live_keys::leader_caption_short(
+            &keymap,
+            ah_tui::live_keys::LeaderForm::Plain,
+        ),
+        leader_key: ah_tui::live_keys::leader_caption_key(
+            &keymap,
+            ah_tui::live_keys::LeaderForm::Plain,
+        ),
         ..LiveStatusRow::default()
     });
 }
@@ -182,11 +191,11 @@ fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB Ctrl+^ AH commands",
+        words, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB Ctrl+6 AH commands",
         "compact health labels and the short caption, no switch affordance"
     );
     assert!(
-        row.ends_with("Ctrl+^ AH commands"),
+        row.ends_with("Ctrl+6 AH commands"),
         "the leader caption stays docked at the right edge: {row:?}"
     );
 }

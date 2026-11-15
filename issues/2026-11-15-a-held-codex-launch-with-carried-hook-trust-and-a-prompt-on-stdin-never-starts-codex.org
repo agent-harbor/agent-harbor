@@ -1,0 +1,41 @@
+#+TITLE: A held Codex launch with carried hook trust and a prompt on stdin never starts Codex
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor =agents= @ 5cb120c711 (source reading; found while fixing the Codex HTTP-only provider binding)
+  :area: crates/ah-agents/src/codex_hook_trust.rs (merge_hook_states_into_args); crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs (codex_args_with_carried_hook_trust); crates/ah-agents/src/prompt_stdin.rs
+  :END:
+
+* Observed
+
+  =merge_hook_states_into_args= adds the user's carried hook trust as
+  =-c hooks={...}= at index 0 of the prepared command's arguments, when no
+  =hooks== override is there yet. A non-interactive Codex launch is wrapped
+  by =wrap_command_with_prompt_stdin_shell=: its program is =sh= and its
+  arguments start =-c <script> <name> <prompt-file> <codex> ...=. The
+  splice yields =sh -c hooks={...} -c <script> ...=. =sh= runs
+  =hooks={...}= as its command string, which is an assignment, and exits 0.
+  Codex never starts, and the launch looks successful.
+
+  It applies to a remote-mode Codex launch on a held login (the placeholder
+  directory re-keys hook trust, decision Q101) with a prompt read from
+  stdin, whenever the user has trusted hooks in =~/.codex= or in the
+  prepared configuration directory.
+
+  The same placement broke the HTTP-only provider binding (=-c
+  model_providers...= at index 0 gave =sh: model_providers...: command not
+  found=), and was fixed there by placing the overrides among Codex's own
+  arguments (=ah_agents::codex::bind_http_provider_to_login=).
+
+* Expected
+
+  Carried hook trust reaches Codex's own arguments whatever wraps it, and a
+  launch whose agent never ran does not exit 0.
+
+* Repro
+
+  The e2e harness of =crates/ah-cli/tests/held_login_remote_launch_e2e.rs=,
+  with a trusted hook in the managed =~/.codex/hooks.json= of the device and
+  the stand-in Codex: the stand-in is never run.
