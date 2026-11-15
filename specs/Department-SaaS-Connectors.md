@@ -1479,6 +1479,44 @@ those categories.
    `publication.approve`, `legal.approve`), the remaining role spend envelope,
    and **Approve & Execute** / **Reject with Feedback** actions.
 
+✓ Read-only parts of both, built in M6 (agent-proposed, pending human
+approval). The Marketplace route (`webui/app/src/routes/(app)/marketplace.tsx`)
+has a **Department Connectors** tab beside its Extras tab. It reads the
+connector and preset catalogs (`GET /api/v1/extensions?category=saas-connector`
+and `?category=department-preset`, [REST: Extensions](REST-Service/API.md#extensions))
+and groups them:
+
+- a connector by its `[connector_policy] department`: `finance` in **Finance
+  & Billing**, `marketing` in **Marketing & CRM**, and `legal` and `ops` in
+  **Legal & Knowledge** (the catalog's "Legal, Ops & Knowledge": the Notion
+  connector serves `ops`). A connector of any other department, which an
+  installed Extension may declare, is shown in a fourth group, **Other
+  Departments**, so that no connector is hidden;
+- a preset in the group all of its listed members share; a preset whose
+  members span groups, or none of whose members is listed, is in **Other
+  Departments**. A member that no catalog entry lists is shown as not
+  offered.
+
+Each connector card shows its access-policy mode (the catalog's `accessMode`:
+the mode a launch uses unless an option value overrides it, marked as a
+default when an option selects it), its allowed egress hosts, and its
+read-only, write-gated (each with its approval category) and forbidden tools.
+Below the groups, the held write-gated calls of `GET /api/v1/proposals`
+(filtered by status, `pending` first) are shown as read-only cards: the exact
+arguments that run on approval (one row per leaf, values as JSON), the
+requesting session, the approval-category badge, the amount, the approval
+route (`routing.levels` with their people, who covers the amount, and the
+notified level), escalations, the decision, and the execution state with its
+receipt. A server that answers `404` (a multi-tenant server) is reported as
+serving no proposals.
+
+Not built, because open operator decisions govern them: the vault credential
+health badge and the "remaining role spend envelope" (decision R: no endpoint
+reports credential status, and no ledger holds a remaining envelope), the
+**Configure Credentials** wizard (decisions H and F), and any way to decide a
+proposal from the WebUI, including the **Approve & Execute** / **Reject with
+Feedback** actions (decision Q).
+
 ## Cross-References
 
 - [Extensions](Extensions.md) — `extension.toml` manifest schema, `depends_on`, options, and credential injection
@@ -1509,6 +1547,7 @@ and M6; the triggers and the finance and marketing presets are later):
 - The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
 - The marketing and CRM connectors (M5): `hubspot.rs`, `salesforce.rs` (bounded SOQL), `google_analytics.rs` (CTR anomaly detection) and `cms_social.rs` (local preview) in the same directory, with the shared JSON client `JsonApi` in `support.rs`; the packages: [`ah-lib/extensions/hubspot-crm/`](../ah-lib/extensions/hubspot-crm/), [`salesforce-crm/`](../ah-lib/extensions/salesforce-crm/), [`google-analytics-search-console/`](../ah-lib/extensions/google-analytics-search-console/), [`cms-social-publisher/`](../ah-lib/extensions/cms-social-publisher/)
 - The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
+- The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
 ## Key Integration Tests
@@ -1539,3 +1578,5 @@ and M6; the triggers and the finance and marketing presets are later):
 - [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
+- [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy and access mode, the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
+- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts and tiers, and renders held proposals read-only (parameters, authority, route, decision, receipt) with no decision control

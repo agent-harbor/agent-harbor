@@ -12,6 +12,7 @@ pub mod account_picker;
 pub mod approvals;
 pub mod bindings;
 pub mod channels;
+pub mod connector_catalog;
 pub mod context_breakdown;
 pub mod cross_agent_messaging;
 pub mod direct_sessions;
@@ -58,6 +59,7 @@ pub use ah_domain_types::{
 pub use approvals::*;
 pub use bindings::*;
 pub use channels::*;
+pub use connector_catalog::*;
 pub use context_breakdown::*;
 pub use cross_agent_messaging::*;
 pub use direct_sessions::*;
@@ -457,6 +459,12 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::TemplateEscalationNode,
             org::WorkspaceTemplateExtension,
             org::WorkspaceTemplateCatalogResponse,
+            connector_catalog::ConnectorWriteGatedToolNode,
+            connector_catalog::ConnectorPolicyNode,
+            connector_catalog::ConnectorAccessModeNode,
+            connector_catalog::ConnectorCatalogExtension,
+            connector_catalog::ConnectorCatalogResponse,
+            connector_catalog::ExtensionCategoryCatalogResponse,
             org::ApplyWorkspaceTemplateRequest,
             org::ApplyWorkspaceTemplateResponse,
             org::OrgRoleNode,

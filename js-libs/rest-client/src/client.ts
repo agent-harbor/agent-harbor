@@ -75,6 +75,10 @@ import type {
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
   WorkspaceTemplateCatalogResponse,
+  ConnectorCatalogResponse,
+  ConnectorProposal,
+  ConnectorProposalListQuery,
+  ConnectorProposalListResponse,
   ApplyWorkspaceTemplateRequest,
   ApplyWorkspaceTemplateResponse,
   EnrollWorkspaceRequest,
@@ -3540,6 +3544,55 @@ export class ApiClient {
    */
   async listWorkspaceTemplates(): Promise<WorkspaceTemplateCatalogResponse> {
     return this.request('/extensions?category=workspace-template');
+  }
+
+  /**
+   * Lists the installed and built-in Department SaaS Connectors
+   * (`GET /api/v1/extensions?category=saas-connector`) with their connector
+   * policy summary. It carries no credential status.
+   *
+   * @returns The connector catalog and any unreadable-manifest problems
+   */
+  async listSaasConnectors(): Promise<ConnectorCatalogResponse> {
+    return this.request('/extensions?category=saas-connector');
+  }
+
+  /**
+   * Lists the installed and built-in Department Presets
+   * (`GET /api/v1/extensions?category=department-preset`) with their members.
+   *
+   * @returns The preset catalog and any unreadable-manifest problems
+   */
+  async listDepartmentPresets(): Promise<ConnectorCatalogResponse> {
+    return this.request('/extensions?category=department-preset');
+  }
+
+  /**
+   * Lists write-gated connector tool proposals, oldest first
+   * (`GET /api/v1/proposals`). Served by single-user servers only; a
+   * multi-tenant server answers 404.
+   *
+   * @param query - Optional department and status filters
+   * @returns The matching proposals
+   */
+  async listConnectorProposals(
+    query: ConnectorProposalListQuery = {},
+  ): Promise<ConnectorProposalListResponse> {
+    const params = new URLSearchParams();
+    if (query.department) params.set('department', query.department);
+    if (query.status) params.set('status', query.status);
+    const suffix = params.toString();
+    return this.request(suffix ? `/proposals?${suffix}` : '/proposals');
+  }
+
+  /**
+   * One write-gated connector tool proposal (`GET /api/v1/proposals/{id}`).
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @returns The proposal
+   */
+  async getConnectorProposal(id: string): Promise<ConnectorProposal> {
+    return this.request(`/proposals/${encodeURIComponent(id)}`);
   }
 
   /**

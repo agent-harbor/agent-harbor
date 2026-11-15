@@ -9617,6 +9617,166 @@ export interface WorkspaceTemplateCatalogResponse {
   problems: string[];
 }
 
+// =============================================================================
+// Department Connector catalog
+// (`GET /api/v1/extensions?category=saas-connector|department-preset`)
+// =============================================================================
+
+/** One `write_gated_tools` rule of a connector policy. */
+export interface ConnectorWriteGatedToolNode {
+  tool: string;
+  /** `spend.approve`, `publication.approve` or `legal.approve` */
+  approvalCategory: string;
+  /** The argument path of the amount checked against spend envelopes */
+  amountField?: string;
+  /** The workspace-relative directory proposal artifacts are written to */
+  artifactDir: string;
+}
+
+/** A `saas-connector` Extension's `[connector_policy]`, as written. */
+export interface ConnectorPolicyNode {
+  /** `finance`, `marketing`, `legal`, `ops`, … */
+  department: string;
+  allowedEgressHosts: string[];
+  shieldPatterns: string[];
+  readOnlyTools: string[];
+  writeGatedTools: ConnectorWriteGatedToolNode[];
+  /** `*` forbids every tool that is not read-only */
+  forbiddenTools: string[];
+}
+
+/** The `--mode` the connector server is started with. */
+export interface ConnectorAccessModeNode {
+  /** `read-only` or `write-gated`; absent when the option has no default */
+  default?: string;
+  /** The option key when the mode is selectable; absent when fixed */
+  option?: string;
+  /** The selectable modes, or the one fixed mode */
+  values: string[];
+}
+
+/** A `saas-connector` or `department-preset` Extension. */
+export interface ConnectorCatalogExtension {
+  name: string;
+  title?: string;
+  version: string;
+  description: string;
+  categories: string[];
+  source: 'built-in' | 'installed';
+  /** A preset's members, in declaration order */
+  dependsOn: string[];
+  /** Present for a `saas-connector` */
+  connectorPolicy?: ConnectorPolicyNode;
+  accessMode?: ConnectorAccessModeNode;
+}
+
+/** `GET /api/v1/extensions?category=saas-connector|department-preset`. */
+export interface ConnectorCatalogResponse {
+  extensions: ConnectorCatalogExtension[];
+  /** One line per Extension whose manifest could not be read */
+  problems: string[];
+}
+
+// =============================================================================
+// Write-gated connector tool proposals (`GET /api/v1/proposals[/{id}]`).
+// The server's `Proposal` is snake_case on the wire.
+// =============================================================================
+
+/** A proposal's decision state. */
+export type ConnectorProposalStatus = 'pending' | 'approved' | 'rejected';
+
+/** One level of a proposal's approval route. */
+export interface ConnectorProposalRoutedLevel {
+  role: string;
+  people: string[];
+  /** Those whose spend envelope covers the amount */
+  covering: string[];
+  role_covers?: boolean;
+}
+
+/** Where a proposal was routed. */
+export interface ConnectorProposalRouting {
+  category: string;
+  amount_usd?: number;
+  chain: string[];
+  levels: ConnectorProposalRoutedLevel[];
+  /** Index into `levels` approvers were notified at */
+  notify_level?: number;
+  /** `unrestricted`, `routed`, `envelope_exhausted` or `no_approver` */
+  outcome: string;
+}
+
+/** The decision, once made. */
+export interface ConnectorProposalDecision {
+  subject: string;
+  person?: string;
+  at: string;
+  note?: string;
+}
+
+/** An over-envelope approval attempt that was escalated. */
+export interface ConnectorProposalEscalation {
+  from_subject: string;
+  from_person?: string;
+  to_role?: string;
+  at: string;
+}
+
+/** The receipt of an ended execution. */
+export interface ConnectorProposalReceipt {
+  /** `effect_performed`, `execution_failed` or `dispatch_failed` */
+  outcome: string;
+  idempotency_key: string;
+  status?: number;
+  response: unknown;
+  at: string;
+  attempts: number;
+}
+
+/** Where an approved proposal's effect stands. */
+export interface ConnectorProposalExecution {
+  /** `not_started`, `executing`, `executed`, `failed` or `ambiguous` */
+  state: string;
+  receipt?: ConnectorProposalReceipt;
+  retryable?: boolean;
+  reason?: string;
+}
+
+/** A held write-gated tool call. */
+export interface ConnectorProposal {
+  /** `prop_<ULID>` */
+  id: string;
+  extension: string;
+  department: string;
+  tool: string;
+  approval_category: string;
+  /** The exact tool-call arguments that run on approval */
+  arguments: unknown;
+  amount_usd?: number;
+  session_id?: string;
+  artifact_path: string;
+  summary: string;
+  supporting_documents: string[];
+  created_at: string;
+  routing: ConnectorProposalRouting;
+  status: ConnectorProposalStatus;
+  decision?: ConnectorProposalDecision;
+  escalations: ConnectorProposalEscalation[];
+  execution: ConnectorProposalExecution;
+}
+
+/** `GET /api/v1/proposals`. */
+export interface ConnectorProposalListResponse {
+  /** Oldest first */
+  proposals: ConnectorProposal[];
+}
+
+/** The filters of `GET /api/v1/proposals`. */
+export interface ConnectorProposalListQuery {
+  department?: string;
+  status?: ConnectorProposalStatus;
+}
+
 /**
  * Body of `POST /api/v1/workspaces/{id}/template`: the server-side
  * `ah workspace init --template [--set k=v] [--with c] [--dry-run]`. It names

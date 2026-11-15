@@ -1986,6 +1986,24 @@ impl RestClient {
         self.get("/api/v1/inbox").await
     }
 
+    /// The Department SaaS Connector catalog
+    /// (`GET /api/v1/extensions?category=saas-connector`): every installed and
+    /// built-in `saas-connector` Extension with its connector policy summary.
+    pub async fn list_saas_connectors(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::ConnectorCatalogResponse> {
+        self.get("/api/v1/extensions?category=saas-connector").await
+    }
+
+    /// The Department Preset catalog
+    /// (`GET /api/v1/extensions?category=department-preset`): every installed
+    /// and built-in `department-preset` Extension with its `depends_on`.
+    pub async fn list_department_presets(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::ConnectorCatalogResponse> {
+        self.get("/api/v1/extensions?category=department-preset").await
+    }
+
     /// Hold a write-gated connector tool call as an approval proposal
     /// (`POST /api/v1/proposals`): the Connector Tool Gateway's entry point.
     pub async fn create_proposal(

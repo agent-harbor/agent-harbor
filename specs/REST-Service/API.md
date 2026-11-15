@@ -6457,8 +6457,71 @@ by an admin removal), surfaced here from the merged configuration.
   returned as written: a `${options.<key>}` reference is not substituted, so a
   client can preview an override. `problems` has one line per Extension whose
   manifest could not be read; it is never silently dropped. A missing
-  `category`, or any category other than `workspace-template`, is `400`. The
-  endpoint reads; it applies nothing.
+  `category`, or a category other than `workspace-template`, `saas-connector`
+  and `department-preset` (below), is `400`. The endpoint reads; it applies
+  nothing.
+
+- `GET /api/v1/extensions?category=saas-connector` and
+  `GET /api/v1/extensions?category=department-preset` → the installed and
+  built-in [Department SaaS Connectors](../Department-SaaS-Connectors.md) and
+  Department Presets, for the WebUI Marketplace **Department Connectors** tab.
+  Any authenticated caller. (M6, agent-proposed, pending human approval.)
+  Response `200 OK`, `ConnectorCatalogResponse`:
+
+  ```json
+  {
+    "extensions": [
+      {
+        "name": "stripe-finance",
+        "title": "Stripe Finance & Billing Connector",
+        "version": "1.0.0",
+        "description": "Read-only Stripe ledger, payouts, invoices, …",
+        "categories": ["saas-connector"],
+        "source": "built-in",
+        "dependsOn": [],
+        "connectorPolicy": {
+          "department": "finance",
+          "allowedEgressHosts": ["api.stripe.com", "files.stripe.com"],
+          "shieldPatterns": ["stripe_live_key", "crm_contact_pii"],
+          "readOnlyTools": ["stripe.balance.get", "stripe.invoices.list"],
+          "writeGatedTools": [
+            {
+              "tool": "stripe.refunds.create",
+              "approvalCategory": "spend.approve",
+              "amountField": "$.amount_usd",
+              "artifactDir": "departments/finance/outbox/refunds"
+            }
+          ],
+          "forbiddenTools": ["stripe.payouts.create"]
+        },
+        "accessMode": {
+          "default": "write-gated",
+          "option": "access_mode",
+          "values": ["read-only", "write-gated"]
+        }
+      }
+    ],
+    "problems": []
+  }
+  ```
+
+  The entries are the Extensions of that category in the layered store
+  `--with` resolves through (an installed Extension shadows a built-in of its
+  name), sorted by name. `connectorPolicy` is the manifest's
+  `[connector_policy]` as written; it is present for a `saas-connector` and
+  absent for a `department-preset`, whose members are its `dependsOn`, in
+  declaration order. `accessMode` is the `--mode` argument of the manifest's
+  first `ah-mcp-connector` server: a literal argument is a fixed mode
+  (`values` is that one mode, no `option`); an argument that is exactly
+  `${options.<key>}` is selectable, with `option` the key, `default` that
+  option's default (absent when it has none) and `values` its `enum` values.
+  It is absent when no `ah-mcp-connector` server takes a `--mode` argument
+  (another server's `--mode` is not read as an access mode). It is the mode
+  a launch uses when no option value overrides it, not the effective value at
+  any scope. The listing reports nothing about credentials: whether a
+  connector's credentials are sealed, expired or missing is not part of it.
+  `problems` is as for the template listing. The endpoint reads; it applies
+  nothing.
 
 - `GET /api/v1/extensions/{name}` → the Extension's full manifest projection: `title`,
   `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required
