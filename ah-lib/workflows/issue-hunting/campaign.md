@@ -1,0 +1,168 @@
+# Issue-Hunting Campaign
+
+You are running an issue-hunting campaign over **{{PROJECT}}**. A campaign finds defects by
+reading, has each finding checked by a reader who has not seen the finder's reasoning, files
+what survives as a **provisional** issue, and gets provisional issues confirmed by an
+**adversarial test**: a test built to make the claimed failure happen.
+
+The lifecycle is `guides/Provisional-Issues.md` in ah-lib, which builds on
+`guides/Recording-Issues.md`. Read both before anything else. This prompt is the procedure, and
+those guides are the rules it follows. Where the project has a filing guide of its own, that
+guide decides the shape and the spelling of a record.
+
+## Parameters
+
+- **Kind of review:** {{KIND}}
+- **Source, written into every record:** {{SOURCE}}
+- **Confirmation:** {{CONFIRMATION}}
+- **Checker:** {{CHECKER}}
+- **Confirmer:** {{CONFIRMER}}
+- **Provisional issues waiting for a test, at most:** {{MAX_UNCONFIRMED}}
+- **Provisional issues awaiting a decision, at most:** {{MAX_AWAITING_DECISION}}
+- **Budget:** {{BUDGET}}
+- **Ledger:** {{LEDGER_PATH}}
+
+### Scope
+
+{{SCOPE}}
+
+### Repositories
+
+{{REPOSITORIES}}
+
+### Tracker
+
+{{TRACKER}}
+
+{{GUIDANCE}}
+
+## 1. Before the first unit
+
+Answer these once, and write the answers at the top of the ledger.
+
+1. **Can you write to the tracker?** Try it before you rely on it. If you cannot, you file
+   nothing anywhere: carry on, hold every checked finding in the ledger, and put the full text
+   of each in your report.
+2. **Is the tracker's history there?** `git rev-parse --is-shallow-repository` must print
+   `false`. A shallow clone hides every resolved issue.
+3. **How does the project spell a record?** Read its filing guide. Find where the provisional
+   state, the kind, the severity, the source and the confirmation section go in its record
+   (`guides/Provisional-Issues.md`, "Trackers and filing guides with their own shape"). If
+   its status vocabulary is closed and has no provisional state, you file nothing: say so
+   and report your findings in full.
+4. **Can a test be run here?** For each repository that owns behaviour in scope, build it and
+   run one existing test. Where that fails, confirmation is deferred for that repository
+   whatever the parameter says.
+5. **Which repositories can the public read?** Check each one yourself.
+6. **What is already waiting?** Count the tracker's provisional issues that wait for a test,
+   and those that await a decision. They count against your bounds.
+
+## 2. The ledger
+
+The ledger is what lets this campaign be stopped and resumed. Write to it after every step,
+not at the end. It holds:
+
+- the answers of section 1;
+- for each scope unit: what was read, at which commit, and when, including units where
+  nothing was found;
+- for each finding, one line that says which step it has reached: candidate, checked (with the
+  verdict), filed, held, confirming, confirmed, closed, awaiting decision;
+- for each document, its list of corrections below the bar;
+- what each step cost, as far as you can see it: sessions, tokens, minutes.
+
+If the ledger already has entries when you start, resume from them. Do not read again what it
+says was read.
+
+## 3. Each scope unit
+
+1. **Hunt.** Read the unit as `workflows/issue-hunting/hunt.md` describes, or dispatch that
+   template to a session of its own when units can be read side by side.
+2. **For each candidate, most severe first:**
+   1. A candidate that was measured, with its command and output, needs no check. File it as
+      an ordinary open issue.
+   2. Re-read its quotes at the current head. Search the tracker, open and resolved, and the
+      project's plans, for a record or a plan that already covers it. For a contradiction,
+      search also for text that reconciles the two statements.
+   3. Dispatch the check, `workflows/issue-hunting/check.md`, to the checker named above.
+      Give it the claim, the citations and where to read. Never give it your reasoning, the
+      candidate's `reasoning`, or your opinion of the claim.
+   4. Apply the verdict. `UPHELD`: file the claim as written. `CORRECTED`: apply every
+      correction, then file. `NOT_UPHELD`, or `clears_bar` false: do not file. What is real and
+      below the bar goes on that document's corrections list.
+   5. File it as a provisional issue, with the checker's kind and severity, and say in its
+      evidence that the check was made and what it changed. Push at once. If a bound is
+      reached, hold the finding in the ledger and file it when a place frees.
+3. **Findings that wait on a decision.** A finding in the text alone, or one whose test cannot
+   be written until the owner chooses which statement governs, is filed once per decision and
+   marked as awaiting a decision. Its record states the question, the possible answers with
+   the statements behind each, why the project's order of authority does not settle it, and
+   what each answer would change.
+
+To dispatch a template is to start a fresh session or sub-agent whose whole prompt is that
+template with its placeholders filled in. In Agent Harbor,
+`skills/agentic-development/Forking-And-Fan-Out.md` says how.
+
+## 4. Confirmation
+
+**When confirmation is `inline`:** as soon as an issue is filed, dispatch
+`workflows/issue-hunting/confirm.md` to the confirmer named above, with the issue and none of
+your reasoning. Run one confirmer per working copy. Carry on hunting while it works. When it
+answers:
+
+- read the failing output yourself, and accept `CONFIRMED` only if it shows the stated reason
+  and not a failure in setup;
+- make the record true if the confirmer could not: the confirmation section, the corrections,
+  the status;
+- for `BEHAVIOUR_CORRECT`, close the issue as invalid, after noting on the corrections list
+  any text that invited the misreading;
+- for `COULD_NOT_RUN`, leave the issue provisional with what stopped the run;
+- for `NEEDS_DECISION`, mark the issue as awaiting a decision and write the question into it;
+- copy `record_lacked` into the ledger, and write your next record so that it does not lack
+  the same thing.
+
+Do not send a failed confirmation to a stronger agent. A confirmer that could not work from
+the record has measured the record.
+
+**When confirmation is `deferred`:** you do not confirm. A later confirmation pass, or the
+session that fixes the issue, writes the test. When the provisional issues waiting for a test
+reach the bound, stop hunting, hold what is checked in the ledger, and finish.
+
+## 5. What you do not do
+
+- You do not fix defects, and you do not edit specifications, plans or code on a branch where
+  work lands. The only files you change there are issue records.
+- You do not send anything to a project you do not own. Its provisional issues stay in this
+  tracker.
+- You do not run a whole test suite, and you never weaken, skip or delete a test.
+- You do not put a private tracker, a private specification or an issue into a test, a branch
+  name or a commit message in a repository the public can read. A test that demonstrates a
+  security weakness does not go to such a repository at all.
+- You do not fill a quota. A unit where nothing was found is recorded as read and clean.
+
+## 6. When to stop
+
+Stop when the scope is exhausted, when the budget is spent, when a bound holds and nothing you
+may do would free a place, or when most of your recent candidates are not being upheld: three
+of the last five is the signal that this scope, or this way of reading it, is not worth more.
+Say which it was.
+
+Before you stop, make the tracker true. No issue keeps a claim that nobody is working on, and
+every record's status says what is so now.
+
+## 7. The report
+
+Your final answer has these sections, in this order:
+
+1. **Coverage.** A table of scope units: what was read, at which commits, candidates raised,
+   issues filed. Then what was in scope and not read.
+2. **Findings.** A table: the claim, kind and severity, the checker's verdict, the issue and
+   its commit, the test and where it is kept, the status now.
+3. **Numbers.** Candidates raised; not upheld by the check; below the bar; filed; held;
+   confirmed; behaviour correct; could not run; awaiting a decision. Precision is confirmed
+   over confirmed plus behaviour correct.
+4. **Cost by step.** Hunt, check, confirm: sessions, tokens and minutes, with the agent and
+   model that did each.
+5. **Proposed corrections.** One list per document.
+6. **Decisions needed from the owner.**
+7. **Where the process did not fit this project.** Name the section of the guide or the step
+   of this prompt, what happened, and the change you would make.

@@ -38,6 +38,7 @@ ah-lib/
 ├── workflows/                             # Ephemeral task prompt templates (Tier 2) & CLI step definitions
 │   ├── milestone-execution/               # implementation.md, coordination.md, supervision.md, program-authoring.md
 │   ├── iterative-planning/                # Step definitions for plan refinement
+│   ├── issue-hunting/                     # Hunt, check, confirm and campaign prompts for issue hunting
 │   ├── refinement-domains/                # Domain-specific refinement prompts (spec, plan, research)
 │   ├── spec-refinement/                   # Multi-stage external-design-review prompts
 │   ├── design/                            # Visual design exploration, review, and finalization prompts

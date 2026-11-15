@@ -40,6 +40,7 @@ and this specification applies it to campaigns.
 | `review-sweep`      | Code not reviewed since it last changed, with the [review agents](../Code-Review-Agents/Code-Review-Agents-Overview.md) | A defect a reviewer reports and a second, un-primed reviewer confirms                             |
 | `test-gap`          | Normative statements without a test, and surviving mutants of existing tests                                            | A missing or vacuous test for a stated behaviour, named with the statement it fails to cover      |
 | `qa-session`        | The built software in use: install, the user stories and flows of its PRDs, exploratory use                             | A failure observed while using the software, with steps, the recording and the expected behaviour |
+| `confirmation`      | The workspace's provisional issues that wait for a test, most severe first                                              | Nothing new. A provisional issue becomes `open`, is closed, or is marked as awaiting a decision   |
 
 ### Spec review
 
@@ -115,6 +116,21 @@ built from the workspace's current build:
   states the expected behaviour. A finding with no stated expectation is filed
   as a proposal for the operator, not as a defect.
 
+### Confirmation
+
+A `confirmation` campaign hunts nothing. Its scope units are the workspace's
+provisional issues that wait for a test, in the order the guide gives: `high`
+first, and within one severity security, data loss and silently wrong results
+before the rest. It skips an issue that awaits a decision and one that another
+session has claimed. Each iteration takes one issue and confirms it as
+[Filing and confirmation](#filing-and-confirmation), step 3, describes.
+Iterations are grouped by owning repository, so that one build serves several
+confirmations.
+
+It is how the issues of a campaign that filed without confirming get their
+tests, and how a tracker that already holds provisional issues is worked
+down.
+
 ## Choosing a campaign
 
 When `backlog.hunt` fires for a pool, it picks the workspace and the kind:
@@ -123,11 +139,13 @@ When `backlog.hunt` fires for a pool, it picks the workspace and the kind:
    not opted out, the one with the highest expected yield. That yield is the
    measured yield of its last campaigns, or the prior for its kinds when it has
    none.
-2. **Kind.** The kind with the highest measured yield in that workspace, except
-   that `fleet.balance.hunt.explore` (default 0.2) of campaigns go to the kind
-   with the fewest observations, so that every kind's yield keeps being
-   measured. A spec changed since the last `conformance-audit` puts that audit
-   first.
+2. **Kind.** A workspace with provisional issues that wait for a test gets a
+   `confirmation` campaign first: turning a suspected defect into ready work
+   costs less than finding a new one. Otherwise the kind with the highest
+   measured yield in that workspace, except that `fleet.balance.hunt.explore`
+   (default 0.2) of campaigns go to the kind with the fewest observations, so
+   that every kind's yield keeps being measured. A spec changed since the last
+   `conformance-audit` puts that audit first.
 3. **Scope.** The scope units, seeded as the campaign's open items, are the
    subsystem's spec sections, modules or user stories, ordered as each kind
    describes above.
@@ -194,6 +212,48 @@ owning repository that the issue names, and otherwise as a patch inside the
 issue, when the session may not write to that repository
 ([`Provisional-Issues.md` → Where the failing test lives](../../ah-lib/guides/Provisional-Issues.md#where-the-failing-test-lives)).
 
+### Who does each step, and when
+
+The steps do not need the same capability, so a campaign names an agent, a
+model and an effort for each of three roles. Each key falls back to the
+workspace's default agent and model.
+
+| Role      | Keys                                                | What the role needs                                                                      |
+| --------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Finder    | `fleet.balance.hunt.finder.{agent,model,effort}`    | Reading a spec and its code closely enough to see where they cannot both hold            |
+| Checker   | `fleet.balance.hunt.checker.{agent,model,effort}`   | Judging a claim against its sources and finding what defeats it. As strong as the finder |
+| Confirmer | `fleet.balance.hunt.confirmer.{agent,model,effort}` | Building a repository, writing one test from a record, running it. A cheaper agent       |
+
+`fleet.balance.hunt.confirm` says when a finding is confirmed:
+
+- `inline` (default): the campaign starts a confirmer for each issue as soon as
+  it is filed, and goes on hunting up to the bound while the confirmer works.
+  What the confirmer could not work out from the record goes back to the finder,
+  which writes its next record accordingly.
+- `deferred`: the campaign files and does not confirm. Its issues wait for a
+  [`confirmation`](#confirmation) campaign, or for the fix session that takes
+  one and writes the test first. A campaign falls back to `deferred` for a
+  repository that it cannot build.
+
+A confirmation that fails on the configured confirmer is not retried on a
+stronger agent. What the confirmer could not work out from the record is
+recorded as a defect of the record, and the issue stays provisional.
+
+The prompts of the three roles, of the campaign and of the confirmation pass
+are the templates under
+[`ah-lib/workflows/issue-hunting/`](../../ah-lib/workflows/issue-hunting/README.md).
+A project overrides them as it overrides any other workflow template.
+
+> [!NOTE]
+> The split is sized from a measurement. In the first test drive of this
+> lifecycle, on projects of different kinds, every confirmation that finished
+> upheld its finding: none of the first nine overturned one that had passed
+> its check. In the session that reported its token use by step, hunting took
+> 20% of the sub-agent tokens, the independent checks 42% and the
+> confirmations 38%. The check is where findings were dropped and corrected,
+> so it keeps the stronger agent. Confirmation changed no verdict, so it goes
+> to the cheaper one.
+
 What the adversarial test is depends on the campaign kind:
 
 | Kind                | What confirms a finding                                                                                                                                                                           |
@@ -206,7 +266,8 @@ What the adversarial test is depends on the campaign kind:
 
 A campaign holds at most `fleet.balance.hunt.max-unconfirmed` (default 10)
 provisional issues that wait for a test, so filing never outruns confirmation.
-While it is at the bound, its iterations confirm instead of hunting.
+While it is at the bound, its iterations confirm instead of hunting. A campaign
+whose confirmation is deferred stops at the bound.
 
 A provisional issue that waits on the operator's decision is marked
 `provisional (awaiting decision)` and is counted separately, because it waits
@@ -262,6 +323,18 @@ A campaign stops, and records why, when any of these happens:
   This also lowers the kind's ranking in that workspace until a later campaign
   of the kind does better.
 
+A finding counts for the campaign that filed it, whichever session confirms
+it: its `:source:` names that campaign. A campaign whose confirmation is
+deferred has no yield of its own until a `confirmation` campaign has worked
+through its issues. Until then it is held by `max-unconfirmed` and its budget,
+and it stops when fewer than half of the findings it sent to the check were
+upheld over the same window. A `confirmation` campaign's yield is the issues it
+confirmed per session-hour.
+
+The balance history keeps, for each campaign, the session-hours and tokens of
+each role with the agent and model that filled it, so that the cost of a
+confirmed issue can be compared between ways of staffing the roles.
+
 Yield and precision per workspace and kind are kept with the
 [balance history](Balance-Model.md#balance-history). When every kind in a
 workspace is below its floor, the workspace has been hunted out for now, and
@@ -284,6 +357,14 @@ workspace is below its floor, the workspace has been hunted out for now, and
   `provisional (awaiting decision)`, is not counted against
   `max-unconfirmed`, and is reported as waiting on the operator. A campaign at
   `max-awaiting-decision` starts no `spec-review` iteration.
+- **Staffing.** With a confirmer configured apart from the finder, each
+  confirming session runs the confirmer's agent and model, and the campaign's
+  record shows the cost of each role. A confirmation that fails is not
+  restarted on another agent.
+- **Deferred confirmation.** With `fleet.balance.hunt.confirm = deferred`, a
+  campaign files up to the bound, starts no confirming session and stops. A
+  `confirmation` campaign then takes those issues most severe first, and each
+  one it confirms counts toward the yield of the campaign that filed it.
 - **Preflight.** A campaign that cannot write to the tracker files nothing and
   reports its findings in full. A confirming session that may not write to the
   owning repository records its test in the issue as a patch.

@@ -14,6 +14,10 @@ This guide is project-agnostic. It extends [Recording-Issues.md](Recording-Issue
 everything that guide says about searching, grounding, placement and closure still applies. The
 record format is in [`ah-lib/specs/Issue-Files.md`](../specs/Issue-Files.md).
 
+The guide states the rules. The procedure that applies them to a whole project, as prompts for
+the session that runs a review and for the finder, the checker and the confirmer it starts, is
+in [`workflows/issue-hunting/`](../workflows/issue-hunting/README.md).
+
 ## The lifecycle
 
 | Status        | Means                                                                              | The record carries                                                                            | Leaves this status when                                                                           |
@@ -27,6 +31,12 @@ the test. The **fixer** makes the test pass. The confirmer works from the record
 finder's reasoning, because that reasoning is what the test has to check: for agents, the
 confirmer is a different session from the finder. The confirmer may go on to fix. A session that
 has just watched the test fail is well placed to make it pass.
+
+The roles do not need the same capability. Finding a defect by reading, and checking that
+finding, are where a stronger reader pays for itself. Confirming is work from a record: build,
+write one test, run it. A cheaper agent can do it, either as soon as the issue is filed or in a
+later pass over the provisional issues, and what it could not do from the record is the best
+measure of how good the record was.
 
 An issue that was **measured** rather than read was never provisional. If you ran the software
 and quoted what it printed, file it `open` as [Recording-Issues.md](Recording-Issues.md)
@@ -144,10 +154,10 @@ change. Otherwise it goes on a list of proposed corrections for that document. K
 per document, and offer it to whoever may change the document as a single edit: ten small
 corrections are then one review, not ten issues.
 
-Budget for the check. It costs about as much as the reading that produced the finding, and it
-earns that: in the first applications of this guide, every check corrected the record it was
-given, by narrowing a trigger, moving a quote to the document it came from, or changing the
-severity.
+Budget for the check. It costs more than the reading that produced the finding, and it earns
+that: in the first applications of this guide, every check corrected the record it was given,
+by narrowing a trigger, moving a quote to the document it came from, or changing the severity.
+No confirmation then overturned a finding that had passed its check.
 
 A review that finds nothing has produced a result. Do not fill a quota.
 
@@ -198,7 +208,8 @@ rule 6.
 8. **Record the confirmation.** Fill in `* Confirmation`: the test's path and repository, the
    commit it ran at, the command, the platform, the binary and its version, the failing output,
    and what the test does not cover. Correct the rest of the record where the test showed it to
-   be wrong: a narrower trigger, a different expected value, a claim that did not hold. Then set
+   be wrong: a narrower trigger, a different expected value, a claim that did not hold. Anything
+   else you measured on the way that bears on the fix goes under `* Evidence`, dated. Then set
    `:status:` to `open`, or to `in_progress` if you are going on to fix it. In an Agent Harbor
    session, announce it as
    [Confirmed-Issues.md](../skills/agentic-development/Confirmed-Issues.md) describes.
@@ -239,7 +250,12 @@ must not be lost. In order of preference:
 
 The issue records where the test is. The test names the issue only when the tracker is at least
 as public as the code. A test in a public repository does not cite a private tracker, and
-neither does its branch name or its commit message.
+neither does its branch name or its commit message. Check the repository's visibility yourself
+before the first push. Do not take it from a list someone else wrote.
+
+A test that demonstrates a security weakness is an exploit until the fix ships. It does not go
+to a repository the public can read, whatever the order above says: it stays as a patch in a
+tracker that is private, and the project's disclosure policy decides the rest.
 
 The run is recorded at the commit it happened at. If the landing branch has moved since and a
 re-run is expensive, say so, and say whether the code under test is unchanged at the new head.

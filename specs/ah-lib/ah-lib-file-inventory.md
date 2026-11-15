@@ -209,6 +209,21 @@ Tier 2 dynamic task turn prompts used by loop engines to instruct agents on spec
 | `technical-review.md`  | Auditor   | Audits verification commands and deliverable feasibility for each milestone.     |
 | `README.md`            | Reference | Explains iterative planning step sequencing and ledger state.                    |
 
+### Issue-Hunting Templates (`workflows/issue-hunting/`)
+
+The repeatable process of an issue-hunting campaign
+([Issue-Hunting-Campaigns.md](../Fleet-Balance/Issue-Hunting-Campaigns.md)), following
+`guides/Provisional-Issues.md`:
+
+| File Path              | Role      | Step Purpose                                                                                                     |
+| :--------------------- | :-------- | :--------------------------------------------------------------------------------------------------------------- |
+| `campaign.md`          | Campaign  | Runs a campaign: preflight, ledger, the loop over scope units, the two bounds, the report.                       |
+| `hunt.md`              | Finder    | Reads one scope unit and returns candidate findings, corrections below the bar and questions as JSON.            |
+| `check.md`             | Checker   | Judges one claim against its citations without the finder's reasoning and returns a verdict JSON.                |
+| `confirm.md`           | Confirmer | Writes the adversarial test for one provisional issue, keeps it, records the result and returns an outcome JSON. |
+| `confirmation-pass.md` | Campaign  | Runs a pass over a tracker's provisional issues, dispatching the confirmer for each.                             |
+| `README.md`            | Reference | Explains the files, the two decisions a campaign is started with, the placeholders and the output contracts.     |
+
 ### Refinement Domain Templates (`workflows/refinement-domains/`)
 
 Shared refinement step templates parameterized across `spec`, `plan`, and `research` domains:
