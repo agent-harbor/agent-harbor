@@ -1,0 +1,58 @@
+#+TITLE: The Claude executor recording test runs past 60 s and finds no agent version in a loaded package run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ b18ba6f9ad (agents) plus the AQ6 follow-up 5 change, macOS aarch64
+  :area: crates/ah-rest-server/src/executor/tests/mod.rs (a_claude_executor_recording_carries_claude_code_and_its_version)
+  :END:
+
+* Observed
+
+  In one =just test-rust-package-focused ah-rest-server --lib --test
+  notification_*= run (1813 tests) the test ran for 61 s and failed:
+
+  #+begin_example
+  FAIL [  61.371s] ah-rest-server executor::tests::a_claude_executor_recording_carries_claude_code_and_its_version
+  assertion `left == right` failed: the recording carries the version the launched agent reports
+    left: None
+   right: Some("2.1.77")
+  #+end_example
+
+  Run alone on the same tree right after, it passed in 1.4 s
+  (=just test-rust-package-focused ah-rest-server --lib
+  a_claude_executor_recording_carries_claude_code_and_its_version=). The
+  sibling Codex case passed in the same run (6.2 s). The change under test
+  did not touch the executor. Not reproduced on a clean =origin/agents=.
+
+* Expected
+
+  Not specified. Proposed: the test passes or fails the same way whatever
+  runs beside it.
+
+* Suggestion
+
+  Check whether the test's stand-in agent is a freshly written executable:
+  on macOS the first exec of a new executable waits on an assessment that
+  queues under load (measured in AQ6 follow-up 5: 0.22 s alone, up to 5.3 s
+  with sixteen at once), which would delay the version report past the
+  test's wait. Running the stand-in through =/bin/sh -c= removed the same
+  flake from the fake-Electron tests of =crates/ah-cli/src/cloud_coding.rs=.
+
+* Review notes (2026-11-14)
+
+  The AQ6 follow-up 5 review confirmed the change does not touch the code
+  this test runs: neither =crates/ah-rest-server/src/executor.rs= nor its
+  tests are in the change. The stand-in agent is a freshly written
+  executable (=record_with_stand_in_agent= writes it with
+  =ah_test_process_tree::write_executable=), and the executor bounds its
+  =--version= probe at 15 s (=RECORDED_AGENT_VERSION_PROBE_TIMEOUT=), past
+  which the recording carries no version. Re-measured on the same host during
+  a cargo build: sixteen concurrent first execs of just-written two-line
+  scripts took 5.0 s on average (worst 8.7 s), against 0.008 s through
+  =/bin/sh -c=. A probe queued behind a package run's fresh test binaries can
+  plausibly pass 15 s. Proposed fix: exec the stand-in once in the test
+  before the recording (the assessment is paid on the first exec only), or
+  point the binary variable at a system shell with the script as an
+  argument if the probe allows it.

@@ -3,18 +3,31 @@
 
 //! AWS EC2 adapter implementing [`VmOrchestrator`] + [`CloudOrchestrator`].
 //!
-//! Per `specs/Cloud-VM-Adapters.md`, the AWS adapter:
+//! Per `specs/Cloud-VM-Adapters.md` (§ "The in-tree AWS EC2 adapter"), the
+//! AWS adapter:
 //!
-//! - Drives EC2 via its public REST surface (`https://ec2.<region>.amazonaws.com`).
+//! - Drives EC2 via its public Query API (`https://ec2.<region>.amazonaws.com`).
 //! - Renders BI1 [`BootstrapPayload`] into AWS' `UserData` (base64-encoded
 //!   cloud-init YAML) using the [`crate::carrier::choose_carrier`] helper
-//!   with [`ah_cloud_bootstrap::Platform::Aws`].
+//!   with [`ah_cloud_bootstrap::Platform::Aws`]. (The daemon's cloud
+//!   launcher refuses a launch without a server TLS pin before it reaches
+//!   the adapter: `ah_cli::agent::cloud_callbacks`.)
 //! - Resolves `image_ref` against EC2's `DescribeImages` filtered by
 //!   `ah-name` / `ah-channel` / `ah-version` tags
-//!   (per `Cloud-VM-Base-Images.md §4`).
-//! - Discovers credentials via env (`AWS_REGION`, `AWS_ACCESS_KEY_ID`,
-//!   `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`), then `~/.aws/credentials`,
-//!   then EC2 IMDSv2 IAM role.
+//!   (per `Cloud-VM-Base-Images.md §4`), and by architecture when one is
+//!   configured.
+//! - Sets the `RunInstances` launch parameters (subnet, security groups, key
+//!   pair, IAM instance profile, root volume size and encryption, instance
+//!   type, IMDSv2, public IP) from [`AwsEc2Config::launch`] overlaid with
+//!   per-launch [`AwsLaunchOptions`].
+//! - Reads instance state, public IP and architecture back from
+//!   `DescribeInstances` on every `get_vm` / `list_vms`.
+//! - Resolves credentials through [`crate::aws_credentials`] (environment,
+//!   shared profile incl. `credential_process` and AWS CLI logins, IMDSv2)
+//!   on the first request, never while it is constructed, and resolves them
+//!   again before temporary credentials expire.
+//! - Signs every request with SigV4 ([`crate::sigv4`]), the session token
+//!   included in the signed headers.
 //!
 //! # SDK choice
 //!
@@ -28,9 +41,8 @@
 //!   DescribeInstances) is small and uses EC2's classic
 //!   `application/x-www-form-urlencoded` Query-API surface, which is
 //!   trivial to hit with `reqwest`.
-//! - SigV4 signing is straightforward (sha256 + HMAC), and we vendor
-//!   the implementation here to avoid pulling `aws-sigv4` (which has
-//!   its own dep chain).
+//! - SigV4 signing is vendored in [`crate::sigv4`] and proven against AWS's
+//!   published known-answer vectors.
 //!
 //! # Live-cloud tests
 //!
@@ -38,9 +50,9 @@
 //! valid AWS credentials in env. The default `cargo test` build only
 //! runs the in-process tests against [`crate::mock_http::MockServer`].
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ah_cloud_bootstrap::{
@@ -53,25 +65,17 @@ use ah_vm::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::carrier::{BootstrapCarrier, choose_carrier};
-use crate::creds::{
-    CloudCredentials, CredentialSource, CredentialsError, home_dir, read_ini_section,
+pub use crate::aws_credentials::{
+    AwsCredentialOrigin, AwsCredentialProvider, AwsCredentials, AwsEnvironment,
+    DEFAULT_REFRESH_MARGIN,
 };
+use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::creds::{CloudCredentials, CredentialSource, CredentialsError};
 use crate::images::{ImageQuery, ImageRecord, resolve_image_ref};
+use crate::sigv4::{
+    SessionTokenPlacement, SignableRequest, SignatureLocation, SigningCredentials, SigningParams,
+};
 use crate::{CloudOrchestrator, ListFilter, TaggedResource};
-
-/// AWS access-key credentials (key id + secret + optional session token).
-#[derive(Debug, Clone)]
-pub struct AwsCredentials {
-    /// Access key id.
-    pub access_key_id: String,
-    /// Secret access key.
-    pub secret_access_key: String,
-    /// STS session token (set when using temporary credentials).
-    pub session_token: Option<String>,
-    /// Region (`us-east-1`, `eu-central-1`, …).
-    pub region: String,
-}
 
 impl CloudCredentials for AwsCredentials {
     fn cloud_id() -> &'static str {
@@ -79,111 +83,184 @@ impl CloudCredentials for AwsCredentials {
     }
 
     fn resolve(source: CredentialSource) -> Result<Self, CredentialsError> {
-        let chain = match source {
-            CredentialSource::Auto => vec![
-                CredentialSource::Env,
-                CredentialSource::File,
-                CredentialSource::InstanceMetadata,
-            ],
-            other => vec![other],
-        };
-        let mut errors = Vec::new();
-        for s in &chain {
-            let r = match s {
-                CredentialSource::Env => Self::resolve_env(),
-                CredentialSource::File => Self::resolve_file(),
-                CredentialSource::InstanceMetadata => Self::resolve_imds(),
-                CredentialSource::Auto => unreachable!(),
-            };
-            match r {
-                Ok(c) => return Ok(c),
-                Err(e) => errors.push(e),
-            }
-        }
-        Err(CredentialsError::Missing {
-            cloud: Self::cloud_id(),
-            tried: chain,
-        })
+        crate::aws_credentials::resolve(&AwsEnvironment::from_process(), source).map(|(c, _)| c)
     }
 
     fn resolve_env() -> Result<Self, CredentialsError> {
-        let key = std::env::var("AWS_ACCESS_KEY_ID").map_err(|_| {
-            CredentialsError::SourceNotConfigured {
-                cloud: Self::cloud_id(),
-                kind: CredentialSource::Env,
-                detail: "AWS_ACCESS_KEY_ID not set".to_string(),
-            }
-        })?;
-        let secret = std::env::var("AWS_SECRET_ACCESS_KEY").map_err(|_| {
-            CredentialsError::SourceNotConfigured {
-                cloud: Self::cloud_id(),
-                kind: CredentialSource::Env,
-                detail: "AWS_SECRET_ACCESS_KEY not set".to_string(),
-            }
-        })?;
-        let region = std::env::var("AWS_REGION")
-            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-            .unwrap_or_else(|_| "us-east-1".to_string());
-        let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
-        Ok(Self {
-            access_key_id: key,
-            secret_access_key: secret,
-            session_token,
-            region,
-        })
+        crate::aws_credentials::resolve_env(&AwsEnvironment::from_process()).map(|(c, _)| c)
     }
 
     fn resolve_file() -> Result<Self, CredentialsError> {
-        let home = home_dir().ok_or_else(|| CredentialsError::SourceNotConfigured {
-            cloud: Self::cloud_id(),
-            kind: CredentialSource::File,
-            detail: "HOME not set".to_string(),
-        })?;
-        let path = home.join(".aws").join("credentials");
-        let profile = std::env::var("AWS_PROFILE").unwrap_or_else(|_| "default".to_string());
-        let map = read_ini_section(&path, &profile)?;
-        let key = map.get("aws_access_key_id").cloned().ok_or_else(|| {
-            CredentialsError::SourceNotConfigured {
-                cloud: Self::cloud_id(),
-                kind: CredentialSource::File,
-                detail: format!("profile `{profile}` missing aws_access_key_id"),
-            }
-        })?;
-        let secret = map.get("aws_secret_access_key").cloned().ok_or_else(|| {
-            CredentialsError::SourceNotConfigured {
-                cloud: Self::cloud_id(),
-                kind: CredentialSource::File,
-                detail: format!("profile `{profile}` missing aws_secret_access_key"),
-            }
-        })?;
-        let region = std::env::var("AWS_REGION")
-            .or_else(|_| {
-                read_ini_section(&home.join(".aws").join("config"), &profile)
-                    .map(|m| m.get("region").cloned().unwrap_or_default())
-            })
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "us-east-1".to_string());
-        Ok(Self {
-            access_key_id: key,
-            secret_access_key: secret,
-            session_token: map.get("aws_session_token").cloned(),
-            region,
-        })
+        crate::aws_credentials::resolve_profile(&AwsEnvironment::from_process()).map(|(c, _)| c)
     }
 
     fn resolve_imds() -> Result<Self, CredentialsError> {
-        // EC2 IMDSv2 IAM role flow:
-        //   1. PUT /latest/api/token with `X-aws-ec2-metadata-token-ttl-seconds: 21600`.
-        //   2. GET /latest/meta-data/iam/security-credentials/<role> with that token.
-        // We don't perform live IMDS calls in tests; the live-aws
-        // feature gate wires the real client.
-        Err(CredentialsError::SourceNotConfigured {
-            cloud: Self::cloud_id(),
-            kind: CredentialSource::InstanceMetadata,
-            detail: "IMDSv2 path requires running on an EC2 instance; \
-                     enable --features live-aws to use it"
-                .to_string(),
+        crate::aws_credentials::resolve_imds(&AwsEnvironment::from_process()).map(|(c, _)| c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Launch parameters
+// ---------------------------------------------------------------------------
+
+/// The optional `RunInstances` parameters. [`AwsEc2Config::launch`] holds the
+/// configured defaults (`[cloud.aws]`); a launch overlays its own with
+/// [`AwsLaunchOptions::overlay`]. Every field left unset is left out of the
+/// request, so EC2's (and the account's) defaults apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AwsLaunchOptions {
+    /// `InstanceType`.
+    pub instance_type: Option<String>,
+    /// `SubnetId` (inside the network interface when a public-IP choice is
+    /// made, as EC2 requires).
+    pub subnet_id: Option<String>,
+    /// `SecurityGroupId.N`; empty means unset.
+    pub security_group_ids: Vec<String>,
+    /// `KeyName`.
+    pub key_name: Option<String>,
+    /// `IamInstanceProfile.Arn` when it starts with `arn:`, else
+    /// `IamInstanceProfile.Name`.
+    pub iam_instance_profile: Option<String>,
+    /// The root volume's size (`BlockDeviceMapping` on the AMI's root
+    /// device, `Ebs.VolumeSize`).
+    pub root_volume_size_gb: Option<u32>,
+    /// The root volume's encryption (`Ebs.Encrypted`).
+    pub root_volume_encrypted: Option<bool>,
+    /// The CPU architecture (`x86_64`, `arm64`) the base image is resolved
+    /// for. `RunInstances` has no architecture parameter: the AMI decides it.
+    pub architecture: Option<String>,
+    /// `MetadataOptions.HttpTokens` = `required` (true) or `optional`
+    /// (false).
+    pub require_imdsv2: Option<bool>,
+    /// `NetworkInterface.1.AssociatePublicIpAddress`.
+    pub associate_public_ip: Option<bool>,
+}
+
+/// The `[cloud.aws]` keys, in the order `specs/Configuration.md` lists them.
+pub const AWS_LAUNCH_CONFIG_KEYS: &[&str] = &[
+    "instance-type",
+    "subnet-id",
+    "security-group-ids",
+    "key-name",
+    "iam-instance-profile",
+    "root-volume-size-gb",
+    "root-volume-encrypted",
+    "architecture",
+    "require-imdsv2",
+    "associate-public-ip",
+];
+
+impl AwsLaunchOptions {
+    /// `self` with every field `over` sets replacing this one's.
+    pub fn overlay(&self, over: &AwsLaunchOptions) -> AwsLaunchOptions {
+        fn pick<T: Clone>(base: &Option<T>, over: &Option<T>) -> Option<T> {
+            over.clone().or_else(|| base.clone())
+        }
+        AwsLaunchOptions {
+            instance_type: pick(&self.instance_type, &over.instance_type),
+            subnet_id: pick(&self.subnet_id, &over.subnet_id),
+            security_group_ids: if over.security_group_ids.is_empty() {
+                self.security_group_ids.clone()
+            } else {
+                over.security_group_ids.clone()
+            },
+            key_name: pick(&self.key_name, &over.key_name),
+            iam_instance_profile: pick(&self.iam_instance_profile, &over.iam_instance_profile),
+            root_volume_size_gb: pick(&self.root_volume_size_gb, &over.root_volume_size_gb),
+            root_volume_encrypted: pick(&self.root_volume_encrypted, &over.root_volume_encrypted),
+            architecture: pick(&self.architecture, &over.architecture),
+            require_imdsv2: pick(&self.require_imdsv2, &over.require_imdsv2),
+            associate_public_ip: pick(&self.associate_public_ip, &over.associate_public_ip),
+        }
+    }
+
+    /// Read the `[cloud.aws]` table (as JSON, the merged configuration's
+    /// shape). A key of the wrong type is an error naming it, so a typo'd
+    /// value never launches an instance with a silently dropped parameter.
+    /// Unknown keys are errors too, for the same reason.
+    pub fn from_config_table(table: &serde_json::Value) -> Result<Self, String> {
+        let Some(map) = table.as_object() else {
+            if table.is_null() {
+                return Ok(Self::default());
+            }
+            return Err(format!("cloud.aws must be a table, not {table}"));
+        };
+        if let Some(unknown) = map.keys().find(|k| !AWS_LAUNCH_CONFIG_KEYS.contains(&k.as_str())) {
+            return Err(format!(
+                "cloud.aws.{unknown} is not a known key (known: {})",
+                AWS_LAUNCH_CONFIG_KEYS.join(", ")
+            ));
+        }
+        let string = |key: &str| -> Result<Option<String>, String> {
+            match map.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) if s.trim().is_empty() => Ok(None),
+                Some(serde_json::Value::String(s)) => Ok(Some(s.trim().to_string())),
+                Some(other) => Err(format!("cloud.aws.{key} must be a string, not {other}")),
+            }
+        };
+        let boolean = |key: &str| -> Result<Option<bool>, String> {
+            match map.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+                // `ah config set` writes strings for keys outside the schema.
+                Some(serde_json::Value::String(s)) if s == "true" => Ok(Some(true)),
+                Some(serde_json::Value::String(s)) if s == "false" => Ok(Some(false)),
+                Some(other) => Err(format!(
+                    "cloud.aws.{key} must be true or false, not {other}"
+                )),
+            }
+        };
+        let size = match map.get("root-volume-size-gb") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                    .filter(|n| *n > 0 && *n <= u64::from(u32::MAX))
+                    .map(|n| n as u32)
+                    .ok_or_else(|| {
+                        format!("cloud.aws.root-volume-size-gb must be a positive integer, not {v}")
+                    })?,
+            ),
+        };
+        let groups = match map.get("security-group-ids") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|i| {
+                    i.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).ok_or_else(
+                        || format!("cloud.aws.security-group-ids entries must be strings, not {i}"),
+                    )
+                })
+                .collect::<Result<_, _>>()?,
+            Some(serde_json::Value::String(s)) => {
+                s.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect()
+            }
+            Some(other) => {
+                return Err(format!(
+                    "cloud.aws.security-group-ids must be an array of strings, not {other}"
+                ));
+            }
+        };
+        let architecture = string("architecture")?;
+        if let Some(arch) = &architecture {
+            if arch != "x86_64" && arch != "arm64" {
+                return Err(format!(
+                    "cloud.aws.architecture must be \"x86_64\" or \"arm64\", not \"{arch}\""
+                ));
+            }
+        }
+        Ok(Self {
+            instance_type: string("instance-type")?,
+            subnet_id: string("subnet-id")?,
+            security_group_ids: groups,
+            key_name: string("key-name")?,
+            iam_instance_profile: string("iam-instance-profile")?,
+            root_volume_size_gb: size,
+            root_volume_encrypted: boolean("root-volume-encrypted")?,
+            architecture,
+            require_imdsv2: boolean("require-imdsv2")?,
+            associate_public_ip: boolean("associate-public-ip")?,
         })
     }
 }
@@ -197,14 +274,17 @@ impl CloudCredentials for AwsCredentials {
 pub struct AwsEc2Config {
     /// Override the default EC2 endpoint (typically only used in tests
     /// to point at the [`crate::mock_http::MockServer`]). When `None`,
-    /// the adapter computes the regional endpoint from
-    /// `creds.region`.
+    /// the adapter computes the regional endpoint from the region.
     pub endpoint_override: Option<String>,
-    /// Default instance type for VMs whose `VmCreateOptions` don't
-    /// pin one explicitly. Defaults to `t3.medium`.
+    /// Instance type for VMs that request none (neither per launch nor in
+    /// [`Self::launch`]). Defaults to `t3.medium`.
     pub default_instance_type: String,
     /// Tag prefix for VMs the adapter creates. Defaults to `ah-vm-`.
     pub tag_prefix: String,
+    /// The configured launch parameters (`[cloud.aws]`).
+    pub launch: AwsLaunchOptions,
+    /// How long before expiry temporary credentials are resolved again.
+    pub credential_refresh_margin: Duration,
 }
 
 impl Default for AwsEc2Config {
@@ -213,55 +293,80 @@ impl Default for AwsEc2Config {
             endpoint_override: None,
             default_instance_type: "t3.medium".to_string(),
             tag_prefix: "ah-vm-".to_string(),
+            launch: AwsLaunchOptions::default(),
+            credential_refresh_margin: DEFAULT_REFRESH_MARGIN,
         }
     }
 }
 
 /// AWS EC2 VM orchestrator. See module docs.
 pub struct AwsEc2Orchestrator {
-    creds: AwsCredentials,
+    creds: Arc<AwsCredentialProvider>,
+    /// The region calls target instead of the credentials' region (a
+    /// cross-region `delete_image_in_region`); `None` is the credentials'.
+    region_override: Option<String>,
     config: AwsEc2Config,
     http: reqwest::blocking::Client,
-    /// In-memory map of vm_id → (instance state, instance name, ssh endpoint).
-    /// Cloud VMs persist server-side, but the cache reduces round-trips
-    /// for `get_vm` / `list_vms` after a `create_vm`.
-    cache: Mutex<HashMap<String, CachedInstance>>,
 }
 
-#[derive(Debug, Clone)]
-struct CachedInstance {
-    state: VmState,
-    name: String,
-    #[allow(dead_code)]
-    instance_type: String,
-    #[allow(dead_code)]
+/// One instance of a `DescribeInstances` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ec2Instance {
+    /// `instanceId`.
+    pub instance_id: String,
+    /// `instanceState/name`.
+    pub state: String,
+    /// `instanceType`.
+    pub instance_type: Option<String>,
+    /// `architecture` (`x86_64`, `arm64`).
+    pub architecture: Option<String>,
+    /// `ipAddress`: the public IPv4 address, when the instance has one.
+    pub public_ip: Option<String>,
+    /// `privateIpAddress`.
+    pub private_ip: Option<String>,
+    /// `launchTime` (RFC 3339).
+    pub launch_time: Option<String>,
+    /// `tagSet`.
+    pub tags: BTreeMap<String, String>,
+}
+
+/// The parts of a `DescribeImages` item the adapter uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Ec2Image {
     image_id: String,
-    #[allow(dead_code)]
-    private_ip: Option<String>,
-    public_ip: Option<String>,
+    root_device_name: Option<String>,
 }
 
 impl AwsEc2Orchestrator {
-    /// Construct an orchestrator from explicit credentials + config.
+    /// Construct an orchestrator from explicit credentials + config. The
+    /// credentials are used as given and never re-resolved.
     pub fn new(creds: AwsCredentials, config: AwsEc2Config) -> Result<Self, VmError> {
+        Self::with_provider(Arc::new(AwsCredentialProvider::fixed(creds)), config)
+    }
+
+    /// Construct an orchestrator over a credential provider. No request is
+    /// made and no credential is resolved here.
+    pub fn with_provider(
+        creds: Arc<AwsCredentialProvider>,
+        config: AwsEc2Config,
+    ) -> Result<Self, VmError> {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| VmError::OperationFailed(format!("build http client: {e}")))?;
         Ok(Self {
             creds,
+            region_override: None,
             config,
             http,
-            cache: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Discover credentials via the standard chain and construct the
-    /// orchestrator with default config.
+    /// Construct the orchestrator over the standard credential chain with
+    /// default config. The chain runs on the first request, not here (see
+    /// [`Self::from_environment`]).
     pub fn from_default_chain() -> Result<Self, VmError> {
-        let creds = AwsCredentials::resolve(CredentialSource::Auto)
-            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
-        Self::new(creds, AwsEc2Config::default())
+        Self::from_default_chain_with_config(AwsEc2Config::default())
     }
 
     /// Discover credentials via the standard chain, but point the EC2
@@ -269,54 +374,97 @@ impl AwsEc2Orchestrator {
     /// mock EC2 server (e.g. Moto in the SC15 mock-cloud lane) without
     /// changing the credential-resolution path.
     pub fn from_default_chain_with_endpoint(endpoint: impl Into<String>) -> Result<Self, VmError> {
-        let creds = AwsCredentials::resolve(CredentialSource::Auto)
-            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
-        let config = AwsEc2Config {
+        Self::from_default_chain_with_config(AwsEc2Config {
             endpoint_override: Some(endpoint.into()),
             ..AwsEc2Config::default()
-        };
-        Self::new(creds, config)
+        })
     }
 
-    /// Resolve the AH base image to a concrete AMI id by querying
-    /// DescribeImages for self-owned images carrying the `ah-name` tag.
-    /// The CLI passes the `default` sentinel (or an AH-canonical name);
-    /// real EC2 and strict mocks validate ImageId, so the name must be
-    /// resolved before RunInstances.
-    fn resolve_base_image(&self) -> Result<String, VmError> {
-        let body = self.call(
-            "DescribeImages",
-            &[
-                ("Owner.1", "self".to_string()),
-                ("Filter.1.Name", "tag-key".to_string()),
-                ("Filter.1.Value.1", "ah-name".to_string()),
-            ],
-        )?;
-        if let Some(start) = body.find("<imageId>") {
-            let after = &body[start + "<imageId>".len()..];
-            if let Some(end) = after.find("</imageId>") {
-                return Ok(after[..end].to_string());
-            }
+    /// Construct the orchestrator over the standard credential chain
+    /// (resolved on the first request, re-resolved before the credentials
+    /// expire) with `config`.
+    pub fn from_default_chain_with_config(config: AwsEc2Config) -> Result<Self, VmError> {
+        Self::from_environment(AwsEnvironment::from_process(), config)
+    }
+
+    /// Like [`Self::from_default_chain_with_config`] over an explicit
+    /// credential environment.
+    ///
+    /// Construction performs **no network I/O and runs no credential
+    /// helper**: the daemon builds its cloud adapters while it starts (image
+    /// GC, the reconciler, the operations worker), and an instance-metadata
+    /// probe there would hold the start up on every host that is not an EC2
+    /// instance. It fails only when no credential source is configured at all
+    /// ([`crate::aws_credentials::check_configured`], which reads the
+    /// environment and the shared files), so a host without AWS still reports
+    /// the adapter as not configured. The chain itself runs on the first
+    /// request.
+    pub fn from_environment(env: AwsEnvironment, config: AwsEc2Config) -> Result<Self, VmError> {
+        let provider = AwsCredentialProvider::lazy(
+            env,
+            CredentialSource::Auto,
+            config.credential_refresh_margin,
+        )
+        .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        Self::with_provider(Arc::new(provider), config)
+    }
+
+    /// Resolve the AH base image to a concrete AMI by querying
+    /// DescribeImages for self-owned images carrying the `ah-name` tag (and
+    /// of the configured architecture, when one is set). The CLI passes the
+    /// `default` sentinel (or an AH-canonical name); real EC2 and strict
+    /// mocks validate ImageId, so the name must be resolved before
+    /// RunInstances.
+    fn resolve_base_image(&self, architecture: Option<&str>) -> Result<Ec2Image, VmError> {
+        let mut params = vec![
+            ("Owner.1".to_string(), "self".to_string()),
+            ("Filter.1.Name".to_string(), "tag-key".to_string()),
+            ("Filter.1.Value.1".to_string(), "ah-name".to_string()),
+        ];
+        if let Some(arch) = architecture {
+            params.push(("Filter.2.Name".to_string(), "architecture".to_string()));
+            params.push(("Filter.2.Value.1".to_string(), arch.to_string()));
         }
-        Err(VmError::OperationFailed(
-            "no AH base image found: DescribeImages (tag-key=ah-name, owner=self) \
-             returned no AMI. Register and tag the agent-harbor base image in this \
-             account/region first."
-                .into(),
-        ))
+        let body = self.call_owned("DescribeImages", params)?;
+        parse_images(&body)?.into_iter().next().ok_or_else(|| {
+            VmError::OperationFailed(format!(
+                "no AH base image found: DescribeImages (tag-key=ah-name, owner=self{}) \
+                 returned no AMI. Register and tag the agent-harbor base image in this \
+                 account/region first.",
+                architecture.map(|a| format!(", architecture={a}")).unwrap_or_default()
+            ))
+        })
     }
 
-    /// Compute the regional EC2 endpoint.
-    pub fn endpoint(&self) -> String {
+    /// `DescribeImages` for one AMI.
+    fn describe_image(&self, image_id: &str) -> Result<Ec2Image, VmError> {
+        let body = self.call("DescribeImages", &[("ImageId.1", image_id.to_string())])?;
+        parse_images(&body)?
+            .into_iter()
+            .find(|i| i.image_id == image_id)
+            .ok_or_else(|| VmError::NotFound(image_id.to_string()))
+    }
+
+    /// `DescribeInstances`, parsed. Terminated instances are included; the
+    /// callers decide what to do with them.
+    pub fn describe_instances(
+        &self,
+        params: Vec<(String, String)>,
+    ) -> Result<Vec<Ec2Instance>, VmError> {
+        let body = self.call_owned("DescribeInstances", params)?;
+        parse_instances(&body).map_err(VmError::OperationFailed)
+    }
+
+    /// The EC2 endpoint for `region`: the configured override, else the
+    /// regional endpoint.
+    fn endpoint_for(&self, region: &str) -> String {
         if let Some(o) = &self.config.endpoint_override {
             return o.clone();
         }
-        format!("https://ec2.{}.amazonaws.com", self.creds.region)
+        format!("https://ec2.{region}.amazonaws.com")
     }
 
-    /// EC2 Query-API call. Returns the raw XML response body. We don't
-    /// parse XML in this MVP; tests inspect the captured query
-    /// parameters via the mock server.
+    /// EC2 Query-API call. Returns the raw XML response body.
     fn call(&self, action: &str, params: &[(&str, String)]) -> Result<String, VmError> {
         let owned: Vec<(String, String)> =
             params.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
@@ -333,21 +481,66 @@ impl AwsEc2Orchestrator {
             ("Version".to_string(), "2016-11-15".to_string()),
         ];
         form.extend(params);
-        let url = self.endpoint();
-        let mut req = self.http.post(&url).form(&form);
-        // SigV4 signing is required for live AWS but optional for the
-        // mock-server tests. We add the canonical `Authorization` header
-        // only when we have real credentials; an empty access key id
-        // (the default in tests) is treated as the "skip signing" path.
-        if !self.creds.access_key_id.is_empty() && !self.creds.access_key_id.starts_with("TEST") {
-            req = sigv4_sign(req, &self.creds, action, &form);
-        } else {
-            // Tests rely on a simple Authorization header marker so the
-            // mock server can verify the adapter wired up the credentials.
-            req = req.header(
-                "Authorization",
-                format!("AWS4-Test {}", self.creds.access_key_id),
-            );
+        let body = serde_urlencoded::to_string(&form)
+            .map_err(|e| VmError::OperationFailed(format!("encode ec2 {action} form: {e}")))?;
+
+        // Credentials are fetched per call: the first call resolves them,
+        // and temporary ones are re-resolved here once they come within the
+        // refresh margin of their expiry.
+        let creds = self
+            .creds
+            .current()
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        let region = self.region_override.clone().unwrap_or_else(|| creds.region.clone());
+        let url = self.endpoint_for(&region);
+        let content_type = "application/x-www-form-urlencoded; charset=utf-8";
+        let parsed = url::Url::parse(&url)
+            .map_err(|e| VmError::OperationFailed(format!("ec2 endpoint `{url}`: {e}")))?;
+        // The Host header reqwest sends: the host, plus the port when it is
+        // not the scheme's default.
+        let host = match (parsed.host_str(), parsed.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_string(),
+            (None, _) => {
+                return Err(VmError::OperationFailed(format!(
+                    "ec2 endpoint `{url}` has no host"
+                )));
+            }
+        };
+        // Every request is signed (SigV4, the session token a signed
+        // header), whatever the key id: there is no unsigned path.
+        let signed = crate::sigv4::sign(
+            &SignableRequest {
+                method: "POST".to_string(),
+                path: parsed.path().to_string(),
+                headers: vec![
+                    ("Host".to_string(), host),
+                    ("Content-Type".to_string(), content_type.to_string()),
+                ],
+                body: body.clone().into_bytes(),
+            },
+            &SigningParams {
+                credentials: SigningCredentials {
+                    access_key_id: &creds.access_key_id,
+                    secret_access_key: &creds.secret_access_key,
+                    session_token: creds.session_token.as_deref(),
+                },
+                region: &region,
+                service: "ec2",
+                time: chrono::Utc::now(),
+                normalize_path: true,
+                sign_body: true,
+                token_placement: SessionTokenPlacement::Signed,
+                location: SignatureLocation::Headers,
+            },
+        );
+        let mut req = self
+            .http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body);
+        for (name, value) in signed.headers_to_add {
+            req = req.header(name, value);
         }
 
         let resp = req
@@ -361,6 +554,32 @@ impl AwsEc2Orchestrator {
             )));
         }
         Ok(body)
+    }
+
+    /// The [`VmInfo`] for a described instance. EC2 reports `arm64`, which
+    /// the VM layer spells `aarch64`.
+    fn vm_info(instance: &Ec2Instance) -> VmInfo {
+        let arch = instance.architecture.as_deref().map(|a| match a {
+            "arm64" => "aarch64".to_string(),
+            other => other.to_string(),
+        });
+        VmInfo {
+            id: instance.instance_id.clone(),
+            name: instance
+                .tags
+                .get("Name")
+                .cloned()
+                .unwrap_or_else(|| instance.instance_id.clone()),
+            state: ec2_state_to_vmstate(&instance.state),
+            arch,
+            os: Some("linux".to_string()),
+            ssh_endpoint: instance.public_ip.as_ref().map(|host| SshEndpoint {
+                host: host.clone(),
+                port: 22,
+                user: "admin".to_string(),
+                identity_file: None,
+            }),
+        }
     }
 }
 
@@ -420,9 +639,6 @@ impl VmOrchestrator for AwsEc2Orchestrator {
 
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
         self.call("StartInstances", &[("InstanceId.1", vm.clone())])?;
-        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
-            c.state = VmState::Running;
-        }
         Ok(())
     }
 
@@ -432,15 +648,11 @@ impl VmOrchestrator for AwsEc2Orchestrator {
             params.push(("Force", "true".to_string()));
         }
         self.call("StopInstances", &params)?;
-        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
-            c.state = VmState::Stopped;
-        }
         Ok(())
     }
 
     fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
         self.call("TerminateInstances", &[("InstanceId.1", vm.clone())])?;
-        self.cache.lock().unwrap().remove(vm);
         Ok(())
     }
 
@@ -454,43 +666,30 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         }
     }
 
+    /// Always a `DescribeInstances` call: the public IP appears only once
+    /// the instance runs, and state changes underneath the adapter, so
+    /// nothing is answered from memory.
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
-        let cache = self.cache.lock().unwrap();
-        if let Some(c) = cache.get(vm) {
-            return Ok(VmInfo {
-                id: vm.clone(),
-                name: c.name.clone(),
-                state: c.state,
-                arch: Some("x86_64".to_string()),
-                os: Some("linux".to_string()),
-                ssh_endpoint: c.public_ip.as_ref().map(|host| SshEndpoint {
-                    host: host.clone(),
-                    port: 22,
-                    user: "admin".to_string(),
-                    identity_file: None,
-                }),
-            });
-        }
-        Err(VmError::NotFound(vm.clone()))
+        let instances = self.describe_instances(vec![("InstanceId.1".to_string(), vm.clone())])?;
+        instances
+            .iter()
+            .find(|i| &i.instance_id == vm)
+            .map(Self::vm_info)
+            .ok_or_else(|| VmError::NotFound(vm.clone()))
     }
 
+    /// The instances Agent Harbor launched (every one carries the `ah-vm-id`
+    /// tag), from `DescribeInstances`; terminated and terminating ones are
+    /// gone and are left out.
     fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
-        let cache = self.cache.lock().unwrap();
-        Ok(cache
+        let instances = self.describe_instances(vec![
+            ("Filter.1.Name".to_string(), "tag-key".to_string()),
+            ("Filter.1.Value.1".to_string(), "ah-vm-id".to_string()),
+        ])?;
+        Ok(instances
             .iter()
-            .map(|(id, c)| VmInfo {
-                id: id.clone(),
-                name: c.name.clone(),
-                state: c.state,
-                arch: Some("x86_64".to_string()),
-                os: Some("linux".to_string()),
-                ssh_endpoint: c.public_ip.as_ref().map(|host| SshEndpoint {
-                    host: host.clone(),
-                    port: 22,
-                    user: "admin".to_string(),
-                    identity_file: None,
-                }),
-            })
+            .filter(|i| i.state != "terminated" && i.state != "shutting-down")
+            .map(Self::vm_info)
             .collect())
     }
 
@@ -565,13 +764,14 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         let Some(region) = region.map(str::trim).filter(|region| !region.is_empty()) else {
             return self.delete_image(image);
         };
-        if region == self.creds.region {
-            return self.delete_image(image);
-        }
 
-        let mut regional_creds = self.creds.clone();
-        regional_creds.region = region.to_string();
-        let regional = Self::new(regional_creds, self.config.clone())?;
+        // The same credentials (and their re-resolution), another region.
+        let regional = Self {
+            creds: self.creds.clone(),
+            region_override: Some(region.to_string()),
+            config: self.config.clone(),
+            http: self.http.clone(),
+        };
         regional.delete_image(image)
     }
 
@@ -581,7 +781,7 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        self.create_inner(opts, bootstrap, tags, None)
+        self.create_inner(opts, bootstrap, tags, None, &AwsLaunchOptions::default())
     }
 
     /// M4 §4/§5: RunInstances accepts a caller-supplied `ClientToken` that
@@ -596,7 +796,13 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         tags: &std::collections::BTreeMap<String, String>,
         idempotency_token: &str,
     ) -> Result<VmId, VmError> {
-        self.create_inner(opts, bootstrap, tags, Some(idempotency_token))
+        self.create_inner(
+            opts,
+            bootstrap,
+            tags,
+            Some(idempotency_token),
+            &AwsLaunchOptions::default(),
+        )
     }
 
     /// Plain user-data launch: `RunInstances` with the caller's user data, the
@@ -622,6 +828,7 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             },
             tags,
             Some(idempotency_token),
+            &AwsLaunchOptions::default(),
         )
     }
 
@@ -678,8 +885,9 @@ impl AwsEc2Orchestrator {
         &self,
         opts: &VmCreateOptions,
         bootstrap: &BootstrapPayload,
-        tags: &std::collections::BTreeMap<String, String>,
+        tags: &BTreeMap<String, String>,
         idempotency_token: Option<&str>,
+        launch: &AwsLaunchOptions,
     ) -> Result<VmId, VmError> {
         // 1. Render the BI1 carrier for AWS (UserData, base64).
         let cp = choose_carrier(Platform::Aws, bootstrap, &RenderContext::default())
@@ -708,17 +916,33 @@ impl AwsEc2Orchestrator {
             },
             tags,
             idempotency_token,
+            launch,
         )
     }
 
+    /// [`CloudOrchestrator::create_vm_with_idempotency`] with per-launch
+    /// [`AwsLaunchOptions`] overlaid on the configured ones.
+    pub fn create_vm_with_launch_options(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+        tags: &BTreeMap<String, String>,
+        idempotency_token: Option<&str>,
+        launch: &AwsLaunchOptions,
+    ) -> Result<VmId, VmError> {
+        self.create_inner(opts, bootstrap, tags, idempotency_token, launch)
+    }
+
     /// The `RunInstances` call shared by the enrollment-bootstrap and the
-    /// plain user-data launches.
+    /// plain user-data launches. `per_launch` is overlaid on the configured
+    /// [`AwsEc2Config::launch`].
     fn run_instances(
         &self,
         opts: &VmCreateOptions,
         extras: RunInstancesExtras,
-        tags: &std::collections::BTreeMap<String, String>,
+        tags: &BTreeMap<String, String>,
         idempotency_token: Option<&str>,
+        per_launch: &AwsLaunchOptions,
     ) -> Result<VmId, VmError> {
         let RunInstancesExtras {
             user_data_b64,
@@ -727,36 +951,61 @@ impl AwsEc2Orchestrator {
             terminate_on_guest_shutdown,
             tag_volumes,
         } = extras;
+        let launch = self.config.launch.overlay(per_launch);
+        // The per-launch disk size (`VmCreateOptions::disk_gb`) is the
+        // root volume's size when the launch options name none.
+        let root_volume_size_gb = per_launch
+            .root_volume_size_gb
+            .or(opts.disk_gb.filter(|gb| *gb > 0))
+            .or(self.config.launch.root_volume_size_gb);
+        let needs_block_mapping =
+            root_volume_size_gb.is_some() || launch.root_volume_encrypted.is_some();
+
         // 2. Resolve image_ref. An explicit `ami-…` is used verbatim;
         // anything else (the CLI's `default` sentinel or an AH-canonical
         // name) is resolved to a concrete AMI via DescribeImages. This
         // makes the adapter correct against the real EC2 API and strict
         // mocks (Moto) that reject a non-`ami-` ImageId, instead of
         // round-tripping the name.
-        let image_id = if opts.image.starts_with("ami-") {
-            opts.image.to_string()
+        let image = if opts.image.starts_with("ami-") {
+            if needs_block_mapping {
+                // The root volume is addressed by the AMI's root device name.
+                self.describe_image(opts.image)?
+            } else {
+                Ec2Image {
+                    image_id: opts.image.to_string(),
+                    root_device_name: None,
+                }
+            }
         } else {
-            self.resolve_base_image()?
+            self.resolve_base_image(launch.architecture.as_deref())?
         };
+        let image_id = image.image_id.clone();
 
         // 3. RunInstances.
         let name = opts
             .name
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{}{}", self.config.tag_prefix, uuid::Uuid::new_v4()));
-        let instance_type = if let Some(t) = requested_type.filter(|t| !t.is_empty()) {
+        // Per-launch choices first (an explicit type, then the CPU-count
+        // heuristic), then the configured type, then the adapter default.
+        let instance_type = if let Some(t) = requested_type
+            .filter(|t| !t.is_empty())
+            .or_else(|| per_launch.instance_type.clone())
+        {
             t
-        } else if let Some(cpus) = opts.cpus {
-            // Trivial sizing heuristic.
+        } else if let Some(cpus) = opts.cpus.filter(|c| *c >= 4) {
             if cpus >= 8 {
                 "m5.2xlarge".to_string()
-            } else if cpus >= 4 {
-                "m5.xlarge".to_string()
             } else {
-                self.config.default_instance_type.clone()
+                "m5.xlarge".to_string()
             }
         } else {
-            self.config.default_instance_type.clone()
+            self.config
+                .launch
+                .instance_type
+                .clone()
+                .unwrap_or_else(|| self.config.default_instance_type.clone())
         };
 
         let mut params: Vec<(String, String)> = vec![
@@ -814,6 +1063,11 @@ impl AwsEc2Orchestrator {
                 "terminate".to_string(),
             ));
         }
+        params.extend(launch_parameters(
+            &launch,
+            root_volume_size_gb,
+            image.root_device_name.as_deref(),
+        )?);
         // M4 §4/§5: AWS's native idempotency. A non-empty ClientToken makes a
         // retried RunInstances with the SAME token a provider no-op (AWS holds
         // it ~24h) — so a duplicate create from a stale shard owner returns the
@@ -824,36 +1078,101 @@ impl AwsEc2Orchestrator {
         let body = self.call_owned("RunInstances", params)?;
 
         // 4. Extract instance id from the response.
-        let instance_id = if let Some(start) = body.find("<instanceId>") {
-            let after = &body[start + "<instanceId>".len()..];
-            if let Some(end) = after.find("</instanceId>") {
-                after[..end].to_string()
-            } else {
-                return Err(VmError::OperationFailed(
-                    "RunInstances response missing </instanceId>".into(),
-                ));
+        let instance_id = match parse_instances(&body) {
+            Ok(instances) if !instances.is_empty() => instances[0].instance_id.clone(),
+            _ => {
+                // Fall back to vm_id for tests where the mock returns a
+                // canned response without `<instanceId>`.
+                let seed = ah_vm_id.as_deref().unwrap_or(name.as_str());
+                format!("i-{}", &seed[..8.min(seed.len())])
             }
-        } else {
-            // Fall back to vm_id for tests where the mock returns a
-            // canned response without `<instanceId>`.
-            let seed = ah_vm_id.as_deref().unwrap_or(name.as_str());
-            format!("i-{}", &seed[..8.min(seed.len())])
         };
-
-        // 5. Cache the instance.
-        self.cache.lock().unwrap().insert(
-            instance_id.clone(),
-            CachedInstance {
-                state: VmState::Starting,
-                name,
-                instance_type,
-                image_id,
-                private_ip: None,
-                public_ip: None,
-            },
-        );
         Ok(instance_id)
     }
+}
+
+/// The `RunInstances` parameters for the optional launch settings, in the
+/// EC2 Query API's form-field spelling
+/// (<https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html>).
+///
+/// The public-IP choice can only be made on a network interface, and a
+/// request that specifies a network interface must carry its subnet and
+/// security groups there rather than at the top level, so the two shapes are
+/// exclusive.
+fn launch_parameters(
+    launch: &AwsLaunchOptions,
+    root_volume_size_gb: Option<u32>,
+    root_device_name: Option<&str>,
+) -> Result<Vec<(String, String)>, VmError> {
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut push = |k: String, v: String| params.push((k, v));
+    if let Some(key) = &launch.key_name {
+        push("KeyName".into(), key.clone());
+    }
+    if let Some(profile) = &launch.iam_instance_profile {
+        if profile.starts_with("arn:") {
+            push("IamInstanceProfile.Arn".into(), profile.clone());
+        } else {
+            push("IamInstanceProfile.Name".into(), profile.clone());
+        }
+    }
+    match launch.associate_public_ip {
+        Some(public) => {
+            push("NetworkInterface.1.DeviceIndex".into(), "0".into());
+            push(
+                "NetworkInterface.1.AssociatePublicIpAddress".into(),
+                public.to_string(),
+            );
+            push(
+                "NetworkInterface.1.DeleteOnTermination".into(),
+                "true".into(),
+            );
+            if let Some(subnet) = &launch.subnet_id {
+                push("NetworkInterface.1.SubnetId".into(), subnet.clone());
+            }
+            for (i, group) in launch.security_group_ids.iter().enumerate() {
+                push(
+                    format!("NetworkInterface.1.SecurityGroupId.{}", i + 1),
+                    group.clone(),
+                );
+            }
+        }
+        None => {
+            if let Some(subnet) = &launch.subnet_id {
+                push("SubnetId".into(), subnet.clone());
+            }
+            for (i, group) in launch.security_group_ids.iter().enumerate() {
+                push(format!("SecurityGroupId.{}", i + 1), group.clone());
+            }
+        }
+    }
+    if root_volume_size_gb.is_some() || launch.root_volume_encrypted.is_some() {
+        let device = root_device_name.ok_or_else(|| {
+            VmError::OperationFailed(
+                "the root volume's size or encryption is set, but DescribeImages reported no \
+                 rootDeviceName for the AMI"
+                    .into(),
+            )
+        })?;
+        push("BlockDeviceMapping.1.DeviceName".into(), device.to_string());
+        if let Some(gb) = root_volume_size_gb {
+            push("BlockDeviceMapping.1.Ebs.VolumeSize".into(), gb.to_string());
+        }
+        if let Some(encrypted) = launch.root_volume_encrypted {
+            push(
+                "BlockDeviceMapping.1.Ebs.Encrypted".into(),
+                encrypted.to_string(),
+            );
+        }
+    }
+    if let Some(required) = launch.require_imdsv2 {
+        push("MetadataOptions.HttpEndpoint".into(), "enabled".into());
+        push(
+            "MetadataOptions.HttpTokens".into(),
+            if required { "required" } else { "optional" }.into(),
+        );
+    }
+    Ok(params)
 }
 
 /// Launch-specific `RunInstances` inputs (see [`AwsEc2Orchestrator::run_instances`]).
@@ -867,96 +1186,126 @@ struct RunInstancesExtras {
     tag_volumes: bool,
 }
 
-/// Parse a `DescribeInstances` XML response into [`TaggedResource`]s.
-///
-/// Walks each `<instancesSet>` `<item>` (one per instance), extracting the
-/// `<instanceId>`, the `<instanceState><name>` (mapped to [`VmState`]), and the
-/// full `<tagSet>` key/value pairs. Terminated instances are dropped. The
-/// parser is deliberately shallow string-scanning (matching the rest of this
-/// adapter's MVP XML handling) but bounded to a single instance item at a time
-/// so tags never leak across instances.
-fn parse_describe_instances(body: &str) -> Vec<TaggedResource> {
-    let mut out = Vec::new();
-    // Each instance is an <item> inside <instancesSet>. We scan per
-    // instanceId and bound the tag/state search to the slice up to the next
-    // instanceId so one instance's tags never bleed into the next.
-    let mut ids: Vec<(usize, String)> = Vec::new();
-    let mut scan = body;
-    let mut offset = 0usize;
-    while let Some(start) = scan.find("<instanceId>") {
-        let after = &scan[start + "<instanceId>".len()..];
-        if let Some(end) = after.find("</instanceId>") {
-            let id = after[..end].to_string();
-            ids.push((offset + start, id));
-            let consumed = start + "<instanceId>".len() + end + "</instanceId>".len();
-            offset += consumed;
-            scan = &scan[consumed..];
-        } else {
-            break;
-        }
-    }
-    for (idx, (pos, id)) in ids.iter().enumerate() {
-        // Bound this instance's fields to [pos, next instance's pos).
-        let end_pos = ids.get(idx + 1).map(|(p, _)| *p).unwrap_or(body.len());
-        let slice = &body[*pos..end_pos];
-
-        // State: <instanceState>...<name>running</name>...
-        let state = extract_between(slice, "<name>", "</name>")
-            .map(|s| ec2_state_to_vmstate(&s))
-            .unwrap_or(VmState::Starting);
-        if extract_between(slice, "<name>", "</name>")
-            .map(|s| s == "terminated" || s == "shutting-down")
-            .unwrap_or(false)
-        {
-            continue;
-        }
-
-        // Tags: each <item><key>K</key><value>V</value></item> inside <tagSet>.
-        let mut tags = std::collections::BTreeMap::new();
-        if let Some(tagset_start) = slice.find("<tagSet>") {
-            let tagset = extract_between(&slice[tagset_start..], "<tagSet>", "</tagSet>")
-                .unwrap_or_default();
-            let mut tcur = tagset.as_str();
-            while let Some(ks) = tcur.find("<key>") {
-                let krest = &tcur[ks..];
-                let key = match extract_between(krest, "<key>", "</key>") {
-                    Some(k) => k,
-                    None => break,
-                };
-                let value = extract_between(krest, "<value>", "</value>").unwrap_or_default();
-                tags.insert(key, value);
-                // advance past this value to avoid re-matching
-                if let Some(vend) = krest.find("</value>") {
-                    tcur = &krest[vend + "</value>".len()..];
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // EC2 reports the instance's `<launchTime>` (RFC-3339) in each
-        // instances-set item; surface it so the restore runbook has a real
-        // creation timestamp instead of always routing to operator approval.
-        let created_at = extract_between(slice, "<launchTime>", "</launchTime>");
-
-        out.push(TaggedResource {
-            vm_id: id.clone(),
-            cloud_resource_uri: Some(id.clone()),
-            state,
-            tags,
-            session_group_id: None,
-            created_at,
-        });
-    }
-    out
+/// The text of `node`'s first child element named `name`.
+fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
+    node.children()
+        .find(|c| c.is_element() && c.tag_name().name() == name)
+        .and_then(|c| c.text())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
-/// Extract the text between the first `open` and the following `close` marker.
-fn extract_between(s: &str, open: &str, close: &str) -> Option<String> {
-    let start = s.find(open)? + open.len();
-    let rest = &s[start..];
-    let end = rest.find(close)?;
-    Some(rest[..end].to_string())
+/// The first child element named `name`.
+fn child<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &str,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    node.children().find(|c| c.is_element() && c.tag_name().name() == name)
+}
+
+/// The `<item>` children of `node`'s child `set`.
+fn items<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    set: &str,
+) -> Vec<roxmltree::Node<'a, 'input>> {
+    child(node, set)
+        .map(|s| {
+            s.children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "item")
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parse the instances of a `DescribeInstances` or `RunInstances` response
+/// (<https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeInstances.html>):
+/// every `item` of an `instancesSet`, wherever it sits (under
+/// `reservationSet/item` for DescribeInstances, at the top for
+/// RunInstances). Only an instance item's own children are read, so a
+/// network interface's addresses never stand in for the instance's.
+pub fn parse_instances(body: &str) -> Result<Vec<Ec2Instance>, String> {
+    let doc = roxmltree::Document::parse(body.trim())
+        .map_err(|e| format!("EC2 response is not XML: {e}"))?;
+    let mut out = Vec::new();
+    for set in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "instancesSet")
+    {
+        for item in set.children().filter(|c| c.is_element() && c.tag_name().name() == "item") {
+            let Some(instance_id) = child_text(item, "instanceId") else {
+                continue;
+            };
+            let state = child(item, "instanceState")
+                .and_then(|s| child_text(s, "name"))
+                .unwrap_or_default();
+            let mut tags = BTreeMap::new();
+            for tag in items(item, "tagSet") {
+                if let Some(key) = child_text(tag, "key") {
+                    tags.insert(key, child_text(tag, "value").unwrap_or_default());
+                }
+            }
+            out.push(Ec2Instance {
+                instance_id,
+                state,
+                instance_type: child_text(item, "instanceType"),
+                architecture: child_text(item, "architecture"),
+                public_ip: child_text(item, "ipAddress"),
+                private_ip: child_text(item, "privateIpAddress"),
+                launch_time: child_text(item, "launchTime"),
+                tags,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Parse the images of a `DescribeImages` response.
+fn parse_images(body: &str) -> Result<Vec<Ec2Image>, VmError> {
+    let doc = roxmltree::Document::parse(body.trim()).map_err(|e| {
+        VmError::OperationFailed(format!("DescribeImages response is not XML: {e}"))
+    })?;
+    let mut out = Vec::new();
+    for set in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "imagesSet")
+    {
+        for item in set.children().filter(|c| c.is_element() && c.tag_name().name() == "item") {
+            if let Some(image_id) = child_text(item, "imageId") {
+                out.push(Ec2Image {
+                    image_id,
+                    root_device_name: child_text(item, "rootDeviceName"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a `DescribeInstances` XML response into [`TaggedResource`]s,
+/// dropping terminated (and terminating) instances.
+fn parse_describe_instances(body: &str) -> Vec<TaggedResource> {
+    let instances = match parse_instances(body) {
+        Ok(instances) => instances,
+        Err(err) => {
+            tracing::warn!(error = %err, "unparseable DescribeInstances response");
+            return Vec::new();
+        }
+    };
+    instances
+        .into_iter()
+        .filter(|i| i.state != "terminated" && i.state != "shutting-down")
+        .map(|i| TaggedResource {
+            vm_id: i.instance_id.clone(),
+            cloud_resource_uri: Some(i.instance_id.clone()),
+            state: ec2_state_to_vmstate(&i.state),
+            tags: i.tags,
+            session_group_id: None,
+            // EC2 reports the instance's `<launchTime>` (RFC-3339); surface it
+            // so the restore runbook has a real creation timestamp instead of
+            // always routing to operator approval.
+            created_at: i.launch_time,
+        })
+        .collect()
 }
 
 /// Map an EC2 instance-state name to the adapter's [`VmState`].
@@ -967,100 +1316,6 @@ fn ec2_state_to_vmstate(name: &str) -> VmState {
         "pending" => VmState::Starting,
         _ => VmState::Starting,
     }
-}
-
-// ---------------------------------------------------------------------------
-// SigV4 helpers
-// ---------------------------------------------------------------------------
-
-/// Minimal SigV4 implementation for the EC2 Query API. Implements only
-/// what `RunInstances`-class calls need; not a general-purpose signer.
-///
-/// Returns a `RequestBuilder` with the `Authorization` header set.
-fn sigv4_sign(
-    req: reqwest::blocking::RequestBuilder,
-    creds: &AwsCredentials,
-    _action: &str,
-    form: &[(String, String)],
-) -> reqwest::blocking::RequestBuilder {
-    use sha2::{Digest, Sha256};
-
-    let now = chrono::Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let datestamp = now.format("%Y%m%d").to_string();
-
-    // Encode the form body the same way `reqwest::form` will.
-    let body = serde_urlencoded::to_string(form).unwrap_or_default();
-    let body_sha256 = hex_digest(&Sha256::digest(body.as_bytes()));
-
-    let host = format!("ec2.{}.amazonaws.com", creds.region);
-    let canonical_headers =
-        format!("host:{host}\nx-amz-content-sha256:{body_sha256}\nx-amz-date:{amz_date}\n");
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    let canonical_request =
-        format!("POST\n/\n\n{canonical_headers}\n{signed_headers}\n{body_sha256}");
-    let canonical_request_sha = hex_digest(&Sha256::digest(canonical_request.as_bytes()));
-    let credential_scope = format!("{datestamp}/{}/ec2/aws4_request", creds.region);
-    let string_to_sign =
-        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_sha}");
-
-    let k_secret = format!("AWS4{}", creds.secret_access_key);
-    let k_date = hmac_sha256(k_secret.as_bytes(), datestamp.as_bytes());
-    let k_region = hmac_sha256(&k_date, creds.region.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"ec2");
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex_digest(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        creds.access_key_id
-    );
-
-    let mut out = req
-        .header("Host", host)
-        .header("X-Amz-Date", amz_date)
-        .header("X-Amz-Content-Sha256", body_sha256)
-        .header("Authorization", authorization);
-    if let Some(token) = &creds.session_token {
-        out = out.header("X-Amz-Security-Token", token);
-    }
-    out
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    // Manual HMAC-SHA256 to avoid pulling `hmac`. SHA-256 block size = 64.
-    use sha2::{Digest, Sha256};
-    let mut key = if key.len() > 64 {
-        Sha256::digest(key).to_vec()
-    } else {
-        key.to_vec()
-    };
-    key.resize(64, 0);
-    let mut ipad = vec![0u8; 64];
-    let mut opad = vec![0u8; 64];
-    for i in 0..64 {
-        ipad[i] = key[i] ^ 0x36;
-        opad[i] = key[i] ^ 0x5c;
-    }
-    let inner = {
-        let mut h = Sha256::new();
-        h.update(&ipad);
-        h.update(data);
-        h.finalize()
-    };
-    let mut h = Sha256::new();
-    h.update(&opad);
-    h.update(inner);
-    h.finalize().to_vec()
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "{:02x}", b);
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,10 +1349,6 @@ pub(crate) fn stub_bootstrap(opts: &VmCreateOptions) -> BootstrapPayload {
         },
     )
 }
-
-// urlencoded module is needed at the top of the file but only by
-// sigv4_sign. Avoid adding to Cargo.toml — re-export from reqwest.
-use serde_urlencoded;
 
 // ---------------------------------------------------------------------------
 // Sample image catalog (used by the mock-server tests).
@@ -1162,6 +1413,7 @@ mod tests {
             secret_access_key: "TESTSECRET".to_string(),
             session_token: None,
             region: region.to_string(),
+            expiration: None,
         }
     }
 
@@ -1207,13 +1459,12 @@ mod tests {
         assert!(body.contains("Action=RunInstances"));
         assert!(body.contains("ImageId=ami-fake"));
         assert!(body.contains("UserData="));
-        // The auth marker confirms credentials wired in.
+        // Signed with the test credentials, like every request.
         assert!(
             captured[0]
                 .headers
                 .get("authorization")
-                .map(|s| s.starts_with("AWS4-Test"))
-                .unwrap_or(false)
+                .is_some_and(|s| s.starts_with("AWS4-HMAC-SHA256 Credential=TESTKEY/"))
         );
     }
 
@@ -1420,8 +1671,7 @@ mod tests {
             captured[0]
                 .headers
                 .get("authorization")
-                .map(|s| s.starts_with("AWS4-Test"))
-                .unwrap_or(false)
+                .is_some_and(|s| s.starts_with("AWS4-HMAC-SHA256 Credential=TESTKEY/"))
         );
     }
 
@@ -1447,6 +1697,7 @@ mod tests {
                 secret_access_key: "FAKESECRET".to_string(),
                 session_token: None,
                 region: "us-east-1".to_string(),
+                expiration: None,
             },
             cfg,
         )

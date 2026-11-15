@@ -14259,10 +14259,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // upgrade (OD-4).
                         if activity.record().ui == ah_agent_activity::Ui::IdlePrompt {
                             if let Some(declaration) = recorded_declaration {
-                                let screen = session.visible_text();
-                                let rows: Vec<&str> = screen.lines().collect();
+                                let screen = session.visible_texts();
                                 activity.apply(ah_agent_activity::Signal::Draft(
-                                    ah_agent_activity::read_draft(declaration, &rows),
+                                    composer_reading(Some(declaration), Some(&screen)),
                                 ));
                             }
                         }

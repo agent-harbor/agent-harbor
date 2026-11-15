@@ -37,8 +37,8 @@ use std::{
 
 use ah_background::{
     AutostartAction, AutostartPaths, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
-    Tier1Config, Tier1Mode, appimage_background_spec, appimage_extraction_dir, install_linux,
-    install_report_line, prune_appimage_extractions,
+    LinuxStartTarget, Tier1Config, Tier1Mode, appimage_background_spec, appimage_extraction_dir,
+    background_spec, install_linux, install_report_line, prune_appimage_extractions,
 };
 
 struct TestLog {
@@ -415,6 +415,116 @@ fn install_reports_whether_the_supervisor_runs_the_unit() {
         "{}",
         log.hint()
     );
+}
+
+/// Answers `systemctl --user is-active graphical-session.target` as a user
+/// manager whose desktop session started that target (GNOME, Plasma), and
+/// `show` as an active unit (see the module comment).
+#[derive(Default)]
+struct GraphicalSession {
+    commands: Mutex<Vec<String>>,
+}
+
+impl CommandRunner for GraphicalSession {
+    fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput> {
+        self.commands.lock().expect("commands").push(command.rendered());
+        let stdout = if command.args.iter().any(|arg| arg == "is-active") {
+            "active\n"
+        } else if command.args.iter().any(|arg| arg == "show") {
+            "LoadState=loaded\nActiveState=active\nResult=success\nExecMainStatus=0\n"
+        } else {
+            ""
+        };
+        Ok(CommandOutput {
+            code: Some(0),
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// Rule 4 (amendment of 2026-11-13): the Background Process unit, of an
+/// AppImage and of a `--binary` registration alike, is
+/// `PartOf=graphical-session.target` and is installed into
+/// `graphical-session.target` when the session has it, else into
+/// `default.target`; a re-registration from the other kind of session moves
+/// the link (systemd.special(7), `graphical-session.target`).
+#[test]
+fn install_binds_the_unit_to_the_graphical_session_when_the_session_has_one() {
+    let mut log =
+        TestLog::new("install_binds_the_unit_to_the_graphical_session_when_the_session_has_one");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let paths = AutostartPaths::for_test(
+        temp.path().join("home"),
+        Some(temp.path().join("xdg-config")),
+    );
+    let path = image(temp.path(), "Agent Harbor-0.6.17.AppImage");
+    let unit_path = paths.linux_unit_path(&BACKGROUND_APP);
+    let graphical_link =
+        paths.linux_wants_symlink_path_for(&BACKGROUND_APP, LinuxStartTarget::GraphicalSession);
+    let default_link =
+        paths.linux_wants_symlink_path_for(&BACKGROUND_APP, LinuxStartTarget::Default);
+    for spec in [
+        appimage_background_spec(&path, None),
+        background_spec(&path),
+    ] {
+        let session = GraphicalSession::default();
+        install_linux(&spec, &paths, &session).expect("install in a graphical session");
+        let unit = fs::read_to_string(&unit_path).expect("unit");
+        log.record(format!("graphical session:\n{unit}"));
+        let unit_section = unit.split("[Service]").next().expect("unit section");
+        assert!(
+            unit_section.contains("After=graphical-session.target\n"),
+            "{}",
+            log.hint()
+        );
+        assert!(
+            unit_section.contains("PartOf=graphical-session.target\n"),
+            "{}",
+            log.hint()
+        );
+        assert!(
+            unit.ends_with("[Install]\nWantedBy=graphical-session.target\n"),
+            "{}",
+            log.hint()
+        );
+        assert_eq!(
+            fs::read_link(&graphical_link).ok(),
+            Some(unit_path.clone()),
+            "{}",
+            log.hint()
+        );
+        assert!(default_link.symlink_metadata().is_err(), "{}", log.hint());
+
+        let no_bus = NoUserBus::default();
+        let fallback =
+            install_linux(&spec, &paths, &no_bus).expect("install without a session target");
+        let unit = fs::read_to_string(&unit_path).expect("unit");
+        log.record(format!("no session target: {:?}\n{unit}", fallback.action));
+        assert_eq!(
+            fallback.action,
+            AutostartAction::Rewritten,
+            "{}",
+            log.hint()
+        );
+        assert!(
+            unit.contains("PartOf=graphical-session.target\n"),
+            "{}",
+            log.hint()
+        );
+        assert!(
+            unit.ends_with("[Install]\nWantedBy=default.target\n"),
+            "{}",
+            log.hint()
+        );
+        assert_eq!(
+            fs::read_link(&default_link).ok(),
+            Some(unit_path.clone()),
+            "{}",
+            log.hint()
+        );
+        assert!(graphical_link.symlink_metadata().is_err(), "{}", log.hint());
+    }
 }
 
 /// The directory name the AppImage runtime extracts to: `appimage_extracted_`

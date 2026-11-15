@@ -57,6 +57,11 @@ struct DirectSession {
 pub struct DirectSessions {
     sessions: Mutex<HashMap<String, DirectSession>>,
     next_generation: std::sync::atomic::AtomicU64,
+    /// The sessions, stored or direct, whose launch narrowed the browser's
+    /// network to none (`crate::browser_network`). Kept here, beside the
+    /// direct sessions' own network, so every session's browser network is
+    /// read from one place.
+    narrowed_networks: crate::browser_network::NarrowedNetworks,
 }
 
 /// Keeps a direct session live; dropping it ends the session.
@@ -102,6 +107,12 @@ impl DirectSessions {
     /// Whether `session_id` is a live direct session.
     pub fn is_live(&self, session_id: &str) -> bool {
         self.lock().contains_key(session_id)
+    }
+
+    /// The sessions whose launch narrowed their browser network
+    /// (`crate::browser_network`).
+    pub fn narrowed_networks(&self) -> &crate::browser_network::NarrowedNetworks {
+        &self.narrowed_networks
     }
 
     /// The `--allow-network` of live direct session `session_id`.
