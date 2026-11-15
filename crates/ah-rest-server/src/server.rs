@@ -4660,6 +4660,12 @@ fn account_limits_routes() -> Router<AppState> {
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the
         // ingest's segment names no account (see the handler).
+        // The plan-worth listing (AL-AREQ12). Static, so it is matched before
+        // the `{account_id}` pattern below.
+        .route(
+            "/account-limits/plan-worth",
+            get(handlers::account_limits::get_plan_worth),
+        )
         .route(
             "/account-limits/:account_id",
             get(handlers::account_limits::get_account_limits)

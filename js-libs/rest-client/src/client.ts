@@ -329,6 +329,7 @@ import type {
   AccountLimitHistory,
   AccountLimitHistoryQuery,
   AccountLimits,
+  PlanWorthList,
   AccountLimitsEvent,
   AccountLimitsList,
   AccountLimitsQuery,
@@ -1820,6 +1821,11 @@ export class ApiClient {
     if (query.sessionId) params.set('sessionId', query.sessionId);
     if (query.repo) params.set('repo', query.repo);
     return this.request(`/account-picker?${params.toString()}`);
+  }
+
+  /** The plan-worth listing (`GET /api/v1/account-limits/plan-worth`, AL-AREQ12). */
+  async getPlanWorth(): Promise<PlanWorthList> {
+    return this.request('/account-limits/plan-worth');
   }
 
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */

@@ -45,6 +45,8 @@ pub mod context_request;
 pub mod live_usage;
 pub mod observation;
 pub mod occupancy;
+pub mod plan_priors;
+pub mod plan_worth;
 pub mod prices;
 pub mod prompt;
 pub mod quota;

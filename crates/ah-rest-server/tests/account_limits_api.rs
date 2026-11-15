@@ -1062,6 +1062,45 @@ async fn e2e_account_limits_list_and_account_over_rest() {
 /// `last_variant`, `null` for a collector that never parsed an answer, and
 /// the TypeScript client's type declares the field.
 /// The served windows of `account` as the pacing rule's inputs.
+/// The plan-worth listing (AL-AREQ12) over REST: the seeded Claude account on
+/// the bare tier `max` is priced as Claude Max, marked as an assumed tier,
+/// with no served usage and no measurement, so its state is the prior and its
+/// `K` the row's weekly median (775 USD). An account whose tier is unpriced
+/// (`plus`, a Codex account) has no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plan_worth_lists_the_priced_claude_plan_over_rest() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "plan_worth");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    let listing = get_json(&http, &server.url("/plan-worth"), &auth).await;
+    log.record(format_args!("plan-worth: {listing:#}"));
+    assert!(listing["now_ms"].as_i64().is_some(), "now_ms is served");
+    let rows = listing["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter().all(|row| row["account_id"] != "codex:work-b"),
+        "a plus tier is unpriced and has no row: {listing:#}"
+    );
+    let row = rows
+        .iter()
+        .find(|row| row["account_id"] == "claude:work-a")
+        .unwrap_or_else(|| panic!("claude:work-a has a row: {listing:#}"));
+    assert_eq!(row["plan"], "claude-max");
+    assert_eq!(row["assumed_tier"], true, "a bare max is an assumed tier");
+    assert_eq!(row["model_class"], "opus");
+    assert_eq!(row["window"], "weekly");
+    assert_eq!(row["state"], "prior");
+    assert_eq!(row["plan_price_usd_month"], 100.0);
+    let k = row["k_usd"].as_f64().expect("k_usd");
+    assert!((k - 775.0).abs() < 1e-6, "the weekly median of Max: {k}");
+    let worth = row["worth_month_usd"].as_f64().expect("worth");
+    assert!((worth - 775.0 * 30.45 / 7.0).abs() < 1e-6, "{worth}");
+    assert!(row["worth_per_dollar"].as_f64().is_some());
+    let interval = row["k_interval_90_usd"].as_array().expect("interval");
+    assert!(interval[0].as_f64().unwrap() < interval[1].as_f64().unwrap());
+}
+
 fn pacing_inputs(account: &Value) -> Vec<ah_account_limits::PacingWindow<'_>> {
     account["windows"]
         .as_array()
