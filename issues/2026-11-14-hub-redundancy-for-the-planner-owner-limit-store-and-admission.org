@@ -34,10 +34,20 @@
 
 * Suggested direction
 
-  Leader-follower fits the planner owner, whose plan lineage `(owner, term, epoch)` already
-  assumes one owner per term; active-active fits the hosted server's shards. The limit store and
-  the admission owner need the same choice made once. The two options trade failover time against
-  the risk of two admission owners over-admitting an account's 5-hour window.
+  Operator decision, 2026-11-15 (replaces the leader-follower or active-active question): the
+  invariant is that *the hub holds no state that cannot be derived from its database* (MAS-INV29
+  in Credentials-Management.md). Every planning, admission, claim and queue datum is a row or a
+  pure function of rows, so a restarted or replaced hub reaches the same decisions and hub
+  availability reduces to the availability of the database, which is a solved problem (a replicated
+  database with failover). A further step lets several hubs share one database: each learns of
+  changes made by another through the database's change channel (for example LISTEN/NOTIFY or a
+  change feed over versioned rows, repaired by a periodic re-read), runs each singleton job (the
+  planner owner and the claim executor) under a database lease with a fencing term, and writes
+  idempotently with optimistic concurrency, the patterns of long-lived web application servers.
+  Milestone MRP9 of 2026-11-15-Model-Access-And-Reserve-Planning.milestones.org inventories the
+  hub's state against the invariant, lists every datum that is not derivable as a defect, and
+  simulates two hubs on one database (SEL-T-911 to SEL-T-915, SEL-P-L23). The hub is deployed by
+  the infra repository, not by the operator's dotfiles.
 
 * Related
 

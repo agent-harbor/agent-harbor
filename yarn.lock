@@ -117,7 +117,6 @@ __metadata:
   resolution: "@agent-harbor/milestones-file@workspace:js-libs/milestones-file"
   dependencies:
     "@types/node": "npm:^24.10.1"
-    orga: "npm:^4.5.1"
     typescript: "npm:5.9.3"
     vitest: "npm:^3.1.4"
   languageName: unknown
@@ -267,6 +266,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@agent-harbor/workflow-sdk@workspace:packages/workflow-sdk"
   dependencies:
+    "@agent-harbor/milestones-file": "workspace:*"
     "@agent-harbor/sdk": "workspace:*"
     "@types/node": "npm:^24.10.1"
     commander: "npm:^13.1.0"
@@ -1998,7 +1998,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@babel/runtime@npm:^7.12.5, @babel/runtime@npm:^7.21.0":
+"@babel/runtime@npm:^7.12.5":
   version: 7.28.6
   resolution: "@babel/runtime@npm:7.28.6"
   checksum: 10c0/358cf2429992ac1c466df1a21c1601d595c46930a13c1d4662fde908d44ee78ec3c183aaff513ecb01ef8c55c3624afe0309eeeb34715672dbfadb7feedb2c0d
@@ -14146,24 +14146,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"date-fns-tz@npm:^2.0.0":
-  version: 2.0.1
-  resolution: "date-fns-tz@npm:2.0.1"
-  peerDependencies:
-    date-fns: 2.x
-  checksum: 10c0/f860dda9e3d38bc99dc325c678cafb94b3a18c12b1fea0e2f4e451396ea6c4cacced683066c669a67ec380f64fdda83aa4c414a207029b647faa2b76b2a5c6e3
-  languageName: node
-  linkType: hard
-
-"date-fns@npm:^2.30.0":
-  version: 2.30.0
-  resolution: "date-fns@npm:2.30.0"
-  dependencies:
-    "@babel/runtime": "npm:^7.21.0"
-  checksum: 10c0/e4b521fbf22bc8c3db332bbfb7b094fd3e7627de0259a9d17c7551e2d2702608a7307a449206065916538e384f37b181565447ce2637ae09828427aed9cb5581
-  languageName: node
-  linkType: hard
-
 "dax-sh@npm:^0.43.0":
   version: 0.43.2
   resolution: "dax-sh@npm:0.43.2"
@@ -24122,17 +24104,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"orga@npm:^4.5.1":
-  version: 4.5.1
-  resolution: "orga@npm:4.5.1"
-  dependencies:
-    date-fns: "npm:^2.30.0"
-    date-fns-tz: "npm:^2.0.0"
-    text-kit: "npm:^4.4.0"
-  checksum: 10c0/e6e9aaf3b9c9a8781a52eb308738af27f381556346c8e0131b90db10703c14a05446a0ae004153c2b41383de35940ca7390721a1121769774d79a9981cc3cfcd
-  languageName: node
-  linkType: hard
-
 "os-browserify@npm:^0.3.0":
   version: 0.3.0
   resolution: "os-browserify@npm:0.3.0"
@@ -29043,13 +29014,6 @@ __metadata:
   version: 2.4.0
   resolution: "text-extensions@npm:2.4.0"
   checksum: 10c0/6790e7ee72ad4d54f2e96c50a13e158bb57ce840dddc770e80960ed1550115c57bdc2cee45d5354d7b4f269636f5ca06aab4d6e0281556c841389aa837b23fcb
-  languageName: node
-  linkType: hard
-
-"text-kit@npm:^4.4.0":
-  version: 4.4.0
-  resolution: "text-kit@npm:4.4.0"
-  checksum: 10c0/a3337887cb5250d2c4318425da494662fd05a3fc22134e2ef57ea40b671aa4d854cc4308636259e0f9b70945a76c64dbfaba5e277121c7461f432402bb9cc97a
   languageName: node
   linkType: hard
 
