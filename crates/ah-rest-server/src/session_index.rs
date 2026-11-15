@@ -709,42 +709,32 @@ pub async fn index_appended_frames(
         urls: std::mem::take(&mut acc.urls),
         source_seq: i64::try_from(acknowledged_seq).unwrap_or(i64::MAX),
     };
-    for _attempt in 0..3 {
-        let outcome = async {
-            let mut tx = state.db.begin_tenant_tx(org_id).await?;
-            let outcome = store.append_session_index(tx.as_mut(), &append).await?;
-            if matches!(outcome, SessionIndexAppendOutcome::Appended { .. }) {
-                tx.commit().await.map_err(ah_local_db::Error::from)?;
-            }
-            IndexResult::Ok(outcome)
+    match store.append_session_index_retrying(&state.db, &append, APPEND_ATTEMPTS).await {
+        Ok(SessionIndexAppendOutcome::Appended { added }) => {
+            debug!(session_id, added, "session index: appended events");
         }
-        .await;
-        match outcome {
-            Ok(SessionIndexAppendOutcome::Appended { added }) => {
-                debug!(session_id, added, "session index: appended events");
-                return;
+        Ok(SessionIndexAppendOutcome::Conflict) => {
+            warn!(
+                session_id,
+                "session index: the entry kept changing; the next search rebuilds it"
+            );
+        }
+        Ok(SessionIndexAppendOutcome::Missing) => {
+            if let Err(error) =
+                index_session_full(state, &store, org_id, session_id, true, EventsLock::Take).await
+            {
+                warn!(session_id, error = %error, "session index: indexing a live session failed");
             }
-            Ok(SessionIndexAppendOutcome::Conflict) => continue,
-            Ok(SessionIndexAppendOutcome::Missing) => {
-                if let Err(error) =
-                    index_session_full(state, &store, org_id, session_id, true, EventsLock::Take)
-                        .await
-                {
-                    warn!(session_id, error = %error, "session index: indexing a live session failed");
-                }
-                return;
-            }
-            Err(error) => {
-                warn!(session_id, error = %error, "session index: appending events failed");
-                return;
-            }
+        }
+        Err(error) => {
+            warn!(session_id, error = %error, "session index: appending events failed");
         }
     }
-    warn!(
-        session_id,
-        "session index: the entry kept changing; the next search rebuilds it"
-    );
 }
+
+/// How often a live append reads the entry again after another append
+/// changed it first (Fleet-Session-Archive.md §4 "Never twice").
+const APPEND_ATTEMPTS: usize = 3;
 
 /// Rebuild a finalized recording's entry (eager indexing only).
 pub async fn index_finalized_recording(

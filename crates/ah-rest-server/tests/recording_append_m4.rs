@@ -456,3 +456,88 @@ async fn ahr_recording_append_over_quic_stream() {
 
     handle.abort();
 }
+
+/// A host that loses power while the server is appending can leave
+/// `events.ahr` longer than what reached the disk: ext4 commits the new
+/// length but not the data, so the file ends in a run of zero bytes. That
+/// is the crash-truncated final block of `specs/ah-agent-record.md` § 5.1
+/// ("A truncated final block is detectable and ignorable"), and the next
+/// append must recover it and land after the complete blocks, not answer
+/// `500` for every later append of the session.
+///
+/// Observed on a hub after a power loss: 13 sessions' recordings ended in
+/// 203 to 1,310 zero bytes, and every append of each was refused with
+/// `Failed to open events AHR writer` for more than 30 hours.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_recovers_a_recording_whose_tail_a_crash_zero_filled() {
+    use ah_recorder::{
+        format::RecData,
+        reader::AhrReader,
+        writer::{AhrWriter, WriterConfig},
+    };
+
+    let mut log = TestLog::new("zero-filled-crash-tail");
+    let tmp = TempDir::new().expect("tempdir");
+    let (base_url, db, handle) = spawn_recording_server(tmp.path()).await;
+    let client = Client::new();
+    let session_id = "crashed-host-session";
+    register_session_for_recording(&db, session_id).await;
+    let events_path = events_ahr_path(tmp.path(), session_id);
+
+    // The recording as the crash left it: one complete block, then the
+    // zero-filled bytes of the blocks whose data never reached the disk.
+    let mut writer =
+        AhrWriter::create(&events_path, WriterConfig::default()).expect("create events.ahr");
+    writer
+        .append_record(Record::Data(RecData::new(
+            1_000_000,
+            0,
+            b"before the crash".to_vec(),
+        )))
+        .expect("append the complete block's record");
+    writer.flush_current_block().expect("flush the complete block");
+    drop(writer);
+    let complete_len = metadata(&events_path).expect("stat events.ahr").len();
+    File::options()
+        .write(true)
+        .open(&events_path)
+        .and_then(|file| file.set_len(complete_len + 620))
+        .expect("zero-fill the crash tail");
+    log.record(format!(
+        "fixture: {complete_len} bytes of complete blocks + 620 zero bytes"
+    ));
+
+    let status = post_binary(
+        &client,
+        &base_url,
+        session_id,
+        encode_frames(&[agent_record(1, b"after the crash")]),
+        &[("X-AH-Last-Event-Seq", "1"), ("X-AH-Frame-Count", "1")],
+    )
+    .await;
+    log.record(format!("append status: {status}"));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an append after a zero-filled crash tail was refused"
+    );
+
+    let records = AhrReader::new(&events_path)
+        .expect("open the recovered recording")
+        .read_all_records()
+        .expect("the recovered recording reads to its end");
+    log.record(format!("recovered records: {records:?}"));
+    assert_eq!(records.len(), 2, "recovered {records:?}");
+    assert!(
+        matches!(&records[0], Record::Data(data) if data.bytes == b"before the crash"),
+        "the complete block before the crash changed: {:?}",
+        records[0]
+    );
+    assert!(
+        matches!(&records[1], Record::AgentEvent(event) if event.payload == b"after the crash"),
+        "the append did not land after the complete blocks: {:?}",
+        records[1]
+    );
+
+    handle.abort();
+}

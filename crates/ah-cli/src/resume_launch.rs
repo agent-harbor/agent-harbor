@@ -529,6 +529,18 @@ mod tests {
         assert!(claude_needs_a_uuid.is_err(), "{claude_needs_a_uuid:?}");
     }
 
+    /// Codex and Grok resume with their registry recipes: `codex resume <id>`,
+    /// a subcommand whose id is positional (codex rust-v0.165.0,
+    /// `codex-rs/cli/src/main.rs:359-364`, `ResumeCommand::session_id`), with
+    /// the launch's prompt dropped, and `grok --resume <id>`.
+    #[test]
+    fn codex_and_grok_resume_by_their_registry_recipes() {
+        let codex = resume_args(&argv(&["codex", "--no-record", "go"]), ID).unwrap();
+        assert_eq!(codex, argv(&["codex", "--no-record", "--", "resume", ID]));
+        let grok = resume_args(&argv(&["grok", "--no-record"]), ID).unwrap();
+        assert_eq!(grok, argv(&["grok", "--no-record", "--", "--resume", ID]));
+    }
+
     /// The launch of a runner started by an earlier hand-over already resumes
     /// a conversation: that resume is replaced, not repeated.
     #[test]
