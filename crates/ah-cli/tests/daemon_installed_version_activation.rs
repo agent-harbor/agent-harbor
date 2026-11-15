@@ -1183,8 +1183,14 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
             "activationStore",
             "/Users/test/Library/Application Support/Agent Harbor/activation-store",
         ),
-        ("gcRootsDir", "/Users/test/Library/Application Support/Agent Harbor/nix-gcroots"),
-        ("pidFile", "/Users/test/Library/Application Support/Agent Harbor/server.pid"),
+        (
+            "gcRootsDir",
+            "/Users/test/Library/Application Support/Agent Harbor/nix-gcroots",
+        ),
+        (
+            "pidFile",
+            "/Users/test/Library/Application Support/Agent Harbor/server.pid",
+        ),
     ] {
         assert_eq!(
             user_daemon.get(name).and_then(Value::as_str),
@@ -1809,6 +1815,13 @@ let
       str = "str";
     };
     hm.dag.entryAfter = _deps: script: script;
+    # What the module's declared-enrollment code (nix/lib/
+    # agent-harbor-managed-config.nix) calls; with no declaration below it
+    # generates nothing, which is what this structural eval expects.
+    optional = condition: value: if condition then [ value ] else [ ];
+    optionalAttrs = condition: attrs: if condition then attrs else { };
+    recursiveUpdate = left: right: left // right;
+    inherit (builtins) any attrValues mapAttrs;
   };
   pkgs = {
     stdenv.hostPlatform.isLinux = true;
@@ -1828,6 +1841,12 @@ let
       activationStore = "/tmp/ah-state/activation-store";
       gcRootsDir = "/tmp/ah-state/nix-gcroots";
       nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
+      # No declared enrollment (the option defaults, as the module system
+      # would supply them).
+      servers = { };
+      vaultPassphraseFile = null;
+      autostart = null;
+      settings = { };
     };
   };
   result = module { inherit config lib pkgs; };

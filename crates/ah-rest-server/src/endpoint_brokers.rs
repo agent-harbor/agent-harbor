@@ -73,7 +73,8 @@ pub type SharedEndpointCredentials = Arc<dyn EndpointCredentials>;
 /// The production resolver: the vault service credential named by
 /// `vault:<name>` (sealed with `ah credentials add --service … --credential
 /// <name>`), opened with the vault's passphrase when the daemon was given one
-/// (`AH_VAULT_PASSPHRASE`) and with the OS keystore otherwise.
+/// (`AH_VAULT_PASSPHRASE` or `AH_VAULT_PASSPHRASE_FILE`) and with the OS
+/// keystore otherwise.
 pub struct VaultEndpointCredentials {
     credentials_dir: PathBuf,
     passphrase: Option<zeroize::Zeroizing<String>>,
@@ -101,10 +102,11 @@ impl VaultEndpointCredentials {
     }
 
     /// The resolver of a daemon whose credential registry lives in
-    /// `credentials_dir`, with the passphrase from `AH_VAULT_PASSPHRASE` if
-    /// the daemon's environment holds one.
+    /// `credentials_dir`, with the passphrase from `AH_VAULT_PASSPHRASE`, or the file
+    /// `AH_VAULT_PASSPHRASE_FILE` names, if the daemon's environment holds one
+    /// (`ah_vault::passphrase_from_environment`).
     pub fn from_environment(credentials_dir: PathBuf) -> Self {
-        Self::new(credentials_dir, std::env::var("AH_VAULT_PASSPHRASE").ok())
+        Self::new(credentials_dir, ah_vault::passphrase_from_environment())
     }
 }
 

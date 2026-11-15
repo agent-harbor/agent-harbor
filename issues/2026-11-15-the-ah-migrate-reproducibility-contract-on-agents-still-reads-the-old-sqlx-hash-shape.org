@@ -1,0 +1,47 @@
+#+TITLE: The ah-migrate reproducibility contract on agents still reads the old SQLx hash shape
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor =origin/agents= @ 8f30b99d7b (and the badge merge 3c9d3f138d on it), by running the contract
+  :area: tests/ah_migrate_reproducibility_contract.py (SQLx fixed-output hash parse)
+  :END:
+
+* Observed
+
+  =python3 tests/ah_migrate_reproducibility_contract.py= (inside the dev shell)
+  passes its platform source-identity checks and then fails:
+
+  #+begin_example
+  ContractError: Nix SQLx fixed-output hash: expected 1 occurrence(s) of
+  '"sqlx-core-0.8.0" = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";', got 0
+  #+end_example
+
+  =nix/packages.nix= declares that dependency in the annotated =gitDeps= form
+  (=rev= and =hash= beside each other), while the contract still searches for
+  the old one-line =gitDepHashes= form.
+
+* Expected
+
+  The contract reads the same data shape the other =gitDeps= readers read
+  (=tests/cargo_registry_contract.py=) and passes on the current
+  =nix/packages.nix=.
+
+* Evidence
+
+  - Commit =15ba61a44a= ("test(nix): read the SQLx hash in the annotated form
+    here too") makes exactly this change, but it is reachable only from
+    =origin/agents-to-dev-2026-10-29=, not from =origin/agents=.
+  - The failure does not depend on the platform pin: the same parse fails on
+    any tree whose =nix/packages.nix= is in the annotated form.
+
+* Suggested direction
+
+  Bring =15ba61a44a= onto =agents= (cherry-pick or the next =dev= → =agents=
+  merge), then rerun the contract.
+
+* Related
+
+  - =milestones/2026-10-22-Public-Telemetry-Badges.milestones.org= M4 (found
+    while moving the platform pin to =1e8ea3c=)
