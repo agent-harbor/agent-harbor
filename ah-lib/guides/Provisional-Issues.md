@@ -40,7 +40,9 @@ measure of how good the record was.
 
 An issue that was **measured** rather than read was never provisional. If you ran the software
 and quoted what it printed, file it `open` as [Recording-Issues.md](Recording-Issues.md)
-describes. It still gets its regression test when it is fixed (§ "Fixing: the regression test").
+describes. It still gets its regression test when it is fixed (§ "Fixing: the regression test"),
+or sooner: a confirmer can write that test from the record ahead of the fix, which then starts
+from a failing test.
 This holds claim by claim: when some of the claims in `* Observed` were run and others were
 read, the record is `provisional` and says which is which.
 
