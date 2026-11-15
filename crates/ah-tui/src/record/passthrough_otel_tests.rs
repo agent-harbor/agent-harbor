@@ -25,6 +25,11 @@
 //! Everything else is the production path: the real recorder with a real
 //! PTY child, its hook IPC socket, its live Anti-Halting Monitor's
 //! command-trace bridge, and the scrubbing emitter and exporter.
+//!
+//! The M7 tests (the session resource sampler, at the end) have only the
+//! collector as a stand-in: their agents are real shells whose children
+//! burn real CPU and write and read real files, sampled from the real
+//! `/proc`.
 
 use super::*;
 use ah_otel::test_support::{
@@ -83,7 +88,7 @@ fn shim_injectable_shell() -> PathBuf {
         })
 }
 
-fn emitter(receiver: &OtlpHttpReceiver) -> ah_otel::TelemetryEmitter {
+pub(super) fn emitter(receiver: &OtlpHttpReceiver) -> ah_otel::TelemetryEmitter {
     let config: ah_config_types::telemetry::OtelConfig =
         serde_json::from_value(serde_json::json!({
             "enabled": true,
@@ -515,4 +520,277 @@ async fn passthrough_recorder_spans_the_commands_of_the_agent_its_command_launch
         [(Some(i64::from(COMMAND_PID)), Some(i64::from(LAUNCHED_PID)))],
         "only the agent's shell is a command: {spans:?}"
     );
+}
+
+// --- OpenTelemetry M7: the recorder samples its agent's CPU and I/O -----
+
+/// The M7 workload and what the collector received of it, shared with the
+/// foreground recorder's test (`record.rs`,
+/// `foreground_resource_sampler_tests`).
+#[cfg(target_os = "linux")]
+pub(super) mod m7 {
+    use ah_otel::test_support::OtlpHttpReceiver;
+    use std::path::{Path, PathBuf};
+
+    /// The bytes the busy agent's grandchild writes, and reads back.
+    pub(in crate::record) const WRITTEN: u64 = 4 * 1024 * 1024;
+
+    /// A directory on a disk-backed file system, whose writes
+    /// `/proc/<pid>/io` `write_bytes` charges: under the build's target
+    /// directory, since the system temporary directory may be a tmpfs.
+    pub(in crate::record) fn disk_backed_dir() -> tempfile::TempDir {
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        let parent = target.join("m7-resource-sampler");
+        std::fs::create_dir_all(&parent).expect("create the disk-backed parent");
+        tempfile::tempdir_in(&parent).expect("disk-backed tempdir")
+    }
+
+    /// The busy agent (a shell, the recorded process): it starts a
+    /// grandchild that burns CPU for two seconds (`timeout 2` of a busy
+    /// loop), writes [`WRITTEN`] bytes to `dir` with `fsync`, reads them
+    /// back and signals that it is done; the agent waits for the signal,
+    /// stays two and a half seconds longer and exits without waiting for
+    /// the grandchild. So the work is in processes the agent never reaps:
+    /// a sampler that read only the agent's own counters would see none
+    /// of it. Prints `begin` / `end` markers, nothing else.
+    pub(in crate::record) fn busy_script(dir: &Path) -> String {
+        let file = dir.join("work.bin");
+        let done = dir.join("done");
+        format!(
+            r#"printf 'm7-begin\n'; sh -c 'timeout 2 sh -c "while :; do :; done"; dd if=/dev/zero of="{file}" bs=65536 count={count} conv=fsync 2>/dev/null; cat "{file}" > /dev/null; : > "{done}"; sleep 3' & while [ ! -e '{done}' ]; do sleep 0.1; done; sleep 2.5; printf 'm7-end\n'"#,
+            file = file.display(),
+            done = done.display(),
+            count = WRITTEN / 65536,
+        )
+    }
+
+    /// The idle agent: it only sleeps for as long as the busy one runs.
+    pub(in crate::record) fn idle_script() -> String {
+        "sleep 4".to_string()
+    }
+
+    fn session_of(point: &[ah_otel::proto::tonic::common::v1::KeyValue]) -> Option<String> {
+        point.iter().find(|kv| kv.key == "ah.session_id").and_then(|kv| {
+            match kv.value.as_ref()?.value.as_ref()? {
+                ah_otel::proto::tonic::common::v1::any_value::Value::StringValue(s) => {
+                    Some(s.clone())
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Every `ah.session.cpu.utilization` point received for `session`:
+    /// (time, value), one per exported window.
+    pub(in crate::record) fn cpu_points(
+        receiver: &OtlpHttpReceiver,
+        session: &str,
+    ) -> Vec<(u64, f64)> {
+        use ah_otel::proto::tonic::metrics::v1::{metric, number_data_point};
+        let mut points = Vec::new();
+        for request in receiver.metrics_requests() {
+            for metric in request
+                .resource_metrics
+                .iter()
+                .flat_map(|r| &r.scope_metrics)
+                .flat_map(|s| &s.metrics)
+                .filter(|m| m.name == "ah.session.cpu.utilization")
+            {
+                let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+                    panic!("ah.session.cpu.utilization is a gauge: {metric:?}");
+                };
+                for point in &gauge.data_points {
+                    if session_of(&point.attributes).as_deref() != Some(session) {
+                        continue;
+                    }
+                    let value = match point.value {
+                        Some(number_data_point::Value::AsDouble(d)) => d,
+                        Some(number_data_point::Value::AsInt(i)) => i as f64,
+                        None => f64::NAN,
+                    };
+                    points.push((point.time_unix_nano, value));
+                }
+            }
+        }
+        points
+    }
+
+    /// The latest cumulative `ah.session.io.bytes` of `session` in
+    /// `direction`, when one was received.
+    pub(in crate::record) fn io_bytes(
+        receiver: &OtlpHttpReceiver,
+        session: &str,
+        direction: &str,
+    ) -> Option<f64> {
+        receiver
+            .latest_points("ah.session.io.bytes")
+            .into_iter()
+            .find(|point| {
+                point.attributes.get("ah.session_id").map(String::as_str) == Some(session)
+                    && point.attributes.get("ah.io.direction").map(String::as_str)
+                        == Some(direction)
+            })
+            .map(|point| {
+                assert_eq!(
+                    (point.kind, point.monotonic, point.unit.as_str()),
+                    ("sum", true, "By")
+                );
+                point.value
+            })
+    }
+
+    /// The highest utilization received for `session`.
+    pub(in crate::record) fn peak(points: &[(u64, f64)]) -> f64 {
+        points.iter().map(|(_, value)| *value).fold(0.0, f64::max)
+    }
+}
+
+/// Record `script` as a headless passthrough agent for `session`,
+/// exporting to `receiver` when given, and return the agent's pid (it
+/// reports `$$` to a file first).
+#[cfg(target_os = "linux")]
+async fn record_passthrough_workload(
+    receiver: Option<&OtlpHttpReceiver>,
+    session: &str,
+    script: &str,
+    log: &mut TestLog,
+) -> u32 {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid_file = tmp.path().join("agent-pid");
+    let script = format!(
+        r#"echo $$ > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'; {script}"#,
+        pid = pid_file.display(),
+    );
+    let telemetry_emitter = receiver.map(emitter);
+    let mut args = super::session_metadata_tests::minimal_record_args();
+    args.command = "/bin/sh".to_string();
+    args.args = vec!["-c".to_string(), script];
+    args.headless = true;
+    args.passthrough = true;
+    args.out_file = Some(tmp.path().join("out.ahr"));
+    args.otel =
+        telemetry_emitter
+            .clone()
+            .map(|emitter| ah_recorder::telemetry::RecorderOtelSetup {
+                emitter,
+                attributes: ah_recorder::telemetry::SessionAttributes {
+                    session_id: Some(session.into()),
+                    role: Some("implementer".into()),
+                    sandbox_type: Some("none".into()),
+                    ..Default::default()
+                },
+            });
+    let recording = tokio::task::spawn_blocking(move || {
+        // The recorder is !Send; it runs on a thread of its own.
+        tokio::runtime::Handle::current().block_on(execute_with_passthrough_api(args))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(120), recording)
+        .await
+        .expect("the recorder exits")
+        .expect("recorder thread");
+    log.record("recorder result", &result);
+    result.expect("the passthrough recording succeeds");
+    if let Some(emitter) = telemetry_emitter {
+        assert!(
+            emitter.pipeline().flush(Duration::from_secs(20)).await,
+            "flush"
+        );
+    }
+    std::fs::read_to_string(&pid_file)
+        .expect("the agent reported its pid")
+        .trim()
+        .parse()
+        .expect("numeric pid")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn passthrough_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector() {
+    use m7::*;
+    let mut log = TestLog::new("passthrough-recorder-resource-sampler");
+    let receiver = OtlpHttpReceiver::start().await;
+    let dir = disk_backed_dir();
+
+    record_passthrough_workload(
+        Some(&receiver),
+        "sess-busy",
+        &busy_script(dir.path()),
+        &mut log,
+    )
+    .await;
+    record_passthrough_workload(Some(&receiver), "sess-idle", &idle_script(), &mut log).await;
+
+    let busy = cpu_points(&receiver, "sess-busy");
+    let idle = cpu_points(&receiver, "sess-idle");
+    log.record("cpu points", (&busy, &idle));
+    let written = io_bytes(&receiver, "sess-busy", "write");
+    let read = io_bytes(&receiver, "sess-busy", "read");
+    let idle_written = io_bytes(&receiver, "sess-idle", "write");
+    log.record("io bytes", (&written, &read, &idle_written));
+
+    // The gauge comes from more than one window, and the session burned CPU.
+    let windows: std::collections::BTreeSet<u64> = busy.iter().map(|(at, _)| *at).collect();
+    assert!(windows.len() >= 2, "one window only: {busy:?}");
+    assert!(peak(&busy) > 0.0, "{busy:?}");
+    // Its grandchild's file write, which the agent never reaped.
+    let written = written.expect("ah.session.io.bytes write for the busy session");
+    assert!(
+        written >= WRITTEN as f64,
+        "write bytes {written} < the {WRITTEN} bytes the grandchild wrote"
+    );
+    assert!(
+        read.is_some(),
+        "ah.session.io.bytes read for the busy session"
+    );
+
+    // Negative control: the idle session.
+    assert!(
+        peak(&idle) < peak(&busy) / 4.0,
+        "idle peak {} vs busy peak {}",
+        peak(&idle),
+        peak(&busy)
+    );
+    assert!(
+        idle_written.unwrap_or(0.0) < (WRITTEN / 8) as f64,
+        "the idle session wrote {idle_written:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn recorder_with_telemetry_off_starts_no_resource_sampler() {
+    use ah_recorder::resource_sampler::test_support::started_for;
+    let mut log = TestLog::new("recorder-telemetry-off-resource-sampler");
+    let dir = m7::disk_backed_dir();
+    // A session context but no exporter: the span bridge exists (it hands
+    // turns to the capture), and export is off.
+    let ids = ah_otel::SessionTraceIds::derive("root-off", "sess-off");
+    let _traceparent = EnvRestore("AH_TRACEPARENT", std::env::var_os("AH_TRACEPARENT"));
+    std::env::set_var("AH_TRACEPARENT", ids.session.to_traceparent());
+
+    let collector = OtlpHttpReceiver::start().await;
+    let off =
+        record_passthrough_workload(None, "sess-off", &m7::busy_script(dir.path()), &mut log).await;
+    assert!(
+        started_for(off).is_none(),
+        "a sampler started for the telemetry-off agent {off}"
+    );
+    assert!(collector.metrics_requests().is_empty() && collector.spans().is_empty());
+
+    // Vacuity guard: the same run with export on starts one and samples.
+    let dir = m7::disk_backed_dir();
+    let on = record_passthrough_workload(
+        Some(&collector),
+        "sess-on",
+        &m7::busy_script(dir.path()),
+        &mut log,
+    )
+    .await;
+    let stats = started_for(on).expect("the exporting recorder started a sampler");
+    let report = stats.report();
+    log.record("sampler", report);
+    assert!(report.samples >= 1, "{report:?}");
+    assert!(!m7::cpu_points(&collector, "sess-on").is_empty());
 }

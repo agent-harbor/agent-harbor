@@ -232,11 +232,14 @@ export class StatusFileParseError extends Error {
    * @param message - Human-readable error message
    * @param line - Line number where the error occurred (1-indexed)
    * @param context - Additional context about the error
+   * @param ruleId - The `milestones-file.schema.toml` rule that rejected the
+   *   document, when the schema (rather than a domain rule) did
    */
   constructor(
     message: string,
     public readonly line?: number,
     public readonly context?: string,
+    public readonly ruleId?: string,
   ) {
     super(line ? `Line ${line}: ${message}` : message);
 

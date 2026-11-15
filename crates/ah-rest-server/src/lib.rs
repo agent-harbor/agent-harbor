@@ -35,6 +35,7 @@ pub mod branch_resource_intent;
 pub mod branch_resume;
 pub mod browser_handoffs;
 pub mod browser_hosts;
+pub mod browser_network;
 pub mod budget;
 pub mod cache_warmth;
 pub(crate) mod campaign_telemetry;
@@ -102,6 +103,7 @@ pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
 pub mod manager_channel_handler;
+pub mod manager_fresh_spawn;
 pub mod manager_session;
 pub mod matrix_inbound;
 pub mod middleware;
@@ -207,6 +209,7 @@ mod test_env;
 pub mod test_harness;
 pub mod tray_metrics;
 pub mod upgrade_marks;
+pub mod usage_summary;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the

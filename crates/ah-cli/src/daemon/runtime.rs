@@ -181,6 +181,10 @@ pub struct UnifiedServerConfig {
     /// command already loaded ([`crate::llm_proxy_client::server_llm_proxy_section`]).
     /// `None` loads the configuration when the server starts.
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
+    /// The leaf certificate the fleet listener in this process serves (empty
+    /// when there is none). Cloud launches derive their guests' server TLS
+    /// pin from it (`crate::agent::cloud_callbacks`).
+    pub fleet_server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
 }
 
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
@@ -999,6 +1003,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_upload_tokens,
         account_limits_scheduler,
         llm_proxy,
+        fleet_server_leaf,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1705,6 +1710,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // The sessions whose launch narrowed the browser's network below
+        // their stored request keep it narrowed across a restart
+        // (`ah_rest_server::browser_network`). A ledger that cannot be read
+        // stops the daemon: without it those sessions' browsers would reach
+        // the network their sandboxes do not.
+        let narrowed_networks_ledger =
+            std::path::Path::new(&lease_db_path).with_file_name("browser-session-networks.json");
+        state
+            .direct_sessions
+            .narrowed_networks()
+            .persist_at(narrowed_networks_ledger.clone())
+            .with_context(|| {
+                format!(
+                    "reading the narrowed browser network ledger {}",
+                    narrowed_networks_ledger.display()
+                )
+            })?;
         // A session's `ah browser` runs its scripts in browser hosts this
         // daemon starts outside the session's sandbox
         // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
@@ -2049,11 +2071,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             crate::agent::session_isolation::SessionIsolationConfig::from_env()
                                 .resolved_tenant_trust(),
                     };
-                    let l =
-                        crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::new(
-                            db.pool().clone(),
-                            identity,
-                        );
+                    // NSP9: cloud guests call back on the configured public
+                    // address and pin the fleet listener's certificate.
+                    let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
+                        db.pool().clone(),
+                        identity,
+                        fleet_server_leaf.clone(),
+                    );
                     tracing::info!(
                         "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
                          cloud orchestrator ids through the durable lease layer"
@@ -4516,6 +4540,7 @@ mod tests {
             recording_upload_tokens: None,
             account_limits_scheduler: false,
             llm_proxy: None,
+            fleet_server_leaf: Default::default(),
         };
 
         assert_send(run_unified_server(config));

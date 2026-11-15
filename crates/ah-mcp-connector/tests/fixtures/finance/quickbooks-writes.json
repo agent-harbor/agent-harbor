@@ -1,0 +1,82 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/journalentry#create-a-journalentry",
+    "method": "POST",
+    "path": "/v3/company/9130357766900456/journalentry?minorversion=75&requestid=prop_01JE0000000000000000000001",
+    "body": {
+      "JournalEntry": {
+        "Id": "227", "SyncToken": "0", "TxnDate": "2026-10-31", "Adjustment": false, "TotalAmt": 150.25,
+        "CurrencyRef": {"value": "USD", "name": "United States Dollar"},
+        "Line": [
+          {"Id": "0", "Amount": 150.25, "DetailType": "JournalEntryLineDetail", "JournalEntryLineDetail": {"PostingType": "Debit", "AccountRef": {"value": "39", "name": "Opening Bal Equity"}}},
+          {"Id": "1", "Amount": 150.25, "DetailType": "JournalEntryLineDetail", "JournalEntryLineDetail": {"PostingType": "Credit", "AccountRef": {"value": "44", "name": "Notes Payable"}}}
+        ]
+      },
+      "time": "2026-11-01T09:00:00.000-07:00"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/bill#read-a-bill",
+    "method": "GET",
+    "path": "/v3/company/9130357766900456/bill/146?minorversion=75",
+    "body": {
+      "Bill": {
+        "Id": "146", "SyncToken": "2", "DocNumber": "56789", "TxnDate": "2026-10-02", "DueDate": "2026-11-01",
+        "VendorRef": {"value": "56", "name": "Bob's Burger Joint"}, "CurrencyRef": {"value": "USD"},
+        "TotalAmt": 250.0, "Balance": 250.0,
+        "Line": [
+          {"Id": "1", "LineNum": 1, "Amount": 200.0, "Description": "Catering", "DetailType": "AccountBasedExpenseLineDetail",
+           "AccountBasedExpenseLineDetail": {"AccountRef": {"value": "29", "name": "Uncategorized Expense"}, "BillableStatus": "NotBillable"}},
+          {"Id": "2", "LineNum": 2, "Amount": 50.0, "Description": "Delivery", "DetailType": "AccountBasedExpenseLineDetail",
+           "AccountBasedExpenseLineDetail": {"AccountRef": {"value": "30", "name": "Shipping"}, "BillableStatus": "NotBillable"}}
+        ]
+      },
+      "time": "2026-11-01T09:00:00.000-07:00"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/bill#full-update-a-bill",
+    "method": "POST",
+    "path": "/v3/company/9130357766900456/bill?operation=update&minorversion=75&requestid=prop_01JE0000000000000000000002",
+    "body": {
+      "Bill": {
+        "Id": "146", "SyncToken": "3", "DocNumber": "56789", "TxnDate": "2026-10-02", "DueDate": "2026-11-01",
+        "VendorRef": {"value": "56", "name": "Bob's Burger Joint"}, "CurrencyRef": {"value": "USD"},
+        "TotalAmt": 250.0, "Balance": 250.0,
+        "Line": [
+          {"Id": "1", "Amount": 200.0, "Description": "Catering", "DetailType": "AccountBasedExpenseLineDetail",
+           "AccountBasedExpenseLineDetail": {"AccountRef": {"value": "13", "name": "Meals and Entertainment"}}},
+          {"Id": "2", "Amount": 50.0, "Description": "Delivery", "DetailType": "AccountBasedExpenseLineDetail",
+           "AccountBasedExpenseLineDetail": {"AccountRef": {"value": "30", "name": "Shipping"}}}
+        ]
+      },
+      "time": "2026-11-01T09:00:01.000-07:00"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/invoice#create-an-invoice",
+    "method": "POST",
+    "path": "/v3/company/9130357766900456/invoice?minorversion=75&requestid=prop_01JE0000000000000000000003",
+    "body": {
+      "Invoice": {
+        "Id": "130", "SyncToken": "0", "DocNumber": "1037", "TxnDate": "2026-11-01", "DueDate": "2026-12-01",
+        "CustomerRef": {"value": "1", "name": "Amy's Bird Sanctuary"}, "CurrencyRef": {"value": "USD"},
+        "EmailStatus": "NotSet", "TotalAmt": 450.0, "Balance": 450.0,
+        "Line": [{"Id": "1", "Amount": 450.0, "DetailType": "SalesItemLineDetail", "SalesItemLineDetail": {"ItemRef": {"value": "1", "name": "Services"}}}]
+      },
+      "time": "2026-11-01T09:00:00.000-07:00"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/develop/troubleshooting/error-codes",
+    "method": "POST",
+    "path": "/v3/company/9130357766900456/journalentry?minorversion=75&requestid=prop_01JE0000000000000000000009",
+    "status": 400,
+    "body": {"Fault": {"Error": [{"Message": "Invalid Reference Id", "Detail": "Invalid Reference Id : Accounts element id 999 not found", "code": "2500"}], "type": "ValidationFault"}, "time": "2026-11-01T09:00:00.000-07:00"}
+  }
+]

@@ -6824,24 +6824,24 @@
         }
       },
       "CloseThreadRequest": {
+        "type": "object",
         "description": "Body of `POST /api/v1/email/threads/{id}/close`.",
+        "required": [
+          "outcome"
+        ],
         "properties": {
           "note": {
-            "description": "A note (at most [`MAX_THREAD_NOTE_CHARS`] characters).",
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "A note (at most [`MAX_THREAD_NOTE_CHARS`] characters)."
           },
           "outcome": {
             "$ref": "#/components/schemas/EmailThreadOutcome",
             "description": "How the thread ended."
           }
-        },
-        "required": [
-          "outcome"
-        ],
-        "type": "object"
+        }
       },
       "ClosureCredential": {
         "type": "object",
@@ -10245,69 +10245,69 @@
         }
       },
       "EmailFollowUp": {
+        "type": "object",
         "description": "The pending follow-up of a thread.",
-        "properties": {
-          "at": {
-            "description": "When it is due (ISO 8601, UTC).",
-            "type": "string"
-          },
-          "reminderText": {
-            "description": "The reminder text prepared for it; absent: the server's default text.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "taskId": {
-            "description": "The one-shot scheduled task that fires it.",
-            "type": "string"
-          }
-        },
         "required": [
           "at",
           "taskId"
         ],
-        "type": "object"
-      },
-      "EmailReminder": {
-        "description": "The newest reminder the server prepared for a thread.",
         "properties": {
-          "reason": {
-            "description": "Why nothing was sent, when it was not.",
+          "at": {
+            "type": "string",
+            "description": "When it is due (ISO 8601, UTC)."
+          },
+          "reminderText": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The reminder text prepared for it; absent: the server's default text."
+          },
+          "taskId": {
+            "type": "string",
+            "description": "The one-shot scheduled task that fires it."
+          }
+        }
+      },
+      "EmailReminder": {
+        "type": "object",
+        "description": "The newest reminder the server prepared for a thread.",
+        "required": [
+          "requestId",
+          "state"
+        ],
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why nothing was sent, when it was not."
           },
           "requestId": {
-            "description": "Its approval request (the id of `GET /email/outbound/{id}`).",
-            "type": "string"
+            "type": "string",
+            "description": "Its approval request (the id of `GET /email/outbound/{id}`)."
           },
           "state": {
             "$ref": "#/components/schemas/FirstEmailState",
             "description": "Where it is: waiting on the approval, sent, rejected, ..."
           },
           "text": {
-            "description": "The text it carries (the approved text once decided).",
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The text it carries (the approved text once decided)."
           }
-        },
-        "required": [
-          "requestId",
-          "state"
-        ],
-        "type": "object"
+        }
       },
       "EmailReplyState": {
+        "type": "string",
         "description": "Whether a reply is new or recorded.",
         "enum": [
           "new",
           "recorded"
-        ],
-        "type": "string"
+        ]
       },
       "EmailSuppressionList": {
         "type": "object",
@@ -10365,28 +10365,29 @@
         }
       },
       "EmailThreadList": {
+        "type": "object",
         "description": "Response of `GET /api/v1/email/threads`.",
-        "properties": {
-          "items": {
-            "description": "The threads, those needing attention first.",
-            "items": {
-              "$ref": "#/components/schemas/EmailThreadView"
-            },
-            "type": "array"
-          },
-          "total": {
-            "description": "How many.",
-            "format": "int64",
-            "type": "integer"
-          }
-        },
         "required": [
           "items",
           "total"
         ],
-        "type": "object"
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailThreadView"
+            },
+            "description": "The threads, those needing attention first."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many."
+          }
+        }
       },
       "EmailThreadOutcome": {
+        "type": "string",
         "description": "How a closed thread ended.",
         "enum": [
           "quote",
@@ -10394,44 +10395,44 @@
           "refusal",
           "no_answer",
           "other"
-        ],
-        "type": "string"
+        ]
       },
       "EmailThreadOwnerView": {
+        "type": "object",
         "description": "Who owns a thread (receives its replies).",
-        "properties": {
-          "id": {
-            "description": "The agent name, session id or task id.",
-            "type": "string"
-          },
-          "kind": {
-            "description": "`agent`, `session` or `task`.",
-            "type": "string"
-          }
-        },
         "required": [
           "kind",
           "id"
         ],
-        "type": "object"
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The agent name, session id or task id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`agent`, `session` or `task`."
+          }
+        }
       },
       "EmailThreadQuery": {
+        "type": "object",
         "description": "Query of `GET /api/v1/email/threads`.",
         "properties": {
           "limit": {
-            "description": "At most this many (default 100, at most [`MAX_THREAD_LIST`]).",
-            "format": "int64",
             "type": [
               "integer",
               "null"
-            ]
+            ],
+            "format": "int64",
+            "description": "At most this many (default 100, at most [`MAX_THREAD_LIST`])."
           },
           "needsAttention": {
-            "description": "Only threads that need attention.",
             "type": [
               "boolean",
               "null"
-            ]
+            ],
+            "description": "Only threads that need attention."
           },
           "turn": {
             "oneOf": [
@@ -10444,54 +10445,11 @@
               }
             ]
           }
-        },
-        "type": "object"
+        }
       },
       "EmailThreadReply": {
+        "type": "object",
         "description": "One reply that reached a thread.",
-        "properties": {
-          "excerpt": {
-            "description": "The start of its text.",
-            "type": "string"
-          },
-          "from": {
-            "description": "Who wrote it.",
-            "type": "string"
-          },
-          "messageId": {
-            "description": "The reply's `Message-ID`, without angle brackets.",
-            "type": "string"
-          },
-          "receivedAt": {
-            "description": "When it arrived (ISO 8601).",
-            "type": "string"
-          },
-          "recordedAt": {
-            "description": "When the summary was recorded.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "recordedBy": {
-            "description": "Who recorded it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "state": {
-            "$ref": "#/components/schemas/EmailReplyState",
-            "description": "`new` until a summary is recorded."
-          },
-          "summary": {
-            "description": "What the reply says, once recorded.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
         "required": [
           "messageId",
           "from",
@@ -10499,35 +10457,92 @@
           "excerpt",
           "state"
         ],
-        "type": "object"
+        "properties": {
+          "excerpt": {
+            "type": "string",
+            "description": "The start of its text."
+          },
+          "from": {
+            "type": "string",
+            "description": "Who wrote it."
+          },
+          "messageId": {
+            "type": "string",
+            "description": "The reply's `Message-ID`, without angle brackets."
+          },
+          "receivedAt": {
+            "type": "string",
+            "description": "When it arrived (ISO 8601)."
+          },
+          "recordedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the summary was recorded."
+          },
+          "recordedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who recorded it."
+          },
+          "state": {
+            "$ref": "#/components/schemas/EmailReplyState",
+            "description": "`new` until a summary is recorded."
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the reply says, once recorded."
+          }
+        }
       },
       "EmailThreadTurn": {
+        "type": "string",
         "description": "Whose move it is on a thread.",
         "enum": [
           "them",
           "us",
           "closed"
-        ],
-        "type": "string"
+        ]
       },
       "EmailThreadView": {
+        "type": "object",
         "description": "A thread's record, as the REST API serves it.",
+        "required": [
+          "id",
+          "channelId",
+          "counterparty",
+          "subject",
+          "asked",
+          "owner",
+          "turn",
+          "lastSentAt",
+          "newReplies",
+          "needsAttention",
+          "createdAt",
+          "updatedAt"
+        ],
         "properties": {
           "asked": {
-            "description": "What was asked.",
-            "type": "string"
+            "type": "string",
+            "description": "What was asked."
           },
           "channelId": {
-            "description": "The mailbox it runs through.",
-            "type": "string"
+            "type": "string",
+            "description": "The mailbox it runs through."
           },
           "counterparty": {
-            "description": "Who we write to.",
-            "type": "string"
+            "type": "string",
+            "description": "Who we write to."
           },
           "createdAt": {
-            "description": "When the record was made (ISO 8601).",
-            "type": "string"
+            "type": "string",
+            "description": "When the record was made (ISO 8601)."
           },
           "followUp": {
             "oneOf": [
@@ -10541,21 +10556,21 @@
             ]
           },
           "id": {
-            "description": "The thread's id: the `Message-ID` of its first message.",
-            "type": "string"
+            "type": "string",
+            "description": "The thread's id: the `Message-ID` of its first message."
           },
           "lastSentAt": {
-            "description": "When the newest message we sent left (ISO 8601).",
-            "type": "string"
+            "type": "string",
+            "description": "When the newest message we sent left (ISO 8601)."
           },
           "needsAttention": {
-            "description": "Whether the thread waits on a person or the agent: it is our turn, or\na reminder waits on its approval.",
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Whether the thread waits on a person or the agent: it is our turn, or\na reminder waits on its approval."
           },
           "newReplies": {
-            "description": "How many replies are still `new`.",
+            "type": "integer",
             "format": "int64",
-            "type": "integer"
+            "description": "How many replies are still `new`."
           },
           "outcome": {
             "oneOf": [
@@ -10569,11 +10584,11 @@
             ]
           },
           "outcomeNote": {
-            "description": "The closing note.",
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The closing note."
           },
           "owner": {
             "$ref": "#/components/schemas/EmailThreadOwnerView",
@@ -10591,40 +10606,25 @@
             ]
           },
           "replies": {
-            "description": "The replies, oldest first (only in the single-thread view).",
+            "type": "array",
             "items": {
               "$ref": "#/components/schemas/EmailThreadReply"
             },
-            "type": "array"
+            "description": "The replies, oldest first (only in the single-thread view)."
           },
           "subject": {
-            "description": "The thread's subject.",
-            "type": "string"
+            "type": "string",
+            "description": "The thread's subject."
           },
           "turn": {
             "$ref": "#/components/schemas/EmailThreadTurn",
             "description": "Whose move it is."
           },
           "updatedAt": {
-            "description": "When it last changed (ISO 8601).",
-            "type": "string"
+            "type": "string",
+            "description": "When it last changed (ISO 8601)."
           }
-        },
-        "required": [
-          "id",
-          "channelId",
-          "counterparty",
-          "subject",
-          "asked",
-          "owner",
-          "turn",
-          "lastSentAt",
-          "newReplies",
-          "needsAttention",
-          "createdAt",
-          "updatedAt"
-        ],
-        "type": "object"
+        }
       },
       "EndpointApproval": {
         "type": "object",
@@ -14066,7 +14066,8 @@
           "delegated-agent",
           "sub-session",
           "operation",
-          "conversation"
+          "conversation",
+          "manager"
         ]
       },
       "LaunchExecutionProfile": {
@@ -17684,17 +17685,17 @@
         }
       },
       "RecordReplyRequest": {
+        "type": "object",
         "description": "Body of `POST /api/v1/email/threads/{id}/replies/{messageId}/record`.",
-        "properties": {
-          "summary": {
-            "description": "What the reply says (at most [`MAX_REPLY_SUMMARY_CHARS`] characters).",
-            "type": "string"
-          }
-        },
         "required": [
           "summary"
         ],
-        "type": "object"
+        "properties": {
+          "summary": {
+            "type": "string",
+            "description": "What the reply says (at most [`MAX_REPLY_SUMMARY_CHARS`] characters)."
+          }
+        }
       },
       "RecordingAppendRequest": {
         "type": "object",
@@ -19254,24 +19255,24 @@
         ]
       },
       "ScheduleFollowUpRequest": {
+        "type": "object",
         "description": "Body of `PUT /api/v1/email/threads/{id}/follow-up`.",
-        "properties": {
-          "at": {
-            "description": "When to follow up: an RFC 3339 instant with an explicit offset\n(`2026-12-01T09:00:00+01:00` or `...Z`), in the future and at most\n[`MAX_FOLLOW_UP_DAYS`] days ahead.",
-            "type": "string"
-          },
-          "reminderText": {
-            "description": "The reminder to send when it passes with no reply. Absent: the server\nwrites a short default from what was asked. Either way it waits on an\napproval request unless a capability grant covers it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
         "required": [
           "at"
         ],
-        "type": "object"
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When to follow up: an RFC 3339 instant with an explicit offset\n(`2026-12-01T09:00:00+01:00` or `...Z`), in the future and at most\n[`MAX_FOLLOW_UP_DAYS`] days ahead."
+          },
+          "reminderText": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reminder to send when it passes with no reply. Absent: the server\nwrites a short default from what was asked. Either way it waits on an\napproval request unless a capability grant covers it."
+          }
+        }
       },
       "SecretShieldMode": {
         "type": "string",
@@ -21934,6 +21935,29 @@
               }
             ],
             "description": "Objective: the proxy absorbed a 429/529 throttle transparently\n(Prevented-Halts source)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionSpendWarningEvent",
+                "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\")."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "spend_warning"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\")."
           },
           {
             "allOf": [
@@ -25479,6 +25503,72 @@
           }
         }
       },
+      "SessionSpendWarningEvent": {
+        "type": "object",
+        "description": "Spend circuit-breaker: a limit of the session's hierarchy reached its soft\nthreshold for the first time in its window\n(`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\", item 3). Emitted once per\ncrossing.",
+        "required": [
+          "scope",
+          "window",
+          "unit",
+          "limit",
+          "spent",
+          "soft_warn_percent",
+          "timestamp"
+        ],
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The cap: microdollars for `usd`, tokens for `tokens`.",
+            "minimum": 0
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The scope the limit belongs to: `branch`, `campaign`, `role:<id>`,\n`department:<id>` or `org`. UTF-8."
+          },
+          "soft_warn_percent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The soft threshold that was crossed, 0-100.",
+            "minimum": 0
+          },
+          "spent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The spend in the window, in the same unit.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The unit that crossed: `usd` or `tokens`. UTF-8."
+          },
+          "window": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The window: `per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`.\nUTF-8."
+          }
+        }
+      },
       "SessionStartedEvent": {
         "type": "object",
         "description": "Session-lifecycle event: the session's first live process started.\n\nPart of the canonical lifecycle transition events defined in\n`specs/Session-Lifecycle.md`. Emitted by the `Session` abstraction\nwhen its first backing agent process starts.",
@@ -25957,6 +26047,533 @@
             "format": "int64",
             "description": "Unix timestamp",
             "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCompaction": {
+        "type": "object",
+        "description": "One compaction with the occupancy before and after it.",
+        "required": [
+          "requestId",
+          "completedAtMs"
+        ],
+        "properties": {
+          "afterPercent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The occupancy of the first main request after it; omitted until one\nhas.",
+            "minimum": 0
+          },
+          "beforePercent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The occupancy of the last main request before it; omitted when none\ncompleted before it.",
+            "minimum": 0
+          },
+          "completedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it completed, Unix milliseconds (0 when unknown).",
+            "minimum": 0
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The compaction request's id."
+          }
+        }
+      },
+      "SessionUsageContext": {
+        "type": "object",
+        "description": "The context occupancy of the session's last measurable main request\n(`ah_llm_cost::occupancy::ContextOccupancy`).",
+        "required": [
+          "requestId",
+          "model",
+          "percent",
+          "tokens",
+          "window",
+          "estimated",
+          "uncachedInputTokens",
+          "cacheReadTokens",
+          "cacheWrite5mTokens",
+          "cacheWrite1hTokens",
+          "cacheWriteDefaultTokens",
+          "outputTokens",
+          "compactions"
+        ],
+        "properties": {
+          "cacheReadTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens read from the cache.",
+            "minimum": 0
+          },
+          "cacheWrite1hTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens written to a 1-hour cache entry.",
+            "minimum": 0
+          },
+          "cacheWrite5mTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens written to a 5-minute cache entry.",
+            "minimum": 0
+          },
+          "cacheWriteDefaultTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens written at the provider's single default lifetime.",
+            "minimum": 0
+          },
+          "compactions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageCompaction"
+            },
+            "description": "The session's compactions in the order they completed."
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "The request's output was estimated (a cut stream)."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model that served it."
+          },
+          "outputTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Output tokens.",
+            "minimum": 0
+          },
+          "percent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`tokens` over the window, whole percent, at most 100.",
+            "minimum": 0
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The request it was measured on."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`input + cache read + cache write + output`.",
+            "minimum": 0
+          },
+          "uncachedInputTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Uncached input tokens of the request.",
+            "minimum": 0
+          },
+          "window": {
+            "$ref": "#/components/schemas/SessionUsageContextWindow",
+            "description": "The model's context window."
+          }
+        }
+      },
+      "SessionUsageContextWindow": {
+        "type": "object",
+        "description": "A model's context window and where it came from.",
+        "required": [
+          "tokens",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`record`, `catalog`, `one-million-variant` or `default`."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The window, tokens.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCost": {
+        "type": "object",
+        "description": "The session's cost in both figures, and the breakdowns of the cost popup.",
+        "required": [
+          "apiEquivalentMicroUsd",
+          "realMicroUsd",
+          "realApproximate",
+          "requestsWithoutReal",
+          "providerReportedMicroUsd",
+          "byModel",
+          "byRole",
+          "byAccount",
+          "byKind",
+          "byBasis"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`CostPair::api_equivalent`: what the tokens cost at the provider's API\nprices.",
+            "minimum": 0
+          },
+          "byAccount": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageCostRow"
+            },
+            "description": "By account (`(unknown)` when a record names none), in key order."
+          },
+          "byBasis": {
+            "$ref": "#/components/schemas/SessionUsageCostByBasis",
+            "description": "How many requests have each real-cost basis."
+          },
+          "byKind": {
+            "$ref": "#/components/schemas/SessionUsageCostByKind",
+            "description": "The API-equivalent cost by token kind."
+          },
+          "byModel": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageCostRow"
+            },
+            "description": "By model, in key order."
+          },
+          "byRole": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageCostRow"
+            },
+            "description": "By role (`main`, `subagent`, `compaction`, `auxiliary`), in key order."
+          },
+          "lineage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionUsageLineage",
+                "description": "Present when the conversation continues earlier sessions the server\nholds the cost of."
+              }
+            ]
+          },
+          "providerReportedMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "API-equivalent dollars the providers reported themselves (no token\nsplit), a part of `apiEquivalentMicroUsd`.",
+            "minimum": 0
+          },
+          "realApproximate": {
+            "type": "boolean",
+            "description": "`CostFigure::approximate` (the `~` mark): true when\n`requestsWithoutReal` is not 0."
+          },
+          "realMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`CostPair::real`: the real cost where known, the API-equivalent cost of\na request with no real cost in its place.",
+            "minimum": 0
+          },
+          "requestsWithoutReal": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests that have no real cost (a subscription plan's, whose cost is\nnot estimated, or an account the record does not name).",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCostByBasis": {
+        "type": "object",
+        "description": "How many requests have each real-cost basis (`RealCostBasis`).",
+        "required": [
+          "apiKey",
+          "planWithoutEstimate",
+          "unknown"
+        ],
+        "properties": {
+          "apiKey": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Served on an API key: the real cost is the API-equivalent cost.",
+            "minimum": 0
+          },
+          "planWithoutEstimate": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Served on a subscription plan whose cost is not estimated: no real\ncost.",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The record does not say what served it: no real cost.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCostByKind": {
+        "type": "object",
+        "description": "The API-equivalent cost by token kind (`SessionCost::by_kind`).",
+        "required": [
+          "uncachedInput",
+          "cacheRead",
+          "cacheWrite5m",
+          "cacheWrite1h",
+          "cacheWriteDefault",
+          "output",
+          "webSearch"
+        ],
+        "properties": {
+          "cacheRead": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input read from the prompt cache.",
+            "minimum": 0
+          },
+          "cacheWrite1h": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written to a 1-hour cache entry.",
+            "minimum": 0
+          },
+          "cacheWrite5m": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written to a 5-minute cache entry.",
+            "minimum": 0
+          },
+          "cacheWriteDefault": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written at the provider's single default cache lifetime.",
+            "minimum": 0
+          },
+          "output": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Output tokens, reasoning included.",
+            "minimum": 0
+          },
+          "uncachedInput": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input billed at the base input rate.",
+            "minimum": 0
+          },
+          "webSearch": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Server-side web searches.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCostRow": {
+        "type": "object",
+        "description": "One row of a cost breakdown.",
+        "required": [
+          "key",
+          "apiEquivalentMicroUsd",
+          "realMicroUsd",
+          "requests"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The group's API-equivalent cost.",
+            "minimum": 0
+          },
+          "key": {
+            "type": "string",
+            "description": "The model, role or account the row groups by."
+          },
+          "realMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The group's real cost.",
+            "minimum": 0
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The group's requests.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageLineage": {
+        "type": "object",
+        "description": "The cost of the earlier sessions a resumed conversation continues, with\nthis session's.",
+        "required": [
+          "apiEquivalentMicroUsd",
+          "realMicroUsd",
+          "sessions",
+          "partial"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The lineage's API-equivalent cost (the earlier sessions' and this\none's).",
+            "minimum": 0
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "Some earlier session's cost could not be read: the lineage total is at\nleast this."
+          },
+          "realMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The lineage's real cost.",
+            "minimum": 0
+          },
+          "sessions": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many earlier sessions it covers.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageRate": {
+        "type": "object",
+        "description": "The spending rate at `asOfMs` (`SessionCost::rate_per_hour` and\n`rate_history`).",
+        "required": [
+          "windowMinutes",
+          "apiEquivalentMicroUsdPerHour",
+          "realMicroUsdPerHour",
+          "history"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsdPerHour": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The API-equivalent rate, millionths of a dollar per hour.",
+            "minimum": 0
+          },
+          "history": {
+            "$ref": "#/components/schemas/SessionUsageRateHistory",
+            "description": "The rate over the session's life, one bucket per minute, oldest first."
+          },
+          "realMicroUsdPerHour": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The real rate, millionths of a dollar per hour.",
+            "minimum": 0
+          },
+          "windowMinutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The trailing window the rate is the cost of, minutes.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageRateHistory": {
+        "type": "object",
+        "description": "The per-minute rate history in both figures, of equal length.",
+        "required": [
+          "apiEquivalentMicroUsdPerHour",
+          "realMicroUsdPerHour"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsdPerHour": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "The API-equivalent rate of each minute, millionths of a dollar per\nhour."
+          },
+          "realMicroUsdPerHour": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "The real rate of each minute, millionths of a dollar per hour."
+          }
+        }
+      },
+      "SessionUsageSummary": {
+        "type": "object",
+        "description": "A session's cost, spending rate and context occupancy, computed by the\nserver from the session's usage records.",
+        "required": [
+          "sessionId",
+          "asOfMs",
+          "usageSource",
+          "requests",
+          "partial",
+          "estimated",
+          "unpricedRequests",
+          "priceTableVersion",
+          "cost",
+          "rate"
+        ],
+        "properties": {
+          "asOfMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the summary was computed (the rate is the rate at this moment),\nUnix milliseconds. The only field a stream frame may differ in without\nbeing a change.",
+            "minimum": 0
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionUsageContext",
+                "description": "The context occupancy; absent before the first measurable main request."
+              }
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/SessionUsageCost",
+            "description": "The session's cost."
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "Some request's output was estimated (a cut stream)."
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "Some request is counted only from the agent's transcript, or records\nwere lost on their way: the true figures are at least these."
+          },
+          "priceTableVersion": {
+            "type": "string",
+            "description": "The version of the price table the dollars were computed with."
+          },
+          "rate": {
+            "$ref": "#/components/schemas/SessionUsageRate",
+            "description": "The session's spending rate."
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many requests are counted (each request id once). `0` with\n`usageSource` true is the `0% ctx` of a session before its first main\nrequest.",
+            "minimum": 0
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session."
+          },
+          "unpricedRequests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests the price table cannot price; they are in no figure.",
+            "minimum": 0
+          },
+          "usageSource": {
+            "type": "boolean",
+            "description": "A usage source is attached to the session: the server holds usage\nrecords of it, or a remote proxy announced it. `false` means a client\nshows no cost or context chip."
           }
         }
       },
@@ -28846,17 +29463,30 @@
         "additionalProperties": false
       },
       "UpdateThreadRequest": {
+        "type": "object",
         "description": "Body of `PATCH /api/v1/email/threads/{id}`.",
         "properties": {
           "asked": {
-            "description": "What was asked (at most [`MAX_THREAD_ASKED_CHARS`] characters).",
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "What was asked (at most [`MAX_THREAD_ASKED_CHARS`] characters)."
           }
-        },
-        "type": "object"
+        }
+      },
+      "UsageSummaryEnd": {
+        "type": "object",
+        "description": "The data of the `end` frame of the usage-summary stream.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Always [`USAGE_SUMMARY_END_REASON_SESSION_ENDED`]."
+          }
+        }
       },
       "UserPreferences": {
         "type": "object",
@@ -28882,6 +29512,13 @@
                 "description": "Preferred IDE for local `agent-harbor://task/...` Open IDE actions."
               }
             ]
+          },
+          "show_real_cost": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The WebUI's **Show real cost** choice: the cost and spending-rate chips\nshow the real figure when `true` and the API-equivalent one when\n`false`. Absent until set; a client reads absent as `true`\n(`specs/REST-Service/API.md` § User Preferences, WPAR-AREQ1)."
           },
           "theme": {
             "type": [

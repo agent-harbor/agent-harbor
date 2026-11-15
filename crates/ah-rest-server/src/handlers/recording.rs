@@ -46,6 +46,19 @@
 //! holds
 //! ([`crate::session_index`]). Indexing never fails an upload: an entry left
 //! stale is rebuilt by the next search.
+//!
+//! Both routes also write the public telemetry badge's deduplication ledger
+//! (`specs/Public-Telemetry-Badges.md` §2, "Ledger timing";
+//! [`crate::telemetry_badges::record_session_attribution`]): an append
+//! records the commit and request attribution events of its batch, a
+//! finalize those of the whole recording, before the finalization is
+//! recorded. An append records its retransmitted frames too, although it does
+//! not write them again, and a ledger failure is answered `500` after the
+//! frames and the high-water-mark are stored: the client's retransmission of
+//! the batch then redoes the ledger write, which is idempotent, and a failed
+//! finalize is retried before the recording is marked finalized. The finalize
+//! replay also joins what a batch boundary separated (a commit and its patch
+//! id event in two appends).
 
 use crate::ServerResult;
 use crate::ahr_events::{AhrEventWriterRegistry, events_ahr_path};
@@ -57,7 +70,8 @@ use crate::state::AppState;
 use ah_local_db::{
     Database, DatabaseBackend, RecordingGenerations, RecordingsIndexStore, TenantContext,
 };
-use ah_recorder::format::Record;
+use ah_recorder::format::{EVENT_TAG_SESSION_INFO, Record};
+use ah_recorder::reader::AhrReader;
 use ah_rest_api_contract::{
     RECORDING_GENERATION_HEADER, RecordingAppendResponse, RecordingFinalizeRequest,
     RecordingFinalizeResponse, SessionEvent,
@@ -71,7 +85,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
@@ -262,6 +276,7 @@ async fn append_live(
         )
         .await;
     }
+    record_badge_attribution(state, tenant_ctx, session_id, &persisted.attribution).await?;
     Ok(response)
 }
 
@@ -320,7 +335,96 @@ async fn append_under_generation(
     // write other sessions' recordings (a sub-agent's parent), and no events
     // lock is ever held while another is taken.
     publish_events(state, session_id, persisted.deferred).await;
-    response
+    let response = response?;
+    record_badge_attribution(state, tenant_ctx, session_id, &persisted.attribution).await?;
+    Ok(response)
+}
+
+/// Write the badge ledger for `session_id`'s attribution `events`
+/// ([`crate::telemetry_badges::record_session_attribution`], on the badge
+/// service pool on the real-hosted plane). A failure is answered `500`, so
+/// the client sends the batch (or the finalize) again and the idempotent
+/// write is redone; nothing of the session's names reaches the log.
+async fn record_badge_attribution(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    events: &[SessionEvent],
+) -> Result<(), Response> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    match crate::telemetry_badges::record_session_attribution(
+        crate::telemetry_badges::BadgeIngest::of(state),
+        tenant_ctx.org_id().as_str(),
+        session_id,
+        events,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            debug!(session_id = %session_id, ?outcome, "recording ingest: badge ledger written");
+            Ok(())
+        }
+        Err(error) => {
+            warn!(
+                session_id = %session_id,
+                error = %format!("{error:#}"),
+                "recording ingest: writing the badge ledger failed"
+            );
+            Err(
+                ServerError::Internal("writing the badge ledger failed".to_string())
+                    .into_response(),
+            )
+        }
+    }
+}
+
+/// Whether `event` is one the badge ledger reads: a commit, its patch id or
+/// message digest, or a request (`ah_analytics::ledger_observations`).
+fn is_badge_attribution(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::SessionGitCommitAttributed(_)
+            | SessionEvent::SessionGitCommitPatchId(_)
+            | SessionEvent::SessionGitCommitMessageDigest(_)
+            | SessionEvent::SessionPullRequestAttributed(_)
+    )
+}
+
+/// The badge attribution event an agent-event record carries. Every writer
+/// tags these session-info (`ah_recorder::format::session_event_kind_tag`),
+/// so no other record's payload is decoded.
+fn badge_attribution_payload(tag: u8, payload: &[u8]) -> Option<SessionEvent> {
+    if tag != EVENT_TAG_SESSION_INFO {
+        return None;
+    }
+    serde_json::from_slice::<SessionEvent>(payload)
+        .ok()
+        .filter(is_badge_attribution)
+}
+
+/// The badge attribution events of the recording at `path`, in file order;
+/// none when it does not exist. A recording that ends early (a torn last
+/// block) gives the events before the tear, as the session index reads it.
+fn recorded_badge_attribution(path: &FsPath) -> anyhow::Result<Vec<SessionEvent>> {
+    let mut events = Vec::new();
+    if !path.exists() {
+        return Ok(events);
+    }
+    let mut reader = AhrReader::new(path)?;
+    let visited = reader.visit_agent_event_records(|_ts_ns, _event_idx, tag, payload| {
+        events.extend(badge_attribution_payload(tag, payload));
+        Ok(())
+    });
+    if let Err(error) = visited {
+        warn!(
+            path = %path.display(),
+            error = %error,
+            "recording finalize: the recording ended early; badge attribution read up to there"
+        );
+    }
+    Ok(events)
 }
 
 /// Log a refused append as `recording_append_refused` (Fleet-Observability.md
@@ -394,6 +498,9 @@ struct PersistedFrames {
     /// The written `AgentEvent` frames, for the session index (a live
     /// session's append on a server that indexes uploads).
     indexed: Vec<session_index::IndexedFrame>,
+    /// The batch's badge attribution events, retransmitted frames included,
+    /// for the badge ledger ([`record_badge_attribution`]).
+    attribution: Vec<SessionEvent>,
 }
 
 /// Gap 1 — server-side HWM filter.  Drop any record whose
@@ -419,6 +526,7 @@ async fn persist_frames(
         max_written_seq: hwm,
         deferred: Vec::new(),
         indexed: Vec::new(),
+        attribution: Vec::new(),
     };
     let collect_for_index = publish == Publish::Inline && state.config.index_recordings_on_upload;
     for (index, record) in batch.records.into_iter().enumerate() {
@@ -429,6 +537,14 @@ async fn persist_frames(
         };
         let frame_seq =
             inferred_first_seq.map(|first_seq| first_seq + index as u64).or(fallback_seq);
+        // Read before the high-water-mark filter: a retransmission of a batch
+        // whose ledger write failed redoes that write.
+        if let Record::AgentEvent(ref event) = record {
+            persisted.attribution.extend(badge_attribution_payload(
+                event.event_kind_tag,
+                &event.payload,
+            ));
+        }
         if let Some(seq) = frame_seq {
             if seq <= hwm {
                 trace_skip(session_id, seq, hwm);
@@ -690,7 +806,8 @@ pub async fn finalize_recording(
             })?;
             require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
             let response =
-                finalize_checked(&state, &session_id, &body, || guard.finalize()).await?;
+                finalize_checked(&state, &tenant_ctx, &session_id, &body, || guard.finalize())
+                    .await?;
             session_index::index_finalized_recording(
                 &state,
                 tenant_ctx.org_id().as_str(),
@@ -706,7 +823,7 @@ pub async fn finalize_recording(
             let presented =
                 required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
             require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
-            let response = finalize_checked(&state, &session_id, &body, || {}).await?;
+            let response = finalize_checked(&state, &tenant_ctx, &session_id, &body, || {}).await?;
             session_index::index_finalized_recording(
                 &state,
                 tenant_ctx.org_id().as_str(),
@@ -717,7 +834,7 @@ pub async fn finalize_recording(
             Ok(response)
         }
         (None, _) => {
-            let response = finalize_checked(&state, &session_id, &body, || {
+            let response = finalize_checked(&state, &tenant_ctx, &session_id, &body, || {
                 if let Some(registry) = registry {
                     registry.finalize_session(&session_id);
                 }
@@ -738,14 +855,18 @@ pub async fn finalize_recording(
 /// The finalize itself, after the route's checks: `close` flushes the
 /// session's buffered events and closes its cached writer before the
 /// finalization is recorded (Auto-Daemonization.md § "Event writer
-/// lifetime": a finalized recording keeps no descriptor open).
+/// lifetime": a finalized recording keeps no descriptor open). The whole
+/// recording's badge attribution is then written to the badge ledger, before
+/// the finalization is recorded, so a ledger failure leaves the finalize to
+/// be retried.
 async fn finalize_checked(
     state: &AppState,
+    tenant_ctx: &TenantContext,
     session_id: &str,
     body: &RecordingFinalizeRequest,
     close: impl FnOnce(),
 ) -> Result<Json<RecordingFinalizeResponse>, Response> {
-    let (_events_path, row) = ensure_recordings_index_row(state, session_id)
+    let (events_path, row) = ensure_recordings_index_row(state, session_id)
         .await
         .map_err(IntoResponse::into_response)?;
 
@@ -782,6 +903,20 @@ async fn finalize_checked(
     // recording the finalization timestamp; readers that hit the index row
     // should see a fully-flushed file.
     close();
+
+    let attribution = tokio::task::spawn_blocking(move || recorded_badge_attribution(&events_path))
+        .await
+        .map_err(|error| anyhow::anyhow!("reading the recording: {error}"))
+        .and_then(|read| read)
+        .map_err(|error| {
+            warn!(
+                session_id = %session_id,
+                error = %format!("{error:#}"),
+                "recording finalize: reading the recording's badge attribution failed"
+            );
+            ServerError::Internal("reading the recording failed".to_string()).into_response()
+        })?;
+    record_badge_attribution(state, tenant_ctx, session_id, &attribution).await?;
 
     let now = chrono::Utc::now().to_rfc3339();
     let store = RecordingsIndexStore::new(state.db.pool());

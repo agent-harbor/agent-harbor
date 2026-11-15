@@ -84,43 +84,37 @@ fn without_hint_headers_the_request_decides_the_role() {
         classify_request_role(&[], path, Some(&compaction)),
         RequestRole::Compaction
     );
-    // Claude Code's title request: its client headers, no tools.
+    // Claude Code's client headers name it, but its main turn stays main.
     let claude = headers(&[
-        ("user-agent", "claude-cli/2.1.312 (external, cli)"),
+        ("user-agent", "claude-cli/2.1.322 (external, cli)"),
         ("x-app", "cli"),
     ]);
+    assert_eq!(
+        classify_request_role(&claude, path, Some(&main_body())),
+        RequestRole::Main
+    );
+    // A tool-less Claude Code request is not auxiliary by that alone: the
+    // side-call catalogue decides (LRC-AREQ1). A title with no catalogued
+    // text, from a version the catalogue does not list, stays main; the
+    // captured title is auxiliary in side_calls_tests.
     let title = json!({"model": "claude-haiku-4-5", "max_tokens": 64,
         "system": "Summarize this coding conversation in under 50 characters",
         "messages": [{"role": "user", "content": "fix the bug"}]});
     assert_eq!(
         classify_request_role(&claude, path, Some(&title)),
-        RequestRole::Auxiliary
-    );
-    // Either of its client headers names it; an empty tools array is no tools.
-    let mut no_tools = main_body();
-    no_tools["tools"] = json!([]);
-    assert_eq!(
-        classify_request_role(&headers(&[("x-app", "cli")]), path, Some(&no_tools)),
-        RequestRole::Auxiliary
+        RequestRole::Main
     );
     assert_eq!(
-        classify_request_role(
-            &headers(&[("user-agent", "claude-cli/2.1.312 (external, cli)")]),
-            path,
-            None
-        ),
-        RequestRole::Auxiliary
-    );
-    // Claude Code's main turn offers tools.
-    assert_eq!(
-        classify_request_role(&claude, path, Some(&main_body())),
+        classify_request_role(&headers(&[("x-app", "cli")]), path, Some(&main_body())),
         RequestRole::Main
     );
 }
 
 /// An agent whose main turns offer no tools (aider) keeps them `main`: only
-/// a request its agent labels, or Claude Code's tool-less side calls, are
-/// auxiliary (LRC-AREQ1 defines auxiliary calls by purpose).
+/// a request its agent labels, or one the side-call catalogue matches, is
+/// auxiliary (LRC-AREQ1 defines auxiliary calls by purpose). The aider capture
+/// is not in this environment, so the real tool-less no-entry control is the
+/// Codex main turn in `side_calls_tests`; this test is a synthetic shape.
 #[test]
 fn a_tool_less_agents_main_turns_stay_main() {
     let path = "/v1/chat/completions";
