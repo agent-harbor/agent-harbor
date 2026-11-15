@@ -236,7 +236,7 @@ rule 6.
    - It runs the real code path. Every mock is justified, as
      [Testing-Architecture.md](Testing-Architecture.md) requires.
    - It lives in the repository that owns the behaviour, and is named for the property it
-     protects, not for the issue.
+     protects, not for the issue. It passes that repository's own format and lint checks.
    - A defect specific to one platform gets a test on that platform, gated the way the owning
      repository gates platform tests.
    - Commit it as soon as it has failed once for the stated reason, and tidy it afterwards. An
