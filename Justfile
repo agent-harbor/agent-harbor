@@ -1129,6 +1129,21 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
     fi; \
     exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$(shift; {{quote-args}})"
 
+# NSP10: `packer validate` on the AWS session base image template, offline,
+# and the tags it applies (tests/packer-session-image/). Builds Packer and its
+# Amazon plugin from pinned sources through Nix on first use.
+test-packer-session-image:
+    ./tests/packer-session-image/run.sh
+
+# NSP10: the AWS session base image's provisioning scripts on a real local
+# VM (Ubuntu 24.04 cloud image under QEMU/KVM), whose guest enrolls with a
+# local `ah server start` and runs a session (tests/nsp10-session-guest/).
+# Needs /dev/kvm; downloads the cloud image (~600 MB) into NSP10_VM_DIR or a
+# fresh temporary directory.
+test-nsp10-session-guest:
+    cargo build -p ah-cli --bin ah
+    AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah" ./tests/nsp10-session-guest/run.sh
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user

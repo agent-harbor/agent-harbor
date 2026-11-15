@@ -275,6 +275,33 @@ impl<'a> Args<'a> {
     pub(crate) fn raw(&self, key: &str) -> Option<&'a Value> {
         self.map.get(key)
     }
+
+    /// An opaque page token a provider issued (Google's `nextPageToken`):
+    /// 1 to [`MAX_PAGE_TOKEN_LEN`] printable ASCII characters other than a
+    /// space. It only ever travels percent-encoded in a query, so it cannot
+    /// change the request's path.
+    pub(crate) fn opt_page_token(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
+        match self.opt_str(key)? {
+            Some(token)
+                if token.is_empty()
+                    || token.len() > MAX_PAGE_TOKEN_LEN
+                    || !token.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                Err(invalid(format!(
+                    "`{key}` must be the page token a previous call returned"
+                )))
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+/// The longest opaque page token accepted ([`Args::opt_page_token`]).
+pub(crate) const MAX_PAGE_TOKEN_LEN: usize = 4096;
+
+/// The schema of an opaque page token argument ([`Args::opt_page_token`]).
+pub(crate) fn page_token_schema(description: &str) -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": MAX_PAGE_TOKEN_LEN, "pattern": "^[!-~]+$", "description": description})
 }
 
 /// The largest USD amount a write tool accepts (one billion dollars), which

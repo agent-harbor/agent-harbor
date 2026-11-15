@@ -4265,6 +4265,9 @@ struct BuildOptions {
     /// Test-support seam into the session store's inserts.
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn crate::models::SessionInsertProbe>>,
+    /// Where the host installs the backend the `cloud-vm-image` route launches
+    /// through once it has one (the daemon, after its cloud launcher).
+    cloud_vm_image_backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
 }
 
 impl BuildOptions {
@@ -4275,6 +4278,7 @@ impl BuildOptions {
             launch_probe: None,
             #[cfg(feature = "test-support")]
             insert_probe: None,
+            cloud_vm_image_backend: Default::default(),
         }
     }
 
@@ -4300,6 +4304,18 @@ impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
     pub fn new(config: ServerConfig) -> BuildFuture {
         Self::build_boxed(config, BuildOptions::serving())
+    }
+
+    /// [`Self::new`], with the task executor's `cloud-vm-image` route launching
+    /// through the backend the caller later installs in `backend` (it fails
+    /// closed until then).
+    pub fn new_with_cloud_vm_image_backend(
+        config: ServerConfig,
+        backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::serving();
+        options.cloud_vm_image_backend = backend;
+        Self::build_boxed(config, options)
     }
 
     /// [`Self::new`], with a [`crate::launch_fence::LaunchProbe`] installed on
@@ -4949,6 +4965,7 @@ impl DefaultServerDependencies {
                 &config,
                 background_database_path,
                 Arc::clone(&branch_maintenance_service),
+                options.cloud_vm_image_backend.clone(),
             )
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
@@ -5710,6 +5727,7 @@ fn build_default_task_executor(
     config: &ServerConfig,
     background_database_path: &str,
     branch_maintenance_service: Arc<BranchMaintenanceService>,
+    cloud_vm_image_backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
 ) -> TaskExecutor {
     // EX9: the real production paid-Extra entitlement source — a thin HTTP client
     // for the platform entitlement endpoint (`GET /api/v1/orgs/:org/entitlements/:sku`),
@@ -5729,6 +5747,7 @@ fn build_default_task_executor(
     .with_expected_events_bridge(config.execution.expected_events_socket_path.clone())
     .with_provider_native_image_launcher(default_provider_native_image_launcher(
         config.starting_point.as_ref(),
+        cloud_vm_image_backend,
     ))
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
     .with_local_execution_allowed(crate::hosted_placement::local_execution_allowed(config))
@@ -5754,11 +5773,12 @@ fn build_default_task_executor(
 
 fn default_provider_native_image_launcher(
     starting_point: Option<&StartingPointConfig>,
+    cloud_vm_image_backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
 ) -> Arc<dyn ProviderNativeImageLauncher> {
     let devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher> =
         Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new());
     let local_vm_launcher = default_local_vm_image_launcher(starting_point);
-    let cloud_vm_launcher = default_cloud_vm_image_launcher();
+    let cloud_vm_launcher = default_cloud_vm_image_launcher(cloud_vm_image_backend);
     Arc::new(
         RoutedProviderNativeImageLauncher::devcontainer_oci_local_vm_qemu_and_cloud_vm_image(
             devcontainer_launcher,
@@ -5817,16 +5837,16 @@ fn unavailable_local_vm_image_launcher(
     Arc::new(crate::local_vm_image_launcher::LocalVmImageLauncher::unavailable(reason))
 }
 
-fn default_cloud_vm_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
-    unavailable_cloud_vm_image_launcher(
-        "no configured cloud VM image launcher; live cloud provider-native launch support is not wired",
-    )
-}
-
-fn unavailable_cloud_vm_image_launcher(
-    reason: impl Into<String>,
+fn default_cloud_vm_image_launcher(
+    backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
 ) -> Arc<dyn ProviderNativeImageLauncher> {
-    Arc::new(crate::cloud_vm_image_launcher::CloudVmImageLauncher::unavailable(reason))
+    Arc::new(
+        crate::cloud_vm_image_launcher::CloudVmImageLauncher::with_backend_slot(
+            "no configured cloud VM image launcher; cloud image starting points launch only from \
+         the Agent Harbor daemon (`ah server start`), which wires its cloud launcher here",
+            backend,
+        ),
+    )
 }
 
 fn launch_layer4_build_service_for_config(
@@ -6556,6 +6576,7 @@ mod tests {
             config,
             &config.database_path,
             branch_maintenance_service,
+            Default::default(),
         )
     }
 
