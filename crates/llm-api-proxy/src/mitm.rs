@@ -909,6 +909,7 @@ impl MitmInterceptor {
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
+                manager_feed: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
                 context_holder: None,
             },
@@ -994,6 +995,7 @@ impl MitmInterceptor {
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
+                manager_feed: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
                 context_holder: None,
             },
@@ -1012,6 +1014,14 @@ impl MitmInterceptor {
     #[must_use]
     pub(crate) fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.context.overload_policy = policy;
+        self
+    }
+
+    /// Answer the Manager baseline's journal-feed turns, or observe a fork's
+    /// first turn, as `stage` says ([`crate::manager_feed`]).
+    #[must_use]
+    pub(crate) fn with_manager_feed(mut self, stage: Arc<crate::manager_feed::FeedStage>) -> Self {
+        self.context.manager_feed = Some(stage);
         self
     }
 
@@ -1187,6 +1197,17 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.interceptor = self.interceptor.with_overload_policy(policy);
+        self
+    }
+
+    /// Enable the Manager proxy-fed baseline's feed stage for this session
+    /// (`specs/Active-Proxy.md` § "Journal-feed turns (Manager proxy-fed
+    /// baseline)"): a baseline's own journal-feed turns are answered with the
+    /// fixed reply, and a fork's first turn advances the baseline's cache
+    /// record. Without it every request is forwarded.
+    #[must_use]
+    pub fn with_manager_feed(mut self, stage: Arc<crate::manager_feed::FeedStage>) -> Self {
+        self.interceptor = self.interceptor.with_manager_feed(stage);
         self
     }
 
@@ -1492,6 +1513,10 @@ struct MitmProxyContext {
     cost_capture: Arc<CostCapture>,
     account_cache: AccountCacheCapture,
     monitor_bootstrap: Option<Arc<MonitorBootstrap>>,
+    /// The Manager proxy-fed baseline's feed stage ([`crate::manager_feed`];
+    /// `specs/Active-Proxy.md` § "Journal-feed turns"), when the launcher
+    /// enabled it for this session ([`TlsMitmProxy::with_manager_feed`]).
+    manager_feed: Option<Arc<crate::manager_feed::FeedStage>>,
     /// Refuse a request whose upstream URL leaves its route's origin (an
     /// absolute-form or scheme-relative target). Set only by the remote
     /// proxy, whose clients are other devices; the local listener keeps its
@@ -1579,6 +1604,15 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         _headers: &[(String, String)],
         _body: &[u8],
     ) {
+    }
+
+    /// The Manager proxy-fed baseline's feed stage of the connection's
+    /// session (`specs/Active-Proxy.md` § "Journal-feed turns"), which the
+    /// remote proxy keeps on its capture session. It is applied after
+    /// [`UpstreamRequestHooks::observe_agent_request`], so an answered feed
+    /// turn is still observed. The default has none.
+    fn manager_feed(&self) -> Option<Arc<crate::manager_feed::FeedStage>> {
+        None
     }
 
     /// Answer a request without sending anything upstream: `Some(answer)` is
@@ -3130,6 +3164,30 @@ where
             return Ok(());
         }
     };
+    // FM-AREQ36: a Manager baseline's journal-feed turn is answered here,
+    // after shielding so that a warm call sends the provider exactly what a
+    // forwarded request would carry.
+    let request_body = match apply_manager_feed_stage(
+        &context,
+        &origin_host,
+        &upstream_url,
+        &request.method,
+        &request.target,
+        &request.headers,
+        request_body,
+    )
+    .await
+    {
+        FeedStageOutcome::Respond(response) => {
+            write_http11_synthetic_response(stream, &response).await?;
+            return Ok(());
+        }
+        FeedStageOutcome::Refuse(status, reason) => {
+            write_error_response(stream, status, reason).await?;
+            return Ok(());
+        }
+        FeedStageOutcome::Forward(body) => body,
+    };
 
     // OpenTelemetry (M1): the exchange's LLM span, started on the shielded body.
     let (otel_span, mut content_tap) = start_mitm_llm_span(
@@ -3563,6 +3621,40 @@ async fn handle_h2_request(
                 .context("send h2 block response body")?;
             return Ok(());
         }
+    };
+    // FM-AREQ36: see the HTTP/1.1 path.
+    let request_body = match apply_manager_feed_stage(
+        &context,
+        &origin_host,
+        &upstream_url,
+        &method,
+        target,
+        &feed_stage_headers(&parts.headers, &request_headers),
+        request_body,
+    )
+    .await
+    {
+        FeedStageOutcome::Respond(response) => {
+            send_h2_synthetic_response(respond, &response).await?;
+            return Ok(());
+        }
+        FeedStageOutcome::Refuse(status, reason) => {
+            let head = http::Response::builder()
+                .status(status)
+                .header(http::header::CONTENT_LENGTH, reason.len())
+                .body(())
+                .context("build h2 feed refusal head")?;
+            let mut send_stream =
+                respond.send_response(head, false).context("send h2 feed refusal head")?;
+            send_h2_data(
+                &mut send_stream,
+                Bytes::from_static(reason.as_bytes()),
+                true,
+            )
+            .await?;
+            return Ok(());
+        }
+        FeedStageOutcome::Forward(body) => body,
     };
 
     // OpenTelemetry (M1): see the HTTP/1.1 path.
@@ -6719,6 +6811,343 @@ fn reencode_request_body(
     }
 }
 
+/// What the Manager feed stage decided for one request.
+enum FeedStageOutcome {
+    /// Answer with this fixed reply; forward nothing.
+    Respond(SyntheticResponse),
+    /// A feed turn that cannot be answered safely: refuse it with this
+    /// status and reason, and forward nothing, since forwarding it would put
+    /// a model turn into the baseline. `400` for a body the stage cannot
+    /// read (the same bytes would fail again, and Claude Code does not retry
+    /// a `4xx`); `500` when the ledger cannot record the turn.
+    Refuse(u16, &'static str),
+    /// Forward these body bytes, unchanged.
+    Forward(Vec<u8>),
+}
+
+/// The headers the feed stage reads, from an HTTP/2 request: `readable`
+/// (its UTF-8 values) plus, for every header whose value is not UTF-8, its
+/// name with an empty value. The stage decides on the presence of a header
+/// (a sub-agent's `X-Claude-Code-Agent-Id`), so a header must not vanish
+/// because its value is opaque bytes, which HTTP/2 allows
+/// (<https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1>). HTTP/1.1
+/// requests are refused before this when their headers are not UTF-8.
+fn feed_stage_headers<'a>(
+    raw: &http::HeaderMap,
+    readable: &'a [(String, String)],
+) -> std::borrow::Cow<'a, [(String, String)]> {
+    let opaque: Vec<(String, String)> = raw
+        .iter()
+        .filter(|(_, value)| value.to_str().is_err())
+        .map(|(name, _)| name.as_str().to_string())
+        .filter(|name| !readable.iter().any(|(readable, _)| readable == name))
+        .map(|name| (name, String::new()))
+        .collect();
+    if opaque.is_empty() {
+        return std::borrow::Cow::Borrowed(readable);
+    }
+    let mut headers = readable.to_vec();
+    headers.extend(opaque);
+    std::borrow::Cow::Owned(headers)
+}
+
+/// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`,
+/// [`crate::manager_feed`]). Without a stage, and for every request that is
+/// not a baseline's own Messages turn, the body is forwarded untouched; a
+/// fork's forwarded turn is shown to the stage so it can advance the
+/// baseline's cache record.
+///
+/// The endpoint is judged on `upstream_url`, the URL the provider would be
+/// sent (after the hooks' rewrite, its dot segments resolved), not on the
+/// agent's raw target: `/v1/messages/.` is a Messages request upstream.
+async fn apply_manager_feed_stage(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    upstream_url: &reqwest::Url,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> FeedStageOutcome {
+    // The local wrapper's stage, else the fleet proxy's capture session's.
+    let Some(stage) = context
+        .manager_feed
+        .clone()
+        .or_else(|| context.upstream_hooks.as_ref().and_then(|hooks| hooks.manager_feed()))
+    else {
+        return FeedStageOutcome::Forward(body);
+    };
+    let path = upstream_url.path();
+    if !crate::manager_feed::is_messages_inference(method, path) {
+        return FeedStageOutcome::Forward(body);
+    }
+    let feed_turn = stage.is_feed_turn(method, path, headers);
+    if !feed_turn && !stage.reads_forwarded_bodies() {
+        return FeedStageOutcome::Forward(body);
+    }
+    let payload = decode_request_body(headers, &body)
+        .and_then(|(_, decoded)| serde_json::from_slice::<serde_json::Value>(&decoded).ok());
+    let Some(payload) = payload else {
+        if feed_turn {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "manager_feed",
+                "refusing a feed turn whose body cannot be read"
+            );
+            return FeedStageOutcome::Refuse(400, "Manager feed turn body cannot be read");
+        }
+        return FeedStageOutcome::Forward(body);
+    };
+    if !feed_turn {
+        stage.observe_forwarded(method, path, headers, &payload);
+        return FeedStageOutcome::Forward(body);
+    }
+    let turn = stage.turn(&payload);
+    let warm = if turn.warm {
+        warm_feed_turn(
+            context,
+            origin_host,
+            upstream_url,
+            target,
+            headers,
+            &payload,
+        )
+        .await
+    } else {
+        crate::manager_feed::WarmOutcome::NotWarmed
+    };
+    match stage.record_answer(&turn, &warm) {
+        Ok(()) => FeedStageOutcome::Respond(stage.reply(&payload)),
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "manager_feed",
+                "refusing a feed turn the ledger cannot record: {error:#}"
+            );
+            FeedStageOutcome::Refuse(500, "Manager feed turn cannot be recorded")
+        }
+    }
+}
+
+/// How long a warm call may take, its replays and waits included, before
+/// the feed turn is answered without it.
+const FEED_WARM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Send a feed turn to the provider with `max_tokens: 1` and no stream
+/// ([`crate::manager_feed::warm_body`]), and record it as the session's
+/// forwarding path records an exchange, only its output discarded:
+///
+/// - admitted by the spend gate and settled against it;
+/// - its headers rewritten by the session's credential rewrite (the fleet
+///   proxy's injection), sent through the credential broker, and replayed
+///   or detoured by [`send_upstream_with_replays`], which reports every
+///   answer to the hooks (a held login's refresh after `401`, the fleet
+///   limit book);
+/// - the account limit headers, the capture channel and the hooks' request
+///   log ([`publish_capture`]), the usage record ([`publish_usage`]), the
+///   LLM API call event (with its cost), the cache-affinity ledger and the
+///   AHR traffic capture.
+///
+/// Not done for it: secret shielding and the monitor-bootstrap and note
+/// stages already ran on the body; the OpenTelemetry span, the plaintext
+/// artifact and the request-record tee describe the agent's exchanges, and
+/// the agent's exchange here is the answered feed turn; tool events, since a
+/// one-token answer calls no tool.
+///
+/// The agent's body encoding, length, `accept-encoding` and content type
+/// are not copied: the call sends plain JSON with one `content-type` and
+/// reads a plain answer.
+async fn warm_feed_turn(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    upstream_url: &reqwest::Url,
+    target: &str,
+    headers: &[(String, String)],
+    payload: &serde_json::Value,
+) -> crate::manager_feed::WarmOutcome {
+    use crate::manager_feed::WarmOutcome;
+    let body = match serde_json::to_vec(&crate::manager_feed::warm_body(payload)) {
+        Ok(body) => body,
+        Err(error) => return WarmOutcome::Failed(format!("encode the warm call: {error}")),
+    };
+    let model = mitm_request_model(&body);
+    if let Some(gate) = context.spend_gate.as_ref() {
+        match crate::spend_gate::admit(gate, &model).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return WarmOutcome::Failed("refused by the spend gate".into()),
+            Err(error) => return WarmOutcome::Failed(format!("spend gate: {error}")),
+        }
+    }
+    let mut agent_headers: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(name, _)| {
+            ![
+                "content-encoding",
+                "content-length",
+                "accept-encoding",
+                "content-type",
+            ]
+            .iter()
+            .any(|dropped| name.eq_ignore_ascii_case(dropped))
+        })
+        .cloned()
+        .collect();
+    agent_headers.push(("content-type".to_string(), "application/json".to_string()));
+    let first = match forwarded_request_headers(context, origin_host, &agent_headers).await {
+        Ok(rewritten) => rewritten,
+        Err(_) => return WarmOutcome::Failed("the credential rewrite refused it".into()),
+    };
+    let mut traffic = begin_traffic_exchange(
+        context,
+        crate::traffic_capture::TrafficTransport::Http,
+        "POST",
+        origin_host,
+        target,
+        true,
+        &agent_headers,
+        &body,
+    );
+    let request_started_at_ns = now_unix_nanos();
+    let started = std::time::Instant::now();
+    let exchange = async {
+        let sent = send_upstream_with_replays(
+            context,
+            origin_host,
+            "POST",
+            upstream_url,
+            &agent_headers,
+            &body,
+            first,
+            "send a Manager feed warm call",
+        )
+        .await?;
+        let UpstreamSend::Response {
+            response,
+            forwarded_headers,
+            active_credential,
+            detour,
+        } = sent
+        else {
+            anyhow::bail!("the credential rewrite refused a replay");
+        };
+        let status = response.status();
+        let answer_headers = response.headers().clone();
+        let answer = response.bytes().await.context("read the warm call's answer")?;
+        Ok((
+            status,
+            answer_headers,
+            answer,
+            forwarded_headers,
+            active_credential,
+            detour,
+        ))
+    };
+    let (status, answer_headers, answer, forwarded_headers, active_credential, detour) =
+        match tokio::time::timeout(FEED_WARM_TIMEOUT, exchange).await {
+            Ok(Ok(exchange)) => exchange,
+            Ok(Err(error)) => return WarmOutcome::Failed(format!("{error:#}")),
+            Err(_) => {
+                return WarmOutcome::Failed(format!(
+                    "no answer within {} s",
+                    FEED_WARM_TIMEOUT.as_secs()
+                ));
+            }
+        };
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    record_account_limit_headers(
+        context,
+        true,
+        status.as_u16(),
+        active_credential.as_ref(),
+        header_pairs(&answer_headers),
+    );
+    traffic_response_head(&mut traffic, status, &answer_headers);
+    if let Some(traffic) = traffic.as_mut() {
+        traffic.push_response_bytes(&answer);
+    }
+    let capture = MitmCapture {
+        origin_host: origin_host.to_string(),
+        upstream_url: upstream_url.to_string(),
+        method: "POST".to_string(),
+        path: target.to_string(),
+        status: status.as_u16(),
+        request_body_bytes: body.len(),
+        response_body_bytes: answer.len(),
+        timing: RequestTiming {
+            request_started_at_ns,
+            latency_ms,
+            credential_wait_ms: 0,
+            rate_limit_wait_ms: 0,
+            first_usage_at_ns: 0,
+        },
+        usage_headers: UsageHeaders::keep(&agent_headers, &owned_header_pairs(&answer_headers)),
+    };
+    publish_capture(context, &capture, detour.as_deref());
+    publish_usage(context, true, &capture, &body, &answer, detour.as_deref());
+    if let Some(gate) = context.spend_gate.as_ref() {
+        let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
+        let request_id = uuid::Uuid::now_v7().to_string();
+        let turn = crate::spend_gate::WireTurn {
+            request_id: &request_id,
+            dialect,
+            provider: dialect.provider().unwrap_or("unknown"),
+            model: &model,
+            credential_account: None,
+            body: &answer,
+        };
+        let signals = crate::spend_gate::settle(gate, &turn, status.as_u16()).await;
+        if let Some(tx) = context.event_tx.as_ref() {
+            crate::spend_gate::send_signals(tx, &signals);
+        }
+    }
+    // The ids the ledger links the feed turn by: the provider request id the
+    // LLM API call event and the usage record carry, and the AHR exchange.
+    let request_id =
+        ah_llm_cost::live_usage::provider_request_id(&capture.usage_headers.response, &answer)
+            .unwrap_or_default();
+    let exchange_id = traffic
+        .as_ref()
+        .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id)
+        .map(str::to_owned);
+    if let Some(tx) = context.event_tx.as_ref() {
+        if should_emit_llm_api_call(&capture, &body) {
+            let mut call =
+                llm_api_call_data_with(&capture, &body, &answer, Some(&context.cost_capture));
+            call.exchange_id = traffic
+                .as_ref()
+                .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id)
+                .map(|id| id.as_bytes().to_vec())
+                .unwrap_or_default();
+            let _ = tx.send(ExpectedEventRequest::LlmApiCall(call));
+        }
+    }
+    record_account_cache_exchange(
+        context,
+        true,
+        AccountCacheExchange {
+            capture: &capture,
+            active: active_credential.as_ref(),
+            forwarded_headers: &forwarded_headers,
+            request_body: &body,
+            response_body: &answer,
+            retry_after: retry_after_header(&answer_headers).as_deref(),
+        },
+    );
+    if let Some(traffic) = traffic {
+        traffic.complete();
+    }
+    let reply: serde_json::Value = serde_json::from_slice(&answer).unwrap_or_default();
+    WarmOutcome::Answered {
+        status: status.as_u16(),
+        usage: reply.get("usage").cloned().unwrap_or_default(),
+        error_type: reply.pointer("/error/type").cloned().unwrap_or_default(),
+        latency_ms,
+        detoured: detour.is_some(),
+        request_id,
+        exchange_id,
+    }
+}
+
 /// The note stage of the request path (Agent Notification Channel M5,
 /// [`crate::notification_injection`]): fold the delivered notes the session's
 /// ledger records out of the history before it is forwarded (the injector's
@@ -9244,6 +9673,7 @@ mod tests {
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
             monitor_bootstrap: None,
+            manager_feed: None,
             pin_upstream_origin: false,
             tunnel_host: None,
             spend_gate: None,
@@ -9488,6 +9918,7 @@ mod tests {
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
             monitor_bootstrap: None,
+            manager_feed: None,
             pin_upstream_origin: false,
             tunnel_host: None,
             spend_gate: None,
@@ -12328,6 +12759,7 @@ data: [DONE]
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
             monitor_bootstrap: None,
+            manager_feed: None,
             pin_upstream_origin: false,
             tunnel_host: None,
             spend_gate: None,

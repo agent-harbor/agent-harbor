@@ -177,6 +177,10 @@ pub struct SyntheticResponse {
     pub message: Value,
     /// The delivered bytes.
     pub body: Vec<u8>,
+    /// What was synthesized: the [`SYNTHESIZED_RESPONSE_HEADER`] value the
+    /// response carries ([`SYNTHESIZED_MONITOR_BOOTSTRAP`], or the Manager
+    /// feed stage's `manager-feed`).
+    pub marker: &'static str,
 }
 
 impl SyntheticResponse {
@@ -192,7 +196,7 @@ impl SyntheticResponse {
     /// The headers every synthesized response carries, besides its
     /// `Content-Type`: the marker that Agent Harbor wrote it.
     pub fn marker_header(&self) -> (&'static str, &'static str) {
-        (SYNTHESIZED_RESPONSE_HEADER, SYNTHESIZED_MONITOR_BOOTSTRAP)
+        (SYNTHESIZED_RESPONSE_HEADER, self.marker)
     }
 
     /// The SSE body as text, for paths that carry SSE as a string.
@@ -1052,6 +1056,7 @@ pub fn synthesize_anthropic_turn(
         streaming,
         message,
         body,
+        marker: SYNTHESIZED_MONITOR_BOOTSTRAP,
     }
 }
 

@@ -1183,29 +1183,50 @@ A Manager **baseline** session is fed each Manager Journal entry as a turn, and
 the proxy answers that turn itself with one fixed reply, without calling the
 provider. The baseline's conversation is thereby the journal and fixed replies
 only, and its forks, whose requests the proxy forwards, all carry that prefix.
-The stage runs in the session's own capture proxy, the per-launch MITM
-(`raw-tls-mitm-launch`) that every launch's provider traffic passes, in local
-and in fleet mode alike: the two differ only in where a forwarded request goes
-([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way)).
-The fleet proxy behind it never sees a feed turn.
+The stage runs wherever the session's provider traffic is intercepted
+([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way)):
+in local mode in the per-launch MITM (`raw-tls-mitm-launch`); in fleet mode,
+where that wrapper is a pure relay, in the fleet proxy's interception of the
+session's capture session. Either way it runs after secret shielding, so a
+warm call carries what a forwarded request would.
 
 - **Enabling.** The stage is off unless the launcher hands the session's
-  capture proxy a feed spec (`ah_domain_types::manager_feed::ManagerFeedSpec`,
-  wrapper option `--manager-feed <json>`), as it hands it the monitor
-  bootstrap. The Manager host asks for one per launch: the baseline's launch
-  names its role `baseline` and the conversation it starts (Claude Code's
-  `--session-id <uuid>`, which the host chooses); a fork's launch names role
-  `fork` and the baseline it forks. Both name the same `state_dir`, where the
-  stage keeps one small record per baseline (below). A spec that does not
-  parse or validate is logged and ignored, and the session runs as an
-  ordinary one: every request is forwarded.
+  interception a feed spec (`ah_domain_types::manager_feed::ManagerFeedSpec`).
+  The proxy accepts one on both paths below; ☐ the launcher that sets it (the
+  Manager host's launch of a baseline or a fork) is pending, and until it
+  lands no session has the stage. In local mode the spec is the wrapper
+  option `--manager-feed <json>`, next to
+  `--monitor-bootstrap`; in fleet mode it is the capture-session request's
+  `manager_feed` field, and the fleet proxy ignores the spec's `state_dir`, a
+  path on the device, keeping the records in its own state directory
+  (`manager-feed/`, one subdirectory per device) and the ledger in the capture
+  session's directory. The capture session keeps the spec, so a session the
+  fleet proxy reloads after a restart keeps its stage. The Manager host asks
+  for one per launch: the baseline's launch names its role `baseline` and the
+  conversation it starts (Claude Code's `--session-id <uuid>`, which the host
+  chooses); a fork's launch names role `fork` and the baseline it forks. In
+  local mode both name the same `state_dir`, where the stage keeps one small
+  record per baseline (below); in fleet mode the fleet proxy prunes a record
+  not written for 24 hours, like its conversation records. Unlike the
+  bootstrap, a spec that does not
+  parse or validate fails the launch (the wrapper exits with an error; the
+  fleet proxy refuses the capture session as an invalid request naming
+  `manager_feed`): a baseline running without its stage would forward its
+  feed turns to the model.
 - **What is answered.** A request is a feed turn, and is answered, only when
   all of these hold: the session was launched with role `baseline`; it is an
   Anthropic Messages inference request (`POST …/v1/messages`; token counting
   and every other endpoint are forwarded); its `X-Claude-Code-Session-Id`
   names the spec's baseline conversation; and it carries no
-  `X-Claude-Code-Agent-Id`, which marks a sub-agent's request. The request's
-  content is never read to decide it. A fork is a launch of its own, with role
+  `X-Claude-Code-Agent-Id`, which marks a sub-agent's request (its presence
+  decides, whatever its value, including a value that is not UTF-8). The
+  endpoint is judged on the URL the provider would be sent, its dot segments
+  resolved, so `/v1/messages/.` is a Messages request. The request's
+  content is never read to decide it. A feed turn is never forwarded to be
+  answered by the model: one whose body cannot be decoded or parsed is
+  refused with `400` (the same bytes would fail again, and Claude Code does
+  not retry a `4xx`), and one the ledger cannot record is refused with `500`.
+  A fork is a launch of its own, with role
   `fork`, and its requests name the fork's own new session id, so whatever a
   fork sends is forwarded even though its history holds the baseline's feed
   turns. Every request of the baseline session that is not on that endpoint,
@@ -1224,9 +1245,10 @@ The fleet proxy behind it never sees a feed turn.
   agents reject an empty model response. The response carries
   `x-agent-harbor-synthesized: manager-feed`, and each answered turn is one
   record in the session's synthesized-turn ledger
-  (`<out-dir>/synthesized-turns.jsonl`) with `origin:
-  agent_harbor_synthesized`, the turn's block count and the warm-up taken, never
-  a header or a body.
+  (`<out-dir>/synthesized-turns.jsonl`; in fleet mode the capture session's
+  directory) with `origin: agent_harbor_synthesized`, the baseline's
+  conversation id, the turn's block count and the warm-up taken or skipped,
+  never a credential or a body.
 - **Wires.** Production reads Anthropic Messages only, the wire of Claude Code,
   the one agent this mechanism is decided for. The OpenAI Responses rule the
   measurement build used for Codex (the last `input` item that is a user
@@ -1241,18 +1263,15 @@ The fleet proxy behind it never sees a feed turn.
   bytes stand as an assistant turn in an upstream request, and the ledger is how
   the request audit tells them from the model's own.
 - **One account.** The provider's cache is per account, so the baseline and
-  every fork must use one. Because no feed turn reaches the fleet proxy, the
-  fleet proxy never sees a request naming the baseline's conversation, and the
-  conversation record of decision Q119
-  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md))
-  would otherwise not exist when the first fork asks to continue it. The
-  launcher therefore names the conversation a launch starts as well as one it
-  continues (`continues_native_session` for `--session-id <uuid>`, as for
-  `--resume <uuid>`), and the fleet proxy records the conversation against the
-  account it bound when it issues the capture session, not only when a
-  request names it. The baseline's launch thus records its account, every fork
-  lands on it, and each fork's launch refreshes the record. `--account` on
-  every launch remains the way to force one particular account.
+  every fork must use one. In fleet mode the fleet proxy observes every
+  request the agent sent before any stage answers it, and that observation
+  writes the conversation record of decision Q119
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+  A baseline whose turns are all answered therefore still records its
+  conversation against its capture session's account, and a fork launched
+  with `continues_native_session = <baseline>` (as for any
+  `--resume <uuid> --fork-session`) lands on it. No device change is needed.
+  `--account` on every launch remains the way to force one particular account.
 - **Cache warming at the lookback.** Feed turns write no provider cache, so a
   fork writes the entries fed since the cache last reached the baseline's
   history. Anthropic looks for an earlier cache entry only about 20 blocks
@@ -1260,18 +1279,46 @@ The fleet proxy behind it never sees a feed turn.
   ([Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md)), and each fed entry
   adds at least two blocks. The stage keeps, per baseline, in its `state_dir`
   record, the block count of the baseline's history the provider last cached:
-  set by a fork's first forwarded request (the blocks before its question,
-  capped at what the baseline had been fed) and by a warm call. On a feed turn
-  whose blocks beyond that count exceed 20 minus the fork margin (5 by default:
-  the fixed reply and the fork's question), the stage first sends the request
-  to the provider with `max_tokens: 1` and without streaming, through the
-  session's normal forwarding path (its credential, account and shielding),
-  discards the output, records the call's status and usage in the ledger, and
-  then answers with the fixed reply. So a warm call happens only when about
-  seven entries have been fed without a fork. A warm call that fails is
-  recorded and the turn is still answered; the count is not advanced. Warming
-  is Anthropic-only: OpenAI caches every request's prefix itself and charges no
-  cache write.
+  set by a fork's first forwarded request and by a warm call. A fork's first
+  turn is its first top-level Messages request that ends in a user message
+  and carries at least two blocks before it (a quota or title probe carries
+  less); the blocks before that message count, capped at what the baseline
+  had been fed when the fork was launched (its stage was built; a fleet
+  capture session keeps this snapshot, and whether the first turn was seen,
+  across a proxy restart, and a kept state that cannot be read counts as
+  seen). On a feed turn whose blocks beyond that count
+  exceed 20 minus the fork margin (5 by default: the fixed reply and the
+  fork's question), the stage first sends the request to the provider with
+  `max_tokens: 1` and without streaming, everything else as the agent sent
+  it after shielding, then records the call's status and usage in the ledger,
+  discards the output and answers with the fixed reply. The warm call is an
+  exchange of the session like a forwarded one: it is admitted and settled by
+  the spend gate; its headers come from the session's credential rewrite (in
+  fleet mode the capture session's injection), with one `content-type`; it is
+  replayed or detoured as a forwarded request would be, and every answer is
+  reported to the fleet proxy's hooks (a held login's refresh after `401`,
+  the limit book); and its account limit headers, capture record (the
+  capture session's `requests.jsonl` in fleet mode), usage record, LLM API
+  call event with its cost, cache-affinity record and AHR traffic capture
+  are written. Those records describe it as an ordinary exchange, since
+  none of them has a field for a warm call; the feed turn's ledger record
+  links the two, naming in its `warm_call` the provider request id the LLM
+  API call event and usage record carry and, when the session captures its
+  traffic, the AHR exchange id. It has no OpenTelemetry span, plaintext artifact or request
+  record of its own: those describe the agent's exchanges, and the agent's
+  exchange is the answered feed turn. The feed turn waits for the warm call,
+  at most 120 seconds including its replays, and is then answered either
+  way. So a warm call happens only when about seven entries have been fed
+  without a fork. A warm call that fails, times out, or was answered on a
+  detour account is recorded and the turn is still answered; the count is not
+  advanced. A request with a thinking budget (`thinking.budget_tokens`) is
+  never warmed, since Anthropic requires the budget below `max_tokens` and
+  changing `thinking` would change the cache; the ledger records
+  `warm_skipped: "thinking budget"` once per stage: once each time the
+  session's stage is built, so again after a fleet proxy reloads the capture
+  session. Adaptive thinking has no
+  budget and is warmed. Warming is Anthropic-only: OpenAI caches every
+  request's prefix itself and charges no cache write.
 
 ### Prefix normalization (Manager forks)
 

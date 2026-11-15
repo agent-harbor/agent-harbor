@@ -849,6 +849,72 @@ names no ACP command to launch one with. ☐ Open, for the operator: which works
 its seed from, since one machine may enroll several. Until that is decided, the daemon
 names none and starts no Manager.
 
+☐ Proposed: **the proxy-fed baseline host** (`FM-AREQ36`; the proxy's side is
+[Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
+It is built on the fresh spawn host: the same in-process task launch under the caller
+`manager`, the same fixed directory and its checks, the same end, sweep and status.
+What differs is that every Claude Code process it starts belongs to one baseline
+conversation S, which the host chooses (a new UUID) when it starts a baseline:
+
+- **Baseline:** one launch whose prompt is the seed's journal-free start (parts 2 and 3),
+  started as conversation S (`claude --session-id S`).
+- **Feed:** one launch per journal entry, in journal order, whose prompt is the entry as
+  the seed renders it, resuming S in place (`claude --resume S`). Feeds run one at a time,
+  since two processes resuming one conversation would interleave its file. The proxy
+  answers each feed turn itself. An entry counts as fed only when the session's
+  synthesized-turn ledger records the answer, and the process's exit code does not
+  count. A feed whose turn was forwarded or refused leaves the entry unfed and the
+  baseline unusable: the host starts a new one.
+- **Fork:** one launch per event, whose prompt is the event part (part 7), forking S
+  (`claude --resume S --fork-session`). It is the evaluation session, labelled
+  `ah.manager.role = evaluation`, so the scheduler sees it like a fresh spawn's.
+- Baseline and feed sessions carry `ah.manager.role = feed`. They are never inbox items
+  and never evaluations, and each is ended once its turn is answered.
+- Every launch names the same account: `settings.account` from `manager.account` when it
+  is set. Otherwise it relies on the conversation record that binds the baseline's
+  account when the capture session is issued (Active Proxy, "One account").
+- A rolling restart (the seed's plan names a new baseline) starts a new conversation and
+  feeds it. Forks keep using the old baseline until the new one has every entry.
+
+The host asks for these launches through the agent entry's `managerFeed` setting, which
+only the `manager` launch caller may set:
+`{ "conversation": S, "launch": "start" | "resume" | "fork", "stateDir": <path> }`. The
+executor renders it as the agent's own arguments (`-- --session-id S`, `-- --resume S`,
+`-- --resume S --fork-session`). The launcher hands the capture proxy the feed spec it
+describes: role `baseline` for a start or a resume, role `fork` for a fork. A passthrough
+`--session-id <uuid>` is the conversation the launcher pins. The launcher does not pin a
+second id over it.
+
+Task creation refuses the setting from any other caller. The launch itself also
+refuses it unless the session's execution contract was admitted for the caller
+`manager`. That second check holds for a session created with no contract
+(`POST /api/v1/sessions`). A sub-session never inherits the setting: the SDK
+removes it from an agent it copies.
+
+Every launch of one baseline uses the same fixed directory, `in_place`, and the
+same account. Claude Code keeps a conversation under its working directory, so
+a resume or a fork launched anywhere else would not find it. A start, feed or
+fork that fails, or a server restart in the middle of a feed, ends that
+baseline. The host starts a new conversation rather than retrying
+`--session-id S`, which Claude Code refuses once S exists. A dormant
+continuation of a baseline or feed session does not carry the setting (☐ Open:
+whether to refuse it). The host ends those sessions once their turn is
+answered, so none should go dormant.
+
+☐ Pending feed-stage's side (agreed through the Manager's upgrade agent,
+2026-11-15). Until this lands, the setting is accepted but feeding does not
+work: a feed turn is forwarded to the provider. Nothing sets the setting before
+the host is built. The parts still to land:
+
+- the launcher handing the capture proxy the feed spec
+  (`ah_domain_types::manager_feed::ManagerFeedSpec`, through a hidden
+  `--manager-feed` flag the executor renders from this setting, with
+  `stateDir` as its `state_dir`);
+- the fleet proxy recording the baseline's account from that spec's
+  `baseline_conversation` (Active Proxy, "One account"). This is proposed
+  instead of the launcher sending `continues_native_session` for a
+  `--session-id` launch, which keeps that field meaning a continuation.
+
 ☐ Proposed, for the operator: **the order.**
 
 1. The agent's own system prompt and tool definitions, which Agent Harbor does not

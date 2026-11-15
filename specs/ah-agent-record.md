@@ -695,11 +695,12 @@ file); the leader pressed twice writes one leader to the agent (LRK-AREQ3).
 | `c`      | `keys:show-context-breakdown` | opens the [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown) popup                                              |
 | `$`      | `keys:show-cost-breakdown`    | opens the [cost popup](Session-Viewer-Status-Bar.md#cost-popup)                                                                  |
 | `a`      | `keys:show-account-popup`     | opens the [account popup](Session-Viewer-Status-Bar.md#account-popup)                                                            |
+| `v`      | `keys:show-version-popup`     | opens the [version popup](Session-Viewer-Status-Bar.md#version-popup)                                                            |
 | `t`      | `keys:switch-to-ah-tui`       | runs `keys:toggle-agent-activity-ui`: switches to the AH TUI (the Agent Activity view), and from it back to the agent's terminal |
 
 They are bindings of the session viewer's keymap like every other `keys:*`
-binding, resolved after the leader only, so a bare `h`, `c`, `$`, `a` or `t` is
-still the agent's in the native view and the view's own key elsewhere. The
+binding, resolved after the leader only, so a bare `h`, `c`, `$`, `a`, `v` or
+`t` is still the agent's in the native view and the view's own key elsewhere. The
 context breakdown's follower is `c` only: `keys:toggle-context-sidebar` (`F2`)
 is a bare key of the Agent Activity view, where it toggles the context sidebar,
 and is not a follower in the native view or a key of the post-record and
@@ -716,8 +717,8 @@ The leader is not written to the agent. It puts the viewer in **leader mode**
 until the next key press, which is resolved against the session viewer's
 keymap (the same `keys:*` bindings, with user overrides):
 
-- a mnemonic follower (LRK-AREQ2) runs its command: `c`, `$` and `a` open
-  their popups, `t` switches to the AH TUI;
+- a mnemonic follower (LRK-AREQ2) runs its command: `c`, `$`, `a` and `v`
+  open their popups, `t` switches to the AH TUI;
 - a key bound to an Agent Harbor command runs that command, exactly as the
   bare key did before LRK-AREQ1 (e.g. leader `F4` switches views, leader `F10`
   closes the session, leader `PgUp` scrolls Agent Harbor's scrollback);

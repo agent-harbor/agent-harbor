@@ -398,6 +398,7 @@ pub fn synthesize_text_turn(payload: &Value, text: &str) -> SyntheticResponse {
         streaming,
         message,
         body,
+        marker: ah_domain_types::monitor_bootstrap::SYNTHESIZED_MONITOR_BOOTSTRAP,
     }
 }
 
@@ -473,6 +474,7 @@ pub fn synthesize_responses_text_turn(payload: &Value, text: &str) -> SyntheticR
         streaming,
         message,
         body,
+        marker: ah_domain_types::monitor_bootstrap::SYNTHESIZED_MONITOR_BOOTSTRAP,
     }
 }
 

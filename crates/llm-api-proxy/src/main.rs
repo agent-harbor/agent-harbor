@@ -1119,6 +1119,18 @@ enum Commands {
         #[arg(long = "monitor-bootstrap", value_name = "JSON")]
         monitor_bootstrap: Option<String>,
 
+        /// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`;
+        /// specs/Active-Proxy.md § "Journal-feed turns"), as the JSON of a
+        /// `ManagerFeedSpec` the Manager host resolved for this launch. A
+        /// baseline's own journal-feed turns are then answered with the fixed
+        /// reply and recorded in `<out-dir>/synthesized-turns.jsonl`; a fork's
+        /// first turn advances the baseline's cache record in the spec's
+        /// `state_dir`. Unlike `--monitor-bootstrap`, a spec that does not
+        /// parse or validate fails the launch: a baseline without its feed
+        /// stage would put model turns into the baseline.
+        #[arg(long = "manager-feed", value_name = "JSON")]
+        manager_feed: Option<String>,
+
         /// The session's Active Proxy response note (Agent Notification
         /// Channel M5, the `proxy-inject` tier), as the JSON of a
         /// `ProxyNoteSpec` the launcher resolved from the agent's capability
@@ -1151,7 +1163,7 @@ enum Commands {
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "account_limits_ingest", "monitor_bootstrap", "proxy_note",
+                "account_limits_ingest", "monitor_bootstrap", "manager_feed", "proxy_note",
                 "collection_mode",
             ]
         )]
@@ -1577,6 +1589,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             account_limits_ingest,
             collection_mode,
             monitor_bootstrap,
+            manager_feed,
             proxy_note,
             remote_proxy,
             remote_proxy_ca,
@@ -1684,6 +1697,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_ingest,
                 },
                 monitor_bootstrap,
+                manager_feed,
                 proxy_note,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
@@ -3002,6 +3016,28 @@ fn build_monitor_bootstrap(
     }
 }
 
+/// The session's Manager feed stage from `--manager-feed` (`FM-AREQ36`,
+/// specs/Active-Proxy.md § "Journal-feed turns"), its ledger the capture
+/// directory's synthesized-turn ledger. Unlike the monitor bootstrap, an
+/// error fails the launch: a baseline launched without its stage would
+/// forward its journal-feed turns to the model, which the Manager forbids.
+fn build_manager_feed(
+    json: &str,
+    out_dir: &FsPath,
+) -> anyhow::Result<std::sync::Arc<llm_api_proxy::manager_feed::FeedStage>> {
+    use anyhow::Context as _;
+    let spec: ah_domain_types::manager_feed::ManagerFeedSpec =
+        serde_json::from_str(json).context("the --manager-feed spec does not parse")?;
+    let ledger = llm_api_proxy::monitor_bootstrap::SynthesizedTurnLedger::open(
+        &out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+    )
+    .context("open the synthesized-turn ledger for --manager-feed")?;
+    let stage =
+        llm_api_proxy::manager_feed::FeedStage::new(spec, Some(std::sync::Arc::new(ledger)))
+            .context("the --manager-feed spec is invalid")?;
+    Ok(std::sync::Arc::new(stage))
+}
+
 /// The session's response notes from `--proxy-note` (Agent Notification
 /// Channel M5), the ledger defaulting into the capture directory `out_dir`.
 /// `None` — logged — when the spec does not parse, does not validate, or its
@@ -3312,6 +3348,7 @@ async fn run_raw_tls_mitm_launch(
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
+    manager_feed_json: Option<String>,
     proxy_note_json: Option<String>,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
@@ -3926,6 +3963,10 @@ async fn run_raw_tls_mitm_launch(
     let monitor_bootstrap = monitor_bootstrap_json
         .as_deref()
         .and_then(|json| build_monitor_bootstrap(json, &out_dir));
+    let manager_feed = manager_feed_json
+        .as_deref()
+        .map(|json| build_manager_feed(json, &out_dir))
+        .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
@@ -3976,6 +4017,10 @@ async fn run_raw_tls_mitm_launch(
         None => proxy,
     };
     let proxy = proxy.with_overload_policy(overload_policy);
+    let proxy = match manager_feed {
+        Some(stage) => proxy.with_manager_feed(stage),
+        None => proxy,
+    };
     // LRC-AREQ4: this process holds the plaintext of a local session's requests,
     // so it keeps the latest bodies in memory and serves the owner-only channel
     // the daemon and the recorder ask for the context breakdown on, at the path
@@ -13908,6 +13953,85 @@ timeline:
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
+    }
+
+    /// `FM-AREQ36`: `--manager-feed` carries the Manager host's spec, the
+    /// stage records into the capture directory's ledger, and a spec that does
+    /// not parse or validate fails the launch (never a baseline without its
+    /// stage). It cannot be combined with `--remote-proxy`: in fleet mode the
+    /// spec travels in the capture-session request instead.
+    #[test]
+    fn raw_mitm_launch_builds_the_manager_feed_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = out_dir.path().join("feed");
+        let spec = serde_json::json!({
+            "role": "baseline",
+            "baseline_conversation": "3C7A9F12-5B6E-4D8A-9C01-2E3F4A5B6C7D",
+            "state_dir": state_dir,
+        })
+        .to_string();
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--manager-feed",
+            &spec,
+            "--",
+            "claude",
+        ])
+        .expect("raw-tls-mitm-launch should accept --manager-feed");
+        let Commands::RawTlsMitmLaunch { manager_feed, .. } = cli.command else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(manager_feed.as_deref(), Some(spec.as_str()));
+        let stage = build_manager_feed(&spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.spec().baseline_conversation,
+            "3c7a9f12-5b6e-4d8a-9c01-2e3f4a5b6c7d"
+        );
+        assert!(
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+                .exists()
+        );
+        assert!(build_manager_feed("{not json", out_dir.path()).is_err());
+        let relative = spec.replace(&*state_dir.to_string_lossy(), "feed");
+        assert!(build_manager_feed(&relative, out_dir.path()).is_err());
+        let not_a_conversation = spec.replace("3C7A9F12-5B6E-4D8A-9C01-2E3F4A5B6C7D", "baseline");
+        assert!(build_manager_feed(&not_a_conversation, out_dir.path()).is_err());
+        let relay = |feed: Option<&str>| {
+            let mut args = vec![
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--remote-proxy",
+                "https://proxy.example:8443",
+                "--remote-proxy-ca",
+                "/tmp/ca.pem",
+                "--remote-proxy-ca-sha256",
+                "00",
+                "--remote-proxy-credential-fifo",
+                "/tmp/fifo",
+            ];
+            if let Some(feed) = feed {
+                args.extend(["--manager-feed", feed]);
+            }
+            args.extend(["--", "claude"]);
+            Cli::try_parse_from(args)
+        };
+        assert!(
+            relay(None).is_ok(),
+            "the relay command line parses without the flag"
+        );
+        assert!(
+            relay(Some(&spec)).is_err(),
+            "--manager-feed conflicts with --remote-proxy"
+        );
     }
 
     /// Agent Notification Channel M9: the managed proxy reduces a request's

@@ -419,6 +419,10 @@ impl BudgetSnapshot {
         BudgetRefusal {
             error: "budget_exhausted",
             unit: self.unit,
+            scope: None,
+            window: None,
+            limit: None,
+            spent: None,
             remaining: self.remaining.unwrap_or_default(),
             reserved: self.reserved,
             available: self.available().unwrap_or_default(),
@@ -460,6 +464,38 @@ pub struct BudgetRefusal {
     pub available: f64,
     pub required: f64,
     pub detail: String,
+    /// The hierarchical scope that tripped (`role:<id>`, `department:<id>`,
+    /// `campaign`, `org`), when the refusal comes from a spend cap rather than
+    /// the task's own ceiling (`specs/Spend-Circuit-Breakers.md` §"Boundary 2").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The window of the tripped cap (`daily`, `weekly`, `monthly`, `per_campaign`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// The tripped cap, in the unit of `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    /// The committed spend of the tripped cap, in the unit of `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent: Option<f64>,
+}
+
+impl BudgetRefusal {
+    /// The refusal as the typed error of the graph and operation contract
+    /// (`budget_exhausted`, with the shortfall in the refusal's unit).
+    pub fn contract_error(&self) -> ah_rest_api_contract::workflow::ContractError {
+        ah_rest_api_contract::workflow::ContractError::new(
+            ah_rest_api_contract::workflow::ContractErrorCode::BudgetExhausted,
+            self.detail.clone(),
+        )
+        .with_budget(ah_rest_api_contract::workflow::BudgetShortfall {
+            unit: self.unit.to_string(),
+            remaining: Some(self.remaining),
+            reserved: self.reserved,
+            available: Some(self.available),
+            required: self.required,
+        })
+    }
 }
 
 impl std::fmt::Display for BudgetRefusal {
@@ -1353,6 +1389,25 @@ pub fn spend_layer_from_document(
 pub fn spend_file_layers(
     paths: &config_core::paths::Paths,
 ) -> (Vec<SpendLayerPolicy>, Vec<String>) {
+    let (documents, mut notes) = spend_file_documents(paths);
+    let mut layers = Vec::new();
+    for (layer, document) in documents {
+        match spend_layer_from_document(layer, &document) {
+            Ok(Some(policy)) => layers.push(policy),
+            Ok(None) => {}
+            Err(error) => notes.push(format!("{}: NOT READ ({error})", layer.label())),
+        }
+    }
+    (layers, notes)
+}
+
+/// The raw document of every file layer that exists and parses, with the
+/// layer it belongs to, and one note per layer read. The dispatch gate reads
+/// `[spend]` and `[[org.roles]]` out of these documents
+/// ([`crate::spend_dispatch`]).
+pub fn spend_file_documents(
+    paths: &config_core::paths::Paths,
+) -> (Vec<(SpendLayer, serde_json::Value)>, Vec<String>) {
     use config_core::Scope;
 
     let candidates = [
@@ -1369,37 +1424,25 @@ pub fn spend_file_layers(
             SpendLayer::Cli,
         ),
     ];
-    let mut layers = Vec::new();
+    let mut documents = Vec::new();
     let mut notes = Vec::new();
     for (scope, path, layer) in candidates {
         let Some(path) = path.filter(|p| p.exists()) else {
             continue;
         };
-        let loaded = match config_core::loader::read_layer(path, scope) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                notes.push(format!("{}: NOT READ ({error:?})", layer.label()));
-                continue;
-            }
-        };
-        match spend_layer_from_document(layer, &loaded.json) {
-            Ok(Some(policy)) => {
+        match config_core::loader::read_layer(path, scope) {
+            Ok(loaded) => {
                 notes.push(format!("{}: {}", layer.label(), path.display()));
-                layers.push(policy);
+                documents.push((layer, loaded.json));
             }
-            Ok(None) => notes.push(format!(
-                "{}: {} (no [spend] section)",
-                layer.label(),
-                path.display()
-            )),
-            Err(error) => notes.push(format!("{}: NOT READ ({error})", layer.label())),
+            Err(error) => notes.push(format!("{}: NOT READ ({error:?})", layer.label())),
         }
     }
     notes.push(
         "org-db, team-db: not read by the file-layer walk (the REST route adds them)".to_string(),
     );
     notes.push("repo-user: not read by this command".to_string());
-    (layers, notes)
+    (documents, notes)
 }
 
 /// The body of `GET` and `PUT /api/v1/spend/policies`: the effective ceilings and
