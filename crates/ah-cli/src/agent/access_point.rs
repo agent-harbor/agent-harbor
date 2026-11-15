@@ -1216,18 +1216,36 @@ impl ExecutorRegistry {
 struct FleetServerTls {
     server_config: ServerConfig,
     rotator: Option<ServerTlsRotator>,
+    /// The leaf certificate the listener serves, kept current across
+    /// rotations; cloud launches derive their guests' server TLS pin from it
+    /// (`crate::agent::cloud_callbacks`).
+    leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+}
+
+/// A [`ServerLeafCertificate`](crate::agent::cloud_callbacks::ServerLeafCertificate)
+/// holding `chain`'s leaf (its first certificate).
+fn leaf_of(chain: &[CertificateDer<'_>]) -> crate::agent::cloud_callbacks::ServerLeafCertificate {
+    let leaf = crate::agent::cloud_callbacks::ServerLeafCertificate::default();
+    leaf.set(chain.first().map(|c| c.as_ref().to_vec()));
+    leaf
 }
 
 struct ServerTlsRotator {
     provider: Arc<dyn IdentityProvider>,
     peer_policy: PeerPolicy,
+    leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
 }
 
 impl ServerTlsRotator {
-    fn new(provider: Arc<dyn IdentityProvider>, peer_policy: PeerPolicy) -> Self {
+    fn new(
+        provider: Arc<dyn IdentityProvider>,
+        peer_policy: PeerPolicy,
+        leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+    ) -> Self {
         Self {
             provider,
             peer_policy,
+            leaf,
         }
     }
 
@@ -1244,6 +1262,8 @@ impl ServerTlsRotator {
                                     "server TLS materials rotated successfully"
                                 );
                                 endpoint.set_server_config(Some(config));
+                                self.leaf
+                                    .set(materials.cert_chain.first().map(|c| c.as_ref().to_vec()));
                             }
                             Err(err) => {
                                 warn!(
@@ -1467,6 +1487,7 @@ fn build_server_tls_from_shared_issuer_inner(
     Ok(FleetServerTls {
         server_config,
         rotator: None,
+        leaf: leaf_of(&materials.cert_chain),
     })
 }
 
@@ -2415,7 +2436,7 @@ impl AccessPointArgs {
             // file) alongside the ACP and fleet services. Honors
             // `--no-rest` (the resulting config skips the REST bind +
             // legacy `webui.pid` shim but still publishes the PID file).
-            let unified_config = self
+            let mut unified_config = self
                 .unified_server_config(
                     Some(shared_svid_issuer.clone()),
                     Some(shared_executor_presence.clone()),
@@ -2423,6 +2444,7 @@ impl AccessPointArgs {
                     Some(shared_host_registry.clone()),
                 )
                 .await?;
+            unified_config.fleet_server_leaf = server_tls.leaf.clone();
             let pid_file_path = unified_config.pid_file_path.clone();
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
@@ -2594,6 +2616,8 @@ impl AccessPointArgs {
             // refresh scheduler (AL10, spec § Refresh scheduler).
             account_limits_scheduler: false,
             llm_proxy: self.server_llm_proxy.clone(),
+            // Set by the caller once the fleet listener's TLS is built.
+            fleet_server_leaf: Default::default(),
         })
     }
 
@@ -2715,6 +2739,8 @@ impl AccessPointArgs {
             // roles that reuse daemon mode do not.
             account_limits_scheduler: self.is_device_daemon(),
             llm_proxy: self.server_llm_proxy.clone(),
+            // Set by the caller once the fleet listener's TLS is built.
+            fleet_server_leaf: Default::default(),
         })
     }
 
@@ -2776,7 +2802,7 @@ impl AccessPointArgs {
                 Some(fleet_listen_addr.as_str()),
             )
             .await?;
-        let unified_config = self
+        let mut unified_config = self
             .unified_server_config_for_daemon_mode(
                 Some(shared_svid_issuer.clone()),
                 Some(shared_executor_presence.clone()),
@@ -2784,6 +2810,7 @@ impl AccessPointArgs {
                 Some(shared_host_registry.clone()),
             )
             .await?;
+        unified_config.fleet_server_leaf = server_tls.leaf.clone();
         let pid_file_path = unified_config.pid_file_path.clone();
         let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
@@ -2961,6 +2988,7 @@ impl AccessPointArgs {
         let FleetServerTls {
             server_config,
             rotator,
+            leaf: _,
         } = server_tls;
 
         // Create QUIC server endpoint. With a persistent hub key, the endpoint's
@@ -3488,10 +3516,11 @@ impl AccessPointArgs {
                     .context("SC3: derive fleet QUIC server cert from shared SvidIssuer")?;
                     return Ok(server_tls);
                 }
-                let (server_config, _) = gen_fleet_server_config();
+                let (server_config, cert_der) = gen_fleet_server_config();
                 Ok(FleetServerTls {
                     server_config,
                     rotator: None,
+                    leaf: leaf_of(std::slice::from_ref(&cert_der)),
                 })
             }
             FleetServerIdentityMode::Files => {
@@ -3549,9 +3578,11 @@ impl AccessPointArgs {
                     .await
                     .context("load TLS materials from --server-cert/--server-key/--server-ca")?;
                 let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                let leaf = leaf_of(&materials.cert_chain);
                 Ok(FleetServerTls {
                     server_config,
-                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy, leaf.clone())),
+                    leaf,
                 })
             }
             FleetServerIdentityMode::Spiffe => {
@@ -3572,9 +3603,11 @@ impl AccessPointArgs {
                 let materials =
                     provider.load().await.context("load SPIFFE TLS materials from Workload API")?;
                 let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                let leaf = leaf_of(&materials.cert_chain);
                 Ok(FleetServerTls {
                     server_config,
-                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy, leaf.clone())),
+                    leaf,
                 })
             }
         }
