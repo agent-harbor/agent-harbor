@@ -86,8 +86,27 @@ AGENTS: dict[str, dict[str, Any]] = {
         "env": {},
         "proxy_agent": "opencode",
     },
+    # OpenCode on a fleet account, through `ah opencode` (its relay to the fleet
+    # proxy, `--account` pinned from --account-file), without the local proxy:
+    # `ah`'s relay must not run inside another MITM. Usage is OpenCode's own
+    # (each `session/prompt` result).
+    "opencode-fleet": {
+        "argv": ["ah", "opencode", "--home-isolation", "host", "--no-sandbox",
+                 "{account}", "--", "acp"],
+        "proxy": None,
+        "env": {},
+        "proxy_agent": "opencode",
+    },
 }
 TURN_TIMEOUT = 300
+
+# claude-agent-acp merges `_meta.claudeCode.options` into the Claude Agent SDK's
+# options (acp-agent.js, 0.52.0). `strictMcpConfig` keeps the session to the MCP
+# servers the client names (none): the operator's own user-level servers connect
+# a few turns in and add their tools to the head of the prompt, which rewrites the
+# whole cache once at a moment that differs from session to session (measured
+# 2026-11-15: a continue-forward feed read 0 and wrote 43,897 tokens).
+SESSION_META = {"claudeCode": {"options": {"strictMcpConfig": True}}}
 
 
 class Run:
@@ -111,6 +130,19 @@ class Run:
             env["AH_TEST_MANAGER_NORMALIZE"] = "1"
             env["AH_TEST_MANAGER_NORMALIZE_LEDGER"] = str(self.out / "normalize-ledger.jsonl")
             env["AH_TEST_MANAGER_NORMALIZE_STATE"] = str(self.out / "normalize-state.json")
+        if spec["proxy"] is None:
+            account = (["--account", Path(self.args.account_file).read_text().strip()]
+                       if self.args.account_file else [])
+            argv = [part for arg in spec["argv"]
+                    for part in (account if arg == "{account}" else [arg])]
+            self.proc = subprocess.Popen(argv, cwd=self.work, env=env, stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE,
+                                         stderr=open(self.out / "agent-stderr.log", "wb"))
+            self.acp = Acp(self.proc, self.out / "acp.log")
+            init = self.acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}},
+                                 timeout=180)
+            (self.out / "acp-initialize.json").write_text(json.dumps(init, indent=2))
+            return
         command = [str(Path(self.args.proxy_bin).resolve()), "raw-tls-mitm-launch",
                    "--out-dir", str(self.out / "mitm"), "--origin", "192.0.2.1:443",
                    "--inherit-child-stdio", "--agent", spec["proxy_agent"], *spec["proxy"]]
@@ -153,7 +185,8 @@ class Run:
     def run(self) -> None:
         journal = [journal_entry(i) for i in range(1, self.args.journal_entries + 1)]
         next_entry = self.args.journal_entries + 1
-        new = self.acp.call("session/new", {"cwd": str(self.work), "mcpServers": []}, timeout=120)
+        new = self.acp.call("session/new", {"cwd": str(self.work), "mcpServers": [],
+                                            **self.session_meta()}, timeout=120)
         (self.out / "acp-session-new.json").write_text(json.dumps(new, indent=2))
         baseline = new["sessionId"]
         self.turn("baseline", baseline, "\n\n".join([PREAMBLE, "Journal:", *journal]))
@@ -168,8 +201,13 @@ class Run:
             time.sleep(self.args.fork_delay)
             started = time.time()
             fork = self.acp.call("session/fork", {"sessionId": baseline, "cwd": str(self.work),
-                                                  "mcpServers": []}, timeout=120)["sessionId"]
+                                                  "mcpServers": [], **self.session_meta()},
+                                 timeout=120)["sessionId"]
             self.turn(f"fork{event}", fork, event_question(event), started)
+
+    def session_meta(self) -> dict[str, Any]:
+        """The `_meta` of `session/new` and `session/fork`, for claude-code-acp."""
+        return {"_meta": SESSION_META} if self.args.agent == "claude-code-acp" else {}
 
     def stop(self) -> None:
         try:
@@ -249,6 +287,7 @@ def main() -> int:
     run.add_argument("--journal-entries", type=int, default=SEED_ENTRIES,
                      help="journal entries the baseline is seeded with")
     run.add_argument("--proxy-bin", required=True)
+    run.add_argument("--account-file", help="a file naming the fleet account (opencode-fleet)")
     run.add_argument("--out", required=True)
     run.add_argument("--request-log", action="store_true",
                      help="keep the proxy's request log (prompt bodies) in the run directory")
