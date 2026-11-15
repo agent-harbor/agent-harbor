@@ -39,7 +39,14 @@ one from the sources.
 5. **Classify what remains,** using the two tables below.
 
 Do not search the issue tracker for duplicates: that has been done. Do not design the fix or
-the test. Do not edit any file.
+the test. Do not edit any file. If you come across the campaign's own notes, its ledger or
+another checker's answer, do not read them.
+
+Keep the check in proportion. It is a check of one claim, not a second review of the project.
+Check every quote, look for defeaters where one would be (around each cited passage, in the
+plans and recorded decisions, and in the tests and code nearest the cited symbols), and stop.
+A check that has made more than about thirty tool calls has become a review: write the answer
+with what you have, and say in `not_examined` what you left unread.
 
 | Kind            | Meaning                                                                                                                            |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -77,13 +84,15 @@ Answer with a single JSON object and nothing else:
   "kind": "divergence",
   "severity": "medium",
   "measured": { "command": "", "output": "" },
+  "not_examined": ["<a place a defeater could be that you did not read>"],
   "reason": "<two or three sentences: why the sources do or do not support the claim>"
 }
 ```
 
 `verdict` is `UPHELD` when the sources support the claim as written, `CORRECTED` when they
 support it once every entry in `corrections` is applied, and `NOT_UPHELD` otherwise. `found` is
-`verbatim`, `reworded` or `absent`. `measured` is empty unless you ran something. When you did,
+`verbatim`, `reworded` or `absent`, for every citation: an answer that leaves a quote unchecked
+is not a check. `measured` is empty unless you ran something. When you did,
 quote enough of the output to show whether the failure is the one the claim states: a claim you
 watched fail is filed as a demonstrated defect, with no further test before it is fixed. `kind`
 and `severity` describe the claim as you would correct it.

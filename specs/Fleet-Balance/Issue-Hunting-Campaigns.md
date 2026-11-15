@@ -263,7 +263,12 @@ A project overrides them as it overrides any other workflow template.
 > hunting took 20% of the sub-agent tokens, the independent checks 42% and the
 > confirmations 38%. The check is where findings were dropped and corrected,
 > so it keeps the stronger agent. Confirmation changed no verdict, so it goes
-> to the cheaper one. Four findings were then confirmed a second time, from the
+> to the cheaper one. The check is also where an unbounded strong agent spends
+> the most. In one campaign, each check by the strongest model at its highest
+> effort made 100 to 145 requests and 60 to 80 tool calls, and re-read 17 to
+> 27 million tokens of its own context. Five checks read about 110 million
+> cached tokens, while the six scope units they came from had been read in 15
+> minutes. The check template therefore bounds the check to one claim. Four findings were then confirmed a second time, from the
 > same records, by a cheaper agent. All four confirmations succeeded at the
 > first attempt, in about a tenth of the wall time. For the three whose totals
 > were read from the transcripts, the cheaper agent processed between a fifth
@@ -289,10 +294,12 @@ provisional issues that wait for a test, so filing never outruns confirmation.
 While it is at the bound, its iterations confirm instead of hunting. A campaign
 whose confirmation is deferred stops at the bound.
 
-A provisional issue that waits on the operator's decision is marked
-`provisional (awaiting decision)` and is counted separately, because it waits
-on a person and no iteration can clear it. A campaign holds at most
-`fleet.balance.hunt.max-awaiting-decision` (default 5) of those. While it is
+An issue that waits on the operator's decision carries the words
+`awaiting decision` in its status, whether it is provisional or has been
+demonstrated and is `open` with its fix waiting on a choice. Such issues are
+counted separately, because they wait on a person and no iteration can clear
+them. A campaign holds at most `fleet.balance.hunt.max-awaiting-decision`
+(default 5) of them. While it is
 at that bound it starts no `spec-review` iteration, and the balance model
 reports the questions as
 [waiting on the operator](Balance-Model.md#backlog-supply-b).

@@ -34,7 +34,9 @@ repository lands work on. A search result is not a reading.
   wrong goes in `corrections`.
 - **Run it instead, where that is cheap.** If a short run of the software settles a candidate,
   run it, and report the command and its output in `measured`. A measured candidate needs no
-  further check.
+  further check. For a claim about the documents themselves, such as a name that one table
+  lists and the registry it should match does not, the run is a search or a comparison over
+  the documents.
 - **Quote.** Every citation names its document and section heading, or its file and symbol,
   with the commit you read it at, and quotes the text word for word.
 - **Ground the expectation.** `expected` quotes the document that decides what should happen.
