@@ -126,8 +126,8 @@
           hash = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
         };
         "oq-core-0.1.0" = {
-          rev = "fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc";
-          hash = "sha256-XBACTYfo0aYIQmoVcnaR9PmdQZogGq/lTdzFOpTJ0N8=";
+          rev = "7f255222e6d39d8c2fc1aa130dac297829dae97d";
+          hash = "sha256-si7UDgNb1Opi3VTmgZ0H+T6XBwPQhlNDnSllYGk2dlg=";
         };
         "tokio-1.52.3" = {
           rev = "15756c882a7b9ab8e0a7bb51972e708a45e5afb1";
