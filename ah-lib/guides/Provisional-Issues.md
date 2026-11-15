@@ -137,8 +137,9 @@ issue is filed:
    branch: the fix may already be there. For a contradiction, search also for text that
    reconciles the two statements: a plan, a recorded decision, a later section. A finding that
    a plan lists as work still to do is not an issue, measured or not: its evidence goes to the
-   plan. A plan that is itself out of date, such as one that calls shipped work planned, is one
-   finding about the plan, not one for each of its deliverables.
+   plan. A plan that is itself out of date is corrected like any stale text. When it is wrong
+   enough to clear the bar, such as a plan that calls shipped work planned while its
+   deliverables are missing, it is one finding about the plan, not one for each deliverable.
 4. **Have a reader who has not seen your reasoning check it.** In an Agent Harbor session that
    reader is a fresh session or sub-agent. Give the reader the claim in a sentence or two, each
    citation with its document and section (or file and symbol) and the commit it was read at,
@@ -252,7 +253,10 @@ rule 6.
    that the next review does not file it again.
 10. **If the test could not be built or run,** the finding is neither confirmed nor refuted.
     Leave it `provisional`, record under `* Confirmation` what stopped the run (the build, a
-    platform, access), and release the claim.
+    platform, access), and release the claim. A test that ran on a substitute for the
+    repository's own build, such as the same compiler version obtained another way, counts as
+    run: the record names the substitute, and whoever lands the fix reruns the test the
+    repository's own way.
 
 What counts as an adversarial test depends on the finding:
 

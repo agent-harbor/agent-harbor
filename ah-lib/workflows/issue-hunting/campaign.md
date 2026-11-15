@@ -44,7 +44,9 @@ Answer these once, and write the answers at the top of the ledger.
    very start: a request that has to wait for a person is then seen once, and early. If what
    the scope is about cannot be obtained, stop here and report, because there is no scope
    unit. If only part of it cannot, narrow the scope to what you can read, and say so. Do not
-   wait on a request nobody answers.
+   wait on a request nobody answers. Then look at what is there before you choose a unit: the
+   tree of each repository, and what the plans say is built. If the scope describes something
+   other than what you find, say so, and take your units from what is there.
 2. **Can you write to the tracker?** A dry-run push shows that the remote accepts you. The
    first issue you push is the real test, so push it as soon as it exists. If you cannot
    write, you file nothing anywhere: carry on, hold every checked finding in the ledger, and
@@ -91,8 +93,10 @@ says was read.
       project's plans, for a record or a plan that already covers it. For a contradiction,
       search also for text that reconciles the two statements. A candidate that a plan lists
       as work still to do is not filed: hold it, with its evidence, for whoever owns the plan.
-      A plan that is itself out of date, such as one that calls shipped work planned, is one
-      finding about the plan, not one for each of its deliverables.
+      A plan that is itself out of date goes on the corrections list like any stale text. When
+      it is wrong enough to clear the bar, such as a plan that calls shipped work planned while
+      its deliverables are missing, it is one finding about the plan, not one for each of its
+      deliverables.
    2. A candidate that was measured, with its command and output, needs no check. File it as
       an ordinary open issue, and skip to the next candidate.
    3. Dispatch the check, `workflows/issue-hunting/check.md`, to the checker named above.
