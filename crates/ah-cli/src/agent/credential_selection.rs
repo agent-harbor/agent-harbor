@@ -202,6 +202,7 @@ pub async fn select_credential_with_load(
                     // Only the policy filter reads these candidates.
                     limits: AccountLimits::default(),
                     concurrent_sessions: 0,
+                    overdue_target_seconds: None,
                 })
                 .collect();
             let filtered = filter_candidates_by_repo_policy(&candidates, policy, agent)?;
@@ -334,12 +335,20 @@ async fn select_via_policy(
     live_session_counts: &LiveSessionCounts,
     limits: &dyn LimitSnapshotSource,
 ) -> Result<SelectedCredential> {
-    let weights = PolicyWeights::default();
+    // The operator's overdue-boost settings (`MAS-AREQ7`): `N`, `τ` and `B`
+    // per agent and `N` per account, through the same library the proxy host
+    // uses (`MAS-INV7`). A table that cannot be used fails the launch naming
+    // the key rather than ranking on settings nobody chose.
+    let overdue = config
+        .overdue_boost_settings()
+        .context("Invalid [credentials.selection.overdue-boost] setting")?;
+    let weights = overdue.weights_for(PolicyWeights::default(), agent);
     let rotation = load_rotation_state(config)
         .await
         .context("Failed to load rotation state for scored-policy selection")?;
-    let candidates: Vec<AccountCandidate> =
+    let mut candidates: Vec<AccountCandidate> =
         candidates_with_live_counts(active_accounts, live_session_counts, limits);
+    overdue.apply_to_candidates(&mut candidates);
     let now = Utc::now();
     let assignments = match repo_policy {
         Some(policy) => select_assignments_with_repo_policy(

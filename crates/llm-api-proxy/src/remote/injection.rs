@@ -127,8 +127,8 @@ use futures::future::BoxFuture;
 
 use super::capture::{AccountEventLine, CaptureSession, CaptureSessionRequest, CaptureSessions};
 use super::selection::{
-    BACKOFF_WITHOUT_RESET, LimitBook, OrderInputs, SelectionReason, SelectionSettings,
-    candidate_order, replay_bound,
+    BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
+    SelectionSettings, candidate_order_explained, replay_bound,
 };
 use super::switch_coordinator::{PassOnCause, SwitchReason};
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
@@ -1341,8 +1341,23 @@ impl SelectionRequest {
 pub struct SelectedCredential {
     /// The credential (its account name is the bound account).
     pub credential: UpstreamCredential,
-    /// Why this account.
+    /// Why this account (the wire `selection_reason`).
     pub reason: SelectionReason,
+    /// The binding's decision for the observability of `MAS-AREQ7`: the reason
+    /// again, whether the weekly reset ordering decided it and the account's
+    /// weekly window. Never on the wire.
+    pub decision: BindingDecision,
+}
+
+impl SelectedCredential {
+    /// `credential` bound as `decision` says.
+    pub fn new(credential: UpstreamCredential, decision: BindingDecision) -> Self {
+        Self {
+            credential,
+            reason: decision.reason,
+            decision,
+        }
+    }
 }
 
 /// What [`RegistryCredentialSource`] ranked for one selection request.
@@ -1355,7 +1370,7 @@ enum Ranked {
     /// The accounts to try, in order, each with why.
     Order {
         config: CredentialsConfig,
-        order: Vec<(Account, SelectionReason)>,
+        order: Vec<(Account, BindingDecision)>,
     },
 }
 
@@ -1555,11 +1570,11 @@ impl RegistryCredentialSource {
         let mut cache = self.settings_cache.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some((cached, settings)) = cache.as_ref() {
             if *cached == stamp {
-                return *settings;
+                return settings.clone();
             }
         }
         let settings = SelectionSettings::from_file(Some(path));
-        *cache = Some((stamp, settings));
+        *cache = Some((stamp, settings.clone()));
         settings
     }
 
@@ -1609,19 +1624,28 @@ impl RegistryCredentialSource {
         let agent = request.agent;
         let (config, order) = match self.ranked(request, book).await? {
             Ranked::Named { config, account } => {
+                // A named account is ranked by nobody, but its weekly window
+                // is still the one the binding metric buckets by.
+                let weekly = ah_credentials::weekly_expiry(
+                    &ah_credentials::LimitSnapshotSource::account_limits(
+                        &book.snapshots(),
+                        &account,
+                    ),
+                    chrono::Utc::now(),
+                );
                 let credential = self.resolve_account(config, *account).await?;
-                return Ok(SelectedCredential {
+                return Ok(SelectedCredential::new(
                     credential,
-                    reason: SelectionReason::Named,
-                });
+                    BindingDecision::unranked(SelectionReason::Named, weekly),
+                ));
             }
             Ranked::Order { config, order } => (config, order),
         };
         let mut last_error = None;
-        for (account, reason) in order {
+        for (account, decision) in order {
             let name = account.name.clone();
             match self.resolve_account(config.clone(), account).await {
-                Ok(credential) => return Ok(SelectedCredential { credential, reason }),
+                Ok(credential) => return Ok(SelectedCredential::new(credential, decision)),
                 Err(error) if error.is_account_specific() => {
                     tracing::info!(
                         agent = agent.cli_arg(),
@@ -1770,8 +1794,11 @@ impl RegistryCredentialSource {
         );
         let mut live = live_load(&agent_accounts, &all, &request.live);
         add_other_devices_load(&mut live, &agent_accounts, view.as_ref(), now);
-        let weights = settings.weights();
-        let order = candidate_order(&OrderInputs {
+        // The operator's overdue-boost `N`, `τ` and `B` for this agent
+        // (`MAS-AREQ7`); the per-account targets reach the candidates through
+        // `overdue`.
+        let weights = settings.weights_for(&agent);
+        let order = candidate_order_explained(&OrderInputs {
             agent,
             accounts: &agent_accounts,
             policy: policy.as_ref(),
@@ -1785,17 +1812,18 @@ impl RegistryCredentialSource {
             limited: &limited,
             limits: &snapshots,
             weights: &weights,
+            overdue: &settings.overdue,
             rotation: &rotation,
             now,
         })
         .map_err(|error| policy_error(error.to_string()))?;
         let order = order
             .into_iter()
-            .filter_map(|(name, reason)| {
+            .filter_map(|ranked| {
                 agent_accounts
                     .iter()
-                    .find(|account| account.name == name)
-                    .map(|account| (account.clone(), reason))
+                    .find(|account| account.name == ranked.name)
+                    .map(|account| (account.clone(), BindingDecision::of(&ranked)))
             })
             .collect();
         Ok(Ranked::Order { config, order })
@@ -2663,6 +2691,9 @@ pub(crate) struct RemoteAccounts {
     /// What the admin surface reports of the exchanges served
     /// (`super::observability`).
     pub(crate) traffic: super::observability::TrafficCounters,
+    /// The new bindings made, by decision reason and the days to the
+    /// account's weekly reset (`MAS-AREQ7`, `super::observability`).
+    pub(crate) bindings: super::observability::BindingCounters,
     /// Where the usage record of every inference request goes
     /// (`super::usage_feed`, LRC-AREQ1): the server, when the proxy verifies
     /// tokens with one. Set once; unset, no record is emitted.
@@ -2699,6 +2730,35 @@ impl RemoteAccounts {
             alternates_only: false,
         };
         self.source.select(&selection, &self.book).await
+    }
+
+    /// Count a new binding of `credential`'s account (`MAS-AREQ7`) and record
+    /// it as that account's latest binding in the proxy's store
+    /// (`ah_credentials::account_bindings`), where `ah credentials status` on
+    /// this host reads whether the weekly reset ordering decided it. Nothing
+    /// goes on the wire; a store that cannot be written is logged and never
+    /// affects the session.
+    pub(crate) async fn record_binding(
+        &self,
+        credential: &UpstreamCredential,
+        decision: &BindingDecision,
+    ) {
+        let agent = credential.agent();
+        self.bindings.record(agent.cli_arg(), credential.account_name(), decision);
+        let Some(dir) = self.source.health_store() else {
+            return;
+        };
+        let binding = ah_account_limits::LatestBinding {
+            reason: decision.reason.as_str().to_string(),
+            reset_ordering_decided: decision.reset_ordering_decided,
+            at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let id = ah_account_limits::account_id(agent, credential.account_name());
+        if let Err(error) =
+            ah_credentials::account_bindings::record_account_binding(&dir, &id, binding).await
+        {
+            tracing::warn!(%error, "the account's latest binding was not recorded in the store");
+        }
     }
 
     /// Report this proxy's live load per account, as `schedule` decides
@@ -5048,6 +5108,7 @@ mod tests {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: SwitchCoordinator::default(),
             traffic: Default::default(),
+            bindings: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
         });
@@ -5413,9 +5474,11 @@ mod tests {
                 names
                     .into_iter()
                     .find(|name| !request.exclude.contains(name))
-                    .map(|name| SelectedCredential {
-                        credential: claude_credential(&name),
-                        reason: SelectionReason::Policy,
+                    .map(|name| {
+                        SelectedCredential::new(
+                            claude_credential(&name),
+                            BindingDecision::unranked(SelectionReason::Policy, None),
+                        )
                     })
                     .ok_or(InjectionError::NoAccount {
                         agent: "claude".into(),
@@ -5461,6 +5524,7 @@ mod tests {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: super::super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
+            bindings: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
         };
