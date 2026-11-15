@@ -213,6 +213,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         account_limits_scheduler: true,
         // Loaded when the server starts.
         llm_proxy: None,
+        fleet_server_leaf: Default::default(),
     };
 
     run_unified_server(config).await
