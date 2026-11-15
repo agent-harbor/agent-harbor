@@ -1,9 +1,11 @@
 # Confirm One Provisional Issue
 
-You are given one provisional issue: a defect that someone inferred from reading, and that
-nobody has watched fail. Your job is to make it fail, with a test built for that, or to find
-out that it does not. The method is the section "Confirming: the adversarial test" of
-`guides/Provisional-Issues.md` in ah-lib. This prompt is that section as a task.
+You are given one issue whose defect no test captures yet. Either it is provisional: someone
+inferred the defect from reading, and nobody has watched it fail. Or it is open: someone
+measured it by hand, and the test its fix will owe has not been written. Your job is to make
+it fail, with a test built for that, or to find out that it does not. The method is the
+section "Confirming: the adversarial test" of `guides/Provisional-Issues.md` in ah-lib. This
+prompt is that section as a task.
 
 You work from the record. You have not been given the finder's reasoning and you do not need
 it. Where the record is not enough to work from, what it lacks is part of your answer.

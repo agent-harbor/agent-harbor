@@ -131,8 +131,12 @@ template with its placeholders filled in. In Agent Harbor,
 
 **When confirmation is `inline`:** as soon as an issue is filed, dispatch
 `workflows/issue-hunting/confirm.md` to the confirmer named above, with the issue and none of
-your reasoning. Run one confirmer per working copy. Carry on hunting while it works. When it
-answers:
+your reasoning. That includes an issue you filed open from a measurement: its defect is
+demonstrated, and the confirmer writes the test its fix will owe, so that every issue this
+campaign leaves carries a failing test. Such an issue stays open whatever the confirmer
+answers. If its test passes where your measurement failed, say so in the record and repeat
+the measurement. Run one confirmer per working copy. Carry on hunting while it works. When
+it answers:
 
 - read the failing output and the test yourself, and accept `CONFIRMED` only if the output
   shows the stated reason and not a failure in setup, the test has a control that passes, and

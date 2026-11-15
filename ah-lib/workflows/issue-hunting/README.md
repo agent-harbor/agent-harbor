@@ -26,7 +26,9 @@ placeholders.
 
 - `inline`: the campaign dispatches a confirmer for each issue as soon as it is filed. The
   record is fresh, and what the confirmer could not work out from it reaches the finder while
-  it can still improve the next record.
+  it can still improve the next record. An issue filed open from a measurement gets a
+  confirmer too, which writes the test its fix will owe, so that every issue the campaign
+  leaves carries a failing test.
 - `deferred`: the campaign files and does not confirm. A confirmation pass, or the session that
   later fixes the issue, writes the test. The finder never waits for a build, and one build can
   serve many confirmations. The bound on unconfirmed issues is then what stops the campaign.

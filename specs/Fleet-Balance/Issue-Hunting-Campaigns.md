@@ -240,7 +240,10 @@ workspace's default agent and model.
 - `inline` (default): the campaign starts a confirmer for each issue as soon as
   it is filed, and goes on hunting up to the bound while the confirmer works.
   What the confirmer could not work out from the record goes back to the finder,
-  which writes its next record accordingly.
+  which writes its next record accordingly. An issue filed `open` from a
+  measurement gets a confirmer too. Its defect is already demonstrated, and the
+  confirmer writes the test its fix will owe, so that every issue a campaign
+  leaves carries a failing test.
 - `deferred`: the campaign files and does not confirm. Its issues wait for a
   [`confirmation`](#confirmation) campaign, or for the fix session that takes
   one and writes the test first. A campaign falls back to `deferred` for a
