@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @model-access-reserve-planning
-  :next_steps: Approved by the operator 2026-11-15 with two changes (the hub-from-database invariant for MRP9, the live-probe milestone MRP0). MRP0 is the manager's and needs the operator to read each probe output; MRP1 and MRP2 are independent of the Expiry-Weighted-Selection campaign and can start at once; MRP3 onward wait for EWS8 (the admission gate) to be completed on agents.
+  :next_steps: Approved by the operator 2026-11-15 with two changes (the hub-from-database invariant for MRP9, the probe milestone MRP0). MRP0 was then changed on 2026-11-15 to read Prometheus instead of the providers (the Codex analyses wait for the Codex series, which the operator is having fixed); the first claim stays the operator's; MRP1 and MRP2 are independent of the Expiry-Weighted-Selection campaign and can start at once; MRP3 onward wait for EWS8 (the admission gate) to be completed on agents.
   :last_updated: 2026-11-15
   :current_milestone: MRP0
   :executive_summary: The rest of MAS after the weekly-reset ordering: model access, entitlement, the hub's reserve planner, queue and interactive gate, banked-reset claims, the Luna knob; all decided 2026-11-14, none built.
@@ -48,7 +48,7 @@
   | nixos-ci-bare-002 (mrp-c) (after ews-b) | MRP6, MRP7, MRP8                  | estimator, forecast and reserve planner; one crate chain, built one at a time                    |
   | nixos-ci-bare-004 (mrp-d) (after ews-a) | MRP10, MRP11                      | queue, backfill and the interactive gate (launcher, ACP, daemon)                                 |
   | high-mem-server (mrp-e), if capacity    | MRP12, MRP13, MRP9                | banked resets and the hub redundancy design; needs the planner (MRP8) and a hub test process      |
-  | (manager, in a tmux pane on the host holding the vault) | MRP0       | supervised live probes; the operator reads each output before the next probe runs                |
+  | (manager, in a tmux pane on the host holding the vault) | MRP0       | Prometheus probes and the exporter prerequisites; the first claim is the operator's, observed     |
   | (manager)                             | MRP14 review, MRP15                 | status-surface acceptance, landing on agents, the dotfiles pin bump, applying, comparing          |
 
   Two executors run on =nixos-ci-bare-002= and =-004= today (ews-b, ews-a). Their
@@ -56,7 +56,7 @@
 
 * Milestones
 
-** MRP0: The live probes (Codex narrowed to server behaviour) and the first-claim experiment (the manager's, operator-supervised)
+** MRP0: The probes read Prometheus (Codex narrowed to server behaviour) and the first-claim experiment (the manager's, operator-supervised)
    :PROPERTIES:
    :status: planned
    :depends_on:
@@ -64,89 +64,172 @@
    :requires: os.linux
    :END:
 
-   The spec holds every live probe on hold until the operator approves it
-   (Credentials-Management.md § Live probes for the manager, 2026-10-25). The
-   operator approved /planning/ them on 2026-11-15, not unattended runs. So this
-   milestone builds the probes and runs each one /supervised/: the manager starts
-   it in a tmux pane (=fleet-pane open=) on the host that holds the vault, the
-   operator reads the output file, and only then the next runs. P8 spends model
-   requests and stays *not approved*; no probe ever calls consume (MAS-INV22) or
-   sends the Luna reserve header.
+   The operator decided on 2026-11-15 that the probes get their data from the
+   fleet's Prometheus (=high-mem-server.home.arpa:9090=, 15 days of retention,
+   one-minute scrape of the exporter on =macbook-2012:9111=) and not from the
+   providers. A probe Prometheus can answer is a read-only PromQL analysis: one
+   script per probe, =scripts/probes/prom/p<N>.py=, taking =--prometheus URL=,
+   =--start= and =--end=, making no provider call, replacing account names by
+   =acct-N= and printing only the fields named. A probe it cannot answer names the
+   metric the exporter must gain (name, labels, source) and that metric is a small
+   prerequisite deliverable here. The collector then records a fact it already
+   reads, so no probe calls a provider. Every live provider call stays on hold,
+   pending operator (Credentials-Management.md § Probes for the manager). P8 spends
+   model requests and stays *not approved*; no probe ever calls consume (MAS-INV22)
+   or sends the Luna reserve header.
 
    *The Codex protocol is not discovered here.* The Codex client source
    (=third-party/codex=, EV17, EV34) already shows it: the usage body field
    =rate_limit_reset_credits.available_count=, the list =GET= (soonest expiry
    first, only available credits), the consume =POST {redeem_request_id,
    credit_id?}=, the Luna header on the usage =GET= only, and that Codex asks a
-   human to confirm. So no Codex probe maps the protocol; the three Codex items
-   below settle only what the source cannot show, the server's behaviour.
+   human to confirm. The Codex items below settle only what the source cannot
+   show, the server's behaviour.
+
+   *The Codex series gate every Codex analysis.* On 2026-11-15 the three Codex
+   weekly utilization series (=codex-zahary-agent-harbor-com=,
+   =codex-zahary-gmail-com=, =codex-zaharyk-gmail-com=) read 0 for their whole
+   retention (2026-11-03 onward, 339, 333 and 333 samples), the hub lists three
+   differently named Codex accounts (=codex-imported=, =koynov=, =metacraft=) with
+   "no data yet", and the =reset_timestamp= series hold values that lie minutes
+   before their own sample (a stale or unset reading, not a schedule). The operator
+   and another manager are fixing the collection; this campaign does not. Until
+   the series carry real data, a Codex analysis does not run on them. If the
+   history before the fix is only the dead series, use, in this order: (1) the
+   operator's recollection of the dates and accounts of the resets, as the
+   analysis's input; (2) the hub's limit history, if its SQLite store (AL18
+   retention) holds Codex rows for those dates (read it with =ah credentials
+   status= on the hub host; the query is read-only); (3) a snapshot export of
+   whatever exists, committed as a fixture the way EWS2 committed its recorded
+   series (=crates/ah-credentials/tests/fixtures/=), so an analysis can be
+   replayed. A snapshot of 2026-11-15 (21 days, all five account metrics) is in
+   the manager's scratchpad and shows no real Codex window data.
 
 *** Deliverables
-    - [ ] *Codex (a), P1: claim age and plan lag.* Per Codex login: decode the
-      stored id token locally and print =iat=, =exp=, =chatgpt_plan_type=, read
-      =last_refresh=, then one =wham/usage= and one =wham/accounts/check= and print
-      =plan_type=, the number of accounts and each entry's =structure= and
-      =plan_type=. Repeat after a plan change or at intervals to bound the lag.
-      Settles OD-4 (the catalog policy for plans granting one smaller model),
-      OD-22 and the entitlement lag (questions 4, 33, 39, 43, 45), so whether
-      Codex entitlement can leave =advise=.
-    - [ ] *Codex (b), P4 reduced: one read-only list read per login.* First check
-      whether the proxy's passive collector already records =available_count=
-      (the Account-Limits collector parses it and =ah credentials status= shows
-      "N resets", Account-Limits-Dashboard.md § Banked resets); if it does, no
-      probe is needed for the count. Then one =GET wham/rate-limit-reset-credits=
-      per login (OD-33), printing the real credit shape only: the count, each
-      status, whether an expiry is present, ids hashed. Compare the list count
-      with the usage-body count. Settles OD-33 and the shape assumptions of E25
-      (SEL-T-442, SEL-T-443, SEL-T-457).
+    - [ ] *Exporter prerequisites* (small; one change in the Account-Limits
+      collector and the exporter, no wire change). Each metric is recorded by the
+      collector from a read it already makes, no new provider call, and appears on
+      the proxy's =/metrics= with one-minute freshness:
+      - =ah_llm_proxy_account_plan_info{agent,account,source,plan_type,tier}= (1).
+        =source= is =stored_token= (the id token's =chatgpt_plan_type=),
+        =usage_body=, =accounts_check=, =oauth_profile= (Claude =subscriptionType=
+        and =rateLimitTier=) or =load_code_assist= (Gemini =currentTier=,
+        =paidTier=, =allowedTiers= ids). For P1, P2, P5.
+      - =ah_llm_proxy_account_credential_issued_timestamp_seconds= and
+        =_credential_expiry_timestamp_seconds{agent,account,credential}= from the
+        id token's =iat= and =exp= (decoded locally). For P1.
+      - =ah_llm_proxy_account_window_seconds{agent,account,window}= (the window's
+        =limit_window_seconds=), and a =kind= and =model= label on the =other=
+        windows. For P3, P4, P5.
+      - =ah_llm_proxy_account_reset_credits_available{agent,account,source}=
+        (=usage_body= or =list=, OD-33) and
+        =ah_llm_proxy_account_reset_credit_expiry_timestamp_seconds{agent,account,credit}=
+        (=credit= is the hashed id; the series is absent when a credit has no
+        expiry, and a companion =_reset_credit_no_expiry{...}= says so). For P4.
+      - =ah_llm_proxy_account_model_info{agent,account,model}= (1), for P5 and P6.
+      - =ah_llm_proxy_account_tokens_total{agent,account,direction}= (=input=,
+        =output=, =cache_read=, =cache_creation=) from the =LlmRequest= events.
+        For P10.
+      - =ah_llm_proxy_upstream_errors_total{agent,account,status,error_type,error_code,model,plan}=
+        for every 4xx and 429 through the proxy; no message text. For P7.
+    - [ ] *Prometheus analyses, one script per probe* (read-only, no provider
+      call, =acct-N= names, a test over a recorded fixture). The query text:
+      - *P3* (weekly instant and the idle five-hour window): =ah_llm_proxy_account_window_reset_timestamp_seconds{window="weekly"}=
+        over the range, each distinct value reduced to UTC weekday, hour and
+        minute; =count_over_time(ah_llm_proxy_account_window_utilization_ratio{window="rolling_5h"}[1d])=
+        per account against =ah_llm_proxy_account_live_sessions= for the idle
+        accounts.
+      - *P9* (fresh window before the old reset): the distinct =reset_timestamp=
+        per account and window reduced to UTC weekday and hour; and every
+        interval where =ah_llm_proxy_account_window_utilization_ratio{window="weekly"}=
+        falls from at least 0.15 to at most 0.05 between two samples while the
+        =reset_timestamp= in force at the earlier sample is more than 7200 s after
+        the later one; the count of those intervals.
+      - *P10, in part* (drain against use): =deriv=-style change of
+        =ah_llm_proxy_account_window_utilization_ratio{window="weekly"}= per hour
+        for one account against =ah_llm_proxy_account_live_sessions=; with the
+        tokens prerequisite, =increase(ah_llm_proxy_account_tokens_total[1h])=; the
+        residual of utilization not explained by tokens is the background drain.
+      - *P1, P2, P4, P5, P7 after their prerequisites:* P1 the difference between
+        =plan_info= of two =source= values per account and the time each took to
+        show a change (=changes()= over the range); P4 =reset_credits_available=
+        with =source="usage_body"= against =source="list"=, and the credit
+        series' presence of an expiry; P5 the Gemini tiers and one window per
+        bucket; P7 =sum by (status,error_type,error_code,plan)(increase(ah_llm_proxy_upstream_errors_total[14d]))=.
+      - *P6:* the xAI model list is =ah_llm_proxy_account_model_info= after the
+        prerequisite; the Grok CLI's own account endpoints stay a live call, on
+        hold, pending operator, and are not part of this milestone.
+    - [ ] *The claim-effect analysis* (=scripts/probes/prom/claims.py=,
+      read-only). Input: a Codex account and the operator's recollected dates. For
+      each account it prints every fall of weekly utilization that is not at the
+      =reset_at= in force before it (a claim, not the schedule) with the =reset_at=
+      before and after, and classifies it =shift_none=, =shift_later= or
+      =shift_earlier= (X13's simulator parameter). It runs on the live series after
+      the Codex fix; before then it runs on the hub's limit history or a snapshot
+      fixture (the gate above). It also states, for the 2026-11-15 snapshot, that
+      no Codex series carries a window reading.
     - [ ] *Codex (c), the first-claim experiment (not a probe).* How a claim moves
-      the weekly reset and the five-hour window (=shift_later=, =shift_none=,
-      =shift_earlier=, the simulator parameter of X13) can be learned only from
-      one real claim. It is run by the operator by hand through the normal Codex
-      client or =ah= claim, with the operator present, on one account the operator
-      chooses; never a probe, never by the manager or any automation (MAS-INV22).
-      The manager's part is instrumentation only: usage reads right before, right
-      after and at fine cadence for an hour, recording =reset_at= of both windows,
-      =available_count=, the claim's response body keys, and the credit list
-      before and after. Settles OD-32 (supervised first claim) and the schedule
-      shift, so SEL-T-440 to SEL-T-458 and the claim policy (MRP13).
-    - [ ] *The other probes as planned:* P2 and P3 (Claude), P5 (Gemini), P6 (xAI
-      and Grok), P7 (passive, two weeks: status, error type and code, model id and
-      plan label of every 4xx and 429 through the proxy), P9 (the local limits
-      store, no account names) and P10 (one account for one day against served
-      tokens). Each uses the account's own stored credential through
-      collector-class calls (no model quota, AL-AREQ11), prints only the fields the
-      spec names, hashes ids, replaces account names by =acct-N=, never prints a
-      token, cookie, passphrase, email or identifier, and writes an output file for
-      review: one =just probe-<id>= recipe or script per probe.
-    - [ ] The first run of each supervised as above and its findings written back
-      into the spec's open questions and decision rows, not left in the file, with a
-      findings note in this file naming what it settled, the row it changes and the
-      MRPs it unblocks.
+      the weekly reset and the five-hour window can be learned only from a real
+      claim. It is run by the operator by hand through the normal Codex client or
+      =ah= claim, with the operator present, on one account the operator chooses;
+      never a probe, never by the manager or any automation (MAS-INV22). The
+      manager's part is observation: =claims.py= over the series before, during and
+      for an hour after the claim, recording =reset_at= of both windows and
+      =available_count=. *Scrape cadence:* the exporter is scraped every minute, so
+      the series carry one point a minute; that is enough to see the window
+      reading step (a =reset_at= is a step change), provided the collector's own poll
+      of that account is at most a minute during the experiment. The collector's
+      poll interval is not known here; the milestone reads it and, if it is longer
+      than a minute, adds a temporary, read-only "poll this account every 30 s"
+      setting for the experiment (no provider call beyond the usage read the
+      collector already makes). Where it is not enough, the claim's response body
+      keys and the credit list before and after are copied by hand by the
+      operator. Settles OD-32 (supervised first claim) and the schedule shift, so
+      SEL-T-440 to SEL-T-458 and the claim policy (MRP13).
+    - [ ] *The findings* of each analysis written back into the spec's open
+      questions and decision rows, not left in a script's output, with a findings
+      note in this file naming what it settled, the row it changes and the MRPs it
+      unblocks; the manager records the run time and Prometheus range here.
 
 *** Notes
-    - *What each Codex answer decides.*
-      - (a) P1: OD-4 and OD-22, the entitlement lag; unblocks Codex entitlement
-        enforcement (MRP4, MRP5).
-      - (b) the list read: OD-33 and E25's credit shape; unblocks the read side of
-        banked resets (MRP12).
-      - (c) the first claim: OD-32 and X13's schedule shift; unblocks the claim
-        decision and automatic claims (MRP13), and the value rule's stopping point.
-    - *The other probes unblock:* P2, P3, P5 and P6 the access map's provider rows
-      and entitlement for those providers (MRP3, MRP4); P3 and P9 the weekly-reset
+    - *What each answer decides.*
+      - P1 (claim age and plan lag): OD-4 and OD-22, the entitlement lag; unblocks
+        Codex entitlement enforcement (MRP4, MRP5). Needs the plan and
+        credential metrics, and live Codex data.
+      - P4 (credit shape): OD-33 and E25's credit shape; unblocks the read side of
+        banked resets (MRP12). The collector may already parse =available_count=
+        (Account-Limits-Dashboard.md § Banked resets, "N resets" in =ah
+        credentials status=); then only the series is missing.
+      - The claim-effect analysis and the first claim: OD-32 and X13's schedule
+        shift; unblock the claim decision and automatic claims (MRP13), and the
+        value rule's stopping point.
+    - *The other probes unblock:* P2, P5 and P6 the access map's provider rows and
+      entitlement for those providers (MRP3, MRP4); P3 and P9 the weekly-reset
       questions (1, 2, 8, 19, 23, 24, 31); P9 and P10 the burn estimator's reading
-      and background-drain assumptions (MRP6) and the reading rule (OD-11, EWS8).
+      and background-drain assumptions (MRP6) and the reading rule (OD-11, EWS8);
+      P7 questions 5 and 41.
+    - *What Prometheus holds today* (2026-11-15, read through the API): the five
+      account series, =requests_total= with only an =outcome= label, and no
+      per-account token counter, plan, credit or error-class series; so P3 and P9
+      run now (Claude and the Grok =per_minute= window), P10 runs in part, and the
+      rest wait for the prerequisites above.
 
 *** Verification
     - test_name: test_probe_output_discipline
       file: crates/ah-credentials/tests/live_probe_output.rs
-      description: SEL-T-916 over stored credentials that carry canary tokens, cookies and emails: every probe prints only its named fields, hashes ids, anonymizes account names, never calls consume or switch, and the canaries never reach the output file (against recorded provider answers; no network).
+      description: SEL-T-916 over a recorded Prometheus answer that carries canary account names, tokens and emails in its labels: every probe script prints only its named fields, replaces account names by =acct-N=, and never calls a provider, consume or switch (no network beyond the recorded answer).
       status: pending
-      allowed_mocks: recorded provider answers (the live run is the supervised one below)
-      falsifying_mutation: MUT-99 (a probe prints a token, a credit id in the clear or a real account name, or calls consume) turns it red.
-    - test_name: supervised first runs and the first claim
+      allowed_mocks: a recorded Prometheus range answer (the live run is the supervised one below)
+      falsifying_mutation: MUT-99 (a script prints a real account name, a credit id in the clear, or issues a provider request) turns it red.
+    - test_name: test_exporter_plan_credential_and_token_series
+      file: crates/llm-api-proxy/tests/exporter_probe_series.rs
+      description: The exporter prerequisites over a recorded collector registry: =plan_info=, the credential issue and expiry, =window_seconds=, the reset credits (with and without an expiry), =model_info=, =tokens_total= and =upstream_errors_total= appear with the stated labels; no token, cookie, email or message text is a label or a value; no series needs a provider call the collector does not already make.
+      status: pending
+      allowed_mocks: none (the real exporter over a recorded registry)
+      falsifying_mutation: removing the =source= label, putting the raw credit id in the =credit= label, or labelling an error with its message text turns it red.
+    - test_name: supervised first claim and findings
       file: specs/Credentials-Management.md
-      description: For each probe the operator has read the output file, the operator has made the first claim by hand with the instrumentation running, and the findings are written into the spec; the manager records the run time and host here.
+      description: The operator has made the first claim by hand with the series observed, =claims.py= classified the schedule shift on live Codex data, and the findings are written into the spec; the manager records the run time and range here.
       status: pending
       allowed_mocks: none
 
@@ -777,12 +860,12 @@
 
   Decided by the operator on 2026-11-15:
   - The hub invariant replaces the leader-follower or active-active question (MRP9, MAS-INV29).
-  - The live probes are planned in this file (MRP0), Codex first, each first run supervised.
+  - The probes are planned in this file (MRP0) as Prometheus analyses with exporter prerequisites; no live provider call.
   - The Luna knob (MRP1) goes first; it has no dependencies.
   - Every other milestone as drafted.
 
   Still open, answered when the milestone needs it:
-  1. The first claim (MRP0 item c, then MRP13): which Codex account, and when; the operator makes it by hand.
+  1. The first claim (MRP0 item c, then MRP13): which Codex account, and when; the operator makes it by hand, after the Codex series carry real data.
   2. P8 (cache affinity, spends model requests) stays not approved.
 
 * References

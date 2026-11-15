@@ -947,7 +947,7 @@ unlisted label, each stale state) has a named test above.
 > weeks, metadata only) precede freezing them? Research (2026-10-25) did not remove the need: it
 > found that the id-token claim can lag by the access-token lifetime, which it could not find, and
 > it added the lag level of days; probes P1 and P2 of the
-> [research findings](Credentials-Management.md#mas-probes) (live probes are on hold pending operator approval) read the ages and the disagreement
+> [research findings](Credentials-Management.md#mas-probes) (read from Prometheus; live provider calls stay on hold pending operator approval) read the ages and the disagreement
 > between sources on live accounts and would replace the synthetic levels. Answer: yes, a 14-day metadata-only recording precedes freezing them (OD-9).
 
 <a id="sel-reset-credits"></a>
