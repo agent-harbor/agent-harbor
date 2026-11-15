@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks. The M4 connector server framework (`crates/ah-mcp-connector`) is implemented; its spec section awaits approval. The decision-independent parts of M4 (finance) and M5 (marketing and CRM: hubspot-crm, salesforce-crm, google-analytics-search-console, cms-social-publisher) are implemented with pending spec amendments; M5 adds the open items of the per-tenant host template (Salesforce, Ghost), Bluesky and providers without idempotency keys to its Outstanding Tasks, and M7e records the write scopes approved writes need.
+  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks. The M4 connector server framework (`crates/ah-mcp-connector`) is implemented; its spec section awaits approval. The decision-independent parts of M4 (finance) and M5 (marketing and CRM: hubspot-crm, salesforce-crm, google-analytics-search-console, cms-social-publisher) are implemented with pending spec amendments; M5 adds the open items of the per-tenant host template (Salesforce, Ghost), Bluesky and providers without idempotency keys to its Outstanding Tasks, and M7e records the write scopes approved writes need. The decision-independent connector part of M6 (google-workspace-docs, notion-knowledge, docusign-pandadoc-legal and the legal-suite preset) is implemented with a pending spec amendment; all eight of its write tools, whose approval category is conditional, two-category or unstated, wait on decision O (in no tier), DocuSign waits on the tenant host template, and the WebUI hub (decisions Q and R) is a later round.
   :last_updated: 2026-11-15
   :current_milestone: M7
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
@@ -1895,14 +1895,95 @@
    :END:
 
 *** Deliverables
-    - [ ] Package `google-workspace-docs`, `notion-knowledge`, `docusign-pandadoc-legal`, and the `legal-suite` preset under `ah-lib/extensions/`. (The `approval_category` of `google-workspace-docs`' suggestion tools and of `docusign-pandadoc-legal`'s send tools is blocked on decision O.)
-    - [ ] Implement Legal & Knowledge MCP handlers for Google Docs/Drive/Sheets Markdown & comment ingestion, Notion database bi-directional mirroring, and DocuSign/PandaDoc MSA/DPA intake, playbook clause diffing, and `legal.approve`-gated redline/envelope proposals. (The routing of Google Docs suggestions and DocuSign/PandaDoc sends is blocked on decision O.)
-    - [ ] (Blocked on decisions Q and R.) Add the **Department Connectors** view and **Proposal Diff & Approval** cards to the WebUI (`webui/app/src/routes/(app)/marketplace.tsx` and `webui/app/src/components/portal/CredentialsManager.tsx`).
+    - [x] Package `google-workspace-docs`, `notion-knowledge`, `docusign-pandadoc-legal` and the `legal-suite` preset under `ah-lib/extensions/` (manifest, skill and README each; the preset a manifest and README), as built-in Extensions, without the tools that wait on decision O (next item). `legal-suite` depends on exactly the three connectors; it names no practice, so decision K does not govern it.
+    - [ ] (Blocked on decision O.) Every write tool, each of whose approval category is conditional, two-category or unstated: `gdocs.comments.reply` and `gdocs.suggestions.create` ("`legal.approve` for legal folders"); `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`, `pandadoc.documents.send` and `docusign.envelopes.send` (the row's column "`legal.approve` / `publication.approve`" covers the drafts as well as the sends); and `notion.pages.update` and `notion.databases.create_row` (the column offers both categories and the row states none). Until O is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`) and no function sends one.
+    - [x] Implement the Legal & Knowledge MCP connector handlers (`google-workspace`, `notion`, `docusign-pandadoc`): Drive folder listings, Google Docs as Markdown with suggested edits inline and comment threads, Sheets ranges; Notion search, page properties, database rows with an edited-after filter and a one-way Markdown mirror (bidirectional mirroring's write half is decision O, above); the PandaDoc intake queue and document details; the clause diff against `ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` as pure functions (`split_clauses`, `clause_diff`, `line_diff`). The skills direct the agent to file contracts under `departments/legal/msas/` and Notion mirrors under `departments/ops/inbox/notion/`; the server writes no file (as M4 and M5 resolved).
+    - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) DocuSign's per-account base URI host as an egress host and an API base the handler can reach; until then `docusign-pandadoc-legal` declares only `account.docusign.com` and the DocuSign tools send nothing. Its listing function is tested in process.
+    - [ ] (Unspecified; Outstanding Tasks.) Downloading counterparty PDFs into `departments/legal/msas/`.
+    - [ ] (Blocked on decision O, then decision I, M7e.) Write functions for the legal writes and executing an approved one.
+    - [ ] (Blocked on decisions L and N.) The `X-DocuSign-Signature-1` / PandaDoc webhooks and the Drive and Notion cursor polls.
+    - [ ] (Blocked on decisions Q and R; a later round.) Add the **Department Connectors** view and **Proposal Diff & Approval** cards to the WebUI (`webui/app/src/routes/(app)/marketplace.tsx` and `webui/app/src/components/portal/CredentialsManager.tsx`).
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Legal and knowledge connector handlers (new); The connector server (status); Department Preset Bundles (legal-suite status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
+      summary: New section specifying the three legal and knowledge handlers. Modes, arguments, provider errors and the server writing no file as for finance; none of the three connectors has a write tier, so each has a fixed read-only mode (and none is refused at launch by decision C), without the `"*"` catch-all (which would classify the decision-O tools as forbidden). Credentials and hosts (one Google token for Drive, Docs and Sheets; Notion with a pinned `Notion-Version`; PandaDoc as an OAuth bearer token); DocuSign has no API base until the tenant host template, so its tools check arguments and send nothing. It specifies the Google Docs to Markdown rendering (heading levels, lists, CriticMarkup suggestions, comment threads, page caps), the Notion mirror (block depth and size caps, property flattening, the edited-after cursor), PandaDoc contract records, the clause diff (heading segmentation, title rule, significant heading words, greedy pairing at score 0.5, CriticMarkup line redlines, 1500-line cap), and that the eight decision-O tools (including the PandaDoc and DocuSign drafts from a template) are in no tier, listed by no handler and sent by no function. The `google-workspace` OAuth profile's defaults gain the Sheets read scope and host.
+      commits: uncommitted
+      approval: pending
 
 *** Verification
+    - test_name: each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode
+      file: crates/ah-mcp-connector/tests/legal_connectors.rs
+      description: The built binary for google-workspace, notion and docusign-pandadoc lists exactly the packaged Extension's read tier in both modes (no manifest has a write tier), never a forbidden tool and with no catch-all; nothing reaches the network
+      status: passing 2026-11-15
+    - test_name: decision_o_tools_are_in_no_tier_and_never_run
+      file: crates/ah-mcp-connector/tests/legal_connectors.rs
+      description: With the credentials present and in both modes, none of the eight decision-O tools is named by a manifest tier or listed, a valid call of each is -32602, and nothing is sent
+      status: passing 2026-11-15
+    - test_name: google_docs_come_back_as_markdown_with_suggestions_and_comment_threads
+      file: crates/ah-mcp-connector/tests/legal_connectors.rs
+      description: Through the binary and a TLS-intercepting proxy replaying hand-authored fixtures from Google's API references, a Drive folder is listed with shared drives and an opaque page token, a document is rendered as Markdown with its suggested deletion and insertion as CriticMarkup and its comment thread (deleted comments dropped), comments page, a Sheets range is read with the range as one encoded segment, a 404 is a tool error, malformed ids, tokens, ranges and keys are -32602 with nothing sent, and each request reached only its own Google host with the bearer token
+      status: passing 2026-11-15
+      allowed_mocks: The intercepting proxy stands in for the M7c broker and replays the Drive, Docs and Sheets APIs; the binary, TLS and certificate checks are real
+    - test_name: notion_pages_mirror_to_markdown_and_database_rows_flatten
+      file: crates/ah-mcp-connector/tests/legal_connectors.rs
+      description: Search returns pages and databases, a page is mirrored to Markdown over two pages of children and a nested block, database rows are queried with the edited-after filter (normalized to UTC) and their properties flattened, malformed arguments are -32602, and every request carried the Notion-Version header and the bearer token to api.notion.com
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the Notion API
+    - test_name: pandadoc_intake_and_clause_diffs_run_and_docusign_is_never_reached
+      file: crates/ah-mcp-connector/tests/legal_connectors.rs
+      description: The PandaDoc queue (status code, query, order) and a document's details (signers, variables, total, template) are read, a 403 is a tool error; the clause diff of the ingested MSA against the shipped playbook matches Pricing with a redline, reports five missing and one extra clause, and a given playbook replaces the template, sending nothing; a valid DocuSign read is a tool error saying nothing was sent; only api.pandadoc.com was reached
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the PandaDoc API
+    - test_name: a_missing_legal_credential_is_a_tool_error_and_sends_nothing
+      file: crates/ah-mcp-connector/tests/legal_connectors.rs
+      description: Without its token each connector lists its tools, a call is a tool error naming the variable and no tunnel opens; the clause diff still runs
+      status: passing 2026-11-15
+    - test_name: docusign_lists_envelopes_by_the_documented_query_and_pages_by_position
+      file: crates/ah-mcp-connector/tests/legal_docusign_in_process.rs
+      description: In process against the fixture-replay server, the DocuSign listing GETs the documented query with the bearer token and pages by position; a missing date, a bad account and an unknown status send nothing
+      status: passing 2026-11-15
+      allowed_mocks: The fixture-replay server stands in for the DocuSign eSignature API (hand-authored answers); the function, client and sockets are real
+    - test_name: the_handler_with_a_docusign_client_reads_but_has_no_write_tool
+      file: crates/ah-mcp-connector/tests/legal_docusign_in_process.rs
+      description: Given a DocuSign client through the test override, the handler lists exactly its read tools in both modes, runs none of the four decision-O tools (sending nothing), and serves the read
+      status: passing 2026-11-15
+    - test_name: the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_sends
+      file: crates/ah-mcp-connector/tests/legal_gateway_policy.rs
+      description: The production gateway proxy (run_proxy) with the policy load_connector_policy resolves from the built-in docusign-pandadoc-legal, in front of the built binary started with the manifest's arguments: tools/list is the read tier; the intake read reaches PandaDoc with the placeholder credential; a document deletion is refused by the gateway; a draft from a template and a send (in no tier while decision O is open) are refused as unclassified, the real REST server holds no proposal and no artifact is written; and PandaDoc saw only the read
+      status: passing 2026-11-15
+      allowed_mocks: The intercepting proxy replays the PandaDoc API; the REST server is the RestHarness with a stand-in task controller, as in connector_gateway_cli.rs
+    - test_name: test_legal_connector_packages_load_and_validate
+      file: crates/ah-extensions/src/builtin.rs
+      description: The three packages resolve from the embedded tier and validate as saas-connectors of the legal and ops departments that are not enabled by default, start ah-mcp-connector <handler> --mode with exactly that grammar, list exact egress hosts, inject every credential as an environment variable, and ship a README and skills whose option references resolve
+      status: passing 2026-11-15
+    - test_name: test_legal_connector_tiers_and_fixed_read_only_modes
+      file: crates/ah-extensions/src/builtin.rs
+      description: Each package's read and forbidden tiers are exactly the M6 lists, every read tool is read-only and every forbidden tool refused by name; none of the three has a write tier, a mode option or a catch-all, and each fixes read-only mode
+      status: passing 2026-11-15
+    - test_name: test_legal_decision_o_tools_are_unclassified
+      file: crates/ah-extensions/src/builtin.rs
+      description: No tier names any of the eight decision-O tools, so the gateway decision for each is Forbidden(Unlisted); legal.clauses.diff is read-only
+      status: passing 2026-11-15
+    - test_name: test_legal_egress_hosts_are_the_fixed_documented_hosts
+      file: crates/ah-extensions/src/builtin.rs
+      description: The egress hosts are exactly the fixed hosts of each handler's compile-time bases, and DocuSign declares only account.docusign.com
+      status: passing 2026-11-15
+    - test_name: test_legal_shield_patterns_resolve_in_the_department_registry
+      file: crates/ah-extensions/src/builtin.rs
+      description: Every shield_patterns name resolves in the ah-active-proxy department registry, and both legal-department connectors shield contract_signatory_pii
+      status: passing 2026-11-15
+    - test_name: test_with_expands_each_legal_connector_and_the_legal_suite
+      file: crates/ah-extensions/src/builtin.rs
+      description: --with resolves each legal connector to itself and legal-suite (a department-preset depending on exactly the three) to itself and the three in declaration order, folding a duplicate
+      status: passing 2026-11-15
+    - test_name: test_decision_c_lets_the_read_only_legal_connectors_launch
+      file: crates/ah-extensions/src/builtin.rs
+      description: The launch refusal of decision C lets each of the three credentialed legal connectors launch, and the legal-suite stack, since none has a write tier
+      status: passing 2026-11-15
     - test_name: test_legal_connectors_ingest_msas_and_gate_docusign_envelopes_on_legal_approve
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that docusign-pandadoc-legal and google-workspace-docs ingest counterparty MSAs into departments/legal/msas/, generate clause redline diffs against playbook templates, and gate envelope sending on legal.approve
+      description: Verifies that docusign-pandadoc-legal and google-workspace-docs ingest counterparty MSAs into departments/legal/msas/, generate clause redline diffs against playbook templates, and gate envelope sending on legal.approve (every envelope and document write, drafts included, is blocked on decision O; the ingestion and the clause diff are covered by the tests above, and the server files nothing itself)
       status: pending
 
     - test_name: renders department connectors catalog and write-gated proposal approval cards
@@ -1916,13 +1997,69 @@
     connector cards to the service-credential status API so operators can see
     vault readiness and approve pending department proposals in one click.
 
+    Built (2026-11-15, the decision-independent connector part, modelled on
+    M4 and M5; the WebUI is a later round):
+    - Packages in `ah-lib/extensions/`: `google-workspace-docs` and
+      `docusign-pandadoc-legal` (department `legal`), `notion-knowledge`
+      (department `ops`), and the `legal-suite` preset. Tiers, egress hosts
+      and shield patterns (`contract_signatory_pii`, `crm_contact_pii`,
+      `tax_id_ein_ssn`) are as the M6 tests list. All three manifests fix
+      `--mode read-only` and none forbids `"*"`, so the
+      decision-O tools are unclassified (`Unlisted`), not forbidden by the
+      catch-all. Deliberately not declared, as in M4 and M5: `broker_only`
+      (G), `[[trigger_adapters]]` (L, N), a `service` key (H). The forbidden
+      lists (deletion, trash, sharing, archival) are this round's choice of
+      explicitly refused destructive tools; the catalog names none.
+    - Handlers: `crates/ah-mcp-connector/src/connectors/{google_workspace,
+      notion,docusign_pandadoc}.rs`, registered in `registry.rs`, over
+      `JsonApi`; the pure renderers `document_markdown`,
+      `comment_threads_markdown`, `blocks_markdown`, `property_value` and the
+      shared `markdown.rs`; the clause diff in `contract_clauses.rs`, which
+      compiles the playbook in with `include_str!`. The `docusign-pandadoc`
+      handler is built with no DocuSign client (`docusign: None`), as
+      Salesforce is.
+    - Decision O, read as the operator rule requires: any write tool whose
+      catalog category is conditional, two-category or unstated is in no
+      tier, has no function and is named in a module constant
+      (`BLOCKED_ON_DECISION_O`, `UNCLASSIFIED_WRITE_TOOLS`). That is every
+      write tool of the three connectors: the drafts from an approved
+      template (`pandadoc.documents.create_from_template`,
+      `docusign.envelopes.create_draft`) sit in the same row and column,
+      "`legal.approve` / `publication.approve`", as the sends, and no spec
+      text gives them `legal.approve` alone, so they are held back with the
+      sends (review ruling, 2026-11-15; a first cut had routed them to
+      `legal.approve`). The Notion writes are left out for the same reason:
+      their row states no category, and the column's two categories are O's
+      question. With no write tier anywhere, all three manifests fix
+      `--mode read-only` and decision C refuses none of them at launch.
+    - `support.rs` gained `Args::opt_page_token` (Google's opaque page tokens
+      are not ids); `tests/common` gained `legal_fixtures`.
+    - Outside the connector crate: the `google-workspace` OAuth profile
+      (`crates/ah-cli/src/credentials/service_oauth.rs`) now asks for
+      `spreadsheets.readonly` and allows `sheets.googleapis.com`, which the
+      Sheets tool needs; the `ah-cli` `workspace init --with` test, whose
+      uninstalled connector `docusign-pandadoc-legal` is now built in, uses
+      an installed template recommending `acme-clm-legal`; the
+      `stdio_server` usage test names `netsuite` as the unserved connector.
+    - Verified 2026-11-15 (uncommitted tree): `just test-rust-package-focused` ah-mcp-connector 84/84, ah-extensions 253/253, and the ah-cli selection (`connector_gateway_cli`, `extras::gateway`, `workspace_cmd::tests`, `with_expansion`, and the Google device-code test that checks the profile hosts) 44/44; clippy, fmt and the pre-commit hooks as reported with the change.
+
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
     - ah-lib/extensions/docusign-pandadoc-legal/extension.toml - DocuSign & PandaDoc legal connector
     - ah-lib/extensions/legal-suite/extension.toml - Legal & Knowledge department preset bundle
-    - webui/app/src/routes/(app)/marketplace.tsx - WebUI Department Connectors catalog tab
-    - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard
+    - crates/ah-mcp-connector/src/connectors/google_workspace.rs - `google-workspace` handler, `document_markdown`, `comment_threads_markdown`
+    - crates/ah-mcp-connector/src/connectors/notion.rs - `notion` handler, `blocks_markdown`, `property_value`
+    - crates/ah-mcp-connector/src/connectors/docusign_pandadoc.rs - `docusign-pandadoc` handler, the DocuSign listing function
+    - crates/ah-mcp-connector/src/connectors/contract_clauses.rs - `split_clauses`, `clause_diff`, `line_diff`, the compiled-in playbook
+    - crates/ah-mcp-connector/src/connectors/markdown.rs - Shared Markdown rendering
+    - crates/ah-mcp-connector/tests/legal_connectors.rs - The three connectors through the binary
+    - crates/ah-mcp-connector/tests/legal_docusign_in_process.rs - The DocuSign listing and handler in process
+    - crates/ah-mcp-connector/tests/legal_gateway_policy.rs - The packaged docusign-pandadoc-legal policy through the production gateway
+    - crates/ah-mcp-connector/tests/fixtures/legal/ - Hand-authored provider fixtures
+    - crates/ah-extensions/src/builtin.rs - `legal_connector_tests`
+    - webui/app/src/routes/(app)/marketplace.tsx - WebUI Department Connectors catalog tab (later round)
+    - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (later round)
 
 *** Outstanding Tasks
     Open operator decisions, relayed to the operator by fm-mgr on 2026-11-14
@@ -1931,3 +2068,14 @@
     - [ ] Decision Q (blocks the WebUI **Approve & Execute** / **Reject with Feedback** actions): no WebUI can decide a proposal today. Proposals are served only by a single-user server (§ Approval Proposals "Scope": "a multi-tenant server answers `404`"), and there an unauthenticated caller decides only by sending the local approver credential in the `X-AH-Proposal-Approver` header (§ Approval Proposals "Who may decide"; REST-Service/API.md § Proposals), the `approver.token` file that every sandbox hides and that a browser does not hold; single-user mode has no signed-in principal for the WebUI to be (decision J). Options: (a) on a single-user server also accept the WebUI's own human credentials for a decision, as the SDS5 data endpoints already do (the GUI token `AhUiToken` and the `ah_ui_session` cookie, REST-Service/API.md), with CSRF protection on the `POST`, and keep refusing an unauthenticated caller without the approver credential; (b) cards show the proposal read-only with the `ah proposals approve <id>` / `reject` command to run, and the WebUI decides nothing; (c) wait until multi-tenant servers serve proposals with signed-in principals (a larger change of § Approval Proposals "Scope"). Recommended: (a) if the operator confirms that neither the GUI token nor the session cookie is reachable from a sandbox (the property the approver credential has today); otherwise (b). (a) amends § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals.
     - [ ] Decision R (blocks the connector cards' vault health badges and the cards' "remaining role spend envelope"): the WebUI has no data for two things § WebUI Surface asks it to show. (1) No REST endpoint reports service-credential status: REST-Service/API.md has `GET /api/v1/extensions` and `.../extensions/{name}` but nothing returns whether a connector's `[[credentials]]` are sealed, expired or missing, so `Connected` / `Token Expired` / `Needs Setup` cannot be computed by the WebUI; the Implementation Details above already assume a "service-credential status API". (2) The `Proposal` contract (REST-Service/API.md § Proposals) carries `routing.levels[].covering` and `role_covers` but no remaining balance, and Organizational-Context.md states that the envelope "remains the per-request ceiling" and that "no cumulative ledger is added" (cumulative monthly spend tracking is listed as follow-up work), so a remaining envelope does not exist anywhere. Options for (1): (a) a read-only `GET` per Extension that reports each declared credential's state (sealed or not, OAuth expiry, intersected hosts) and never a secret or token; (b) show no badge until such an endpoint exists. Options for (2): (x) show the role's per-request envelope (what the contract already carries) and amend § WebUI Surface to say "the role spend envelope"; (y) implement the cumulative spend ledger first (a new Organizational-Context feature). Recommended: (a) and (x): (a) is a new read endpoint that releases no secret, and (x) matches the envelope model Organizational-Context.md specifies.
     - [ ] Decision L (affects M6 if it wires triggers): the catalog gives `docusign-pandadoc-legal` an `X-DocuSign-Signature-1` / PandaDoc HMAC webhook (and `google-workspace-docs` and `notion-knowledge` cursor polls), although this milestone's deliverables list no trigger adapter. Whether M6 wires them waits on decisions L and N (M4's Outstanding Tasks).
+    Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:
+    - [ ] Decision O also covers the Notion writes: the catalog row "Propose page updates or database row mutations synchronized from committed workspace specs" states no category, and the column header offers `legal.approve` / `publication.approve` for the whole group. `notion.pages.update` and `notion.databases.create_row` are therefore in no tier, like the Google Docs and send tools. O's options apply as written; option (c) would need a stricter category named for Notion too.
+    - [ ] Decision O also covers the DocuSign and PandaDoc drafts from an approved template (`pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`): they are in the same catalog row and column, "`legal.approve` / `publication.approve`", as the sends, and no spec text gives them one category. They are in no tier, listed by no handler and have no function until O is decided; option (c) would route them to `legal.approve`. Executing an approved draft would then also need PandaDoc's `read+write` scope (DocuSign's `signature` covers drafts), which M7e would record.
+    - [ ] Whatever O decides, `gdocs.suggestions.create` has no request to send: the Google Docs API reads suggestions (`suggestionsViewMode`, https://developers.google.com/docs/api/how-tos/suggestions) but documents no request that creates one; `documents.batchUpdate` edits the document directly. Options: a Drive comment carrying the proposed text (a reply on the anchored thread), a direct edit (a stronger write than a suggestion), or dropping suggestion creation from the catalog row.
+    - [ ] Approve and implement the per-tenant egress host template (§ Manifest Validation Rules, the M5 item): it also gives `docusign-pandadoc-legal` its account's base URI host (`na3.docusign.net`, …). Until then the DocuSign tools send nothing.
+    - [ ] Unspecified: downloading counterparty PDFs "into `departments/legal/msas/`" (catalog). PandaDoc and DocuSign return a document as PDF bytes, the server writes no file (M4's resolution) and returns JSON content, and the clause diff compares Markdown. Options: (a) return the PDF as a base64 MCP embedded resource and let the agent file it; (b) an agent-side fetch tool outside the connector; plus, for the diff, a text extraction step that the spec does not name. The intake now covers Google Docs (as Markdown) and PandaDoc metadata.
+    - [ ] A launch needs every declared credential, so `docusign-pandadoc-legal` (DocuSign and PandaDoc) cannot launch for an operator with only one of them: the same item as `mercury-brex-treasury` (M4) and `cms-social-publisher` (M5).
+    - [ ] PandaDoc's API key is sent as `Authorization: API-Key …`, which is not a bearer value the broker substitutes (§ Destination lock rule 3), and `ah credentials` has no PandaDoc or Notion OAuth profile; both credentials are `bearer_token`s the operator obtains (a PandaDoc OAuth access token, a Notion integration token) and nothing refreshes them. Options: OAuth profiles for PandaDoc and Notion, or keep operator-sealed tokens.
+    - [ ] The Notion API version is pinned at `2022-06-28` (databases queried by id). Notion's `2025-09-03` version splits databases into data sources, and a database with several data sources may not be queryable under the older version; a live check needs a Notion workspace (the human step M7 records for OAuth providers).
+    - [ ] The clause diff pairs clauses by heading words (score at least 0.5) and diffs bodies line by line, which is a pending spec rule of § Legal and knowledge connector handlers, not a reviewed legal method: synonyms ("Fees" against "Pricing") are not paired, and the shipped template is guidance prose, so a contract clause paired with it shows as all removed and added lines. A playbook of standard clause text (`playbook_markdown`) gives meaningful redlines; whether Agent Harbor should ship such a playbook is open.
+    - [ ] The forbidden tiers (Drive delete, trash and sharing; Notion archival and block deletion; PandaDoc and DocuSign deletion) were chosen here; the catalog names no forbidden tool for this group. Any other tool stays refused as unclassified.

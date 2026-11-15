@@ -1482,7 +1482,8 @@ mod oauth_tests {
             json!([
                 "www.googleapis.com",
                 "docs.googleapis.com",
-                "drive.googleapis.com"
+                "drive.googleapis.com",
+                "sheets.googleapis.com"
             ])
         );
         // Two polls: one pending, one success.
