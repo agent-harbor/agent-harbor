@@ -254,10 +254,16 @@ A project overrides them as it overrides any other workflow template.
 > hunting took 20% of the sub-agent tokens, the independent checks 42% and the
 > confirmations 38%. The check is where findings were dropped and corrected,
 > so it keeps the stronger agent. Confirmation changed no verdict, so it goes
-> to the cheaper one. Where one finding was confirmed twice from the same
-> record, the cheaper agent's confirmation took 79 thousand tokens and the
-> stronger agent's 207 thousand. The cheaper agent's test asserted the same
-> failure, with no control and from a single run.
+> to the cheaper one. Four findings were then confirmed a second time, from the
+> same records, by a cheaper agent. All four confirmations succeeded at the
+> first attempt, in about a tenth of the wall time. For the three whose totals
+> were read from the transcripts, the cheaper agent processed between a fifth
+> and a fourteenth of the input tokens and wrote less than a tenth of the
+> output. Its tests asserted the same failures with fewer variants and
+> controls, and none showed that the test could pass once the defect was
+> fixed. Those records had already carried one confirmer to a result, so the
+> comparison shows that a cheaper agent can carry out a specific plan. It
+> shows nothing about a vague one.
 
 What the adversarial test is depends on the campaign kind:
 
