@@ -9,7 +9,8 @@
 //! opt-out, the organization each ledger row is counted under, each row's
 //! message digest (and the message rule read over the stored rows), and the
 //! sessions a badge owner owns (the local owner of a single-user
-//! installation included).
+//! installation included) and the owner of one session, which the ledger
+//! write at recording ingest reads.
 //!
 //! # Mocks
 //!
@@ -26,14 +27,14 @@ mod test_log;
 use std::path::Path;
 
 use ah_domain_types::telemetry_badge::{
-    BADGE_MESSAGE_MATCH_WINDOW_SECS, BadgeCommitObservation, BadgeOrgExclusions,
+    BADGE_MESSAGE_MATCH_WINDOW_SECS, BadgeCommitObservation, BadgeForgeMerge, BadgeOrgExclusions,
     BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme,
     BadgeWindow, TelemetryBadgeConfig, fold_message_duplicates,
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeUserRollupStore, CommitLedgerOutcome, DEFAULT_TENANT_ID, Database, Error,
-    MaterializedBadgeRollup, PoolConfig, PostgresConfig, PullRequestLedgerOutcome, SslMode,
+    BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome, DEFAULT_TENANT_ID, Database,
+    Error, MaterializedBadgeRollup, PoolConfig, PostgresConfig, PullRequestLedgerOutcome, SslMode,
     TelemetryBadgeConfigStore,
 };
 use test_log::TestLog;
@@ -578,6 +579,149 @@ async fn request_ledger(log: &mut TestLog, db: &Database) {
     );
 }
 
+/// A forge's signed merge confirmation (§ "Optional Forge Webhook
+/// Verification", `BadgeLedgerStore::confirm_forge_merge`): it confirms a
+/// request row whose user produced or last saw the merged head (the row's
+/// latest head, or a commit of that user's ledger in the repository), keeps
+/// the earliest merge time, drops the confirmed users' rollups, never
+/// inserts a row, and changes nothing on a repeat. The scenario's repository
+/// is fresh, because a confirmation speaks for every user's row of a request
+/// and scenarios share the PostgreSQL database.
+async fn forge_merge_confirmation(log: &mut TestLog, db: &Database) {
+    use BadgePullRequestAction::{Merged, Opened};
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let rollups = BadgeUserRollupStore::new(db.pool());
+    let repo = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let (alice, bob, carol) = (user(), user(), user());
+    let observe = |session: &str, action, head: Option<char>, at| BadgePullRequestObservation {
+        repo_fingerprint: repo.clone(),
+        ..request(session, 7, action, head, at)
+    };
+    // alice saw head '1' and merged it in a session at 300; bob opened the
+    // request without a head but committed '2' in the repository; carol
+    // saw only head '3'.
+    for (who, observation) in [
+        (&alice, observe("a1", Opened, Some('1'), 100)),
+        (&alice, observe("a2", Merged, None, 300)),
+        (&bob, observe("b1", Opened, None, 100)),
+        (&carol, observe("c1", Opened, Some('3'), 100)),
+    ] {
+        ledger.record_pull_request(&by(who), &observation).await.unwrap();
+    }
+    let bobs_commit = BadgeCommitObservation {
+        repo_fingerprint: repo.clone(),
+        ..commit("b1", 'a', '2', None, (1, 0), 150)
+    };
+    ledger.record_commit(&by(&bob), &bobs_commit).await.unwrap();
+    for who in [&alice, &bob, &carol] {
+        rollups
+            .put(
+                who,
+                &MaterializedBadgeRollup {
+                    bucket_start: 0,
+                    config_revision: 0,
+                    rollup: "{}".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let merge = |number: u64, head: char, at: u64| BadgeForgeMerge {
+        repo_fingerprint: repo.clone(),
+        forge_kind: "github".into(),
+        pr_number: number,
+        head_sha: sha(head),
+        merged_at: at,
+    };
+
+    // Matches nothing: another number, another head, another forge.
+    let gitlab = BadgeForgeMerge {
+        forge_kind: "gitlab".into(),
+        ..merge(7, '1', 2_000)
+    };
+    for unmatched in [merge(9, '1', 2_000), merge(7, '9', 2_000), gitlab] {
+        assert_eq!(
+            ledger.confirm_forge_merge(&unmatched).await.unwrap(),
+            Vec::<String>::new(),
+            "{unmatched:?}"
+        );
+    }
+    // Head '1' is alice's latest head: her row alone; the session merge time
+    // (300) is earlier than the forge's and stays.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '1', 2_000)).await.unwrap(),
+        vec![alice.clone()]
+    );
+    // Head '2' is a commit of bob's ledger: his row alone.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '2', 2_000)).await.unwrap(),
+        vec![bob.clone()]
+    );
+    // Repeats change nothing.
+    for head in ['1', '2'] {
+        assert!(
+            ledger.confirm_forge_merge(&merge(7, head, 2_000)).await.unwrap().is_empty(),
+            "repeat of head {head}"
+        );
+    }
+    // An earlier forge time than the stored one moves the merge time back.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '1', 200)).await.unwrap(),
+        vec![alice.clone()]
+    );
+
+    let (alices, bobs, carols) = (
+        ledger.pull_requests(&alice).await.unwrap(),
+        ledger.pull_requests(&bob).await.unwrap(),
+        ledger.pull_requests(&carol).await.unwrap(),
+    );
+    log.record(format!(
+        "alice: {alices:#?}\nbob: {bobs:#?}\ncarol: {carols:#?}"
+    ));
+    for rows in [&alices, &bobs, &carols] {
+        assert_eq!(rows.len(), 1, "a confirmation never inserts: {rows:?}");
+    }
+    assert_eq!(
+        (
+            alices[0].status,
+            alices[0].forge_verified,
+            alices[0].merged_at
+        ),
+        (BadgePullRequestStatus::Merged, true, Some(200))
+    );
+    assert_eq!(
+        (bobs[0].status, bobs[0].forge_verified, bobs[0].merged_at),
+        (BadgePullRequestStatus::Merged, true, Some(2_000))
+    );
+    assert_eq!(
+        (
+            carols[0].status,
+            carols[0].forge_verified,
+            carols[0].merged_at
+        ),
+        (BadgePullRequestStatus::Opened, false, None),
+        "carol never saw a merged head"
+    );
+    assert_eq!(
+        rollups.get(&alice).await.unwrap(),
+        None,
+        "alice's rollup dropped"
+    );
+    assert_eq!(
+        rollups.get(&bob).await.unwrap(),
+        None,
+        "bob's rollup dropped"
+    );
+    assert!(
+        rollups.get(&carol).await.unwrap().is_some(),
+        "carol's rollup kept"
+    );
+}
+
 /// Insert a task (with its creator, or none) in `org` and two sessions of it.
 async fn task_with_sessions(db: &Database, task: &str, owner: Option<&str>, org: &str) {
     // `org_id` is a UUID column on PostgreSQL and text on SQLite.
@@ -688,6 +832,31 @@ async fn owned_sessions(db: &Database) {
     let mut wanted = vec![DEFAULT_TENANT_ID.to_string(), other_org.clone()];
     wanted.sort();
     assert_eq!(orgs, wanted, "every organization alice's sessions ran in");
+
+    // One session's owner, as the ledger write at recording ingest reads it:
+    // its organization and its task's creator (none recorded for t2), and
+    // nothing for a session without a row.
+    let owned = |org: &str, creator: Option<&str>| {
+        Some(BadgeSessionOwnership {
+            org_id: org.to_string(),
+            created_by_user_id: creator.map(str::to_string),
+        })
+    };
+    let mut conn = db.pool().acquire().await.unwrap();
+    for (task, expected) in [
+        ("t1", owned(DEFAULT_TENANT_ID, Some(&alice))),
+        ("t2", owned(DEFAULT_TENANT_ID, None)),
+        ("t3", owned(&other_org, Some(&alice))),
+        // No session row, no owner.
+        ("no-such-task", None),
+    ] {
+        let session = format!("{task}-{suffix}-s1");
+        assert_eq!(
+            BadgeLedgerStore::session_owner_on(&mut conn, &session).await.unwrap(),
+            expected,
+            "{task}"
+        );
+    }
 }
 
 /// Each ledger row records the organization it is counted under. A row
@@ -864,6 +1033,77 @@ async fn ledger_organizations(log: &mut TestLog, db: &Database) {
     assert_eq!(requests[0].status, BadgePullRequestStatus::Merged);
     assert_eq!(requests[1].org_id, Some(org_a.clone()));
     assert_eq!(requests[1].latest_head_sha, Some(sha('2')));
+
+    // An observation of an excluded organization (a hidden organization's
+    // session recorded at ingest) records a new commit or request under that
+    // organization, and takes no row over: not one counted under another
+    // excluded organization, not one without an organization.
+    let org_c = uuid::Uuid::new_v4().to_string();
+    let a_and_c_excluded = BadgeOrgExclusions::new([org_a.as_str()], [org_c.as_str()]);
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'c', '6', Some('6'), (1, 0), 500),
+    )
+    .await;
+    // Commit 2 of repository a is back under no organization.
+    sqlx::query(&sql).bind(&alice).bind(sha('2')).execute(db.pool()).await.unwrap();
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'a', '2', Some('2'), (1, 0), 500),
+    )
+    .await;
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'a', '3', Some('3'), (1, 0), 500),
+    )
+    .await;
+    let rows = ledger.commits(&alice).await.unwrap();
+    log.record(format!("excluded observer: {rows:#?}"));
+    let org_of = |repo: char, id: char| {
+        rows.iter()
+            .find(|row| row.repo_fingerprint == hex(repo) && row.commit_sha == sha(id))
+            .unwrap_or_else(|| panic!("row {repo}/{id}"))
+            .org_id
+            .clone()
+    };
+    assert_eq!(org_of('c', '6'), Some(org_c.clone()), "new: under C");
+    assert_eq!(org_of('a', '2'), None, "no organization: not taken by C");
+    assert_eq!(
+        org_of('a', '3'),
+        Some(org_a.clone()),
+        "under excluded A: not moved to excluded C"
+    );
+    request_by(
+        &org_c,
+        &a_and_c_excluded,
+        request("s5", 2, Merged, Some('3'), 500),
+    )
+    .await;
+    request_by(
+        &org_c,
+        &a_and_c_excluded,
+        request("s5", 3, Opened, Some('3'), 500),
+    )
+    .await;
+    let requests = ledger.pull_requests(&alice).await.unwrap();
+    log.record(format!("excluded observer requests: {requests:#?}"));
+    let request_org = |number: u64| {
+        requests
+            .iter()
+            .find(|row| row.pr_number == number)
+            .unwrap_or_else(|| panic!("request {number}"))
+            .org_id
+            .clone()
+    };
+    assert_eq!(
+        request_org(2),
+        Some(org_a.clone()),
+        "not moved to excluded C"
+    );
+    assert_eq!(request_org(3), Some(org_c.clone()), "new: under C");
 }
 
 /// An organization's opt-out defaults off, round-trips, lists the
@@ -965,6 +1205,7 @@ async fn all(log: &mut TestLog, db: &Database) {
     message_digests(log, db).await;
     concurrent_commit_writers(log, db).await;
     request_ledger(log, db).await;
+    forge_merge_confirmation(log, db).await;
     owned_sessions(db).await;
     ledger_organizations(log, db).await;
     organization_settings(db).await;

@@ -2561,7 +2561,11 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
     agent receives it twice. On macOS, where the origin of a terminal's signal
     is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
-    `SIGHUP` are forwarded.
+    `SIGHUP` are forwarded. (Darwin 25 was measured delivering a `kill(2)`,
+    the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
+    `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
+    `^C` or closed the terminal; so the sender is read whatever `si_code`
+    says, and only the supervisor's pid tells anything.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes

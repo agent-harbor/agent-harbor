@@ -32,6 +32,28 @@
 //! time of the call ([`may_drive`]); a refusal is `403` and audited
 //! (`browser_profile_refused`). Nothing is offered or granted by default.
 //!
+//! **What network the session's browser has.** No wider than the session's
+//! own sandbox: a session whose sandbox has no network (`--allow-network
+//! false`, the default) drives no browser at all; every route that names a
+//! profile refuses it (`403`, audited as `browser_network_refused`), so a
+//! session without the network never gains the web through the daemon. A
+//! session with the network (or without a sandbox) gets the public network
+//! only ([`SessionBrowserNetwork`]): its helper's browser refuses loopback,
+//! private, link-local and this host's own addresses, by the address it
+//! actually connects to, unless the profile's own site modes name the site
+//! (`electron-app/src/main/browser-automation/egress-proxy.ts`). The
+//! session's network is read from its record at each call (narrowed by its
+//! launch when that launch narrowed its sandbox below the stored request,
+//! `crate::browser_network`): a stored
+//! session's `sandbox` configuration, or a direct launch's
+//! `--allow-network` (`crate::direct_sessions`).
+//!
+//! **The session's end.** A run is stopped as soon as its session ends,
+//! whether or not its connection stays open: the route watches the session
+//! for the run's whole length ([`SESSION_WATCH_INTERVAL`]), not only when the
+//! call starts. The instances a session keeps are stopped when it ends
+//! ([`spawn_session_reaper`]).
+//!
 //! The implementation lives in the embedding daemon
 //! ([`SessionBrowserHosts`], installed as `AppState::browser_hosts`); these
 //! handlers authenticate, authorize and stream.
@@ -66,12 +88,39 @@ pub const MAX_RUN_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 /// How often a run's stream says it is still running, so neither side's
 /// idle timeouts end a run that waits for a person.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often a running call checks that its session is still live.
+pub const SESSION_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+/// How often the reaper checks the sessions that keep instances.
+pub const SESSION_REAP_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The network a session's browser may reach (module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionBrowserNetwork {
+    /// The public network only: no loopback, private, link-local or host
+    /// address unless the profile's site modes name the site.
+    Public,
+    /// No network: the session's sandbox has none.
+    None,
+}
+
+impl SessionBrowserNetwork {
+    /// The value of the helper's `AH_BROWSER_SESSION_NETWORK`.
+    pub fn as_env(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::None => "none",
+        }
+    }
+}
 
 /// The session a call is made for, from its capability token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserHostCaller {
     pub session_id: String,
     pub org_id: String,
+    /// What the session's own sandbox lets it reach.
+    pub network: SessionBrowserNetwork,
 }
 
 /// A viewport, `WxH` in CSS pixels.
@@ -210,6 +259,114 @@ pub trait SessionBrowserHosts: Send + Sync {
         caller: &BrowserHostCaller,
         profile: &str,
     ) -> Result<Value, BrowserHostError>;
+
+    /// The sessions that may still have instances (`instance new`, a run,
+    /// recorded before its helper starts), which [`spawn_session_reaper`]
+    /// watches.
+    fn sessions_with_instances(&self) -> Vec<BrowserHostCaller>;
+
+    /// `caller`'s session has ended: stop every instance it has, and forget
+    /// it. [`BrowserHostError::Busy`] while one of its helpers still runs
+    /// (it may yet leave an instance): the session is not forgotten, and the
+    /// reaper tries again.
+    async fn end_session(&self, caller: &BrowserHostCaller) -> Result<(), BrowserHostError>;
+}
+
+/// The network of session `session_id`'s browser, or `None` when the
+/// session does not exist or has ended (module docs).
+pub async fn session_browser_network(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Option<SessionBrowserNetwork>, ServerError> {
+    let stored = state
+        .session_store
+        .get_session(session_id)
+        .await
+        .map_err(|error| ServerError::Internal(format!("look up the session: {error:#}")))?;
+    let narrowed = state.direct_sessions.narrowed_networks().is_narrowed(session_id);
+    let allow_network = match stored {
+        Some(session) if session.session.status.is_terminal() => return Ok(None),
+        // The launch narrowed the network below the stored request (an
+        // Extras clamp, a Linux egress allowlist): `crate::browser_network`.
+        Some(_) if narrowed => false,
+        // An unsandboxed session reaches the network itself; its browser
+        // still gets only the public one.
+        Some(session) => session
+            .session
+            .sandbox
+            .as_ref()
+            .is_none_or(|sandbox| sandbox.effective_allow_network()),
+        None => match state.direct_sessions.allow_network(session_id) {
+            Some(allow_network) => allow_network && !narrowed,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(if allow_network {
+        SessionBrowserNetwork::Public
+    } else {
+        SessionBrowserNetwork::None
+    }))
+}
+
+/// Whether session `session_id` has ended (or never existed). A failed
+/// lookup is not an end: the watchers try again.
+async fn session_has_ended(state: &AppState, session_id: &str) -> Option<bool> {
+    session_browser_network(state, session_id)
+        .await
+        .ok()
+        .map(|network| network.is_none())
+}
+
+/// Stop the kept instances of every session that has ended, every
+/// [`SESSION_REAP_INTERVAL`], for as long as the daemon runs (module docs).
+/// The daemon starts it once its browser hosts are installed; without them
+/// it returns at once.
+pub fn spawn_session_reaper(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
+    let hosts = state.browser_hosts.clone()?;
+    Some(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SESSION_REAP_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            for caller in hosts.sessions_with_instances() {
+                if session_has_ended(&state, &caller.session_id).await != Some(true) {
+                    continue;
+                }
+                match hosts.end_session(&caller).await {
+                    Ok(()) => tracing::info!(
+                        target: "ah_audit",
+                        event = "browser_session_instances_stopped",
+                        session_id = %caller.session_id,
+                        "stopped an ended session's browser instances"
+                    ),
+                    // A helper of the session is still being stopped; the
+                    // next look finishes the job.
+                    Err(BrowserHostError::Busy(reason)) => tracing::debug!(
+                        session_id = %caller.session_id,
+                        %reason,
+                        "an ended session's browser helpers are still stopping; trying again"
+                    ),
+                    Err(error) => tracing::warn!(
+                        session_id = %caller.session_id,
+                        %error,
+                        "could not stop an ended session's browser instances; trying again"
+                    ),
+                }
+            }
+            // An ended session's narrowed network is of no more use
+            // (`crate::browser_network`); drop it from the ledger.
+            let narrowed = state.direct_sessions.narrowed_networks();
+            let mut ended = std::collections::BTreeSet::new();
+            for session in narrowed.sessions() {
+                if session_has_ended(&state, &session).await == Some(true) {
+                    ended.insert(session);
+                }
+            }
+            if !ended.is_empty() {
+                narrowed.forget(|session| ended.contains(session));
+            }
+        }
+    }))
 }
 
 /// The data source that grants driving `profile`.
@@ -228,14 +385,19 @@ pub fn may_drive(state: &AppState, sources: &[String], profile: &str) -> bool {
 }
 
 /// The caller of a session browser route, after checking that it may drive
-/// `profile` (when one is named). A refusal is audited.
-fn authorize(
+/// `profile` (when one is named): granted the profile, and, when the call
+/// `browses` (a run, a new instance), with a network. A refusal is audited.
+async fn authorize(
     state: &AppState,
     tenant: &TenantContext,
     principal: Option<axum::Extension<DataPrincipal>>,
     profile: Option<&str>,
+    browses: bool,
 ) -> Result<(BrowserHostCaller, Arc<dyn SessionBrowserHosts>), ServerError> {
     let (session_id, sources) = session_of(principal)?;
+    let network = session_browser_network(state, &session_id)
+        .await?
+        .ok_or_else(|| ServerError::DataAuthRequired("the session has ended".to_string()))?;
     if let Some(profile) = profile {
         if !may_drive(state, &sources, profile) {
             tracing::warn!(
@@ -252,6 +414,20 @@ fn authorize(
                 source = profile_source(profile)
             )));
         }
+        if browses && network == SessionBrowserNetwork::None {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "browser_network_refused",
+                session_id = %session_id,
+                profile = %profile,
+                "refused a browser to a session whose sandbox has no network"
+            );
+            return Err(ServerError::Forbidden(
+                "this session's sandbox has no network (--allow-network false), so its browser \
+                 has none either; launch the session with --allow-network true to browse"
+                    .to_string(),
+            ));
+        }
     }
     let hosts = state.browser_hosts.clone().ok_or_else(|| {
         ServerError::ServiceUnavailable(
@@ -262,6 +438,7 @@ fn authorize(
         BrowserHostCaller {
             session_id,
             org_id: tenant.org_id().as_str().to_string(),
+            network,
         },
         hosts,
     ))
@@ -300,7 +477,8 @@ pub async fn run(
     principal: Option<axum::Extension<DataPrincipal>>,
     Json(request): Json<BrowserRunRequest>,
 ) -> Result<Response, ServerError> {
-    let (caller, hosts) = authorize(&state, &tenant, principal, Some(&request.profile))?;
+    let (caller, hosts) =
+        authorize(&state, &tenant, principal, Some(&request.profile), true).await?;
     if request.timeout_ms == 0 || request.timeout_ms > MAX_RUN_TIMEOUT_MS {
         return Err(ServerError::BadRequest(format!(
             "timeout_ms must be from 1 to {MAX_RUN_TIMEOUT_MS}"
@@ -309,7 +487,35 @@ pub async fn run(
     let cancel = CancellationToken::new();
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let run_cancel = cancel.clone();
+    // The run stops when its session ends, even while its connection stays
+    // open (module docs).
+    let watch_cancel = cancel.clone();
+    let watch_state = state.clone();
+    let watch_session = caller.session_id.clone();
     tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SESSION_WATCH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = watch_cancel.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            if session_has_ended(&watch_state, &watch_session).await == Some(true) {
+                tracing::info!(
+                    target: "ah_audit",
+                    event = "browser_run_session_ended",
+                    session_id = %watch_session,
+                    "stopped a browser run whose session ended"
+                );
+                watch_cancel.cancel();
+                return;
+            }
+        }
+    });
+    let finished = cancel.clone();
+    tokio::spawn(async move {
+        // Ends the watcher once the run is over.
+        let _finished = finished.drop_guard();
         let mut work = Box::pin(hosts.run(&caller, request, run_cancel.clone()));
         let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
         keepalive.tick().await;
@@ -355,7 +561,8 @@ pub async fn create_instance(
     principal: Option<axum::Extension<DataPrincipal>>,
     Json(request): Json<BrowserInstanceRequest>,
 ) -> Result<Response, ServerError> {
-    let (caller, hosts) = authorize(&state, &tenant, principal, Some(&request.profile))?;
+    let (caller, hosts) =
+        authorize(&state, &tenant, principal, Some(&request.profile), true).await?;
     let created = hosts.create_instance(&caller, request).await?;
     Ok((StatusCode::CREATED, Json(created)).into_response())
 }
@@ -366,7 +573,7 @@ pub async fn list_instances(
     axum::Extension(tenant): axum::Extension<TenantContext>,
     principal: Option<axum::Extension<DataPrincipal>>,
 ) -> Result<Json<Value>, ServerError> {
-    let (caller, hosts) = authorize(&state, &tenant, principal, None)?;
+    let (caller, hosts) = authorize(&state, &tenant, principal, None, false).await?;
     Ok(Json(hosts.list_instances(&caller).await?))
 }
 
@@ -377,7 +584,7 @@ pub async fn kill_instance(
     principal: Option<axum::Extension<DataPrincipal>>,
     Path(profile): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
-    let (caller, hosts) = authorize(&state, &tenant, principal, Some(&profile))?;
+    let (caller, hosts) = authorize(&state, &tenant, principal, Some(&profile), false).await?;
     Ok(Json(hosts.kill_instance(&caller, &profile).await?))
 }
 

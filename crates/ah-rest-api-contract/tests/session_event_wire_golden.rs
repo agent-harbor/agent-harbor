@@ -641,6 +641,8 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 // SSZ round trip reads 0 (see
                 // `the_first_usage_time_is_json_only_and_keeps_the_pinned_layout`).
                 first_usage_at_ms: 0,
+                // JSON only, like the time above: an SSZ round trip reads None.
+                context_window_tokens: None,
             }),
         ),
         (

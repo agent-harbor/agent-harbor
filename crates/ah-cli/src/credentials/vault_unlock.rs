@@ -502,6 +502,41 @@ mod tests {
         assert_eq!(how, UnlockedHow::Passphrase(PASS.to_string()));
     }
 
+    /// `AH_VAULT_PASSPHRASE_FILE` is how a headless daemon gets its passphrase
+    /// without putting it in its unit's environment block
+    /// (Self-Hosted-Fleet.md §3.2.1): the file's line terminator is trimmed,
+    /// `AH_VAULT_PASSPHRASE` wins over it, and an unreadable or empty file is no
+    /// passphrase at all.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_passphrase_file_supplies_the_env_passphrase() {
+        let log = TestLog::new("vault_unlock_the_passphrase_file_supplies_the_env_passphrase");
+        log.append("start");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = tempfile::tempdir().unwrap();
+        let file = secrets.path().join("vault-passphrase");
+        std::fs::write(&file, format!("{PASS}\r\n")).unwrap();
+        std::env::remove_var(VAULT_PASSPHRASE_ENV);
+        std::env::set_var("AH_VAULT_PASSPHRASE_FILE", &file);
+        assert_eq!(env_passphrase().as_deref(), Some(PASS));
+
+        let mut vault = locked_vault(&dir);
+        let how = try_unlock_vault(&mut vault, None, PromptPolicy::Never)
+            .expect("unlock")
+            .expect("the file's passphrase unlocks");
+        assert_eq!(how, UnlockedHow::Passphrase(PASS.to_string()));
+
+        std::env::set_var(VAULT_PASSPHRASE_ENV, "from-the-variable");
+        assert_eq!(env_passphrase().as_deref(), Some("from-the-variable"));
+
+        std::env::remove_var(VAULT_PASSPHRASE_ENV);
+        std::fs::write(&file, "\n").unwrap();
+        assert_eq!(env_passphrase(), None, "an empty file is no passphrase");
+        std::env::set_var("AH_VAULT_PASSPHRASE_FILE", secrets.path().join("missing"));
+        assert_eq!(env_passphrase(), None, "a missing file is no passphrase");
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn not_enrolled_without_env_or_tty_reports_the_missing_passphrase() {

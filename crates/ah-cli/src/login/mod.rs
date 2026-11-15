@@ -578,7 +578,39 @@ fn resolve_server_entry(flag: Option<&str>, config: &ConfigResult) -> Result<Res
         .or_else(|| config.config.network().service_base_url.clone())
         .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
-    resolve_server_entry_in(candidate, &config.paths.user)
+    let mut catalog = crate::server_catalog::load_user_catalog(&config.paths.user)
+        .context("read the [servers] catalog")?;
+    // Entries the other host layers carry — the managed file a deployment
+    // tool writes for a headless host (Configuration.md §"The managed layer",
+    // Self-Hosted-Fleet.md §3.2.1) — resolve too, merged with the user file's,
+    // so `ah logout --server <name>` names the server the daemon enrolled with
+    // rather than failing to resolve and clearing every session. Only the
+    // system, managed and user layers: a repository layer must not be able to
+    // point a name at another server.
+    catalog.extend(host_catalog(config));
+    resolve_server_entry_from(candidate, &catalog)
+}
+
+/// The `[servers.<name>]` catalog of the host layers
+/// ([`crate::fleet::declared::host_servers_document`]), or an empty one when it
+/// does not parse; the user file's catalog is then the answer, as before.
+fn host_catalog(
+    config: &ConfigResult,
+) -> std::collections::BTreeMap<String, ah_config_types::server::ServerEntry> {
+    let document = crate::fleet::declared::host_servers_document(config);
+    if document.get("servers").is_none() {
+        return Default::default();
+    }
+    match serde_json::from_value::<ah_config_types::server::ServersFile>(document) {
+        Ok(file) => file.servers,
+        Err(_) => {
+            // No serde text: it can quote a value, and a value can be a key.
+            tracing::warn!(
+                "the merged [servers] catalog does not parse; resolving against the user file's"
+            );
+            Default::default()
+        }
+    }
 }
 
 /// [`resolve_server_entry`] for an already-chosen candidate, against the
@@ -589,6 +621,14 @@ fn resolve_server_entry_in(
 ) -> Result<ResolvedServer> {
     let catalog = crate::server_catalog::load_user_catalog(user_config_path)
         .context("read the [servers] catalog")?;
+    resolve_server_entry_from(candidate, &catalog)
+}
+
+/// [`resolve_server_entry`] for an already-chosen candidate, against `catalog`.
+fn resolve_server_entry_from(
+    candidate: Option<String>,
+    catalog: &std::collections::BTreeMap<String, ah_config_types::server::ServerEntry>,
+) -> Result<ResolvedServer> {
     let Some(server) = candidate else {
         let mut enabled = catalog.iter().filter(|(_, entry)| entry.enabled);
         if let (Some((name, entry)), None) = (enabled.next(), enabled.next()) {

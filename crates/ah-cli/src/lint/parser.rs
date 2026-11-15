@@ -5,7 +5,9 @@
 //!
 //! This module uses `orgize` for Org document structure. Regexes are kept only
 //! for scoped field formats inside already-identified Org subtrees, such as
-//! verification list item fields and Key Source Files entries.
+//! verification list item fields and Key Source Files entries. Document
+//! keywords (`#+PROPERTY:`) come from the oq engine's keyword data, the same
+//! document view the declarative milestone schema is evaluated over.
 
 use anyhow::Result;
 use orgize::Org;
@@ -32,6 +34,10 @@ pub struct StatusFile {
 
     /// Raw content lines for additional analysis
     pub lines: Vec<String>,
+
+    /// The unmodified source, which the declarative milestone-file schema is
+    /// evaluated over (`ah-lib/specs/milestones-file.schema.toml`).
+    pub source: String,
 }
 
 /// An inline property (#+PROPERTY: syntax) - these are errors in our format.
@@ -140,22 +146,7 @@ impl StatusFile {
             .find(|keyword| keyword_key(keyword).eq_ignore_ascii_case("TITLE"))
             .map(|keyword| line_index.line_for(keyword.start()));
 
-        let inline_properties = document
-            .keywords()
-            .filter(|keyword| keyword_key(keyword).eq_ignore_ascii_case("PROPERTY"))
-            .filter(|keyword| {
-                let line = line_index.line_for(keyword.start());
-                !is_in_code_block(&lines, line.saturating_sub(1))
-            })
-            .map(|keyword| {
-                let (name, value) = split_property_keyword_value(&keyword_value(&keyword));
-                InlineProperty {
-                    name,
-                    value,
-                    line: line_index.line_for(keyword.start()),
-                }
-            })
-            .collect();
+        let inline_properties = preamble_inline_properties(content, &lines)?;
 
         let sections = document
             .headlines()
@@ -168,6 +159,7 @@ impl StatusFile {
             inline_properties,
             sections,
             lines,
+            source: content.to_string(),
         })
     }
 
@@ -373,10 +365,6 @@ fn keyword_key(keyword: &Keyword) -> String {
     keyword.key().to_string()
 }
 
-fn keyword_value(keyword: &Keyword) -> String {
-    keyword.raw().split_once(':').map_or("", |(_, value)| value).trim().to_string()
-}
-
 fn split_property_keyword_value(raw: &str) -> (String, String) {
     let raw = raw.trim();
     let Some(split_at) = raw.find(char::is_whitespace) else {
@@ -387,23 +375,77 @@ fn split_property_keyword_value(raw: &str) -> (String, String) {
     (name.to_string(), value.trim().to_string())
 }
 
-/// Check whether a raw line index is inside an Org or Markdown-style example
-/// block. `orgize` handles real Org source/example blocks, but existing AH
-/// files also contain fenced Markdown examples inside Org prose.
-fn is_in_code_block(lines: &[String], index: usize) -> bool {
-    let mut in_block = false;
-    for (i, line) in lines.iter().enumerate() {
-        if i >= index {
-            break;
+/// The `#+PROPERTY:` keywords of the document preamble that are not part of a
+/// literal example, from oq's keyword data.
+///
+/// The preamble is everything before the first heading: the scope `ah lint`
+/// has always checked for `#+PROPERTY:` (the zeroth section's keywords), kept
+/// so diagnostics stay identical to the pre-oq linter. (`ah-lib/specs/
+/// Milestones-Files.md` § "Property Syntax Validation" rule 4 says "anywhere in
+/// the file"; widening the scope is a separate, recorded change.) oq
+/// already omits keyword-like lines inside real Org literal blocks; the
+/// Markdown-fence exemption is Agent Harbor policy, applied here over the raw
+/// lines (see [`literal_example_lines`]) and never pushed into oq.
+fn preamble_inline_properties(content: &str, lines: &[String]) -> Result<Vec<InlineProperty>> {
+    let document = oq_core::parse(content)?.value;
+    let first_heading = document["children"][0]["line"].as_u64();
+    let in_example = literal_example_lines(lines);
+    let mut properties = Vec::new();
+    for keyword in document["keywords"].as_array().into_iter().flatten() {
+        if keyword["key"].as_str() != Some("property") {
+            continue;
         }
-        let trimmed = line.trim().to_lowercase();
-        if trimmed.starts_with("#+begin_") || trimmed.starts_with("```") {
-            in_block = true;
-        } else if trimmed.starts_with("#+end_") || (trimmed == "```" && in_block) {
-            in_block = false;
+        let Some(line) = keyword["line"].as_u64() else {
+            continue;
+        };
+        if first_heading.is_some_and(|heading| line >= heading) {
+            continue;
         }
+        let line = usize::try_from(line)?;
+        if in_example.get(line - 1).copied().unwrap_or(false) {
+            continue;
+        }
+        let (name, value) =
+            split_property_keyword_value(keyword["value"].as_str().unwrap_or_default());
+        properties.push(InlineProperty { name, value, line });
     }
-    in_block
+    Ok(properties)
+}
+
+/// For each raw line, whether it lies inside a literal example: an Org block
+/// (`#+begin_<kind>` up to `#+end_<kind>`) or a fenced Markdown example (a line
+/// opening with ```` ``` ````, optionally followed by an info string, up to a
+/// line that is exactly ```` ``` ````). Existing AH files embed such Markdown
+/// examples in Org prose, so keyword-like lines inside them are examples, not
+/// document metadata. An opening delimiter line is not inside its example;
+/// the closing one is.
+///
+/// Closing a fence returns to ordinary text. The previous scan re-opened the
+/// block on every fence line, so a closing fence suppressed every later
+/// `#+PROPERTY:` violation in the file.
+fn literal_example_lines(lines: &[String]) -> Vec<bool> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Block {
+        Text,
+        Org,
+        Fence,
+    }
+    let mut block = Block::Text;
+    lines
+        .iter()
+        .map(|line| {
+            let inside = block != Block::Text;
+            let trimmed = line.trim().to_lowercase();
+            block = match block {
+                Block::Text if trimmed.starts_with("#+begin_") => Block::Org,
+                Block::Text if trimmed.starts_with("```") => Block::Fence,
+                Block::Org if trimmed.starts_with("#+end_") => Block::Text,
+                Block::Fence if trimmed == "```" => Block::Text,
+                unchanged => unchanged,
+            };
+            inside
+        })
+        .collect()
 }
 
 /// Parse verification entries from Org list items inside a Verification section.
@@ -712,6 +754,54 @@ mod tests {
 "#;
         let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
         assert_eq!(file.inline_properties.len(), 0);
+    }
+
+    /// Rejection twin of `test_inline_property_in_code_block_ignored`: the
+    /// same fenced example, then a real `#+PROPERTY:` after the closing fence.
+    /// The closing fence ends the example, so the later keyword is reported.
+    /// (The previous scan treated the closing fence as a new opening one and
+    /// suppressed it.)
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_inline_property_after_closed_fence_is_reported() {
+        let content = r#"#+TITLE: Test
+
+```org
+#+PROPERTY: next_steps This is in a code block
+```
+#+PROPERTY: current_milestone M1
+"#;
+        let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
+        let found: Vec<_> =
+            file.inline_properties.iter().map(|p| (p.name.as_str(), p.line)).collect();
+        assert_eq!(found, [("current_milestone", 6)]);
+    }
+
+    /// The exemption also covers Org literal blocks, and a second fence opened
+    /// after a closed one exempts its content again; a keyword after a heading
+    /// is outside the preamble scope.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_inline_property_exemptions_follow_each_example() {
+        let content = r#"#+TITLE: Test
+#+begin_example
+#+PROPERTY: in_org_example x
+#+end_example
+```
+#+PROPERTY: in_first_fence x
+```
+#+PROPERTY: between_examples x
+```text
+#+PROPERTY: in_second_fence x
+```
+#+PROPERTY: after_examples x
+* Document
+#+PROPERTY: after_heading x
+"#;
+        let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
+        let found: Vec<_> =
+            file.inline_properties.iter().map(|p| (p.name.as_str(), p.line)).collect();
+        assert_eq!(found, [("between_examples", 8), ("after_examples", 12)]);
     }
 
     /// Verifies that parser extracts section properties from :PROPERTIES: drawer.

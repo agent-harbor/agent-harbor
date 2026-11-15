@@ -1974,6 +1974,20 @@ impl std::str::FromStr for TokenVerifierSpec {
 /// logins it reports, when `--ca-watch-interval` is 0.
 const CUSTODY_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The local capture's context-breakdown channel (LRC-AREQ4): stops serving
+/// and removes its socket file when the launch ends.
+struct ContextChannelGuard {
+    path: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ContextChannelGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// A duration flag where 0 means "off".
 fn optional_interval(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
@@ -2156,6 +2170,20 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             client.clone(),
             llm_api_proxy::remote::usage_feed::USAGE_QUEUE_CAPACITY,
         ));
+        // LRC-AREQ4: the latest request bodies of each capture session stay in
+        // this process's memory, and the hub's asks for a session's context
+        // breakdown (which this proxy polls for: it holds no inbound channel)
+        // are answered from them; the same service token (scope
+        // `llm-usage:write`).
+        {
+            let holder = Arc::new(llm_api_proxy::context_breakdown::ContextHolder::new());
+            server.set_context_holder(holder.clone());
+            llm_api_proxy::context_breakdown::hub::ContextAskPoller::start(
+                holder,
+                client.clone(),
+                server.capture_session_ended(),
+            );
+        }
         tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
         let tracker = Arc::new(llm_api_proxy::remote::CustodyTracker::new());
         let custody = tracker.snapshot(&credentials_config).await;
@@ -3904,6 +3932,7 @@ async fn run_raw_tls_mitm_launch(
     // the same session may have: its notes are recorded in the session's
     // ledger, in this capture directory, and only those are folded out of a
     // replayed model turn (Agent Notification Channel M5).
+    let mut _context_channel: Option<ContextChannelGuard> = None;
     let recorded_note_ledger = notification_injector
         .is_none()
         .then(|| out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
@@ -3947,6 +3976,28 @@ async fn run_raw_tls_mitm_launch(
         None => proxy,
     };
     let proxy = proxy.with_overload_policy(overload_policy);
+    // LRC-AREQ4: this process holds the plaintext of a local session's requests,
+    // so it keeps the latest bodies in memory and serves the owner-only channel
+    // the daemon and the recorder ask for the context breakdown on, at the path
+    // derived from the session id. Without a session id nothing could find it.
+    let proxy = {
+        let holder = std::sync::Arc::new(llm_api_proxy::context_breakdown::ContextHolder::new());
+        if !llm_traffic_session_id.is_empty() {
+            let path = ah_context_channel::socket_path(&llm_traffic_session_id);
+            match llm_api_proxy::context_breakdown::local::serve(holder.clone(), &path) {
+                Ok(task) => {
+                    // The channel lives as long as this launch; its socket file
+                    // goes with it.
+                    _context_channel = Some(ContextChannelGuard { path, task });
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "cannot serve the context breakdown channel; the session's breakdown is unavailable"
+                ),
+            }
+        }
+        proxy.with_context_holder(holder)
+    };
     // HD-AREQ5 and HD-AREQ2: the two per-exchange observers, each installed
     // only when its own key asked for it.
     let mut monitors = llm_api_proxy::traffic_capture::ExchangeMonitors::default();
@@ -4576,23 +4627,23 @@ impl Redirector {
                 redirect_rules,
             } => {
                 // Node-redirector agents handle connect(2) redirection in JS
-                // (`ah_node_connect_redirect.cjs`). The native LD_PRELOAD /
-                // DYLD_INSERT_LIBRARIES shim is intentionally not loaded for
-                // these agents because:
-                //   - the JS shim covers what we need at the right layer
-                //     (Node's net.Socket.connect, before TLS), and
-                //   - the native shim's posix_spawn hook interferes with
-                //     Node's `child_process.fork` IPC channel setup. For
-                //     example, gemini-cli's `relaunchAppInChildProcess` path
-                //     dies with `write EPIPE` on Linux when both shims are
-                //     active.
-                // The proxy strips the preload variables from its own
-                // environment in `run_raw_tls_mitm_launch` before reaching
-                // here, so the inherited env passed to the child is already
-                // clean. AHR event fusion still receives `LlmRequest`
-                // events via the LLM proxy's TLS MITM observation path,
-                // which is the documented source for these agents in
-                // AHR-Event-Fusion.md.
+                // (`ah_node_connect_redirect.cjs`), at Node's
+                // net.Socket.connect, before TLS. This arm does not inject
+                // the native LD_PRELOAD / DYLD_INSERT_LIBRARIES shim and sets
+                // no native redirect rule, but it does not strip the shim
+                // either: when this wrapper runs under the command-trace shim
+                // (a recorded session), the shim's auto-propagation carries it
+                // into the agent and every process below it (see the
+                // comment at the `--shim`/`--node-connect-shim` check in
+                // `run_raw_tls_mitm_launch`). Inside a Node process
+                // on Linux the shim stays inert (the `child_process.fork` IPC
+                // race); a non-Node descendant runs it fully, so it is traced
+                // and, under `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, its
+                // non-local connects are refused, as no rule redirects them.
+                // An image that drops the preload (a SIP-protected macOS
+                // binary, a static executable) carries neither shim. AHR
+                // event fusion receives `LlmRequest` events for these agents
+                // through the TLS MITM observation path (AHR-Event-Fusion.md).
                 child
                     .env("AH_NODE_CONNECT_REDIRECTS", redirect_rules)
                     .env("NODE_OPTIONS", prepend_node_require(shim_path));

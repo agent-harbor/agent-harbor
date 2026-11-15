@@ -1,0 +1,18 @@
+#+title: Lowercase Title Keyword Status
+#+TITLE: Second Title Keyword
+
+#+begin_src org
+#+PROPERTY: ignored_in_org_block value
+#+end_src
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Only an introduction
+  :related_specs: none
+  :END:
+
+* Milestone Groups
+** Foundation
+   | Milestone | Status | Page |
+   |---+---+---|
+   | M0 | planned | [[./M0.milestones.org][M0]] |

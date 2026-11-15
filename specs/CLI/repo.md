@@ -712,6 +712,29 @@ nothing, so a hung or foreign daemon cannot hang the check). Issue ids:
 `desktop.dependency-missing.<feature>` (Linux; remedy text, no fix),
 `proxy-trust.<ca>.<problem>`, `daemon.build-mismatch`, `daemon.not-running`, `daemon.unreachable`.
 
+**Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
+`daemon.host-udp-pressure`).** The `daemon` check also reports whether the
+daemon is leaking descriptors, so a fleet check-in sees a leak days before it
+starves the host (2026-11-13: a daemon's leaked QUIC client sockets took every
+ephemeral UDP port of a CI host and, with them, its DNS). Linux only; it reads
+`/proc/<pid>/fd`, `/proc/<pid>/limits`, `/proc/net/udp{,6}` and
+`/proc/net/sockstat` for the PID the PID file names, so it connects to nothing
+and, like the rest of the check, cannot hang on a wedged daemon. Where `/proc`
+cannot be read (another user's daemon, a non-Linux host) it adds no finding.
+
+| Finding id                 | Raised when                                                                                                                | Severity                               |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `daemon.fd-pressure`       | the daemon holds more than 50 % of its soft `RLIMIT_NOFILE`, or more than 4096 descriptors                                 | warning; error above 80 % of the limit |
+| `daemon.udp-sockets`       | the daemon holds more than 64 UDP sockets (a healthy daemon holds a handful: one QUIC client endpoint, the resolver relay) | warning; error above 1024              |
+| `daemon.host-udp-pressure` | `/proc/net/sockstat` `UDP: inuse` exceeds 25 % of the host's ephemeral port range (`net.ipv4.ip_local_port_range`)         | warning; error above 50 %              |
+
+The summary names the counts, e.g. `The Agent Harbor daemon (pid 2398886) holds
+28241 UDP sockets.` The remedy is `ah health fix-daemon` (restart from the
+current build). The counts are in the finding's summary and `detail`, so
+`ah health --json` carries them in `issues[]` for the fleet check-ins. A healthy
+daemon raises no finding. Thresholds are constants in the check, not
+configuration: the point is a signal that needs no tuning.
+
 **JSON.** `ah health --json` gains two additive keys: `desktop_automation`
 (the `CapabilityReport` exactly as `ah desktop doctor --json` prints it today:
 `host`, `executionMode`, `substrate`, `capabilities[]` with `feature`, `state`,

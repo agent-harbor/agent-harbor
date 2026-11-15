@@ -46,6 +46,42 @@ pub async fn sign_in_with_api_key(
     device_name: String,
     credentials_dir: &std::path::Path,
 ) -> Result<SignInOutcome> {
+    let (session_path, refreshed) =
+        exchange_and_store_session(server, api_key, device_name, credentials_dir).await?;
+
+    // Signing in is precisely the moment the user asked to be reachable, so poke
+    // the per-user daemon to reconcile the fleet now (best-effort; an unreachable
+    // fleet never un-signs-in the user).
+    let fleet_summary =
+        crate::fleet::poke_daemon_reconcile_best_effort(crate::fleet::DaemonSpawn::IfAbsent).await;
+
+    // Same vault bookkeeping as the OAuth sign-in: logging in re-arms the
+    // "unlocked since login" marker (only when a vault exists).
+    crate::login::write_unlock_marker(credentials_dir)?;
+
+    Ok(SignInOutcome {
+        session_path,
+        refreshed,
+        fleet_summary,
+        notes: Vec::new(),
+    })
+}
+
+/// Exchange `api_key` for a session at `server` and store it in the
+/// [`SessionStore`] under `credentials_dir`, replacing any session stored for
+/// `server`. Returns the store's path and whether a session was replaced.
+///
+/// The one place an API key becomes a stored session: `ah login`
+/// ([`sign_in_with_api_key`]) and the per-user daemon's declared enrollment
+/// (Self-Hosted-Fleet.md §3.2.1, `crate::fleet::declared`) both call it, so the
+/// two cannot store sessions of a different shape. Nothing is stored when the
+/// exchange fails, and the key reaches neither the store nor any error.
+pub async fn exchange_and_store_session(
+    server: &str,
+    api_key: &str,
+    device_name: String,
+    credentials_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, bool)> {
     let session = exchange_api_key_for_session(server, api_key, &device_name).await?;
     complete_sign_in(server, session, device_name, credentials_dir).await
 }
@@ -79,23 +115,7 @@ pub(crate) async fn complete_sign_in(
         });
         refreshed
     })?;
-
-    // Signing in is precisely the moment the user asked to be reachable, so poke
-    // the per-user daemon to reconcile the fleet now (best-effort; an unreachable
-    // fleet never un-signs-in the user).
-    let fleet_summary =
-        crate::fleet::poke_daemon_reconcile_best_effort(crate::fleet::DaemonSpawn::IfAbsent).await;
-
-    // Same vault bookkeeping as the OAuth sign-in: logging in re-arms the
-    // "unlocked since login" marker (only when a vault exists).
-    crate::login::write_unlock_marker(credentials_dir)?;
-
-    Ok(SignInOutcome {
-        session_path,
-        refreshed,
-        fleet_summary,
-        notes: Vec::new(),
-    })
+    Ok((session_path, refreshed))
 }
 
 /// POST the API key to the OSS session-exchange endpoint and return the session.

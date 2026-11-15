@@ -1472,6 +1472,9 @@ impl Server {
                 "/browser-instances/:profile",
                 delete(crate::browser_hosts::kill_instance),
             )
+            // A launch narrows its session's browser network below the
+            // stored request (`crate::browser_network`); never widens it.
+            .route("/browser-network", post(crate::browser_network::narrow))
             // The person opens a handoff's live page through the daemon,
             // behind their UI credential, from wherever they reach it
             // (`crate::handoff_view_proxy`).
@@ -1993,9 +1996,18 @@ impl Server {
                 "/sessions/:id/events",
                 get(handlers::sessions::stream_session_events),
             )
+            // The session's usage summary and its own stream, never part of
+            // the event stream (`usage_summary_routes`).
+            .merge(usage_summary_routes())
             .route(
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
+            )
+            // LRC-AREQ4: the context breakdown of the session's last main
+            // request, computed on demand where its plaintext is.
+            .route(
+                "/sessions/:id/context-breakdown",
+                get(handlers::context_breakdown::get_context_breakdown),
             )
             // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
             .route(
@@ -2735,7 +2747,14 @@ impl Server {
                     // `hub.mode=subscribe&hub.challenge=<token>&hub.verify_token=<configured>`
                     // and expects the bare challenge string in the
                     // response body.  All other networks 405 on GET.
-                    .get(handlers::chat_webhook::handle_webhook_verification),
+                    .get(handlers::chat_webhook::handle_webhook_verification)
+                    // The body cap every network's delivery is read under
+                    // (axum's default, stated so it is reviewed here): the
+                    // forge merge confirmation of the telemetry badges reads
+                    // GitHub and GitLab deliveries through this route.
+                    .layer(DefaultBodyLimit::max(
+                        handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                    )),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
@@ -3847,6 +3866,33 @@ impl Server {
     pub fn side_effects(&self) -> std::sync::Arc<crate::side_effects::SideEffectCounters> {
         self.pending_state.side_effects.clone()
     }
+
+    /// The pool the instance's badge stores run on
+    /// ([`crate::state::AppState::badge_store_pool`]): on the real-hosted
+    /// plane, the badge service's own pool.
+    pub fn badge_store_pool(&self) -> sqlx::AnyPool {
+        self.pending_state.badge_store_pool().clone()
+    }
+
+    /// Write the badge ledger for `session_id`'s attribution `events`
+    /// received in `org_id`'s tenant context, as the recording routes do at
+    /// ingest ([`crate::telemetry_badges::record_session_attribution`]): the
+    /// owner is read through the instance's request database and the ledger
+    /// written on [`Self::badge_store_pool`].
+    pub async fn record_session_badge_attribution(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        events: &[ah_rest_api_contract::SessionEvent],
+    ) -> anyhow::Result<crate::telemetry_badges::BadgeIngestOutcome> {
+        crate::telemetry_badges::record_session_attribution(
+            crate::telemetry_badges::BadgeIngest::of(&self.pending_state),
+            org_id,
+            session_id,
+            events,
+        )
+        .await
+    }
 }
 
 /// Build the front-door policy used by the real unified hosted server.
@@ -4513,6 +4559,26 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
+/// Summary): the one-shot read and its own SSE stream, which is never part of
+/// the session event stream. Built in a function of its own, like
+/// [`llm_proxy_routes`], so its router temporaries do not enlarge
+/// `build_app`'s frame, which debug builds keep close to a test thread's
+/// stack size (two server tests that start a server from their body overflow
+/// a 2 MiB thread when these routes are chained inline).
+#[inline(never)]
+fn usage_summary_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/usage-summary",
+            get(handlers::usage_summary::get_usage_summary),
+        )
+        .route(
+            "/sessions/:id/usage-summary/stream",
+            get(handlers::usage_summary::stream_usage_summary),
+        )
+}
+
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
 /// milestone M3): device tokens, device revocation, the proxy service token,
 /// introspection and the CA fingerprint report. Mounted on the open server
@@ -4558,6 +4624,20 @@ fn llm_proxy_routes() -> Router<AppState> {
         // LRC-AREQ1: the remote proxy's usage records, forwarded on the
         // sessions' event streams.
         .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
+        // LRC-AREQ4: how the hub reaches the proxy that holds a session's
+        // request bodies. The proxy polls for asks and answers them.
+        .route(
+            "/llm-proxy/context-requests",
+            get(handlers::context_breakdown::get_context_requests),
+        )
+        .route(
+            "/llm-proxy/context-requests/:id",
+            post(handlers::context_breakdown::post_context_answer)
+                // An answer is at most 256 KiB (plus its envelope).
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
+                )),
+        )
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`

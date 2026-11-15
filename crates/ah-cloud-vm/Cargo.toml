@@ -37,6 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "blocking",
 ] }
+roxmltree = "0.20"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_urlencoded = "0.7"
@@ -50,6 +51,7 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 base64 = { workspace = true }
 mockall = { workspace = true }
 tempfile = { workspace = true }
