@@ -2886,6 +2886,14 @@ impl TerminalState {
         self.parser.screen().contents()
     }
 
+    /// [`Self::visible_text`] together with the same text with every dim cell
+    /// blank, read at one look ([`crate::screen_snapshot::ScreenText`]): what
+    /// the draft reader needs to tell typed text from a dim suggestion
+    /// (Live-Upgrades.md § Safe checkpoint, "Capture").
+    pub fn visible_texts(&self) -> crate::screen_snapshot::ScreenText {
+        crate::screen_snapshot::ScreenText::of(self.parser.screen())
+    }
+
     /// Get the underlying vt100 parser (for advanced operations)
     pub fn parser(&self) -> &vt100::Parser<TermCallbacks> {
         &self.parser
