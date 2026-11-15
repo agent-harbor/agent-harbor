@@ -31,12 +31,18 @@
 //! Recovery re-resolves it with [`Registry::select_for_recovery`], which
 //! admits a changed revision only through an explicit
 //! [`CompatibleMigration`] ([`COMPATIBLE_MIGRATIONS`]).
+//!
+//! A remote or attach-only strategy (an Amp server thread, an ACP adapter, a
+//! GUI or a cloud entry) recovers through [`recover_remote`]: it queries the
+//! authoritative remote state of the recorded identity and attaches to it,
+//! continues it, or refuses; it can never create a new job (SS-9).
 
 pub mod capability;
 pub mod key;
 pub mod migration;
 pub mod recipe;
 pub mod registry;
+pub mod remote;
 
 pub use capability::{
     ActiveExecutionProof, AhrImportDeclaration, CompletionPredicate, CompletionProofKind,
@@ -56,4 +62,8 @@ pub use recipe::{
 pub use registry::{
     Admission, NATIVE_RESUME_HISTORY_MATRIX, ProbeOutcome, Refusal, Registry, ResumeRecipe,
     Selection, canonical_software, is_sha256_address, registry, test_only,
+};
+pub use remote::{
+    RecordedRemoteIdentity, RemoteAction, RemoteRecovery, RemoteStateQuery, RemoteStateReport,
+    RemoteSupervision, decide_remote_recovery, is_remote_strategy, recover_remote,
 };
