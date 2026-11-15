@@ -578,8 +578,9 @@ impl UsageHeaders {
                     CLAUDE_REQUEST_CLASS_HEADER,
                     CLAUDE_AGENT_ID_HEADER,
                     CODEX_SUBAGENT_HEADER,
-                    // Which agent sent it: Claude Code's tool-less requests
-                    // are its side calls (`classify_request_role`).
+                    // Which agent sent it: the side-call catalogue matches a
+                    // request's side calls by its agent and version
+                    // (`classify_request_role`, LRC-AREQ1).
                     "user-agent",
                     CLAUDE_CODE_APP_HEADER,
                     // A request's ask for the 1M window

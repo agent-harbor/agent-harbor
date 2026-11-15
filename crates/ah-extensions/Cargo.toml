@@ -86,6 +86,10 @@ fs2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The built-in finance connector tests resolve each manifest's
+# `shield_patterns` in the Outbound Secret Shielding registry
+# (`ah_active_proxy::shield`), which this crate does not otherwise link.
+ah-active-proxy = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
