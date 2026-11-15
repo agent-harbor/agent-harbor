@@ -25,6 +25,10 @@
   access point logged =message for unknown session= fails, because nothing
   was read from that file.
 
+  It also fails on a clean worktree of =origin/agents= at 94318257e32
+  (2026-11-15, the NSP9 review; same assertion, same empty log), so it is
+  not specific to the NSP9 base.
+
   The other test in the binary
   (=an_adapter_that_chooses_its_own_session_ids_is_served=) passes. The test
   was added by 153a70c86ae (=fix(ah-cli): map adapter session ids in the ACP
