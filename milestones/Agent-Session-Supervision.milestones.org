@@ -455,7 +455,7 @@
 
 ** M1: Durable Obligation Ledger, Claims, and Launch Capsule
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :requires: os.linux
    :complexity: large
