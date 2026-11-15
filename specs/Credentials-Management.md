@@ -1446,7 +1446,7 @@ concurrency cap, doubling up only after every eligible account has taken at leas
 
 Hard exclusions remove a candidate from consideration entirely:
 
-- `AccountStatus != Active`
+- `AccountStatus != Active`, or an account standing other than `active` (`MAS-AREQ8`)
 - `concurrent_sessions >= max_concurrent_per_account` (default 2)
 - inside the health-probe back-off window (`telemetry.next_verify_after > now`)
 - past `telemetry.expires_at`
@@ -2004,6 +2004,35 @@ requirements and are not mechanisms):
   (RAR-AREQ6).
 
 <a id="mas-invariants"></a>
+
+#### Added requirement: an account's standing and its reason are recorded (`MAS-AREQ8`) `[status:proposed]`
+
+`MAS-AREQ8` was added on 2026-11-15 after the operator reported two accounts the provider had
+suspended for an expired payment (`simeon-paunov`, `zahary-karadjov-agent-harbor-dev`), one of them
+marked disabled in the vault with no reason, the other reading as an ordinary available account in
+the fleet view ([issue](../issues/2026-11-15-account-standing-has-no-recorded-reason.org)). It
+changes none of `MAS-AREQ1`..`MAS-AREQ7`.
+
+- **`MAS-AREQ8` — An account's standing and its reason are recorded**:
+  - _Outcome_: Every account has a durable standing: `active`, `suspended`, `payment_expired`,
+    `disabled`, `credential_revoked` or `unknown`, with a reason code, a secret-free detail, the
+    time it began (`since`) and its source (the provider's usage body, a `403` fault, the second
+    channel, or the operator). It is set from those sources automatically and by the operator, and
+    cleared only when the provider says the account is active again, never by a successful call to
+    another endpoint. A standing other than `active` is a hard exclusion of `MAS-INV1` stage 1,
+    distinct from a quota limit: it has no reset time, is never shown as "available in ...", and the
+    reason is the binding's `selection_reason` and the picker's `disabled.reason`. The standing is
+    shown by `ah credentials status` and `list`, the REST picker and the exporter, and an account
+    that is not active is excluded from the expiry preference of `MAS-AREQ7` and from the unspent
+    limits loss measure.
+  - _Measure_ (numbers proposed): (a) every account in the fleet registry whose provider answers
+    suspended, payment expired or disabled carries a non-`unknown` standing within one health
+    window of the first such answer; (b) zero bindings to an account whose standing is not
+    `active`; (c) zero accounts that read as available while their standing is not `active`.
+  - _Rationale_: a suspended account that reads as a quota limit or as available misleads the
+    operator and the planner, and a disabled mark without a reason cannot be audited or cleared.
+  - _Observation_: `ah_llm_proxy_account_standing{agent,account,state}` (1 for the current state),
+    the standing line of `ah credentials status`, the count of exclusions by reason.
 
 #### Design invariants (structural, must hold in any implementation)
 
@@ -4321,6 +4350,7 @@ days))`, and `O` the time from the target to the reset. While the account still 
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
 | `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor.                                                                                                                                                                                                                                                                                                                                                                                                  | AREQ7, CON3, INV2, INV4                 |
 | `MAS-INV29` | **The hub holds no state that cannot be derived from its database.** Everything the hub decides or remembers for planning, admission and claims (the planner owner and its `(owner, term, epoch)` lineage, the limit book, the admission owner and the opened-session ledger it serializes, the persisted claim idempotency ids, queue reservations) is a row of the database or a pure function of rows. A hub that is stopped, killed or replaced and restarted on the same database reaches the same decisions, so hub availability is database availability; a hub that shares its database with another learns of the other hub's changes through the database's change channel, holds each singleton job (the planner owner, the claim executor) under a database lease, and writes idempotently. | AREQ1, AREQ4, INV14, CON3, OD-13, OD-18 |
+| `MAS-INV30` | **Standing is a hard exclusion with a reason, never a quota limit.** An account whose standing is not `active` is removed at stage 1 of `MAS-INV1`; it has no `limited_until`, no reset time and no expiry boost, it is not counted as unspent quota, and every decision that skips it records the standing reason. A standing is cleared only by the provider saying `active` after its `since`, or by the operator.                                                                                                                                                                                                                                                                                                                                                                                   | AREQ8, INV1, INV2, CON3                 |
 
 - **E28 — Exponential overdue boost** ([design](#mas-expiry)). _Serves_ AREQ7. _Hypothesis_: an
   overdue boost that grows exponentially with the time past the depletion target, on a scale that

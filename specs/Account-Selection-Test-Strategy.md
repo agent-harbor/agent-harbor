@@ -1205,27 +1205,37 @@ in 40 h with 90% left, `acct-c` has no weekly reading, `acct-d` has no 5-hour li
 
 **Tests**, appended to the [test catalog](#sel-catalog):
 
-| ID        | Name                      | Layers | What it checks                                                                                                                                                                                                                                                                     |
-| --------- | ------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SEL-T-911 | hub_state_inventory       | U      | Every datum the hub keeps for planning, admission, claims and queue reservations is a database row or a pure function of rows; one that is not fails the test with its name; MUT-94                                                                                                |
-| SEL-T-912 | hub_restart_from_database | S      | Kill the hub at every step of a trace and restart on the same rows: the same plan lineage `(owner, term, epoch)`, admission outcomes, claim ids and reservations; MUT-95                                                                                                           |
-| SEL-T-913 | hub_change_channel        | S      | A second hub learns of a change through the change channel within the bound, and applies it once and in version order; a lost notice is repaired by the periodic re-read; MUT-96                                                                                                   |
-| SEL-T-914 | singleton_lease           | S, P   | The planner owner and the claim executor each run under a database lease with a fencing term; a delayed holder is fenced out; no two hold one term; MUT-97                                                                                                                         |
-| SEL-T-915 | two_hubs_one_database     | S, P   | L23 with two hubs, a partition from the database, a delayed notice and a restart: one admission owner per term, over-admission bounded by the margin (`MAS-INV13`, OD-13), no claim beyond the authorized credits; MUT-98                                                          |
-| SEL-T-916 | probe_output_discipline   | U, P   | Each live probe (P1..P7, P9, P10) prints only its named fields, hashes credit and account ids, replaces account names by `acct-N`, never calls the consume or switch endpoints, and a canary token, cookie or email in the stored credential never reaches its output file; MUT-99 |
+| ID        | Name                        | Layers | What it checks                                                                                                                                                                                                                                                                     |
+| --------- | --------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SEL-T-911 | hub_state_inventory         | U      | Every datum the hub keeps for planning, admission, claims and queue reservations is a database row or a pure function of rows; one that is not fails the test with its name; MUT-94                                                                                                |
+| SEL-T-912 | hub_restart_from_database   | S      | Kill the hub at every step of a trace and restart on the same rows: the same plan lineage `(owner, term, epoch)`, admission outcomes, claim ids and reservations; MUT-95                                                                                                           |
+| SEL-T-913 | hub_change_channel          | S      | A second hub learns of a change through the change channel within the bound, and applies it once and in version order; a lost notice is repaired by the periodic re-read; MUT-96                                                                                                   |
+| SEL-T-914 | singleton_lease             | S, P   | The planner owner and the claim executor each run under a database lease with a fencing term; a delayed holder is fenced out; no two hold one term; MUT-97                                                                                                                         |
+| SEL-T-915 | two_hubs_one_database       | S, P   | L23 with two hubs, a partition from the database, a delayed notice and a restart: one admission owner per term, over-admission bounded by the margin (`MAS-INV13`, OD-13), no claim beyond the authorized credits; MUT-98                                                          |
+| SEL-T-916 | probe_output_discipline     | U, P   | Each live probe (P1..P7, P9, P10) prints only its named fields, hashes credit and account ids, replaces account names by `acct-N`, never calls the consume or switch endpoints, and a canary token, cookie or email in the stored credential never reaches its output file; MUT-99 |
+| SEL-T-917 | standing_recorded           | U, S   | A 403 whose body says suspended, billing or subscription, a usage body that names a disabled account, a confirmed second-channel check and an operator command each record a standing with a reason code, detail, since and source; a 401 alone records none; MUT-100              |
+| SEL-T-918 | standing_hard_exclusion     | U, P   | An account whose standing is not active is never bound, is not given a reset time or expiry boost, and the decision reason names the standing; MUT-101                                                                                                                             |
+| SEL-T-919 | standing_not_a_limit        | U, S   | The fleet view, picker and exporter show a suspended account as its standing (state, reason, since) and never as available or as a weekly limit; MUT-102                                                                                                                           |
+| SEL-T-920 | standing_clearing           | U, S   | A standing clears only on an active answer after its since, or by the operator; a successful call to another endpoint, a restart or a later 401-free window does not clear it; MUT-103                                                                                             |
+| SEL-T-921 | standing_excluded_from_loss | U      | An account whose standing is not active contributes no unspent limits loss and no at-risk quota; MUT-104                                                                                                                                                                           |
 
 **Mutations**:
 
-| ID     | Mutation                                                                                  | Killed by            |
-| ------ | ----------------------------------------------------------------------------------------- | -------------------- |
-| MUT-94 | a planning or admission datum is kept only in the hub's memory or a local file            | SEL-T-911, SEL-P-L23 |
-| MUT-95 | the term or epoch, a claim idempotency id or a reservation is rebuilt as 0 on restart     | SEL-T-912, SEL-P-L23 |
-| MUT-96 | a change notice is applied without its version check, or a lost notice is never repaired  | SEL-T-913            |
-| MUT-97 | a lease is renewed without its fencing term, or a lapsed holder keeps acting              | SEL-T-914, SEL-P-L23 |
-| MUT-98 | the second hub plans or claims without taking the lease                                   | SEL-T-915, SEL-P-L23 |
-| MUT-99 | a probe prints a token, a credit id in the clear or a real account name, or calls consume | SEL-T-916            |
+| ID      | Mutation                                                                                  | Killed by            |
+| ------- | ----------------------------------------------------------------------------------------- | -------------------- |
+| MUT-94  | a planning or admission datum is kept only in the hub's memory or a local file            | SEL-T-911, SEL-P-L23 |
+| MUT-95  | the term or epoch, a claim idempotency id or a reservation is rebuilt as 0 on restart     | SEL-T-912, SEL-P-L23 |
+| MUT-96  | a change notice is applied without its version check, or a lost notice is never repaired  | SEL-T-913            |
+| MUT-97  | a lease is renewed without its fencing term, or a lapsed holder keeps acting              | SEL-T-914, SEL-P-L23 |
+| MUT-98  | the second hub plans or claims without taking the lease                                   | SEL-T-915, SEL-P-L23 |
+| MUT-99  | a probe prints a token, a credit id in the clear or a real account name, or calls consume | SEL-T-916            |
+| MUT-100 | a 403 billing or suspended body is read as a 401 and records no standing                  | SEL-T-917            |
+| MUT-101 | an account with a standing other than active stays a candidate                            | SEL-T-918            |
+| MUT-102 | a suspended account is shown with a reset time or as available                            | SEL-T-919            |
+| MUT-103 | a standing is cleared by a successful call to another endpoint or by a restart            | SEL-T-920            |
+| MUT-104 | a not-active account's unspent quota counts toward the unspent limits loss                | SEL-T-921            |
 
-**Mapping.** `MAS-INV29`: property L23; tests 911 to 915. Probe output discipline (`MAS-INV22`, `MAS-CON2`): test 916.
+**Mapping.** `MAS-INV29`: property L23; tests 911 to 915. Probe output discipline (`MAS-INV22`, `MAS-CON2`): test 916. `MAS-INV30`, `MAS-AREQ8`: tests 917 to 921.
 
 <a id="sel-worked"></a>
 
