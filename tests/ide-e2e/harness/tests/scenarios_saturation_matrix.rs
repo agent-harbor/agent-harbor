@@ -306,6 +306,7 @@ fn classify_task_status_fails_fast_only_on_final_mismatch() -> Result<()> {
         ("running", "completed", TaskStatusPoll::Pending),
         ("stopping", "completed", TaskStatusPoll::Pending),
         ("stopped", "completed", TaskStatusPoll::Pending),
+        ("interrupted", "completed", TaskStatusPoll::Pending),
         ("", "completed", TaskStatusPoll::Pending),
     ];
     for (observed, expected, want) in cases {

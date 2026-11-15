@@ -1,0 +1,47 @@
+#+TITLE: The concise session report of an interrupted run hides its recorded failure and says nothing beyond the exit status was recorded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= after the launcher tests moved to =interrupted= for a non-zero exit (2026-11-14), by reading the code
+  :area: =crates/ah-cli/src/session_report.rs= (=SessionReport::next_action=)
+  :END:
+
+* Observed
+
+  =next_action= states a run's recorded failure ("next: it failed; …")
+  only when the outcome is =failed=. The guard exists so that a run an
+  operator stopped (=cancelled=, whose process tree was signalled and so
+  ended with an error) is not called "failed". Since operator decision 2
+  of 2026-11-12 an agent that exits non-zero, unstopped, settles
+  =interrupted=, and keeps its failure reason (=ah session show= and the
+  report's JSON =failure= carry it). Its concise report now takes the
+  generic branch instead: with artifacts it reads "next: nothing beyond
+  the exit status was recorded — ah session report <id> --artifacts has
+  the run's log", though a failure reason *was* recorded, and the concise
+  text shows that reason nowhere (=self.failure= is read only in the
+  =failed= branch).
+
+  =tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs=
+  (=test_a_failed_detached_launch_reports_its_own_failure_reason=) was
+  updated to the =interrupted= verdict and now asserts that the concise
+  report sends the reader to the log, which is what the code does today;
+  before, it asserted that the report stated the reason.
+
+* Expected
+
+  =specs/CLI/session.md= § =ah session report=: the concise lines say
+  what happened, and the next action names something to read only when
+  there is something. A crash that recorded why it ended has more than
+  its exit status. Either the =failed= branch also covers an
+  =interrupted= run with a recorded failure (worded as an end, not as
+  "it failed", since the run can be resumed), or the spec says why an
+  interrupted run's reason is left to =--artifacts=.
+
+* Owner
+
+  Whoever owns the session report (=specs/CLI/session.md=); the
+  =interrupted= reading is
+  [[file:../specs/Session-Activity-States.md][specs/Session-Activity-States.md]]
+  § "How an execution ends (operator decisions, 2026-11-12)", decision 2.

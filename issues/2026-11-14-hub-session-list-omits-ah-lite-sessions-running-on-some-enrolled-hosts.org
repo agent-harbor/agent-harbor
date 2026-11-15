@@ -1,0 +1,54 @@
+#+TITLE: `ah session list --server <hub>` omits live `--ah-lite` sessions running on some enrolled hosts (nixos-ci-bare-004), so the hub view is not a faithful fleet-wide picture
+
+* Issue
+  :PROPERTIES:
+  :status: open -- observed and reproduced; root cause (executor enrollment vs session registration) not yet determined
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor-cli 0.6.16 (/nix/store/a7aavfyzrr5b50px8lyiad0gwh3fafrj-agent-harbor-cli-0.6.16) driving from gpu-server-002; hub = OSS server on high-mem-server (config server alias `macbook-2012`, http://100.83.180.254:39030)
+  :area: hub session listing / executor enrollment / `ai --ah-lite` session registration (crates/ah-cli server + enrollment); surfaced while dogfooding the fleet issue-fixing campaign through `--ah-lite`
+  :END:
+
+* Observed
+
+  Driving an issue-fixing campaign whose sessions are launched through `ai --ah-lite`
+  (so each is AH-recorded), I compared the hub's session list against the tmux ground
+  truth on each host. The hub view is incomplete:
+
+  - `ah session list --server macbook-2012` reliably lists sessions on gpu-server-002
+    and nixos-ci-bare-001 (e.g. `gpu-server-002:m-dev-manager@main-manager`,
+    `nixos-ci-bare-001:hub-auth@subs-mgr`).
+  - It lists **zero** sessions for nixos-ci-bare-004, although that host had, at the same
+    moment, 3 live `--ah-lite` fix windows in its tmux session `ai`
+    (`fix-linux-shim-records-no-in-tree-socket-cre@m-dev-manager` plus two
+    `@repro-issues` windows), each showing the AH footer (`Ctrl+^ to execute AH commands`),
+    i.e. each is an AH-wrapped session.
+  - Reproduced twice, ~20 min apart, with the fix window demonstrably running (building and
+    testing) in tmux both times.
+
+* Impact
+
+  The operator's stated goal is to follow fleet sessions through Agent Harbor's surfaces
+  rather than tmux (docs: `ah-lib`/fleet migration). A hub session list that silently omits
+  a host's sessions breaks that: those sessions cannot be observed, attached, prompted or
+  stopped through the hub, and a manager comparing the hub against tmux sees a false
+  "no sessions here". It also means `ah session prompt/attach --server <hub>` cannot steer
+  those sessions (we fell back to `tmux send-keys` on the host).
+
+* Expected
+
+  Per Remote-Mode.md (Connected Servers / federated dashboard) and Self-Hosted-Fleet.md,
+  `ah session list --server <hub>` should enumerate the sessions of every enrolled executor,
+  so the hub view is a faithful superset of what each host's tmux shows. Either the host must
+  be enrolled and its `--ah-lite` sessions registered with the hub, or the tool must report
+  the host as unreachable/unenrolled rather than silently showing nothing.
+
+* Investigation notes (for the fixer)
+
+  - `ah executor list --server macbook-2012` was run but its output was inconclusive to the
+    filing agent (no clear per-host rows parsed); determining whether nixos-ci-bare-004 is an
+    enrolled executor at all is the first step.
+  - Two candidate causes: (a) nixos-ci-bare-004's enrollment daemon is not enrolled with this
+    hub (expected-config, in which case the fix is enrollment + a clearer "unenrolled" signal);
+    (b) it is enrolled but its `ai --ah-lite` sessions do not register their session with the
+    hub. nixos-ci-bare-001 and gpu-server-002 register, so the difference is host-local.
+  - Owner per the fleet division of labour: the AH-stabilization manager (`agent-upgrades`).

@@ -1198,6 +1198,9 @@ impl RunScriptArgs {
 /// this run had to create for a run that does not keep it is removed
 /// afterwards, so the profile is free again.
 async fn internal_run() -> Result<()> {
+    // Take the daemon's attestation key out of the environment before
+    // anything is started (`crate::browser_handoff::daemon_host_attestation_key`).
+    let _ = crate::browser_handoff::daemon_host_attestation_key();
     let mut input = String::new();
     std::io::stdin()
         .take(crate::browser_session::MAX_INTERNAL_RUN_REQUEST_BYTES)

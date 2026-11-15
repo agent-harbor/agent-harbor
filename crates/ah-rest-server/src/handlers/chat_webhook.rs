@@ -63,6 +63,12 @@ use axum::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The largest webhook body `POST /api/v1/chat/{network}/webhook/{secret}`
+/// reads (2 MiB, axum's default request body limit, made explicit). A larger
+/// delivery is refused with `413 Payload Too Large` before any handler runs:
+/// before the signature check, the delivery record and the badge ledger.
+pub const CHAT_WEBHOOK_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
 /// Networks the unified webhook handler accepts.
 const SUPPORTED_NETWORKS: &[&str] = &[
     "telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "zulip",
@@ -792,6 +798,24 @@ async fn handle_github(
             "chat_webhook/github: signature verification failed; returning 401"
         );
         return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Public-Telemetry-Badges M3: a verified merged `pull_request` confirms
+    // the badge ledger's rows of that request, and nothing else. It runs
+    // before the delivery is recorded as seen so a ledger failure (500) is
+    // processed again on GitHub's redelivery; a repeat changes nothing.
+    // Every other outcome falls through, so the answer does not depend on
+    // whether the ledger held the request.
+    if let Some(retry) = crate::badge_forge_webhook::apply_verified_delivery(
+        &state,
+        &install,
+        ah_rest_api_contract::BadgeForgeKind::Github,
+        event_type_header.as_deref().unwrap_or(""),
+        &body,
+    )
+    .await
+    {
+        return retry;
     }
 
     // Step 4: INSERT OR IGNORE into chat_webhook_deliveries (AFTER the
@@ -1655,6 +1679,20 @@ async fn handle_gitlab(
             "chat_webhook/gitlab: signature verification failed; returning 401"
         );
         return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Public-Telemetry-Badges M3: a verified `merge_request` merge confirms
+    // the badge ledger's rows of that request (see the GitHub handler).
+    if let Some(retry) = crate::badge_forge_webhook::apply_verified_delivery(
+        &state,
+        &install,
+        ah_rest_api_contract::BadgeForgeKind::Gitlab,
+        "",
+        &body,
+    )
+    .await
+    {
+        return retry;
     }
 
     // Step 4: INSERT OR IGNORE into chat_webhook_deliveries (AFTER the

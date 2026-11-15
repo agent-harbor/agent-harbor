@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-11-07
+last_updated: 2026-11-14
 ---
 
 # Public Telemetry Badges
@@ -338,13 +338,75 @@ or `/finalize`:
      of them opts out or is hidden, and one only an excluded organization observed does not.
 3. **Optional Forge Webhook Verification**:
    When a repository has the Agent Harbor GitHub App or GitLab webhook configured, an incoming
-   `pull_request` (`action = closed`, `merged = true`) or `push` event computes
-   `repo_fingerprint` and looks up `(repo_fingerprint, pr_number)` or `(repo_fingerprint, commit_sha)`
-   in `badge_attributed_prs` / `badge_attributed_commits`:
+   `pull_request` (`action = closed`, `merged = true`) or `merge_request` (`action = merge`)
+   event computes `repo_fingerprint` and looks up `(repo_fingerprint, forge_kind, pr_number)`
+   in `badge_attributed_prs`, together with the merged head commit:
    - If a matching row **already exists** (meaning an Agent Harbor session created that commit or
      PR), the row is marked `forge_verified = true` and `status = 'merged'`.
    - If no matching row exists in the Agent Harbor session tables, the webhook event is **ignored**.
      General user commits or PRs created outside Agent Harbor are never inserted.
+
+   The rules of the confirmation (badge milestone M3):
+   - **Where deliveries arrive and how they are authenticated.** The forge confirmation rides on
+     the deliveries the Agent Harbor GitHub App and GitLab integration already send to
+     `POST /api/v1/chat/{github|gitlab}/webhook/{secret}`: no separate endpoint or secret is
+     registered. The handler resolves the install by the URL secret and verifies the delivery
+     against the install's signing secret before it reads anything else from it: GitHub's
+     `X-Hub-Signature-256` (`sha256=` HMAC-SHA256 of the raw body under the App's webhook
+     secret), GitLab's `webhook-signature` (`t=<ts>,v1=` HMAC-SHA256 of `t=<ts>.<body>`, at most
+     5 minutes old) or legacy `X-Gitlab-Token` (the hook's secret token), each compared in
+     constant time. A missing or wrong signature is refused with `401` and writes nothing; a body
+     over 2 MiB is refused with `413` before the handler runs.
+   - **Repository.** Every remote the payload names for the request's repository (GitHub
+     `repository.clone_url`, `ssh_url`, `html_url`, `git_url`, the base repository; GitLab
+     `project.git_http_url`, `git_ssh_url`, `web_url`, the target project) is canonicalized as
+     sessions canonicalize theirs (§1), so an SSH and an HTTPS spelling give one
+     `repo_fingerprint`. The remotes must agree, and the repository must be on the install's
+     forge host (the host of its `platform_base_url`, else `github.com` or `gitlab.com`), so a
+     self-managed instance cannot speak for another host's repositories. The canonical remote is
+     hashed at once: the repository name, its URLs and the request title are never stored or
+     logged.
+   - **Matching.** A row matches when its repository, forge and number are the event's (GitHub
+     `number`, GitLab `iid`) and the merged head (`pull_request.head.sha`,
+     `object_attributes.last_commit.id`) is a commit an Agent Harbor session of the row's user
+     produced or last saw on the request: the row's `latest_head_sha`, or a commit of the
+     user's commit ledger in that repository. A merge of a head no session of the user produced
+     or saw is ignored, as is a merge whose payload is malformed. The event confirms every
+     user's matching row (the forge's statement is about the request), and drops the
+     materialized rollups of the users whose rows changed, in the same transaction.
+   - **Merge time.** A confirmed row keeps the earliest of its own merge time and the forge's:
+     GitHub's `pull_request.merged_at`, never later than the delivery's receipt; GitLab's
+     payload carries none, so the receipt time.
+   - **Replays.** Confirming a confirmed row changes nothing, so a repeated or redelivered event
+     is idempotent; the install's delivery id is recorded after the ledger write, so a delivery
+     whose ledger write failed (answered `500`) is processed again when the forge redelivers it.
+   - **Answer.** A verified delivery is answered as the integration answers any other, whether
+     or not a row matched, so a webhook cannot probe the ledger.
+   - **`push` events** are not consumed: a commit row has no merge state to confirm, and nothing
+     on the badge counts a confirmed commit.
+   - **Ledger timing.** The ledger rows a confirmation matches are written at recording ingest,
+     when the session's attribution frames reach the server (`append` or `/finalize`, the
+     opening of this section), not when a badge rollup is next materialized; so a merge
+     delivered after the frames of the session that opened the request matches its row. A merge
+     delivered before any session's frames named the request matches nothing and, by the rule
+     above, is not kept for later. An `append` records the attribution events of its batch,
+     retransmitted frames included, and `/finalize` those of the whole recording before the
+     recording is marked finalized, so a commit and its patch id or message digest event that
+     two batches separated are joined at the latest then. The writes are the ledger's own
+     idempotent ones: re-ingesting frames changes no row, and the rows are those a replay of
+     the same events would write. A failed ledger write answers the `append` or `/finalize`
+     with `500` after the frames are stored, so the client's resend redoes it. A session of an
+     organization its owner hid (§ "Badge Scope Across Organizations") is recorded under that
+     organization: by the organization rule above its rows do not count while it stays hidden,
+     and they count once the owner shows it again, which the uploaded frames could not give back
+     later (they are not among the stored session events a materialization replays). Such an
+     observation takes no row over from another organization: a row moves only to a feeding
+     session's organization. A session of an organization that opted out of badges records
+     nothing. Events that reach the server other than
+     as recording frames (events the server records for a session it runs itself, such as
+     its own Git capture of the session's workspace) are written when
+     the owner's rollup is next materialized, which replays the owner's stored session events
+     through the same writes.
 
 ---
 
@@ -483,6 +545,11 @@ Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via RE
   "hidden_org_ids": ["6f1c2a9e-0b7d-4c55-9a43-2d8e7b1f0c3a"]
 }
 ```
+
+`require_forge_verified_commits` (default `false`) restricts the badge's request counters to
+requests a forge webhook confirmed merged (§2 item 3): when it is on, a request no webhook
+confirmed counts nowhere on the badge (neither opened nor merged, nor towards the active
+repositories); saving it invalidates the materialized rollup like any other setting.
 
 `hidden_org_ids` lists the organizations the user hid from their badge (§ "Badge Scope
 Across Organizations"); it defaults to empty and is stored sorted and without duplicates.

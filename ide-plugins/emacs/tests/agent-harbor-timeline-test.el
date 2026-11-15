@@ -5,6 +5,16 @@
 
 ;;; Code:
 
+;; Refuse to run outside tests/run-isolated.sh, before any plugin code loads:
+;; HOME must be inside the runner's isolated root, AH_IDE_TEST_ISOLATED, so
+;; nothing a test or a library it loads writes under ~ reaches the real home.
+(let ((root (getenv "AH_IDE_TEST_ISOLATED")))
+  (unless (and root (> (length root) 0)
+               (string-prefix-p (file-name-as-directory root)
+                                (file-name-as-directory (expand-file-name "~"))))
+    (error "Refusing to run: HOME=%s is not inside an isolated test root; run ide-plugins/emacs/tests/run-isolated.sh"
+           (expand-file-name "~"))))
+
 (require 'ert)
 (require 'agent-harbor-timeline)
 

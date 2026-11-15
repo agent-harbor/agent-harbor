@@ -908,8 +908,7 @@ pub fn command_received_forwarded_signal(
 /// for any of these signals: a `kill(2)`, the terminal's Ctrl-C and its
 /// hangup all arrive with `si_code` 0 and `si_pid` set (to the sender, or to
 /// the process that wrote the `^C` or closed the terminal; measured on
-/// Darwin 25.5,
-/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`).
+/// Darwin 25.5, `specs/CLI/server.md` § Signals and exit status).
 /// So the rule reads what it can:
 ///
 /// - a signal from `tree_sender` (the command supervisor the launcher runs

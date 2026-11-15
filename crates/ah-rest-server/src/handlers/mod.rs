@@ -24,6 +24,7 @@ pub mod chat_test;
 pub mod chat_tools;
 pub mod chat_webhook;
 pub mod config_reload;
+pub mod context_breakdown;
 pub mod context_files;
 pub mod history;
 pub mod screen_activity;

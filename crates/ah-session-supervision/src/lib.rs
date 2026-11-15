@@ -16,7 +16,10 @@ pub mod recovery_registry_report;
 pub mod requirements;
 pub mod runtime;
 
-pub use canonical_launch::{CanonicalLaunchIntent, CanonicalLaunchPolicyInputs};
+pub use canonical_launch::{
+    CanonicalLaunchIntent, CanonicalLaunchPolicyInputs, WORKSPACE_BINDING_SETTING, WORKSPACE_BOUND,
+    WORKSPACE_BRANCH_SETTING, WORKSPACE_PROVISIONAL, capsule_is_provisional, workspace_branch_id,
+};
 pub use capability_selection::{
     ACP_CLIENT_INTEGRATION, AGENT_EXECUTABLE_SETTING, AdmissionCapability,
     CAPABILITY_SELECTION_SETTING, NATIVE_CLI_INTEGRATION, admission_capability,

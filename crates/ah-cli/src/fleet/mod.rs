@@ -39,6 +39,8 @@
 //! [`EnrollmentEntry::last_error`] and `ah login status` reads it back off
 //! disk.
 
+pub mod declared;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,6 +84,11 @@ pub struct FleetContext {
     /// row and removes every auto row, so the machine stays signed in and able
     /// to reach the fleet while contributing no capacity.
     pub accept_remote_tasks: bool,
+    /// The `[servers.<name>] enroll = true` declarations of the merged
+    /// configuration (Self-Hosted-Fleet.md §3.2.1). Their rows are wanted
+    /// whether or not a session exists; only the daemon's context
+    /// ([`FleetContext::for_daemon`]) may exchange their keys for sessions.
+    pub declared: declared::DeclaredEnrollments,
 }
 
 impl FleetContext {
@@ -93,7 +100,43 @@ impl FleetContext {
     pub fn for_host(config: &crate::config::ConfigResult) -> Result<Self> {
         let credentials_dir = crate::login::credentials_dir(config)
             .context("resolve credentials dir for fleet reconciliation")?;
-        Self::for_resolved(&config.resolved_json, &credentials_dir)
+        let mut ctx = Self::for_resolved(&config.resolved_json, &credentials_dir)?;
+        ctx.declared = declared::DeclaredEnrollments::from_config(config);
+        Ok(ctx)
+    }
+
+    /// [`FleetContext::for_host`] for the per-user daemon: the one context
+    /// that signs in for a declared enrollment by exchanging its API key.
+    pub fn for_daemon(config: &crate::config::ConfigResult) -> Result<Self> {
+        let credentials_dir = crate::login::credentials_dir(config)
+            .context("resolve credentials dir for fleet reconciliation")?;
+        let mut ctx = Self::for_resolved(&config.resolved_json, &credentials_dir)?;
+        ctx.declared =
+            declared::DeclaredEnrollments::from_config(config).with_exchange(credentials_dir);
+        Ok(ctx)
+    }
+
+    /// Re-read `daemon.accept-remote-tasks` and the declarations from the
+    /// host configuration, keeping everything process-scoped (the state
+    /// directory, the session path, the exchange state). A configuration that
+    /// cannot be loaded leaves the context as it was.
+    pub fn refresh_from_host_config(&mut self) {
+        match crate::config::load_host_config() {
+            Ok(config) => self.refresh_from_config(&config),
+            Err(err) => warn!(
+                component = "ah-fleet-reconcile",
+                error = %format!("{err:#}"),
+                "could not re-read the host configuration; reconciling with the values this \
+                 daemon already holds"
+            ),
+        }
+    }
+
+    /// [`FleetContext::refresh_from_host_config`] against a loaded configuration.
+    pub fn refresh_from_config(&mut self, config: &crate::config::ConfigResult) {
+        self.accept_remote_tasks = accept_remote_tasks_from_resolved(&config.resolved_json);
+        self.declared =
+            declared::DeclaredEnrollments::from_config(config).refreshed_from(&self.declared);
     }
 
     /// [`FleetContext::for_host`]'s body, taking the merged configuration
@@ -118,6 +161,7 @@ impl FleetContext {
             paths,
             session_path: SessionStore::path_in(credentials_dir),
             accept_remote_tasks: accept_remote_tasks_from_resolved(resolved_json),
+            declared: declared::DeclaredEnrollments::default(),
         })
     }
 }
@@ -180,6 +224,16 @@ pub struct ReconcileSummary {
     pub operator_rows_untouched: Vec<String>,
     /// Per-row failures. Recorded on the row; never fatal.
     pub failures: Vec<ReconcileFailure>,
+    /// Servers whose enrollment the configuration declares
+    /// (`[servers.<name>] enroll = true`, Self-Hosted-Fleet.md §3.2.1). The
+    /// declaration keeps them signed in and enrolled; `ah logout` reads this
+    /// to say so.
+    #[serde(default)]
+    pub declared: Vec<String>,
+    /// Declared servers this pass signed in to by exchanging their API key.
+    /// Empty on a steady-state start, like [`Self::minted`].
+    #[serde(default)]
+    pub signed_in: Vec<String>,
 }
 
 impl ReconcileSummary {
@@ -340,6 +394,13 @@ fn staged_capability_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
     }
 }
 
+/// Whether a pass would mint for `name`: no usable SVID and no redeemable
+/// capability staged (§2.4.2 step 4). The declared-enrollment step asks this
+/// before it decides whether the session needs a fresh token.
+pub(crate) fn needs_mint(paths: &EnrollmentPaths, name: &str) -> bool {
+    !identity_material_is_usable(paths, name) && !staged_capability_is_usable(paths, name)
+}
+
 /// Run one reconciliation pass and persist the result.
 ///
 /// Returns the summary **and** the registry as saved, so the caller can bring
@@ -363,13 +424,21 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
     let mut registry = EnrollmentRegistry::load_or_default(&registry_path)
         .with_context(|| format!("load {}", registry_path.display()))?;
 
-    let store = SessionStore::load(&ctx.session_path)
-        .with_context(|| format!("load platform session store {}", ctx.session_path.display()))?;
-
     let mut summary = ReconcileSummary {
         accept_remote_tasks: ctx.accept_remote_tasks,
+        declared: ctx.declared.entries.iter().map(|decl| decl.url.clone()).collect(),
         ..ReconcileSummary::default()
     };
+
+    // --- Declared enrollments: sign in first (Self-Hosted-Fleet.md §3.2.1) --
+    //
+    // Before the store is read, so a session this step stores is the one the
+    // rest of the pass sees. Mint-averse: a declared server that has a session
+    // and a usable SVID is not touched.
+    let declared_failures = sign_in_declared(ctx, &registry, &mut summary).await;
+
+    let store = SessionStore::load(&ctx.session_path)
+        .with_context(|| format!("load platform session store {}", ctx.session_path.display()))?;
 
     // --- Desired auto rows -------------------------------------------------
     //
@@ -398,32 +467,22 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
         }
     }
 
-    // --- Auto rows whose session is gone ----------------------------------
-    //
-    // Removed first, so a row the user signed out of cannot count as the live
-    // holder of an executor below and park the row that should replace it.
-    let orphaned: Vec<String> = registry
-        .enrollments
-        .iter()
-        .filter(|row| row.is_daemon_owned() && !desired.iter().any(|(name, _)| name == &row.name))
-        .map(|row| row.name.clone())
-        .collect();
-    for name in orphaned {
-        registry.remove(&name);
-        wipe_identity_material(ctx, &name);
-        info!(
-            component = "ah-fleet-reconcile",
-            enrollment = %name,
-            "auto enrollment removed and its identity material wiped"
-        );
-        summary.removed.push(name);
-    }
+    let mut desired_names: Vec<String> = desired.iter().map(|(name, _)| name.clone()).collect();
 
     // --- Rows that duplicate another row's executor ------------------------
     //
     // Decided before any mint: minting for a duplicate is what supersedes the
-    // live row's SVID (see `duplicate_auto_rows`).
-    let parked = duplicate_auto_rows(&ctx.paths, &registry);
+    // live row's SVID (see `duplicate_auto_rows`). Only auto rows that still
+    // have a session count here, so a row the user signed out of (removed
+    // below) cannot count as the live holder of an executor and park the row
+    // that should replace it. The check after the mints sees every row.
+    let parked = {
+        let mut with_sessions = registry.clone();
+        with_sessions
+            .enrollments
+            .retain(|row| !row.is_daemon_owned() || desired_names.contains(&row.name));
+        duplicate_auto_rows(&ctx.paths, &with_sessions)
+    };
 
     for (name, session) in desired {
         // §2.4.4: the daemon has no authority over a row a human asserted.
@@ -438,6 +497,16 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
             park_duplicate(ctx, &mut registry, &name, keeper);
             summary.parked.push(name);
             continue;
+        }
+
+        // A declared server whose sign-in failed this pass: the stored
+        // session is the one that just failed, so minting with it would only
+        // replace the real reason with a 401.
+        if let Some(error) = declared_failures.get(&session.server) {
+            if needs_mint(&ctx.paths, &name) {
+                record_declared_failure(&mut registry, &mut summary, &name, &session.server, error);
+                continue;
+            }
         }
 
         match ensure_auto_row(ctx, &mut registry, &name, session).await {
@@ -456,6 +525,9 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
                     "automatic fleet enrollment failed; recorded on the row and not escalated"
                 );
                 record_failure(&mut registry, &name, &session.server, &error);
+                if ctx.declared.find(&session.server).is_some() {
+                    ctx.declared.note_failure(&session.server);
+                }
                 summary.failures.push(ReconcileFailure {
                     name,
                     server: session.server.clone(),
@@ -463,6 +535,88 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
                 });
             }
         }
+    }
+
+    // --- Declared enrollments with no session -----------------------------
+    //
+    // The declaration wants the row even without a session: the sign-in above
+    // failed, or this pass may not sign in (`ah logout` runs one in-process).
+    // A row with usable identity keeps running on it; one without carries the
+    // reason, so `ah login status` explains the machine that is not enrolled.
+    if ctx.accept_remote_tasks {
+        for decl in &ctx.declared.entries {
+            if store.find_for_url(&decl.url).is_some() {
+                continue;
+            }
+            let Ok(name) = derive_name_from_server(&decl.url) else {
+                continue;
+            };
+            if desired_names.contains(&name) {
+                continue;
+            }
+            desired_names.push(name.clone());
+            if registry.get(&name).is_some_and(|row| !row.is_daemon_owned()) {
+                summary.operator_rows_untouched.push(name);
+                continue;
+            }
+            if let Some(error) = declared_failures.get(&decl.url) {
+                record_declared_failure(&mut registry, &mut summary, &name, &decl.url, error);
+            } else if needs_mint(&ctx.paths, &name) {
+                let error = format!(
+                    "server '{}': waiting for the per-user daemon to sign in with the declared \
+                     API key",
+                    decl.catalog_name
+                );
+                record_declared_failure(&mut registry, &mut summary, &name, &decl.url, &error);
+            } else if registry.get(&name).is_some() {
+                summary.enrolled.push(name);
+            }
+        }
+        // An entry that sets `enroll` but cannot be honoured: the diagnostic
+        // goes on the row of the server it names, so it is not lost in a log.
+        for error in &ctx.declared.errors {
+            warn!(
+                component = "ah-fleet-reconcile",
+                error = %error.message,
+                "a declared fleet enrollment is misconfigured"
+            );
+            let Some(url) = error.url.as_deref() else {
+                summary.failures.push(ReconcileFailure {
+                    name: String::new(),
+                    server: String::new(),
+                    error: error.message.clone(),
+                });
+                continue;
+            };
+            let Ok(name) = derive_name_from_server(url) else {
+                continue;
+            };
+            if registry.get(&name).is_some_and(|row| !row.is_daemon_owned()) {
+                continue;
+            }
+            if !desired_names.contains(&name) {
+                desired_names.push(name.clone());
+            }
+            record_declared_failure(&mut registry, &mut summary, &name, url, &error.message);
+        }
+    }
+
+    // --- Auto rows whose session is gone ----------------------------------
+    let orphaned: Vec<String> = registry
+        .enrollments
+        .iter()
+        .filter(|row| row.is_daemon_owned() && !desired_names.iter().any(|name| name == &row.name))
+        .map(|row| row.name.clone())
+        .collect();
+    for name in orphaned {
+        registry.remove(&name);
+        wipe_identity_material(ctx, &name);
+        info!(
+            component = "ah-fleet-reconcile",
+            enrollment = %name,
+            "auto enrollment removed and its identity material wiped"
+        );
+        summary.removed.push(name);
     }
 
     // A mint above can create a duplicate the first check could not see: a
@@ -498,6 +652,62 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
         .with_context(|| format!("save {}", registry_path.display()))?;
 
     Ok((summary, registry))
+}
+
+/// Sign in for every declared enrollment that needs it (Self-Hosted-Fleet.md
+/// §3.2.1), returning the failures by server URL.
+///
+/// Runs only with exchange authority (the per-user daemon) and only while
+/// `daemon.accept-remote-tasks` lets the machine contribute. A server an
+/// operator row owns is skipped: the daemon has no authority there (§2.4.4).
+async fn sign_in_declared(
+    ctx: &FleetContext,
+    registry: &EnrollmentRegistry,
+    summary: &mut ReconcileSummary,
+) -> std::collections::BTreeMap<String, String> {
+    let mut failures = std::collections::BTreeMap::new();
+    if !ctx.accept_remote_tasks || !ctx.declared.exchanges() {
+        return failures;
+    }
+    for decl in &ctx.declared.entries {
+        let Ok(name) = derive_name_from_server(&decl.url) else {
+            continue;
+        };
+        if registry.get(&name).is_some_and(|row| !row.is_daemon_owned()) {
+            continue;
+        }
+        let needs_token = needs_mint(&ctx.paths, &name);
+        match ctx.declared.ensure_session(decl, &ctx.session_path, needs_token).await {
+            Ok(true) => summary.signed_in.push(decl.url.clone()),
+            Ok(false) => {}
+            Err(error) => {
+                warn!(
+                    component = "ah-fleet-reconcile",
+                    server = %decl.url,
+                    error = %error,
+                    "declared fleet enrollment could not sign in; recorded on the row"
+                );
+                failures.insert(decl.url.clone(), error);
+            }
+        }
+    }
+    failures
+}
+
+/// Record a declared enrollment's failure on its row and in the summary.
+fn record_declared_failure(
+    registry: &mut EnrollmentRegistry,
+    summary: &mut ReconcileSummary,
+    name: &str,
+    server: &str,
+    error: &str,
+) {
+    record_failure(registry, name, server, error);
+    summary.failures.push(ReconcileFailure {
+        name: name.to_string(),
+        server: server.to_string(),
+        error: ah_rest_api_contract::redaction::redact_secrets(error),
+    });
 }
 
 /// Outcome of bringing one auto row in line.
@@ -1263,6 +1473,26 @@ async fn remint_auto_enrollment(
             "enrollment '{name}' duplicates '{keeper}', which holds the same executor; \
              it is parked and will not re-mint"
         )));
+    }
+
+    // A declared enrollment signs in again when it has to (Self-Hosted-Fleet.md
+    // §3.2.1): this is about to mint, so the session must hold a usable token.
+    // A failure here is left to the mint below to report, with the session
+    // that is there.
+    if let Some(decl) = ctx
+        .declared
+        .entries
+        .iter()
+        .find(|decl| derive_name_from_server(&decl.url).is_ok_and(|derived| derived == name))
+    {
+        if let Err(error) = ctx.declared.ensure_session(decl, &ctx.session_path, true).await {
+            warn!(
+                component = "ah-fleet-reconcile",
+                enrollment = %name,
+                error = %error,
+                "declared fleet enrollment could not sign in before its re-mint"
+            );
+        }
     }
 
     let store = SessionStore::load(&ctx.session_path)

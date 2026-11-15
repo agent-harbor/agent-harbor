@@ -1,0 +1,55 @@
+#+TITLE: Parity Wiki Root Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0
+  :last_updated: 2026-11-13
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Index split detail pages
+  :related_specs: ah-lib/specs/Milestones-Files.md
+  :END:
+
+* Milestones
+
+** M0: Stub with a valid status
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :milestone_file: milestones/implementation/M000-bootstrap.milestones.org
+   :END:
+
+** M1: Stub with an invalid status
+   :PROPERTIES:
+   :status: started
+   :milestone_file: milestones/implementation/M001-identity.milestones.org
+   :END:
+
+** M2: Stub without a status
+   :PROPERTIES:
+   :milestone_file: milestones/implementation/M002-other.milestones.org
+   :END:
+
+*** Unexpected Stub Child
+    Stub children are not checked.
+
+** M3: Inline body in a wiki root
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Notes
+    Allowed.
+
+* Milestone Groups
+
+** Foundation
+   | Milestone | Status | Page |
+   |---+---+---|
+   | M0 | in_progress | [[./milestones/implementation/M000-bootstrap.milestones.org][M0]] |
+
+* Milestone Wiki Layout
+  Explanatory.

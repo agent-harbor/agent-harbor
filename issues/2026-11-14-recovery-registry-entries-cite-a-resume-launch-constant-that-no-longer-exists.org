@@ -1,0 +1,51 @@
+#+TITLE: Recovery registry entries cite a resume_launch.rs constant that no longer exists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ d659269287e
+  :area: crates/ah-recovery-capability/src/registry.rs
+  :END:
+
+* Observed
+
+  Five native CLI entries of the recovery capability registry list, among the
+  sources they were read from, =ah-cli resume_launch.rs RESUME_OPTION
+  (`--resume <id>`)=: Copilot, Cursor Agent CLI, Amp, Muse and AntiGravity
+  (=copilot_native=, =cursor_cli_native=, =amp_native=, =muse_native=,
+  =antigravity_cli_native=). =crates/ah-cli/src/resume_launch.rs= has no
+  =RESUME_OPTION= and no generic =--resume <id>= spelling: since M2 P2 its
+  =agent_resume_args= renders the registry's own recipe
+  (=Registry::native_resume=). So the source no longer states what the entry
+  cites it for, and for Amp, Muse and AntiGravity the cited spelling is not the
+  entry's recipe at all (=amp threads continue <id>=, =muse resume <id>=,
+  =agy --conversation=<id>=).
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §6 has each capability field taken from
+  a cited source, and the registry's module documentation says "Each entry's
+  `sources` names the code and spec it was read from". A source that no longer
+  exists, or that states a different spelling, is not one the entry was read
+  from.
+
+* Evidence
+
+  =grep -rn RESUME_OPTION crates= on d659269287e finds only the five source
+  strings in =registry.rs=. The Qwen Code entry carried the same source; M2 P5
+  removed it there while lifting that entry's =Blocked= disposition, which
+  changed its revision anyway.
+
+* Suggested direction
+
+  Replace each stale source with what the entry was read from, in one change
+  per entry. Any change to an entry changes its revision id, so each change
+  restates the compatible migrations of the revisions production builds
+  recorded (=COMPATIBLE_MIGRATIONS=, SS-8); for an entry with an undeclared
+  tested range no probe ever selected it, so no pair is needed.
+
+* Related
+
+  - =milestones/Agent-Session-Supervision.milestones.org= M2 (the registry and
+    its migration table).

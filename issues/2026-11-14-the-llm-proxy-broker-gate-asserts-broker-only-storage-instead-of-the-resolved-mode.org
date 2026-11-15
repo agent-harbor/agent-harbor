@@ -1,0 +1,67 @@
+#+TITLE: The LLM proxy's broker gate asserts broker-only credential storage instead of the resolved mode, so a granted session with os-keychain storage passes the isolation profile
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 2e1e79179
+  :area: crates/llm-api-proxy/src/credential_broker.rs, crates/ah-cli/src/agent/start.rs, crates/ah-credential-broker/src/isolation.rs
+  :END:
+
+* Observed
+
+  `crates/llm-api-proxy/src/credential_broker.rs` builds the third-party-grant
+  `CredentialIsolationProfile` with a constant
+  (`storage_mode: CredentialStorageMode::BrokerOnly`, in both the
+  handshake-directory branch and the no-broker branch). The resolved
+  `credentials.storage` never reaches it: the launcher calls
+  `resolve_credential_storage` in `crates/ah-cli/src/agent/start.rs` only for its
+  refusals and discards the mode it returns (`Ok(())`).
+
+  The grant floor does not make the constant true. `credentials.storage` has
+  `GrantFloor::Forbid { forbidden: "plaintext", floor: "broker-only" }`
+  (`crates/ah-config-types/src/policy_floor.rs`): under a grant `plaintext` is
+  refused and an absent key becomes `broker-only`, but an explicit
+  `os-keychain` or `encrypted-file` stands ("any other value stands"). So a
+  granted session configured with `credentials.storage = "os-keychain"` is
+  launched, and `CredentialIsolationProfile::establish`'s
+  `StorageModeIsNotBrokerOnly` refusal (`credential_storage_not_broker_only`)
+  can never fire on that path. (Inferred from the code; no session was run.)
+
+* Expected
+
+  The profile type's own contract (`crates/ah-credential-broker/src/isolation.rs`,
+  `CredentialIsolationProfile`): "`storage_mode` comes from the resolved
+  configuration. Nothing here is a value a caller invents to satisfy a type ... a
+  field populated by a constant satisfies a type without satisfying a
+  requirement". The requirement it serves is the platform's Third-Party Web
+  Integration spec, § Third-party grant credential isolation profile
+  (platform-private): for a grant session the BYOS credential is exposed only to
+  the broker and "never via env vars or readable files", and its M18 records
+  `credentials.storage` as pinned to `broker-only` under a grant. Either the
+  resolved mode must reach the profile, or the floor must pin the key (refuse
+  every value but `broker-only`) so that the constant is true by construction.
+
+* Evidence
+
+  - `rg -n 'storage_mode' crates/llm-api-proxy/src/credential_broker.rs`: two
+    constant `BrokerOnly` assignments.
+  - `rg -n 'resolve_credential_storage' crates`: callers are the launch check in
+    `start.rs` (result discarded), `ah config --explain-security` and a broker
+    test; no caller passes the mode to `llm-api-proxy`.
+  - `grant_violation` for `GrantFloor::Forbid` in `policy_floor.rs` refuses only
+    the `forbidden` spelling.
+
+* Suggested direction
+
+  Pinning the floor (`GrantFloor::Pin { required: "broker-only" }`) is the
+  smaller change and matches the M18 wording; passing the resolved mode to the
+  proxy keeps the profile's observation honest whatever the floor says. Doing
+  both makes the refusal reachable and tested. Which one is intended is the
+  platform spec's call.
+
+* Related
+
+  Found while planning Department SaaS Connectors M7 (the connector broker, M7c,
+  may reuse this gate). `issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`
+  concerns the same key but a different defect.

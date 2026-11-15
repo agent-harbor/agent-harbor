@@ -1,0 +1,47 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-mcp-connector"
+description = "The stdio MCP server that hosts the built-in Department SaaS connectors, with the proxy-aware HTTP client their handlers call SaaS APIs through"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Test-only surface: the API base-URL override, the fixture-replay HTTP mock
+# server, the TLS-intercepting proxy fixture and the `fixture` connector the
+# binary serves in tests. NOT in `default`, and nothing outside this crate's
+# own dev-dependency enables it: an override of where a connector sends its
+# credential must not exist in a build a workspace can launch
+# (Department-SaaS-Connectors.md § The connector server).
+test-hooks = ["dep:rcgen", "dep:tokio-rustls"]
+
+[lib]
+name = "ah_mcp_connector"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-mcp-connector"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+# test-hooks only: the per-test CA and leaf certificates, and the TLS server
+# side of the intercepting proxy fixture.
+rcgen = { workspace = true, optional = true }
+tokio-rustls = { version = "0.26", optional = true }
+
+[dev-dependencies]
+ah-mcp-connector = { path = ".", features = ["test-hooks"] }
+tempfile = { workspace = true }

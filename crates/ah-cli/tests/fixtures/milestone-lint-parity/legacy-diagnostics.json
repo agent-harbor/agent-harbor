@@ -1,0 +1,648 @@
+{
+  "fleet-plan-snapshot.parity.org": {
+    "errors": [],
+    "warnings": []
+  },
+  "fleet-plan-snapshot.parity.org#crlf": {
+    "errors": [],
+    "warnings": []
+  },
+  "inline-valid.parity.org": {
+    "errors": [],
+    "warnings": []
+  },
+  "inline-valid.parity.org#crlf": {
+    "errors": [],
+    "warnings": []
+  },
+  "inline-violations.parity.org": {
+    "errors": [
+      {
+        "rule_id": null,
+        "line": 2,
+        "message": "Found '#+PROPERTY: next_steps' - must use :PROPERTIES: block syntax instead"
+      },
+      {
+        "rule_id": "document.properties",
+        "line": 9,
+        "message": "Document section missing required property: :next_steps: "
+      },
+      {
+        "rule_id": "document.last-updated",
+        "line": 11,
+        "message": "Invalid date format '2026-1-5', expected YYYY-MM-DD"
+      },
+      {
+        "rule_id": "document.current-milestone",
+        "line": 12,
+        "message": "Invalid milestone format 'milestone one', expected an ID like M0, F.13, S.2, or IP-M1"
+      },
+      {
+        "rule_id": "introduction.properties",
+        "line": 15,
+        "message": "Introduction section missing required property: :related_specs: "
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 27,
+        "message": "Invalid milestone status 'wip', must be one of: planned, in_progress, partially_completed, completed, blocked, superseded, done"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 25,
+        "message": "Milestone 'M1: Invalid status and missing verification' missing required subsection: *** Verification"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 41,
+        "message": "Milestone 'Bad title without an identifier' missing :status: property"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 41,
+        "message": "Milestone 'Bad title without an identifier' missing required subsection: *** Deliverables"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 78,
+        "message": "Milestone 'S.2: Missing status' missing :status: property"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 20,
+        "message": "Prohibited section 'Overview' found - see Status-Files.md for allowed sections"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 92,
+        "message": "Prohibited section 'Future Work Ideas' found - see Status-Files.md for allowed sections"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 95,
+        "message": "Prohibited section 'Approach' found - see Status-Files.md for allowed sections"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 98,
+        "message": "Prohibited section 'Dependencies and Timeline' found - see Status-Files.md for allowed sections"
+      },
+      {
+        "rule_id": null,
+        "line": 50,
+        "message": "Duplicate test name: test_duplicate"
+      },
+      {
+        "rule_id": null,
+        "line": 50,
+        "message": "Invalid status 'maybe' for test 'test_duplicate', leading verb must be one of: pending, passing/passed, failing/failed, completed, done, delivered/DELIVERED"
+      },
+      {
+        "rule_id": null,
+        "line": 53,
+        "message": "Verification entry missing test_name"
+      },
+      {
+        "rule_id": null,
+        "line": 55,
+        "message": "Verification entry 'test_missing_description' missing description"
+      },
+      {
+        "rule_id": null,
+        "line": 57,
+        "message": "Verification entry 'test_empty_guard' has empty vacuity_guard property"
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Parity Violations Roadmap' should end with 'Milestones', 'Plan', or 'Status'"
+      },
+      {
+        "rule_id": "milestone.recommended",
+        "line": 33,
+        "message": "Unexpected subsection 'Random Notes' in milestone 'M1: Invalid status and missing verification'"
+      },
+      {
+        "rule_id": "milestone.recommended",
+        "line": 41,
+        "message": "Milestone title 'Bad title without an identifier' should match an ID like 'M0: <Name>' or 'F.13: <Name>'"
+      },
+      {
+        "rule_id": "milestone.recommended",
+        "line": 62,
+        "message": "Unexpected subsection 'Timeline' in milestone 'Bad title without an identifier'"
+      }
+    ]
+  },
+  "inline-violations.parity.org#crlf": {
+    "errors": [
+      {
+        "rule_id": null,
+        "line": 2,
+        "message": "Found '#+PROPERTY: next_steps' - must use :PROPERTIES: block syntax instead"
+      },
+      {
+        "rule_id": "document.properties",
+        "line": 9,
+        "message": "Document section missing required property: :next_steps: "
+      },
+      {
+        "rule_id": "document.last-updated",
+        "line": 11,
+        "message": "Invalid date format '2026-1-5', expected YYYY-MM-DD"
+      },
+      {
+        "rule_id": "document.current-milestone",
+        "line": 12,
+        "message": "Invalid milestone format 'milestone one', expected an ID like M0, F.13, S.2, or IP-M1"
+      },
+      {
+        "rule_id": "introduction.properties",
+        "line": 15,
+        "message": "Introduction section missing required property: :related_specs: "
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 27,
+        "message": "Invalid milestone status 'wip', must be one of: planned, in_progress, partially_completed, completed, blocked, superseded, done"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 25,
+        "message": "Milestone 'M1: Invalid status and missing verification' missing required subsection: *** Verification"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 41,
+        "message": "Milestone 'Bad title without an identifier' missing :status: property"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 41,
+        "message": "Milestone 'Bad title without an identifier' missing required subsection: *** Deliverables"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 78,
+        "message": "Milestone 'S.2: Missing status' missing :status: property"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 20,
+        "message": "Prohibited section 'Overview' found - see Status-Files.md for allowed sections"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 92,
+        "message": "Prohibited section 'Future Work Ideas' found - see Status-Files.md for allowed sections"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 95,
+        "message": "Prohibited section 'Approach' found - see Status-Files.md for allowed sections"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 98,
+        "message": "Prohibited section 'Dependencies and Timeline' found - see Status-Files.md for allowed sections"
+      },
+      {
+        "rule_id": null,
+        "line": 50,
+        "message": "Duplicate test name: test_duplicate"
+      },
+      {
+        "rule_id": null,
+        "line": 50,
+        "message": "Invalid status 'maybe' for test 'test_duplicate', leading verb must be one of: pending, passing/passed, failing/failed, completed, done, delivered/DELIVERED"
+      },
+      {
+        "rule_id": null,
+        "line": 53,
+        "message": "Verification entry missing test_name"
+      },
+      {
+        "rule_id": null,
+        "line": 55,
+        "message": "Verification entry 'test_missing_description' missing description"
+      },
+      {
+        "rule_id": null,
+        "line": 57,
+        "message": "Verification entry 'test_empty_guard' has empty vacuity_guard property"
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Parity Violations Roadmap' should end with 'Milestones', 'Plan', or 'Status'"
+      },
+      {
+        "rule_id": "milestone.recommended",
+        "line": 33,
+        "message": "Unexpected subsection 'Random Notes' in milestone 'M1: Invalid status and missing verification'"
+      },
+      {
+        "rule_id": "milestone.recommended",
+        "line": 41,
+        "message": "Milestone title 'Bad title without an identifier' should match an ID like 'M0: <Name>' or 'F.13: <Name>'"
+      },
+      {
+        "rule_id": "milestone.recommended",
+        "line": 62,
+        "message": "Unexpected subsection 'Timeline' in milestone 'Bad title without an identifier'"
+      }
+    ]
+  },
+  "missing-everything.parity.org": {
+    "errors": [
+      {
+        "rule_id": "title.missing",
+        "line": 1,
+        "message": "Missing #+TITLE"
+      },
+      {
+        "rule_id": "sections.required",
+        "line": null,
+        "message": "Missing required section: * Document"
+      },
+      {
+        "rule_id": "sections.required",
+        "line": null,
+        "message": "Missing required section: * Introduction"
+      },
+      {
+        "rule_id": "sections.execution",
+        "line": null,
+        "message": "Missing required section: * Milestones, * Milestone Index, or * Milestone Groups"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 6,
+        "message": "Prohibited section 'Dependencies' found - see Status-Files.md for allowed sections"
+      }
+    ],
+    "warnings": []
+  },
+  "missing-everything.parity.org#crlf": {
+    "errors": [
+      {
+        "rule_id": "title.missing",
+        "line": 1,
+        "message": "Missing #+TITLE"
+      },
+      {
+        "rule_id": "sections.required",
+        "line": null,
+        "message": "Missing required section: * Document"
+      },
+      {
+        "rule_id": "sections.required",
+        "line": null,
+        "message": "Missing required section: * Introduction"
+      },
+      {
+        "rule_id": "sections.execution",
+        "line": null,
+        "message": "Missing required section: * Milestones, * Milestone Index, or * Milestone Groups"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 6,
+        "message": "Prohibited section 'Dependencies' found - see Status-Files.md for allowed sections"
+      }
+    ],
+    "warnings": []
+  },
+  "refinement-ledger-converged.parity.org": {
+    "errors": [],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Spec Refinement Ledger — product' should end with 'Milestones', 'Plan', or 'Status'"
+      }
+    ]
+  },
+  "refinement-ledger-converged.parity.org#crlf": {
+    "errors": [],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Spec Refinement Ledger — product' should end with 'Milestones', 'Plan', or 'Status'"
+      }
+    ]
+  },
+  "refinement-ledger.parity.org": {
+    "errors": [],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Spec Refinement Ledger — product' should end with 'Milestones', 'Plan', or 'Status'"
+      }
+    ]
+  },
+  "refinement-ledger.parity.org#crlf": {
+    "errors": [],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Spec Refinement Ledger — product' should end with 'Milestones', 'Plan', or 'Status'"
+      }
+    ]
+  },
+  "split-detail.parity.org": {
+    "errors": [
+      {
+        "rule_id": "milestone.required",
+        "line": 13,
+        "message": "Invalid milestone status 'in_review', must be one of: planned, in_progress, partially_completed, completed, blocked, superseded, done"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 11,
+        "message": "Milestone 'M3: Split Detail Page' missing required subsection: *** Verification"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 23,
+        "message": "Prohibited section 'Overview' found - see Status-Files.md for allowed sections"
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "milestone.recommended",
+        "line": 20,
+        "message": "Unexpected subsection 'Scratchpad' in milestone 'M3: Split Detail Page'"
+      }
+    ]
+  },
+  "split-detail.parity.org#crlf": {
+    "errors": [
+      {
+        "rule_id": "milestone.required",
+        "line": 13,
+        "message": "Invalid milestone status 'in_review', must be one of: planned, in_progress, partially_completed, completed, blocked, superseded, done"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 11,
+        "message": "Milestone 'M3: Split Detail Page' missing required subsection: *** Verification"
+      },
+      {
+        "rule_id": "sections.prohibited",
+        "line": 23,
+        "message": "Prohibited section 'Overview' found - see Status-Files.md for allowed sections"
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "milestone.recommended",
+        "line": 20,
+        "message": "Unexpected subsection 'Scratchpad' in milestone 'M3: Split Detail Page'"
+      }
+    ]
+  },
+  "split-document-metadata.parity.org": {
+    "errors": [
+      {
+        "rule_id": "document.properties",
+        "line": 3,
+        "message": "Document section missing required property: :next_steps: "
+      },
+      {
+        "rule_id": "document.properties",
+        "line": 3,
+        "message": "Document section missing required property: :current_milestone: "
+      },
+      {
+        "rule_id": "document.last-updated",
+        "line": 7,
+        "message": "Invalid date format 'yesterday', expected YYYY-MM-DD"
+      }
+    ],
+    "warnings": []
+  },
+  "split-document-metadata.parity.org#crlf": {
+    "errors": [
+      {
+        "rule_id": "document.properties",
+        "line": 3,
+        "message": "Document section missing required property: :next_steps: "
+      },
+      {
+        "rule_id": "document.properties",
+        "line": 3,
+        "message": "Document section missing required property: :current_milestone: "
+      },
+      {
+        "rule_id": "document.last-updated",
+        "line": 7,
+        "message": "Invalid date format 'yesterday', expected YYYY-MM-DD"
+      }
+    ],
+    "warnings": []
+  },
+  "split-missing-metadata.parity.org": {
+    "errors": [
+      {
+        "rule_id": "sections.split-metadata",
+        "line": null,
+        "message": "Missing required split-page metadata section: * Split Milestone Page"
+      },
+      {
+        "rule_id": "introduction.properties",
+        "line": 3,
+        "message": "Introduction section missing required property: :related_specs: "
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 10,
+        "message": "Milestone 'Not an ID: Body' missing :status: property"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 10,
+        "message": "Milestone 'Not an ID: Body' missing required subsection: *** Deliverables"
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "milestone.recommended",
+        "line": 10,
+        "message": "Milestone title 'Not an ID: Body' should match an ID like 'M0: <Name>' or 'F.13: <Name>'"
+      }
+    ]
+  },
+  "split-missing-metadata.parity.org#crlf": {
+    "errors": [
+      {
+        "rule_id": "sections.split-metadata",
+        "line": null,
+        "message": "Missing required split-page metadata section: * Split Milestone Page"
+      },
+      {
+        "rule_id": "introduction.properties",
+        "line": 3,
+        "message": "Introduction section missing required property: :related_specs: "
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 10,
+        "message": "Milestone 'Not an ID: Body' missing :status: property"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 10,
+        "message": "Milestone 'Not an ID: Body' missing required subsection: *** Deliverables"
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "milestone.recommended",
+        "line": 10,
+        "message": "Milestone title 'Not an ID: Body' should match an ID like 'M0: <Name>' or 'F.13: <Name>'"
+      }
+    ]
+  },
+  "title-only-intro.parity.org": {
+    "errors": [
+      {
+        "rule_id": "sections.required",
+        "line": null,
+        "message": "Missing required section: * Document"
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Lowercase Title Keyword Status Second Title Keyword' should end with 'Milestones', 'Plan', or 'Status'"
+      }
+    ]
+  },
+  "title-only-intro.parity.org#crlf": {
+    "errors": [
+      {
+        "rule_id": "sections.required",
+        "line": null,
+        "message": "Missing required section: * Document"
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Lowercase Title Keyword Status Second Title Keyword' should end with 'Milestones', 'Plan', or 'Status'"
+      }
+    ]
+  },
+  "wiki-index.parity.org": {
+    "errors": [
+      {
+        "rule_id": "document.last-updated",
+        "line": 6,
+        "message": "Invalid date format '26-11-13', expected YYYY-MM-DD"
+      },
+      {
+        "rule_id": "document.current-milestone",
+        "line": 7,
+        "message": "Invalid milestone format 'm0', expected an ID like M0, F.13, S.2, or IP-M1"
+      },
+      {
+        "rule_id": "introduction.properties",
+        "line": 10,
+        "message": "Introduction section missing required property: :initiative_goals: "
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Parity Wiki Index' should end with 'Milestones', 'Plan', or 'Status'"
+      }
+    ]
+  },
+  "wiki-index.parity.org#crlf": {
+    "errors": [
+      {
+        "rule_id": "document.last-updated",
+        "line": 6,
+        "message": "Invalid date format '26-11-13', expected YYYY-MM-DD"
+      },
+      {
+        "rule_id": "document.current-milestone",
+        "line": 7,
+        "message": "Invalid milestone format 'm0', expected an ID like M0, F.13, S.2, or IP-M1"
+      },
+      {
+        "rule_id": "introduction.properties",
+        "line": 10,
+        "message": "Introduction section missing required property: :initiative_goals: "
+      }
+    ],
+    "warnings": [
+      {
+        "rule_id": "title.suffix",
+        "line": 1,
+        "message": "Title 'Parity Wiki Index' should end with 'Milestones', 'Plan', or 'Status'"
+      }
+    ]
+  },
+  "wiki-root.parity.org": {
+    "errors": [
+      {
+        "rule_id": "milestone.required",
+        "line": 27,
+        "message": "Invalid milestone status 'started', must be one of: planned, in_progress, partially_completed, completed, blocked, superseded, done"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 31,
+        "message": "Milestone 'M2: Stub without a status' missing :status: property"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 39,
+        "message": "Milestone 'M3: Inline body in a wiki root' missing required subsection: *** Deliverables"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 39,
+        "message": "Milestone 'M3: Inline body in a wiki root' missing required subsection: *** Verification"
+      }
+    ],
+    "warnings": []
+  },
+  "wiki-root.parity.org#crlf": {
+    "errors": [
+      {
+        "rule_id": "milestone.required",
+        "line": 27,
+        "message": "Invalid milestone status 'started', must be one of: planned, in_progress, partially_completed, completed, blocked, superseded, done"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 31,
+        "message": "Milestone 'M2: Stub without a status' missing :status: property"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 39,
+        "message": "Milestone 'M3: Inline body in a wiki root' missing required subsection: *** Deliverables"
+      },
+      {
+        "rule_id": "milestone.required",
+        "line": 39,
+        "message": "Milestone 'M3: Inline body in a wiki root' missing required subsection: *** Verification"
+      }
+    ],
+    "warnings": []
+  }
+}

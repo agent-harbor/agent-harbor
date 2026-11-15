@@ -1928,6 +1928,7 @@ mod session_metadata_tests {
             command: "echo".to_string(),
             adoption: Default::default(),
             resume_launch: None,
+            launch_sandbox: None,
             direct_events: false,
             args: Vec::new(),
             env_vars: Vec::new(),
@@ -4028,6 +4029,8 @@ fn usage_event_from_llm_api_call(
             started_at_ns: data.request_started_at_ns,
             completed_at_ns: data.received_at_ns,
             first_usage_at_ns: data.usage_facts.first_usage_at_ns,
+            // The SSZ call carries no window (LRC-AREQ1 is JSON-only): the price table stands in.
+            context_window_tokens: None,
         },
         ah_llm_usage::UsageSource::LocalProxy,
     ))
@@ -4761,6 +4764,13 @@ pub struct RecordArgs {
     /// it a runner cannot be replaced and refuses the preparation.
     #[arg(skip)]
     pub resume_launch: Option<crate::runner_handover::ResumeLaunchFn>,
+
+    /// Says whether this launch runs in a sandbox, which an agent upgrade
+    /// cannot adopt yet (`specs/Live-Upgrades.md` § Stop and resume, step 4).
+    /// Set by the CLI with [`Self::resume_launch`]; without it a runner
+    /// cannot tell and refuses the preparation.
+    #[arg(skip)]
+    pub launch_sandbox: Option<crate::runner_handover::LaunchSandboxFn>,
 
     /// Deliver events on the task manager's socket directly, as
     /// `AH_TASK_MANAGER_DIRECT_SOCKET=1` asks. Set by `--adopt` from the old
@@ -5977,7 +5987,8 @@ fn stop_refusal_for(
     }
 }
 
-/// Whether this process is a transient `ah-runner-*` user service.
+/// Whether this process is a transient `ah-runner-*` user service, whose
+/// successor must then be a unit of its own (`upgrade_stop::spawn_successor`).
 fn runner_is_unit_hosted() -> bool {
     std::fs::read_to_string("/proc/self/cgroup")
         .is_ok_and(|text| crate::runner_handover::unit_hosted_from_cgroup(&text))
@@ -8786,7 +8797,6 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         &crate::runner_handover::HostFacts {
             embedded_viewer: false,
             private_session_socket: _own_session_socket.is_some(),
-            unit_hosted: runner_is_unit_hosted(),
         },
     );
     let upgrade_runner = upgrade_runner_for(&args, stop_refusal);
@@ -12419,7 +12429,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // A recorder that draws its viewer is the viewer: nothing replaces it.
             embedded_viewer: !args.headless,
             private_session_socket: _own_session_socket.is_some(),
-            unit_hosted: runner_is_unit_hosted(),
         },
     );
     let mut upgrade_runner = upgrade_runner_for(&args, stop_refusal);
@@ -12820,6 +12829,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
+        if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
+            args.session_id.as_deref(),
+            args.remote_usage.as_ref(),
+        ) {
+            switchable.set_context_source(source);
+        }
 
         Some((switchable, viewer_config, terminal))
     } else {
@@ -15330,6 +15345,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 live_agent_mouse_tracking(&recording_terminal_state, exited),
             );
         }
+
+        // A context breakdown answer arrived (LRC-AREQ4): redraw what shows it.
+        needs_redraw |=
+            viewer_setup.as_ref().is_some_and(|(s, _, _)| s.context_breakdown_changed());
 
         if needs_redraw {
             if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
@@ -20176,6 +20195,7 @@ mod daemon_session_client_migration_tests {
             software: "claude".into(),
             recorder: Default::default(),
             resume_launch: None,
+            launch_sandbox: None,
             own_exe: None,
             rollback: false,
         };

@@ -36,6 +36,7 @@ import { render } from 'solid-js/web';
 import { createAgentHarborWebviewBridge, type SidebarPersistedState } from './api-bridge.js';
 import { FeedbackBanner } from './feedback-banner.js';
 import { createShareTaskRequest } from './share-task.js';
+import { TaskStatusLabel, webviewTaskStatus } from './task-status.js';
 import './styles.css';
 
 type SessionStatus =
@@ -1090,6 +1091,33 @@ function App() {
     }
   };
 
+  // A stopped or interrupted task's status, by the chat-sessions rules, with
+  // the shared accordion's status for every other task.
+  const taskStatusFor = (group: TaskGroup, fallbackStatus: string) =>
+    webviewTaskStatus(
+      group.taskId,
+      group.sessions.map(session => ({
+        id: session.id,
+        status: latestStatusFromEvents(session, eventsBySession().get(session.id) ?? []),
+        createdAt: session.createdAt,
+      })),
+      fallbackStatus,
+    );
+
+  // The extension runs the resume command, which reports the outcome itself
+  // (refusal, confirmation or an unconfirmed request) and refreshes.
+  const [resumingTaskId, setResumingTaskId] = createSignal('');
+  const resumeTask = async (taskId: string) => {
+    setResumingTaskId(taskId);
+    try {
+      await bridge.request('resumeTask', taskId);
+    } catch (error) {
+      console.error('Agent Harbor resume request failed', error);
+    } finally {
+      setResumingTaskId('');
+    }
+  };
+
   const shareTask = async (group: TaskGroup) => {
     selectTask(group);
     const request = createShareTaskRequest(group);
@@ -1495,7 +1523,12 @@ function App() {
                             <div class="ah-task-row-main">
                               <span class="ah-task-title">{group.title}</span>
                               <span class="ah-task-meta">
-                                <span>{item()?.status ?? 'queued'}</span>
+                                <TaskStatusLabel
+                                  taskId={group.taskId}
+                                  status={taskStatusFor(group, item()?.status ?? 'queued')}
+                                  busy={resumingTaskId() === group.taskId}
+                                  onResume={taskId => void resumeTask(taskId)}
+                                />
                                 <span>{group.sessions.length} agents</span>
                                 <Show when={pendingFeedback().length > 0}>
                                   <span data-testid="active-task-feedback-badge">feedback</span>
@@ -1584,7 +1617,16 @@ function App() {
                 data-testid="focused-task-status"
                 data-task-status={selectedAccordionItem()?.status ?? 'queued'}
               >
-                {selectedAccordionItem()?.status ?? 'queued'}
+                <Show when={selectedTask()} fallback={selectedAccordionItem()?.status ?? 'queued'}>
+                  {task => (
+                    <TaskStatusLabel
+                      taskId={task().taskId}
+                      status={taskStatusFor(task(), selectedAccordionItem()?.status ?? 'queued')}
+                      busy={resumingTaskId() === task().taskId}
+                      onResume={taskId => void resumeTask(taskId)}
+                    />
+                  )}
+                </Show>
               </span>
             </section>
 

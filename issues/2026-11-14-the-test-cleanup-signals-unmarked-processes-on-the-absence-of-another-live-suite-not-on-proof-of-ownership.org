@@ -1,0 +1,79 @@
+#+TITLE: The test cleanup signals unmarked processes when no other suite is live, not when it has proof they are its own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ bde1143901a (=agents=); source read, and the exit sweep observed in run logs
+  :area: scripts/cleanup-test-processes.sh (candidate_is_owned_by_cleanup_invocation, the legacy =/tmp/wt-*= branch of collect_test_pids), scripts/run-test-suite.sh (the exit-phase call)
+  :END:
+
+* Observed
+
+  The exit-phase sweep in =scripts/cleanup-test-processes.sh= signals every
+  candidate that =candidate_is_owned_by_cleanup_invocation= accepts. For a
+  process that carries no suite identity in its environment, that function
+  falls through to its last line, =! another_live_suite_is_registered=. The
+  test passes when no other wrapper is live, so the result is a negative
+  check ("no other suite claims it"), not proof that this run started the
+  process.
+
+  The legacy branch of =collect_test_pids= selects =wezterm-mux-server= with a
+  =socket_path = '/tmp/wt-*/srv.sock'= argument and =ppid == 1=, then sends it
+  through the same ownership check. Its selection is by command-line pattern
+  and orphan status. Its only ownership test is the negative fallback above.
+
+  Run logs show the sweep signalling processes at exit. A run's exit line
+  read "Cleaning stale Agent Harbor test processes during exit: <PIDs>", and
+  the sweep is called from =scripts/run-test-suite.sh= at start and exit for
+  every wrapped run.
+
+  Not run in this review: a run that signals a process it did not start.
+  This record is about the mechanism.
+
+* Expected
+
+  Operator rule, as recorded in =issues/2026-11-13-tests-kill-processes-by-command-line-pattern.org=
+  (the process-killing rule of the fleet, which says a test kills only the PIDs
+  it started). The operator ruled on 2026-11-14 that the wrapper's
+  ownership-verified cleanup is allowed, on the condition that it signals only
+  PIDs whose run ID, owner PID and start time match its own invocation. That
+  condition is what the script's positive checks already implement for
+  marked processes.
+
+  The script's own header (lines 8 to 13) says legacy mux servers are "killed
+  only when already orphaned under PID 1", which is a liveness criterion. It
+  does not say the process belongs to the run.
+
+  Not specified. Proposed: a process is signalled only with a positive proof of
+  ownership, meaning its suite identity matches this invocation, or its PID was
+  recorded when this run started it. A legacy process with no identity is not
+  signalled, whatever its PPID.
+
+* Evidence
+
+  - =candidate_is_owned_by_cleanup_invocation=, the last line of its function
+    (about line 243): =! another_live_suite_is_registered=.
+  - The legacy branch (about lines 771 to 776): =ppid == 1= plus the
+    =/tmp/wt-*/srv.sock= argument, then =emit_candidate_if_owned=.
+  - The exit call in =scripts/run-test-suite.sh= (lines 391 and 393), so every
+    wrapped run reaches the sweep.
+
+* Suggested direction
+
+  - Make the unmarked fallback a refusal, not a permission. Signal a process
+    with no identity only when its PID was recorded at spawn.
+  - For the legacy =/tmp/wt-*= branch, require the run's own identity in the
+    process environment, or drop the branch and let the old processes age out.
+  - Keep the marked, identity-matched path as it is.
+
+* Related
+
+  - Searched before filing: =issues/= for =cleanup-test-processes=, =wt-=, and
+    =wezterm-mux-server=, and for =PID 1= and the fallback function name. The
+    nearest record is =issues/2026-11-13-tests-kill-processes-by-command-line-pattern.org=,
+    which covers test code and is resolved. It does not cover this script.
+  - Scope: this issue names the legacy branch. The same unmarked fallback
+    applies to the other argument-pattern branches (the llm-api-proxy test
+    server, the =ah agent record= recorder, and the =ah server start= branches),
+    which were not re-read for this record.

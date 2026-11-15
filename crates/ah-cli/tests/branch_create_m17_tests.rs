@@ -14,6 +14,9 @@
 //! - `e2e_branch_hook_third_party_grant_refused`
 //! - `e2e_config_explain_security_reports_branch_hooks`
 //! - `e2e_branch_untrusted_post_create_confined_macos` (macOS only)
+//! - `e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation`
+//!   (Agent Session Supervision section 3.1, rule 7: the hidden `--branch-id`
+//!   flag hands the allocator the branch a launch's obligation already names)
 //! - `test_workspace_prepare_compatibility_and_callers_migrated`
 
 use ah_process_output::ReliableOutput;
@@ -804,6 +807,99 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
     assert!(
         !escape_target.exists(),
         "confined hook must NOT be able to write outside the branch exec_path"
+    );
+    cleanup_workspace(&json, profile.path());
+}
+
+/// Agent Session Supervision section 3.1, rule 7: the hidden `--branch-id` flag
+/// creates the branch under an id an open session obligation already names and
+/// under no other. The real `ah`, a real Git repository and a real ledger (a
+/// SQLite file the child is pointed at by `AH_DAEMON_DB_PATH`); nothing is
+/// mocked. Without the obligation the create is refused before any worktree
+/// exists; once an open obligation names the id the same command succeeds and
+/// reports that id.
+#[test]
+fn e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation() {
+    let repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
+    let repo_path = repo.path().to_path_buf();
+    let database = profile.path().join("ledger.sqlite");
+    let branch_id = "branch-123e4567-e89b-12d3-a456-426614174000";
+    let create = || {
+        ah(profile.path())
+            .env("AH_DAEMON_DB_PATH", &database)
+            .args([
+                "branch",
+                "create",
+                "--json",
+                "--working-copy",
+                "worktree",
+                "--fs-snapshots",
+                "git",
+            ])
+            .args(["--branch-id", branch_id])
+            .arg("--cwd")
+            .arg(&repo_path)
+            .current_dir(&repo_path)
+            .reliable_output()
+            .expect("run branch create --branch-id")
+    };
+
+    let worktrees_before = git_worktree_count(&repo_path);
+    let refused = create();
+    assert!(
+        !refused.status.success(),
+        "an id no obligation names must be refused:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("not named by an open session obligation"),
+        "the refusal names its reason: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(
+        git_worktree_count(&repo_path),
+        worktrees_before,
+        "nothing is allocated for a refused id"
+    );
+
+    // The obligation the launch committed before it ran the allocator.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let db = ah_local_db::Database::open_sqlite_path(&database, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("open the ledger");
+        sqlx::query(&format!(
+            "INSERT INTO session_obligations (obligation_id, org_id, session_id, branch_id, owner_id, \
+             launch_surface_id, desired_progress, observed_execution, launch_capsule_revision, \
+             launch_capsule_json, activation_payload_identity, payload_release_authority, \
+             start_effect_root_id, admitted_at, updated_at, last_event_id) VALUES \
+             ('ob-1', '{org}', 'session-1', '{branch_id}', '{branch_id}', 'rest-task', 'progressing', \
+             'absent', 'rev', '{{}}', '[]', 'authority', 'root', '2026-11-14T00:00:00.000Z', \
+             '2026-11-14T00:00:00.000Z', 'event')",
+            org = ah_local_db::DEFAULT_TENANT_ID
+        ))
+        .execute(db.pool())
+        .await
+        .expect("commit the obligation naming the branch");
+    });
+
+    let accepted = create();
+    assert!(
+        accepted.status.success(),
+        "the branch an open obligation names is created:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&accepted.stdout),
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let json = parse_json(&accepted);
+    assert_eq!(
+        json["branch_id"], branch_id,
+        "the allocator used the id it was handed"
     );
     cleanup_workspace(&json, profile.path());
 }

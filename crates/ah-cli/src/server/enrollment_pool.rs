@@ -509,7 +509,18 @@ pub struct PoolConfig {
     /// enrollment's server while it is connected ([`AccountLimitsReporting`]).
     /// `None` (the default) reports nothing.
     pub account_limits: Option<AccountLimitsReporting>,
+    /// How long a connection must stay up before the next outage's reconnect
+    /// schedule starts over at its first step. A connection that ends sooner
+    /// counts as part of the same outage and the schedule keeps climbing, so a
+    /// hub that accepts every handshake and drops it again is retried every
+    /// 60 s, not every second. Production uses the schedule's cap
+    /// ([`DEFAULT_STABLE_CONNECTION`]).
+    pub stable_connection: Duration,
 }
+
+/// A connection that lived this long is a healthy one: the §6.7.1 schedule
+/// starts over after it.
+pub const DEFAULT_STABLE_CONNECTION: Duration = Duration::from_secs(60);
 
 impl PoolConfig {
     pub fn new(connector: Arc<dyn Connector>) -> Self {
@@ -520,7 +531,15 @@ impl PoolConfig {
             remint: None,
             remint_backoff: BackoffPolicy::production(),
             account_limits: None,
+            stable_connection: DEFAULT_STABLE_CONNECTION,
         }
+    }
+
+    /// Override how long a connection must live before the reconnect schedule
+    /// restarts (see [`PoolConfig::stable_connection`]).
+    pub fn with_stable_connection(mut self, stable_connection: Duration) -> Self {
+        self.stable_connection = stable_connection;
+        self
     }
 
     pub fn with_backoff(mut self, backoff: BackoffPolicy) -> Self {
@@ -1163,6 +1182,62 @@ enum RecoveryDecision {
     Paused,
 }
 
+/// The `attempt` value that picks the wait after a connection ended.
+///
+/// A connection that stayed up for `stable_after` was healthy: the outage that
+/// just began starts at the schedule's first step (`1`). One that ended sooner
+/// is the same outage continuing (a hub that accepts and then drops, or closes
+/// every Hello), so the schedule keeps climbing. Resetting to the first step
+/// regardless made such a hub cost a reconnect every second, indefinitely.
+fn next_attempt_after_connection(attempt: usize, lived: Duration, stable_after: Duration) -> usize {
+    if lived >= stable_after {
+        1
+    } else {
+        attempt.saturating_add(1)
+    }
+}
+
+#[cfg(test)]
+mod reconnect_schedule_tests {
+    use std::time::Duration;
+
+    use super::{BackoffPolicy, next_attempt_after_connection};
+
+    const STABLE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_connection_that_stayed_up_restarts_the_schedule() {
+        assert_eq!(next_attempt_after_connection(0, STABLE, STABLE), 1);
+        assert_eq!(
+            next_attempt_after_connection(5, Duration::from_secs(3600), STABLE),
+            1
+        );
+    }
+
+    /// The incident shape: a hub that accepts and drops climbs the schedule to
+    /// its cap instead of being retried every first-step second.
+    #[test]
+    fn a_flapping_hub_climbs_the_schedule_to_its_cap() {
+        let policy = BackoffPolicy::production();
+        let mut attempt = 0;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            attempt = next_attempt_after_connection(attempt, Duration::from_millis(50), STABLE);
+            waits.push(policy.delay_for_attempt(attempt));
+        }
+        let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [1, 2, 5, 10, 30, 60, 60, 60]);
+    }
+
+    #[test]
+    fn the_attempt_counter_cannot_overflow() {
+        assert_eq!(
+            next_attempt_after_connection(usize::MAX, Duration::ZERO, STABLE),
+            usize::MAX
+        );
+    }
+}
+
 /// Per-enrollment task body. Runs an unbounded
 /// `connect → hello → heartbeat → (disconnect) → backoff` loop.
 ///
@@ -1309,6 +1384,7 @@ async fn run_enrollment_task(
                     "QUIC connection up; entering heartbeat loop"
                 );
 
+                let connected_at = tokio::time::Instant::now();
                 let outcome = drive_connection(
                     &name,
                     &entry,
@@ -1330,9 +1406,11 @@ async fn run_enrollment_task(
                     ConnectionOutcome::Disconnected => {
                         // The connection ended (closed by peer, or the
                         // supervisor poked us). Set `attempt` so the next
-                        // iteration applies the first step of the §6.7.1
-                        // backoff schedule rather than racing in with a
-                        // zero-delay retry.
+                        // iteration waits per the §6.7.1 schedule rather than
+                        // racing in with a zero-delay retry: its first step
+                        // after a stable connection, the next one up after a
+                        // connection that did not last (see
+                        // [`next_attempt_after_connection`]).
                         let mut s = status.write().await;
                         s.state = RuntimeState::Degraded;
                         s.stable_id = None;
@@ -1341,7 +1419,11 @@ async fn run_enrollment_task(
                         s.remint_attempts = 0;
                         drop(s);
                         remint_attempts = 0;
-                        attempt = 1;
+                        attempt = next_attempt_after_connection(
+                            attempt,
+                            connected_at.elapsed(),
+                            config.stable_connection,
+                        );
                     }
                     ConnectionOutcome::HandshakeFailed {
                         failure,
@@ -1363,7 +1445,11 @@ async fn run_enrollment_task(
                         // the schedule, exactly as a connect that keeps failing
                         // does; retrying it at the first step would hammer the
                         // hub every second until someone changed the
-                        // configuration. A reload still wakes the wait early.
+                        // configuration. A refusal about this attempt alone
+                        // retries at the first step: it is the hub answering,
+                        // not a connection that kept dropping, so the
+                        // stability window of the `Disconnected` arm does not
+                        // apply. A reload still wakes the wait early.
                         attempt = if persistent {
                             attempt.saturating_add(1).max(1)
                         } else {
@@ -3183,11 +3269,11 @@ mod report_answer_tests {
 ///    enrollment entry (when present); otherwise the system root store
 ///    is consulted.
 ///
-/// 3. Bind a fresh `quinn::Endpoint::client(…)` (one per enrollment
-///    so connection migration covers sub-RTT blips on the same
-///    4-tuple) and dial. QUIC's built-in connection migration handles
-///    short blips transparently; this connector never has to reach
-///    for the dialed endpoint after the first `connect` returns.
+/// 3. Dial through the connector's one shared `quinn::Endpoint::client(…)`
+///    (one UDP socket for the whole process, bound on first use), with
+///    this enrollment's own client config. QUIC's built-in connection
+///    migration handles short blips transparently. The endpoint is
+///    never created per attempt: that leaked a socket per reconnect.
 ///
 /// 4. The daemon's `drive_connection` loop owns the post-handshake
 ///    work (heartbeat, AHR push (QC1), pull-RPC dispatch (M15)).
@@ -3252,19 +3338,85 @@ pub mod production_connector {
     /// [`Connector::last_error_is_revoked`].
     pub struct ProductionConnector {
         last_revoked: AtomicBool,
+        /// The one QUIC client endpoint (one UDP socket) every dial of this
+        /// connector goes through, for every enrollment and every reconnect.
+        /// Bound on first use, not in [`Self::new`], because `Endpoint::client`
+        /// needs a running Tokio runtime. A fresh endpoint per attempt, never
+        /// closed, leaked a UDP socket per reconnect until a host ran out of
+        /// ephemeral ports (issues/2026-11-14-the-enrollment-pool-leaks-a-quic-udp-socket-per-reconnect.org).
+        endpoint: std::sync::Mutex<Option<Endpoint>>,
     }
 
     impl ProductionConnector {
         pub fn new() -> Self {
             Self {
                 last_revoked: AtomicBool::new(false),
+                endpoint: std::sync::Mutex::new(None),
             }
+        }
+
+        /// The shared client endpoint, bound on first use. A bind failure is
+        /// returned (and retried on the next attempt, under the pool's
+        /// backoff) rather than cached.
+        fn shared_endpoint(&self) -> Result<Endpoint> {
+            let mut guard = self
+                .endpoint
+                .lock()
+                .map_err(|_| anyhow::anyhow!("the QUIC client endpoint lock is poisoned"))?;
+            if let Some(endpoint) = guard.as_ref() {
+                return Ok(endpoint.clone());
+            }
+            let endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())
+                .context("bind QUIC client endpoint")?;
+            *guard = Some(endpoint.clone());
+            Ok(endpoint)
         }
     }
 
     impl Default for ProductionConnector {
         fn default() -> Self {
             Self::new()
+        }
+    }
+
+    impl ProductionConnector {
+        /// One QUIC dial, through the shared endpoint with this dial's own
+        /// client config (each enrollment has its own identity). The returned
+        /// connection keeps the endpoint's socket alive for as long as it lives;
+        /// a failed attempt leaves nothing behind.
+        async fn dial(
+            &self,
+            client_config: quinn::ClientConfig,
+            addr: std::net::SocketAddr,
+            server_name: &str,
+            enrollment: &str,
+        ) -> Result<quinn::Connection> {
+            let endpoint = self.shared_endpoint()?;
+            let connecting = match endpoint.connect_with(client_config, addr, server_name) {
+                Ok(connecting) => connecting,
+                Err(error) => {
+                    // An endpoint that has stopped (its driver died) or run out of
+                    // connection ids can never dial again. Forget it so the next
+                    // attempt binds a fresh socket, as every attempt did before the
+                    // endpoint was shared; the pool's backoff retries meanwhile.
+                    if matches!(
+                        error,
+                        quinn::ConnectError::EndpointStopping | quinn::ConnectError::CidsExhausted
+                    ) {
+                        if let Ok(mut slot) = self.endpoint.lock() {
+                            *slot = None;
+                        }
+                    }
+                    return Err(anyhow::Error::new(error).context("initiate QUIC connect"));
+                }
+            };
+            bounded_handshake(
+                connecting,
+                QUIC_HANDSHAKE_TIMEOUT,
+                enrollment,
+                &addr.to_string(),
+            )
+            .await
         }
     }
 
@@ -3526,30 +3678,15 @@ pub mod production_connector {
                 .with_context(|| format!("parse fleet QUIC target `{}`", dial_target))?;
             let server_name = target.host.clone();
 
-            let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())
-                .context("bind QUIC client endpoint")?;
-            endpoint.set_default_client_config(client_config);
-
             let _ = ServerName::try_from(server_name.clone())
                 .context("invalid TLS ServerName from remote_server")?;
-            let connecting =
-                endpoint.connect(target.addr, &server_name).context("initiate QUIC connect")?;
-            let conn = bounded_handshake(
-                connecting,
-                QUIC_HANDSHAKE_TIMEOUT,
+            self.dial(
+                client_config,
+                target.addr,
+                &server_name,
                 entry.name.as_str(),
-                &target.addr.to_string(),
             )
-            .await?;
-
-            // The endpoint must outlive the connection. The daemon
-            // task loops here every reconnect, so leaking is bounded
-            // by the daemon's lifetime; an explicit shutdown drops
-            // them all when the task returns. A follow-up cleanup
-            // can pull the endpoint to the pool level.
-            Box::leak(Box::new(endpoint));
-
-            Ok(conn)
+            .await
         }
 
         fn last_error_is_revoked(&self) -> bool {
@@ -4044,6 +4181,151 @@ pub mod production_connector {
             "LR4: redeemed bootstrap JWT and persisted SVID"
         );
         Ok(())
+    }
+
+    /// Regression tests for the QUIC UDP-socket leak (issue
+    /// `2026-11-14-the-enrollment-pool-leaks-a-quic-udp-socket-per-reconnect`).
+    ///
+    /// Why no mocks: the sockets are the thing under test, so these run the real
+    /// [`ProductionConnector::dial`] against a real loopback `quinn` server and
+    /// count the process's real socket file descriptors in `/proc/self/fd`. Linux
+    /// only because that is where the fd table is readable and where the incident
+    /// happened (ephemeral-UDP-port exhaustion starved DNS). Each test is its own
+    /// process under nextest, so the fd count is not disturbed by other tests.
+    #[cfg(all(test, target_os = "linux"))]
+    mod endpoint_leak_tests {
+        use std::sync::Arc;
+
+        use super::ProductionConnector;
+
+        /// Redials much larger than any slack below: a per-dial leak shows up as
+        /// roughly this many sockets.
+        const REDIALS: usize = 60;
+        /// Sockets the process may gain across all redials (one shared client
+        /// endpoint, plus slack for runtime internals).
+        const SLACK: usize = 6;
+
+        fn socket_fd_count() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("read /proc/self/fd")
+                .filter_map(Result::ok)
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .filter(|t| t.to_string_lossy().starts_with("socket:"))
+                .count()
+        }
+
+        struct Pki {
+            ca_roots: rustls::RootCertStore,
+            server_cert: rustls::pki_types::CertificateDer<'static>,
+            server_key: rustls::pki_types::PrivateKeyDer<'static>,
+        }
+
+        fn pki(ca_cn: &str) -> Pki {
+            let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca_params.distinguished_name.push(rcgen::DnType::CommonName, ca_cn);
+            let ca_key = rcgen::KeyPair::generate().unwrap();
+            let ca = ca_params.self_signed(&ca_key).unwrap();
+            let leaf_key = rcgen::KeyPair::generate().unwrap();
+            let leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .unwrap()
+                .signed_by(&leaf_key, &ca, &ca_key)
+                .unwrap();
+            let mut ca_roots = rustls::RootCertStore::empty();
+            ca_roots.add(ca.der().clone()).unwrap();
+            Pki {
+                ca_roots,
+                server_cert: leaf.der().clone(),
+                server_key: rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der())
+                    .unwrap(),
+            }
+        }
+
+        fn client_config(roots: rustls::RootCertStore) -> quinn::ClientConfig {
+            let mut tls = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"hq-29".to_vec()];
+            quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+            ))
+        }
+
+        /// A hub that completes every handshake and then drops the connection:
+        /// the flapping-hub shape that drove the incident's reconnect storm.
+        fn flapping_hub(pki: &Pki) -> (quinn::Endpoint, std::net::SocketAddr) {
+            let mut tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![pki.server_cert.clone()], pki.server_key.clone_key())
+                .unwrap();
+            tls.alpn_protocols = vec![b"hq-29".to_vec()];
+            let cfg = quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+            ));
+            let server = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = server.local_addr().unwrap();
+            let accepting = server.clone();
+            tokio::spawn(async move {
+                while let Some(incoming) = accepting.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        conn.close(1u32.into(), b"hub flapping");
+                    }
+                }
+            });
+            (server, addr)
+        }
+
+        /// Many reconnects to a hub that accepts then drops each connection must
+        /// not grow the process's socket count with the number of reconnects.
+        #[tokio::test]
+        async fn reconnects_to_a_flapping_hub_keep_the_socket_count_bounded() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let pki = pki("Hub CA");
+            let (_hub, addr) = flapping_hub(&pki);
+            let connector = ProductionConnector::new();
+            let before = socket_fd_count();
+            for _ in 0..REDIALS {
+                let conn = connector
+                    .dial(client_config(pki.ca_roots.clone()), addr, "localhost", "t")
+                    .await
+                    .expect("the flapping hub accepts the handshake");
+                drop(conn);
+            }
+            let grown = socket_fd_count().saturating_sub(before);
+            assert!(
+                grown <= SLACK,
+                "{REDIALS} reconnects grew the process by {grown} sockets (limit {SLACK}): \
+                 each reconnect leaks its QUIC client UDP socket"
+            );
+        }
+
+        /// A hub whose certificate the daemon does not trust fails every
+        /// handshake; failed attempts must not accumulate sockets either.
+        #[tokio::test]
+        async fn failed_handshakes_keep_the_socket_count_bounded() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let hub_pki = pki("Hub CA");
+            let other_pki = pki("Some other CA");
+            let (_hub, addr) = flapping_hub(&hub_pki);
+            let connector = ProductionConnector::new();
+            let before = socket_fd_count();
+            for _ in 0..REDIALS {
+                connector
+                    .dial(
+                        client_config(other_pki.ca_roots.clone()),
+                        addr,
+                        "localhost",
+                        "t",
+                    )
+                    .await
+                    .expect_err("an untrusted hub certificate fails the handshake");
+            }
+            let grown = socket_fd_count().saturating_sub(before);
+            assert!(
+                grown <= SLACK,
+                "{REDIALS} failed dials grew the process by {grown} sockets (limit {SLACK})"
+            );
+        }
     }
 
     #[cfg(test)]
