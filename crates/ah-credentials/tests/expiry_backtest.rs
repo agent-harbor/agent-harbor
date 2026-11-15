@@ -72,7 +72,7 @@
 //! the arrivals, so the boost orders almost none of them (EWS6 Notes). A red
 //! test on `agents` would fail every developer's package gate, and weakening
 //! it or marking it `#[ignore]` would hide the miss. So it lives, unchanged,
-//! on the branch `ews6-areq7-verification`, one commit on top of this file.
+//! on the branch `ews6-areq7-verification`: this commit adds it back.
 //! It passes when the admission stage (`MAS-AREQ2`, `OD-10`) replaces the
 //! fixed cap, or when the operator changes the measures. Until then the test
 //! below asserts what this recording can show: every run replays it, the
@@ -349,6 +349,52 @@ fn assert_backtest_sane(m: &Measures, backtest: &Backtest, log: &Path) {
         0,
         "{}: the fleet always has an active account; log {}",
         m.label,
+        log.display()
+    );
+}
+
+/// EWS6 verification (SEL-T-522): with the shipped defaults (`N` 2 days, `τ`
+/// 1 day, the dominant `B`) the backtest meets the four measures of
+/// `MAS-AREQ7`, and with the boost neutral it does not meet (a) and (d) (the
+/// falsifying direction: the measures discriminate).
+#[test]
+fn test_expiry_backtest_meets_the_areq7_measures() {
+    let backtest = load_backtest();
+    let mut shipped = measure(
+        &backtest,
+        "shipped (N 2 d, tau 1 d)",
+        PolicyWeights::default(),
+    );
+    let mut neutral = measure(&backtest, "boost neutral", boost_neutral());
+    shipped.vs_neutral = Some(shipped.unspent / neutral.unspent);
+    neutral.vs_neutral = Some(1.0);
+    let mut text = header(&backtest);
+    let _ = writeln!(text, "{}", neutral.row());
+    let _ = writeln!(text, "{}", shipped.row());
+    let log = write_log("ews6-backtest", &text);
+    assert_backtest_sane(&shipped, &backtest, &log);
+    assert_backtest_sane(&neutral, &backtest, &log);
+
+    let [a, b, c, d] = neutral.meets();
+    assert!(
+        !(a && d),
+        "the boost-neutral run meets (a) and (d), so the measures do not discriminate: {}; log {}",
+        neutral.row(),
+        log.display()
+    );
+    let _ = (b, c);
+
+    let [a, b, c, d] = shipped.meets();
+    let missed: Vec<&str> = [(a, "(a)"), (b, "(b)"), (c, "(c)"), (d, "(d)")]
+        .into_iter()
+        .filter(|(ok, _)| !ok)
+        .map(|(_, name)| name)
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "the shipped defaults miss MAS-AREQ7 measure(s) {}: {}; log {}",
+        missed.join(", "),
+        shipped.row(),
         log.display()
     );
 }
