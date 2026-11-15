@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-14
+last_updated: 2026-11-15
 ---
 
 # Issue-Hunting Campaigns
@@ -65,7 +65,14 @@ Each iteration takes one spec section, lists its normative statements and each
 authoritative requirement's "Observed" clause, and checks each one against the
 code and the tests. The highest-yield source is a spec that changed after the
 code that implements it. Sections are therefore picked in order of the time
-between the spec's last change and the code's last audit.
+between the spec's last change and the code's last audit. A workspace that has
+never been audited has no audit dates, and the date the implementing code last
+changed stands in for them.
+
+A scope unit is small enough for one session to read all of it together with
+the code it governs. A statement that a short probe of the built software can
+settle is settled by running the probe: the finding is then measured, and is
+filed `open` with the output.
 
 ### Review sweep
 
@@ -130,32 +137,62 @@ When `backlog.hunt` fires for a pool, it picks the workspace and the kind:
 
 ## Filing and confirmation
 
-A finding moves through four steps. Each is a separate session, so that no
-step inherits the reasoning of the one before it.
+A finding moves through four steps. The check and the confirmation are each
+done by a session that has not seen the hunter's reasoning. The session that
+confirms a finding may go on to fix it.
 
-1. **Check.** A finding made by reading is filed only after a second session,
-   given the claim and its citations and none of the hunter's reasoning,
-   reaches the same conclusion from the sources. That session also applies the
-   bar: a competent implementer following the text would build something that
-   does not work, two implementers would build incompatibly, or a user would be
-   harmed.
+1. **Check.** A finding made by reading is filed only after a second session
+   reaches the same conclusion from the sources. That session is given the
+   claim, its citations with the commit they were read at, the bar and the
+   guide's kind and severity tables, and none of the hunter's reasoning. It
+   reports whether each quote is there as cited, whether anything in the specs,
+   the plans, the tests or the code defeats the claim, and whether what remains
+   clears the bar: a competent implementer following the text would build
+   something that does not work, two implementers would build incompatibly, or
+   a user would be harmed. The finding is filed as the checker corrected it. A
+   finding the checker did not uphold, or upheld only below the bar, is not
+   filed.
 2. **File as provisional.** The finding is filed with
    `ah agent issue new --status provisional`
    ([Agentic-Issue-Tracking.md → `ah agent issue new`](../Agentic-Issue-Tracking.md#ah-agent-issue-new)),
    which searches for an existing issue first. Its `:source:` names the
    campaign and the iteration, and its `* Confirmation` section says what would
    demonstrate it ([`Issue-Files.md` → The provisional state](../../ah-lib/specs/Issue-Files.md#the-provisional-state)).
+   That command is not implemented yet. Until it is, the session writes the
+   record by hand as the guide describes.
 3. **Confirm with an adversarial test.** The confirming session works from the
-   issue alone. It writes a test built to make the claimed failure happen,
-   watches it fail for the stated reason, records the test under
-   `* Confirmation`, sets the priority and moves the issue to `open`. Only
-   `open` issues are [ready](Balance-Model.md#backlog-supply-b). A finding
-   whose test cannot be made to fail is closed with the reason, which teaches
-   the next iteration through the campaign's backlog file, and the spec is
-   clarified where it invited the misreading.
-4. **Fix against the same test.** The fix session makes the adversarial test
-   pass without weakening it, shows that the test fails again with the fix
-   reverted, and leaves it in the suite as the regression test.
+   issue and from what the owning repository documents about building and
+   testing itself. It writes a test built to make the claimed failure happen,
+   watches it fail for the stated reason, and commits the test before doing
+   anything else with it. It then records the test under `* Confirmation`,
+   corrects the record where the test showed it to be wrong, the severity
+   included, and moves the issue to `open`. Only `open` issues are
+   [ready](Balance-Model.md#backlog-supply-b). A finding whose behaviour turns
+   out to be correct is closed with the reason, which teaches the next
+   iteration through the campaign's backlog file, and the spec is clarified
+   where it invited the misreading. A finding whose test could not be built or
+   run stays provisional, with what stopped the run recorded in it.
+4. **Fix against the same test.** The fix session first runs the adversarial
+   test at the head it is fixing. It then makes the test pass without weakening
+   it, shows that the test fails again with the fix reverted, and lands the
+   test with the fix as the regression test.
+
+The steps need different things from the session that runs them, and a campaign
+checks for them before its first iteration:
+
+| Step        | Needs                                                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Hunt, check | Read access to the workspace's specs, plans and code, with their git history                                                               |
+| File        | Write access to the tracker. Without it the campaign files nothing: its findings go in its report in full, and it stops at the bound       |
+| Confirm     | An environment in which the owning repository builds and one of its existing tests runs, and a place for the new test (the next paragraph) |
+| Fix         | What any fix session needs                                                                                                                 |
+
+Until the fix lands, the adversarial test is kept where it cannot turn the
+gate red and cannot be lost: in the suite as an expected failure where the test
+framework has a marker that keeps the assertion, otherwise on a branch of the
+owning repository that the issue names, and otherwise as a patch inside the
+issue, when the session may not write to that repository
+([`Provisional-Issues.md` → Where the failing test lives](../../ah-lib/guides/Provisional-Issues.md#where-the-failing-test-lives)).
 
 What the adversarial test is depends on the campaign kind:
 
@@ -168,16 +205,36 @@ What the adversarial test is depends on the campaign kind:
 | `qa-session`        | The recorded failure. It was measured rather than read, so it is filed `open` with no provisional stage, and its reproduction becomes the regression test when it is fixed                        |
 
 A campaign holds at most `fleet.balance.hunt.max-unconfirmed` (default 10)
-provisional issues at once, so filing never outruns confirmation. While it is at
-the bound, its iterations confirm instead of hunting.
+provisional issues that wait for a test, so filing never outruns confirmation.
+While it is at the bound, its iterations confirm instead of hunting.
+
+A provisional issue that waits on the operator's decision is marked
+`provisional (awaiting decision)` and is counted separately, because it waits
+on a person and no iteration can clear it. A campaign holds at most
+`fleet.balance.hunt.max-awaiting-decision` (default 5) of those. While it is
+at that bound it starts no `spec-review` iteration, and the balance model
+reports the questions as
+[waiting on the operator](Balance-Model.md#backlog-supply-b).
+
+A finding that passes its check while the campaign is at a bound waits in the
+campaign's backlog file and is filed when a place frees. The backlog file is
+also the campaign's ledger: what each iteration read and at which commit, and
+the step each finding has reached. It is written as the campaign goes, so that
+an interrupted campaign resumes where it stopped.
+
+A confirmation claim carries its date
+(`provisional (confirming: <pointer>, <date>)`). A session that stops removes
+its claim, and the campaign releases a claim whose session has ended.
 
 > [!NOTE]
-> The check before filing and the bound are sized from a measurement. The first
+> The check before filing and the bounds are sized from measurements. The first
 > application of this lifecycle reviewed a 428-document specification corpus
 > with 19 parallel reviewers and filed 351 provisional issues in one day. Two
 > days later none was confirmed. Nothing selected provisional issues for
 > confirmation, 92% of them cited specification text alone, and 41% could not
-> proceed until someone decided which of two statements governed.
+> proceed until someone decided which of two statements governed. The owner of
+> that project recorded decisions in rounds of three to five, which is where
+> the default for `max-awaiting-decision` comes from.
 
 ### Projects the workspace does not own
 
@@ -220,8 +277,19 @@ workspace is below its floor, the workspace has been hunted out for now, and
   only after its adversarial test has failed for the seeded reason. The
   campaign never holds more provisional issues than its bound.
 - **Confirmation.** A finding whose adversarial test cannot be made to fail is
-  closed as rejected and never counted as ready. The checker's and the
-  confirmer's prompts contain none of the hunter's reasoning.
+  closed as rejected and never counted as ready. A finding whose test could not
+  be built stays provisional and records why. The checker's and the confirmer's
+  prompts contain none of the hunter's reasoning.
+- **Decisions.** A finding that waits on the operator's decision is marked
+  `provisional (awaiting decision)`, is not counted against
+  `max-unconfirmed`, and is reported as waiting on the operator. A campaign at
+  `max-awaiting-decision` starts no `spec-review` iteration.
+- **Preflight.** A campaign that cannot write to the tracker files nothing and
+  reports its findings in full. A confirming session that may not write to the
+  owning repository records its test in the issue as a patch.
+- **Interruption.** A campaign stopped mid-iteration resumes from its backlog
+  file without re-reading what it has covered, and no issue keeps the claim of
+  a session that has ended.
 - **Regression.** The fix of a confirmed seeded defect ships its adversarial
   test. With the fix reverted, the test fails.
 - **Third-party scope.** A campaign over a project the workspace does not own
