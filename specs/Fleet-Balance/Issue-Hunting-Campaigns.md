@@ -276,8 +276,13 @@ A project overrides them as it overrides any other workflow template.
 > output. Its tests asserted the same failures with fewer variants and
 > controls, and none showed that the test could pass once the defect was
 > fixed. Those records had already carried one confirmer to a result, so the
-> comparison shows that a cheaper agent can carry out a specific plan. It
-> shows nothing about a vague one.
+> comparison shows that a cheaper agent can carry out a specific plan. One
+> record that nobody had confirmed before, written two days earlier by a
+> different reviewer, was then given to the cheaper agent. It confirmed the
+> finding in four minutes, but its first test had no control and would have
+> been skipped under one of the proposed fixes. One round of review put that
+> right. A cheaper confirmer's answer is therefore reviewed before it is
+> accepted.
 
 What the adversarial test is depends on the campaign kind:
 
