@@ -221,6 +221,11 @@ pub fn api_key_auth_configured_from_env() -> bool {
     ah_rest_server::config::ApiKeySources::from_process_env()
         .resolve()
         .is_ok_and(|(shared, named)| shared.is_some() || named.is_some())
+        // A bootstrap-token hub (`AH_HUB_STATE_DIR`) requires API-key
+        // authentication from its first start, before any key exists, so its
+        // sessions are signed with the persistent token key like any API-key
+        // hub's.
+        || nonempty_env(ah_rest_server::bootstrap_token::STATE_DIR_ENV).is_some()
 }
 
 /// Environment variable selecting the daemon's production sandbox VM backend.
@@ -1310,7 +1315,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .resolve()
             .map_err(anyhow::Error::msg)
             .context("reading the REST API keys")?;
-    let api_key_auth_configured = env_api_key.is_some() || env_named_api_keys.is_some();
+    // One-Click-Cloud-Launchers: a hub with a state directory
+    // (`AH_HUB_STATE_DIR`) serves the first-boot bootstrap-token redemption and
+    // authenticates with the owner key it mints. An unreadable state is
+    // refused here, like a broken key file: starting with fewer credentials
+    // than the operator provisioned would lock the owner out silently.
+    let bootstrap_state = ah_rest_server::bootstrap_token::BootstrapState::from_process_env()
+        .map_err(anyhow::Error::new)
+        .context("opening the hub bootstrap state (AH_HUB_STATE_DIR)")?
+        .map(Arc::new);
+    let api_key_auth_configured =
+        env_api_key.is_some() || env_named_api_keys.is_some() || bootstrap_state.is_some();
     // Without an explicit `AH_JWT_SECRET`, an API-key-authenticated hub with a
     // persistent token-signing key signs its exchanged sessions with a secret
     // derived from that key, so `ah login` works out of the box and sessions
@@ -1611,6 +1626,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             public_base_url,
             platform_bot_token_source,
             named_api_keys: env_named_api_keys.clone(),
+            bootstrap_state: bootstrap_state.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
