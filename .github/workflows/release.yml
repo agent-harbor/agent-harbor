@@ -131,6 +131,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # On a persistent runner the workspace may be reused from a job that
+      # checked the submodules out at other commits, and checkout without
+      # `submodules:` resets only the superproject. Remove those worktrees,
+      # so the clean-tree check below sees this commit's checkout and not
+      # the previous job's (dry run 43763516415, ` M platform`).
+      - name: Drop submodule worktrees left by earlier jobs
+        run: scripts/deinit-unrequested-submodules.sh
+
       - name: Check release ref ancestry and a clean checkout
         run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
 
