@@ -27,12 +27,14 @@
 //!   anywhere else.
 //! - [`cli`]: the binary's argument parsing and entry point, as a library
 //!   function that returns errors instead of exiting.
+//! - [`connectors`]: the built-in Finance & Billing connectors (M4: `stripe`,
+//!   `quickbooks`, `xero`, `mercury-brex`) and Marketing & CRM connectors
+//!   (M5: `hubspot`, `salesforce`, `google-analytics`, `cms-social`). The
+//!   Legal handlers are an M6 deliverable.
 //!
-//! This crate deliberately contains **no connector**: the Finance, Marketing
-//! and Legal handlers are M4-M6 deliverables, and a production build serves no
-//! connector name until they land. The Connector Tool Gateway
-//! (`ah extensions connector-gateway`) stays the consent boundary in front of
-//! this server: tool tiers are enforced there, not here.
+//! The Connector Tool Gateway (`ah extensions connector-gateway`) stays the
+//! consent boundary in front of this server: tool tiers are enforced there,
+//! not here.
 //!
 //! With the `test-hooks` feature (enabled only by this crate's own tests) the
 //! crate also provides [`test_support`]: an API base-URL override, a
@@ -42,6 +44,7 @@
 #![deny(missing_docs)]
 
 pub mod cli;
+pub mod connectors;
 pub mod handler;
 pub mod http;
 pub mod jsonrpc;

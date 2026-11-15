@@ -30,6 +30,8 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = { workspace = true }
+# Dates in tool arguments and normalised finance records.
+chrono = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -43,5 +45,22 @@ rcgen = { workspace = true, optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 
 [dev-dependencies]
+# `ah-cli`, `ah-local-db` and the three `ah-rest-*` crates below serve
+# `finance_gateway_policy`: the production Connector Tool Gateway proxy
+# (`ah_cli::extras::gateway::run_proxy`) in front of this crate's binary, with
+# the packaged policy, holding proposals on the REST server's test harness
+# (the same harness `crates/ah-cli/tests/connector_gateway_cli.rs` uses). The
+# test lives here, not in ah-cli, because only this crate's tests get the
+# freshly built `ah-mcp-connector` binary (`CARGO_BIN_EXE_…`) and may enable
+# `test-hooks` (§ The connector server).
+ah-cli = { workspace = true }
+ah-local-db = { workspace = true }
+# This crate with `test-hooks`, for every suite (`test_support`).
 ah-mcp-connector = { path = ".", features = ["test-hooks"] }
+ah-rest-api-contract = { workspace = true }
+ah-rest-client = { workspace = true }
+ah-rest-server = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
+# The finance suites compare each connector's tools with the tiers of its
+# packaged Extension manifest under ah-lib/extensions/.
+toml = { workspace = true }

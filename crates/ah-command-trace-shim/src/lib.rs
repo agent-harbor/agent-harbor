@@ -345,6 +345,18 @@ pub mod core {
 mod tests {
     use super::core::logging_requested;
 
+    /// The variable that turns the shim's own propagation off is the one the
+    /// propagation hooks read in a child's environment to leave it out of the
+    /// session (`stackable_hooks::auto_propagation::LEAVE_MARKER`): one name,
+    /// so a launcher that sets it in a child gets both.
+    #[test]
+    fn the_disable_variable_is_the_hooks_leave_marker() {
+        assert_eq!(
+            super::core::ENV_DISABLE_AUTO_PROPAGATION,
+            stackable_hooks::auto_propagation::LEAVE_MARKER
+        );
+    }
+
     /// The shim is loaded into agents whose stdout and stderr are their
     /// callers' results, so its diagnostics stay silent unless the operator
     /// asked for them (specs/Command-Execution-Tracing.md, "all

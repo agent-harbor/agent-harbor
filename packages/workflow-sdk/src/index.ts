@@ -10,6 +10,7 @@ export * from './conformance.js';
 export * from './features.js';
 export * from './guardrails.js';
 export * from './ledger.js';
+export * from './manager-journal.js';
 export * from './milestones.js';
 export * from './naming.js';
 export * from './plan.js';

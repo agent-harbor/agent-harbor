@@ -1,0 +1,44 @@
+#+TITLE: A local daemon kept away past its SVID lifetime ends its enrollment task on a Hello-time expiry refusal instead of renewing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor =agents= base =f070ae0c17= and branch =hub-health-certs= (=a3c74a93b8=), on the hub-health workspace host
+  :area: =crates/ah-cli/src/server/enrollment_pool.rs= (=run_enrollment_task=, classification of =Hello= refusals), =crates/ah-cli/tests/executor_gateway_org_lease.rs=
+  :END:
+
+* Expected
+
+  =specs/Identity-Lifetimes.md= §2 rule 4: an expired identity that was not
+  revoked is renewed on reconnect and does not become terminal.
+  =executor_gateway_org_lease::a_local_daemon_kept_away_past_its_svid_lifetime_renews_and_reconnects_as_itself=
+  checks this: a daemon kept away from the hub past its 3 s SVID lifetime
+  renews and reconnects under the same identity.
+
+* Observed
+
+  The test fails on the base commit =f070ae0c17= and also with the
+  hub-health certs fix, so that fix did not cause it. The run made three
+  issuances and four dials. The fourth dial presented a freshly renewed 3 s
+  SVID, and that SVID had expired by the time the hub checked =Hello=. The
+  pool classifies the "issuance row has expired" refusal as =IdentityRefused=.
+  =PoolConfig::new= sets no re-mint, so the task ends instead of renewing and
+  retrying.
+
+  Two defects meet here:
+  - The pool treats a Hello-time expiry refusal as terminal. Rule 4 asks for a
+    renewal there.
+  - The test's 3 s lifetime is too tight for a loaded host: a renewal can
+    expire before the dial that presents it finishes.
+
+  First recorded as a follow-up in
+  =2026-11-14-two-sign-ins-to-one-hub-hold-one-executor-identity-and-the-stale-row-hammers-the-hub-with-an-expired-svid.org=.
+
+* Next
+
+  Classify a Hello-time expiry refusal of an unrevoked identity as
+  renewable: renew, then redial with the renewed SVID. Keep =IdentityRefused=
+  terminal only for revocation and for a superseded serial. Then give the
+  test a lifetime that leaves room for a loaded host, or make it wait on the
+  renewal itself rather than on wall time.

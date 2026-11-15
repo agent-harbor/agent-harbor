@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks. The M4 connector server framework (`crates/ah-mcp-connector`) is implemented; its spec section awaits approval.
-  :last_updated: 2026-11-14
+  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks. The M4 connector server framework (`crates/ah-mcp-connector`) is implemented; its spec section awaits approval. The decision-independent parts of M4 (finance) and M5 (marketing and CRM: hubspot-crm, salesforce-crm, google-analytics-search-console, cms-social-publisher) are implemented with pending spec amendments; M5 adds the open items of the per-tenant host template (Salesforce, Ghost), Bluesky and providers without idempotency keys to its Outstanding Tasks, and M7e records the write scopes approved writes need.
+  :last_updated: 2026-11-15
   :current_milestone: M7
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
@@ -1257,6 +1257,20 @@
     decision I: an Extension's command run by the daemon outside any sandbox
     is new third-party code execution with the operator's authority.
 
+    Credential scopes for execution (recorded 2026-11-15 with M5): the M4
+    and M5 connector manifests request read scopes only, as the spec's
+    `stripe-finance` example does, so an approved write executed with the
+    session's credential would be refused by the provider. Executing
+    approved Stripe writes needs the restricted key's `refunds:write`,
+    `credit_notes:write` and `disputes:write` (refunds, credit notes, dispute
+    evidence); HubSpot needs `crm.objects.deals.write`,
+    `crm.objects.contacts.write` and `automation.sequences.enrollments.write`;
+    Webflow `cms:write`, X `tweet.write` and LinkedIn
+    `w_organization_social` (WordPress.com's `posts` scope covers both).
+
+*** Outstanding Tasks
+    - [ ] Decide where the write scopes come from before an approved write is executed (Implementation Details above): (a) add them to the connectors' `[[credentials]] scopes`, so the session's key can write and only the gateway stands between the agent and a write (today's design, the gateway being the consent boundary); (b) a second, write-scoped credential per connector that only the executor's process receives, never the session (it needs a manifest field, like decision L's server-only credential); (c) keep read-only session credentials and have the executor use the operator's own vault entry. Recommended: (b), so a sandbox escape past the gateway still holds only read scopes; it changes § Extension Manifest Schema and needs approval.
+
 ** M7f: Live Shielding of Connector Data
    :PROPERTIES:
    :status: planned
@@ -1391,10 +1405,13 @@
    :END:
 
 *** Deliverables
-    - [ ] Package `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `mercury-brex-treasury`, and the `finance-suite` preset under `ah-lib/extensions/`. (The `finance-suite` preset is blocked on decision K; the four connectors are not.)
-    - [x] The connector server framework the handlers below are served by (the `ah-mcp-connector` command every connector manifest declares): crate `crates/ah-mcp-connector` with a stdio JSON-RPC MCP server (`initialize`, `ping`, `tools/list` with input schemas, `tools/call`; malformed input answered with JSON-RPC errors), a transport-independent `ConnectorHandler` trait, the fixed `<connector> --mode <mode>` command line, an HTTP client that honours `HTTPS_PROXY` and an extra CA bundle (`SSL_CERT_FILE`), follows no redirect and addresses only the connector's compile-time API base, and, under the test-only `test-hooks` feature, a fixture-replay HTTP mock server, a TLS-intercepting proxy fixture and the base-URL override. No connector handler yet. The spec text is pending approval (Spec Changes below).
+    - [x] Package `stripe-finance`, `quickbooks-accounting`, `xero-accounting` and `mercury-brex-treasury` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions.
+    - [ ] (Blocked on decision K.) Package the `finance-suite` preset under `ah-lib/extensions/`.
+    - [x] The connector server framework the handlers below are served by (the `ah-mcp-connector` command every connector manifest declares): crate `crates/ah-mcp-connector` with a stdio JSON-RPC MCP server (`initialize`, `ping`, `tools/list` with input schemas, `tools/call`; malformed input answered with JSON-RPC errors), a transport-independent `ConnectorHandler` trait, the fixed `<connector> --mode <mode>` command line, an HTTP client that honours `HTTPS_PROXY` and an extra CA bundle (`SSL_CERT_FILE`), follows no redirect and addresses only the connector's compile-time API base, and, under the test-only `test-hooks` feature, a fixture-replay HTTP mock server, a TLS-intercepting proxy fixture and the base-URL override. The spec text is pending approval (Spec Changes below).
     - [ ] (How the gateway finds the binary is blocked on decision S.) Ship the `ah-mcp-connector` binary beside `ah` in every distribution, so the `command = "ah-mcp-connector"` a connector manifest declares can be launched outside a cargo test build. Nothing packages it yet: add `--package ah-mcp-connector --bin ah-mcp-connector` to the `ah` derivations in `nix/packages.nix` (as `ah-command-relay` and `llm-api-proxy` are), to the macOS app bundle's binary list (`nix/macos-app.nix`), to the staged Linux and Darwin CLI binaries (`scripts/stage-linux-cli-binaries.sh`, `scripts/stage-darwin-cli-binaries.sh`, the nfpm and Homebrew manifests under `packaging/`) and the Windows installer, and to `scripts/verify-package-completeness.sh`. Every packaged build is built without the `test-hooks` feature (a cargo build that also builds this crate's tests unifies it in), so a test asserts that the packaged binary refuses the `fixture` connector and lists no test connector.
-    - [ ] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`) normalizing balance sheets, general ledger entries, invoices, bank statements, and SaaS subscription metrics into `departments/finance/inbox/` and `departments/finance/ledgers/`.
+    - [x] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`): read tools normalizing balance sheets, general ledger entries, invoices, bank transactions, and SaaS subscription metrics into finance records returned as MCP content, and the write tools as transport-independent functions (refunds, credit notes, dispute evidence, journal entries, bill categorization, invoices, draft bills, draft credit notes). The skills direct the agent to file the records under `departments/finance/inbox/` and `departments/finance/ledgers/`.
+    - [ ] (Unspecified; Outstanding Tasks.) The connector server itself writing normalized records into `departments/finance/inbox/` and `departments/finance/ledgers/`.
+    - [ ] (Blocked on decision I, M7e.) Execute an approved write-gated call through the write functions.
     - [ ] (Blocked on decisions L and N.) Wire HMAC webhook verification adapters (`Stripe-Signature`, Intuit HMAC, `x-xero-signature`) and scheduled statement polling triggers for `[triggers]`.
 
 *** Spec Changes
@@ -1402,6 +1419,11 @@
       sections: The connector server (`ah-mcp-connector`); Implementation; Key Integration Tests
       summary: New section naming the one `ah-mcp-connector` binary (crate `crates/ah-mcp-connector`) that hosts every built-in connector, selected by its first argument. It specifies the closed `<connector> --mode <read-only|write-gated>` grammar (anything else exits 2, an unserved name lists the served ones), the MCP stdio protocol subset and the JSON-RPC error for each malformed input, and the outbound HTTP rules: `HTTPS_PROXY`/`https_proxy` and an extra `SSL_CERT_FILE` bundle are honoured; `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` are not read; an unusable proxy or bundle refuses startup; the API base is a compile-time constant that no argument, environment variable, manifest option or workspace file can change, and the only override is a test-only build feature; redirects are not followed; credentials are sent as bearer header values. What `--mode` changes is left to each connector's handlers.
       commits: 8d47e6bb48
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Finance connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
+      summary: New section specifying what the four finance handlers do, which the connector-server section left to each connector. `read-only` mode lists only the read tier and a write tool is then an unknown tool; `write-gated` mode also lists the write tools but the server never executes one received over stdio (a tool error). The credential comes from the manifest's `inject_as` environment variable and a missing one is a tool error with nothing sent. QuickBooks tools take `realm_id` and Xero tools `tenant_id`. Read tools return normalized records (`source`, `source_id`, decimal-string amounts with an ISO 4217 currency, ISO dates, flattened reports, Stripe MRR over `active` and `past_due`, treasury records without account or routing numbers) as MCP content and the server writes no file. Write functions take the proposal id as idempotency key (Stripe and Xero `Idempotency-Key`, QuickBooks `requestid`), move only USD (Stripe checks the charge or invoice currency first), refuse an unbalanced journal entry or a Xero draft whose lines do not sum to `total_usd` before sending, create Xero documents as `DRAFT`, and categorize a QuickBooks bill by a full update with the `SyncToken` read.
+      commits: 1cfaecc5b8
       approval: pending
 
 *** Verification
@@ -1441,6 +1463,82 @@
       falsifying_mutation: Removing `redirect(Policy::none())` makes the client follow the 302, the redirect target records a request, and the test fails
       description: The handler is driven in process against the fixture-replay server through the test-only base override, with fixtures parsed from their JSON file form. Fixtures are replayed, an unmatched request is a recorded 404, and a 302 reaches the handler as a response without the redirect target ever being contacted
       status: passing 2026-11-14 (falsifying mutation applied: fails)
+    - test_name: each_connector_lists_exactly_its_manifest_tiers_in_each_mode
+      file: crates/ah-mcp-connector/tests/finance_connectors.rs
+      description: The built binary for each of stripe, quickbooks, xero and mercury-brex lists exactly the packaged Extension's read tier in read-only mode and its read and write tiers in write-gated mode, in manifest order and never a forbidden tool; in read-only mode a write tool is -32602; nothing reaches the network
+      status: passing 2026-11-15
+    - test_name: stripe_reads_replay_the_documented_endpoints_and_normalise_them
+      file: crates/ah-mcp-connector/tests/finance_connectors.rs
+      description: Through the binary and a TLS-intercepting proxy replaying hand-authored fixtures from Stripe's API reference, every Stripe read tool sends one GET to api.stripe.com with the bearer credential and exact path and query, and returns normalized records (minor units to decimals by currency exponent, instants and dates, cursor paging, MRR over active and past_due); a 401 is a tool error with Stripe's status and body; bad ids, enums, keys and page sizes are -32602 with nothing sent; a write tool is a tool error that sends nothing
+      status: passing 2026-11-15
+      allowed_mocks: The intercepting proxy stands in for the M7c broker and replays the Stripe API; the binary, TLS and certificate checks are real
+    - test_name: quickbooks_reads_replay_the_documented_endpoints_and_flatten_reports
+      file: crates/ah-mcp-connector/tests/finance_connectors.rs
+      description: QuickBooks Online accounts and bills through the query endpoint with STARTPOSITION/MAXRESULTS paging and minorversion=75, and the balance sheet, profit and loss, general ledger and trial balance flattened to columns and section-pathed rows; a non-numeric realm, a missing date, an inverted range and an oversized page are -32602
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the QuickBooks Online API
+    - test_name: xero_reads_name_the_tenant_and_normalise_transactions_and_reports
+      file: crates/ah-mcp-connector/tests/finance_connectors.rs
+      description: Xero connections without a tenant header, then bank transactions (direction, currency and FX rate), invoices with deduplicated status filters, currencies, tracking categories and four reports each with Xero-Tenant-Id; malformed tenant, status and contact arguments are -32602
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the Xero API
+    - test_name: mercury_brex_reads_reach_each_bank_with_its_own_token_and_drop_account_numbers
+      file: crates/ah-mcp-connector/tests/finance_connectors.rs
+      description: Mercury reads reach only api.mercury.com with the Mercury token and Brex reads only platform.brexapis.com with the Brex token; balances, transactions (offset and cursor paging, pending transactions dated by creation) and card accounts are normalized; a wire tool is not a tool of the server
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the Mercury and Brex APIs
+    - test_name: treasury_records_carry_no_account_or_routing_numbers
+      file: crates/ah-mcp-connector/tests/finance_connectors.rs
+      description: The account and routing numbers in the Mercury and Brex answers appear in no answer the treasury connector returns
+      status: passing 2026-11-15
+    - test_name: a_missing_credential_is_a_tool_error_and_sends_nothing
+      file: crates/ah-mcp-connector/tests/finance_connectors.rs
+      description: Without STRIPE_API_KEY the connector still lists its tools, a call is a tool error naming the variable and no tunnel is opened; with only the Brex token, Mercury tools fail the same way and Brex tools work
+      status: passing 2026-11-15
+    - test_name: stripe_refunds_credit_notes_and_evidence_send_exactly_the_approved_request
+      file: crates/ah-mcp-connector/tests/finance_write_functions.rs
+      description: In process against the fixture-replay server, create_refund reads the charge's currency and posts the form-encoded refund in cents with the proposal id as Idempotency-Key; a EUR charge is refused after the currency check alone; malformed amounts, both or neither of charge and payment_intent, an unknown reason or key and a malformed idempotency key send nothing; credit notes and dispute evidence send exactly their form bodies, and an unknown evidence field sends nothing
+      status: passing 2026-11-15
+      allowed_mocks: The fixture-replay server stands in for the Stripe API (hand-authored answers); the functions, client and sockets are real
+    - test_name: quickbooks_journal_entries_categorizations_and_invoices_are_balanced_usd_requests
+      file: crates/ah-mcp-connector/tests/finance_write_functions.rs
+      description: create_journal_entry posts a USD entry with requestid; unbalanced entries, entries balanced at another total, a bad posting type and no lines send nothing; an Intuit validation fault is a tool error with its status and body; categorize_bill reads the bill and sends it back whole with the named line re-pointed and its SyncToken, an unknown line sending only the read; create_invoice posts an unsent USD invoice
+      status: passing 2026-11-15
+      allowed_mocks: As above, for the QuickBooks Online API
+    - test_name: xero_drafts_are_usd_tax_inclusive_and_total_what_was_approved
+      file: crates/ah-mcp-connector/tests/finance_write_functions.rs
+      description: create_draft_bill PUTs one DRAFT ACCPAY invoice in USD with tax-inclusive lines, the tenant and the Idempotency-Key; lines not summing to total_usd, a malformed tax type, account code, description or tenant send nothing; create_draft_credit_note PUTs an ACCRECCREDIT draft and refuses a due date
+      status: passing 2026-11-15
+      allowed_mocks: As above, for the Xero API
+    - test_name: the_packaged_stripe_policy_passes_reads_refuses_forbidden_and_holds_refunds
+      file: crates/ah-mcp-connector/tests/finance_gateway_policy.rs
+      description: The production gateway proxy (run_proxy) with the policy load_connector_policy resolves from the built-in stripe-finance, in front of the built binary: tools/list is the read and write tiers; a balance read reaches the Stripe API with the placeholder credential; a payout is refused by the gateway; a 150 USD refund is held by a real REST server as a pending spend.approve proposal routed with its amount, its artifact under departments/finance/outbox/refunds in the session's workspace, and the Stripe API saw only the read
+      status: passing 2026-11-15
+      allowed_mocks: The intercepting proxy replays the Stripe API; the REST server is the RestHarness with a stand-in task controller, as in connector_gateway_cli.rs
+    - test_name: test_finance_connector_packages_load_and_validate
+      file: crates/ah-extensions/src/builtin.rs
+      description: The four packages resolve from the embedded tier and validate as finance saas-connectors that are not enabled by default, start ah-mcp-connector <handler> --mode with exactly that grammar, inject every credential as an environment variable, and ship a README and skills whose option references resolve
+      status: passing 2026-11-15
+    - test_name: test_treasury_connector_has_no_write_tier
+      file: crates/ah-extensions/src/builtin.rs
+      description: mercury-brex-treasury forbids "*" with no write tier, runs read-only with no mode option, refuses an unlisted transfer by the catch-all, and a write tier added to it fails validation
+      status: passing 2026-11-15
+    - test_name: test_finance_write_tools_route_to_spend_approve_with_amount_fields
+      file: crates/ah-extensions/src/builtin.rs
+      description: Every write tool of stripe-finance, quickbooks-accounting and xero-accounting routes to spend.approve under the finance outbox with the exact amount field ($.amount_usd for Stripe refunds and credit notes, $.total_usd for QuickBooks journal entries and Xero drafts, none otherwise), and the gateway decision for each is a hold under that rule
+      status: passing 2026-11-15
+    - test_name: test_finance_shield_patterns_resolve_in_the_department_registry
+      file: crates/ah-extensions/src/builtin.rs
+      description: Every shield_patterns name of the four connectors resolves in the ah-active-proxy department registry
+      status: passing 2026-11-15
+    - test_name: test_with_expands_each_finance_connector
+      file: crates/ah-extensions/src/builtin.rs
+      description: --with through the layered store resolves each finance connector to itself, all four in request order with a duplicate folded and a version pin kept, and still refuses the unpackaged finance-suite listing the four as known
+      status: passing 2026-11-15
+    - test_name: test_decision_c_refuses_each_credentialed_write_gated_finance_connector
+      file: crates/ah-extensions/src/builtin.rs
+      description: The launch refusal of decision C refuses stripe-finance, quickbooks-accounting and xero-accounting naming each credential, lets mercury-brex-treasury launch, and refuses a launch combining the treasury connector with stripe-finance
+      status: passing 2026-11-15
     - test_name: test_finance_connectors_ingest_ledgers_and_gate_refunds_and_journal_entries
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies against a local mock SaaS server that stripe-finance, quickbooks-accounting, xero-accounting, and mercury-brex-treasury ingest statements into departments/finance/inbox/, enforce read-only floor on mercury-brex, and gate Stripe refunds and QBO journal entries on spend.approve
@@ -1456,12 +1554,64 @@
     so every ingested transaction traces to a source artifact and every outward
     filing or refund goes through `spend.approve`.
 
+    Built (2026-11-15, the decision-independent part):
+    - The four connector packages are built-in Extensions in `ah-lib/extensions/`
+      (manifest, one skill, README). Tool tiers, `spend.approve` rules and
+      `amount_field`s, `allowed_egress_hosts` and `shield_patterns` (all four
+      resolve in the department registry) are as the M4 tests list.
+      `mercury-brex-treasury` is `forbidden_tools = ["*"]` with no write tier and
+      a fixed `--mode read-only`. Each Stripe/QuickBooks/Xero package has the
+      `access_mode` option of the spec example, and each package an
+      `artifact_inbox_dir` option the skill interpolates. Deliberately not
+      declared: `broker_only` (decision G may delete it), `[[trigger_adapters]]`
+      (decision L may add a credential field; N specifies polling), and a
+      `service` key on `[[credentials]]`. When decision H lands, each
+      `[[credentials]]` entry is re-pointed to its service (`stripe`,
+      `quickbooks`, `xero`, `mercury`, `brex`, the `--service` names the
+      READMEs already use).
+    - Handlers: `crates/ah-mcp-connector/src/connectors/`, one module per
+      connector, registered in `registry.rs`. Each API base is a `const` passed
+      to `ApiBase::production`; only `ApiBase::test_override` (test-hooks)
+      changes it. Read tools return normalized records as MCP content
+      (`normalize.rs`); the server writes no file (the skills direct the
+      agent), because nothing tells the server the workspace root and the
+      command-line grammar is closed (Outstanding Tasks). Write tools are
+      listed in write-gated mode and refused over stdio; the write functions
+      (`stripe::create_refund` …, `xero::create_draft_credit_note`) are public,
+      take an idempotency key, and are not called by anything on approval:
+      that wiring is M7e, blocked on decision I.
+    - Tests: fixtures in `crates/ah-mcp-connector/tests/fixtures/finance/` are
+      hand-authored from the providers' public API references, each entry
+      citing its page and marked `hand_authored` (the loader refuses one that
+      is not). The gateway policy test lives in `ah-mcp-connector`, with
+      `ah-cli`, `ah-rest-server` and friends as dev-dependencies, because only
+      this crate's tests get the freshly built binary and may enable
+      `test-hooks`.
+    - Two `ah-cli` `workspace init` tests named `mercury-brex-treasury` and
+      `quickbooks-accounting` as connectors no store holds; they are built in
+      now, so the tests name `cms-social-publisher` (M5) and a made-up
+      `netsuite-accounting` instead, keeping what they assert.
+
+    Checks run 2026-11-15: `just test-rust-package-focused ah-mcp-connector`
+    36/36; `ah-extensions` 237/237; `ah-cli` with the touched tests selected
+    (`workspace init --with`, `connector_gateway_cli`, `extras::gateway`, the
+    `--with` expansion test) 23/23; `cargo fmt --all --check` clean except the
+    known upstream `daemon_installed_version_activation.rs`; clippy
+    `-p ah-mcp-connector -p ah-extensions -p ah-cli --all-targets -D warnings`
+    clean.
+
+    Still blocked: the `finance-suite` preset (K), webhook adapters (L), polling
+    triggers (N), executing approved writes (I, M7e), launching any
+    credentialed write-gated finance connector (decision C until M7d; asserted
+    by `test_decision_c_refuses_each_credentialed_write_gated_finance_connector`),
+    and the shipping of the binary (S).
+
 *** Key Source Files
     - ah-lib/extensions/stripe-finance/extension.toml - Stripe Finance connector manifest and skill
     - ah-lib/extensions/quickbooks-accounting/extension.toml - QuickBooks Online connector manifest and skill
     - ah-lib/extensions/xero-accounting/extension.toml - Xero Accounting connector manifest and skill
     - ah-lib/extensions/mercury-brex-treasury/extension.toml - Mercury & Brex read-only treasury manifest
-    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle
+    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle (not yet: decision K)
     - ah-lib/skills/Accounting-Operations.md - Accounting operating loop skill
     - crates/ah-mcp-connector/src/server.rs - The stdio MCP server (`McpServer`: framing, lifecycle, dispatch, JSON-RPC error mapping, bounded line reader)
     - crates/ah-mcp-connector/src/handler.rs - `ConnectorHandler`, `ToolDefinition`, `ToolCall`, `ToolOutput`, `ToolError`, `AccessMode`
@@ -1472,6 +1622,22 @@
     - crates/ah-mcp-connector/src/test_support.rs - (`test-hooks` only) fixture-replay server, intercepting proxy fixture, test CA, `fixture` connector
     - crates/ah-mcp-connector/tests/stdio_server.rs - Stdio round trips and malformed input through the binary
     - crates/ah-mcp-connector/tests/proxy_and_ca.rs - Proxy, CA, base-override and redirect tests
+    - crates/ah-mcp-connector/src/connectors/mod.rs - The finance connectors: shared behaviour
+    - crates/ah-mcp-connector/src/connectors/support.rs - Argument checks, bearer credential, request sending, USD amounts, idempotency keys, query encoding
+    - crates/ah-mcp-connector/src/connectors/normalize.rs - The normalized finance record shapes and report flattening
+    - crates/ah-mcp-connector/src/connectors/stripe.rs - `stripe` handler and write functions
+    - crates/ah-mcp-connector/src/connectors/quickbooks.rs - `quickbooks` handler and write functions
+    - crates/ah-mcp-connector/src/connectors/xero.rs - `xero` handler and write functions
+    - crates/ah-mcp-connector/src/connectors/mercury_brex.rs - `mercury-brex` read-only handler
+    - crates/ah-mcp-connector/tests/finance_connectors.rs - The four connectors through the binary
+    - crates/ah-mcp-connector/tests/finance_write_functions.rs - The write functions in process
+    - crates/ah-mcp-connector/tests/finance_gateway_policy.rs - The packaged policy through the production gateway
+    - crates/ah-mcp-connector/tests/fixtures/finance/ - Hand-authored provider fixtures
+    - crates/ah-extensions/src/builtin.rs - `finance_connector_tests`
+    - ah-lib/extensions/stripe-finance/skills/stripe-reconciliation.md - Stripe skill
+    - ah-lib/extensions/quickbooks-accounting/skills/quickbooks-bookkeeping.md - QuickBooks skill
+    - ah-lib/extensions/xero-accounting/skills/xero-bookkeeping.md - Xero skill
+    - ah-lib/extensions/mercury-brex-treasury/skills/treasury-telemetry.md - Treasury skill
 
 *** Outstanding Tasks
     Open operator decisions found by a read-only analysis of M4-M6 against the
@@ -1483,6 +1649,13 @@
     - [ ] Decision L (blocks the webhook half of the trigger deliverable here, the `X-HubSpot-Signature-v3` webhook in M5, and any DocuSign/PandaDoc webhook in M6): where connector webhooks are received and which process holds and verifies the signing secret. `[[trigger_adapters]]` (§ Manifest Validation Rules) declares `signature_header` and `signature_scheme` but no secret credential, and no section says where a delivery is mounted. Trigger Bindings has the pieces but not the wiring: `[triggers.<id>]` carries a source `credential` that "is never released to a run", and authenticated webhook intake is GW8 (Graph Workflows, planned, depends on GW2 and GW7). Platform-Webhooks-and-Automation owns commercial managed ingress. Options: (a) receive deliveries in GW8's authenticated webhook intake on the Agent Harbor server, and add a `credential` field to `[[trigger_adapters]]` naming one of the connector's `[[credentials]]` entries that is used only by the verifying server process and is never materialized into a session (the Trigger Bindings rule); (b) receive them through the platform's managed ingress, which verifies and relays to the server; (c) defer webhook adapters past M4-M6 and deliver polling triggers only. Recommended: (a), which follows Trigger-Bindings.md's existing credential rule; it makes the webhook deliverables depend on GW8, so M4's and M5's `:depends_on:` would gain GW8's milestone file.
     - [ ] Decision N (blocks the polling half of the trigger deliverable here: the scheduled QuickBooks uncategorized-transaction poll, the Mercury/Brex `0 5 * * *` statement export and its large-debit alert; and in M5 the Salesforce CDC poll and the Search Console CTR anomaly poll): the polling adapter schema. § Manifest Validation Rules says "Polling adapters, their schedules and cursors are specified with the milestone that implements them (Finance connectors, M4); this schema carries no polling field yet", so M4 must specify it before implementing it. Options: (a) `[[trigger_adapters]]` with `source = "polling"`, a `schedule` in the Scheduled Tasks recurrence form (Trigger-Bindings.md § Source adapters: "Schedule: Reuse Scheduled Tasks recurrence"), a `tool` that must be one of the connector's `read_only_tools`, a `cursor` field path in the restricted `$.<key>` form `amount_field` uses, and an optional level predicate for alerts (the large debit) per Trigger-Bindings' custom level predicate; the cursor advances durably after acceptance (GW8 intake); (b) no adapter schema: workspace `[schedules]` launch an agent session that calls the read tools (no cursor, no event); (c) a per-connector built-in poller in `ah-mcp-connector` with no manifest surface. Recommended: (a), the shape Trigger-Bindings.md § Source adapters already specifies for "Polling"; it also depends on GW8 for the durable cursor.
     - [ ] Decision S (blocks how the packaging deliverable above makes the binary reachable): where the Connector Tool Gateway finds `ah-mcp-connector`. Every built-in connector manifest declares the bare `command = "ah-mcp-connector"` (§ Extension Manifest Schema), and the gateway starts the server it wraps with that program name as given (`run_proxy` in `crates/ah-cli/src/extras/gateway.rs`), so the session's `PATH` picks the executable. The server receives the connector's credential environment, so whatever an earlier `PATH` entry calls `ah-mcp-connector` receives the credential too. Options: (a) ship it beside `ah` and keep resolving the bare name on `PATH` (no spec change; the install must put `ah`'s `bin/` on every session's `PATH`, and a workspace-controlled `PATH` entry can shadow it); (b) ship it beside `ah` and have the gateway resolve the bare name `ah-mcp-connector` of a built-in connector only beside its own executable, never on `PATH`, the way the recorder finds `ah-command-relay` beside its own executable; a third-party Extension's command keeps the ordinary resolution. Recommended: (b), because a built-in connector's server should be the binary that shipped with `ah`. It amends § The connector server (`ah-mcp-connector`) and § The interceptor, with a pending Spec Changes entry.
+    Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:
+    - [ ] Unspecified: the server writing normalized records into `departments/finance/inbox/` and `ledgers/` (the deliverable's wording). The server is told neither the workspace root nor the `artifact_inbox_dir` option (the command line is the closed `<connector> --mode` grammar, § The connector server). Options: (a) keep MCP content and let the agent file it (what the skills now say); (b) pass the inbox directory as an argument or environment variable, which widens the closed grammar. Recommended: (a), amending the deliverable.
+    - [ ] Unspecified: how a QuickBooks session learns the company id. The sealed OAuth bundle holds `realm_id`, but only the access token is injected, so every QuickBooks tool takes `realm_id` as an argument. Options: inject `realm_id` as a second environment variable from the bundle; or keep the argument.
+    - [ ] A launch needs every declared credential, so `mercury-brex-treasury` (Mercury and Brex tokens) cannot launch for an operator with only one bank. Options: optional `[[credentials]]` (schema change), or split into two connectors (catalog change).
+    - [ ] Catalog capabilities with no public API endpoint, left out: QuickBooks "uncategorized bank feed items" (the QuickBooks Online API exposes no bank-feed review queue), Xero "bank rule match proposals" (no bank-rules endpoint in the Accounting API) and "tax summary reports" (no such report; only regional BAS/GST reports). The catalog row needs amending or a source named.
+    - [ ] Statement documents (Mercury and Brex statement endpoints) were left out pending confirmation of their response shapes; a day's transactions stand in for the daily settlement statement.
+    - [ ] Spend envelopes are USD (`amount_field = "$.amount_usd"`/`"$.total_usd"`), so the write functions move only USD and refuse other currencies; a non-USD ledger has no approval path. Needs a decision on currency conversion for spend envelopes.
 
 ** M5: Built-In Marketing & CRM Connectors (HubSpot, Salesforce, GA4/GSC, CMS/Social)
    :PROPERTIES:
@@ -1492,19 +1665,114 @@
    :END:
 
 *** Deliverables
-    - [ ] Package `hubspot-crm`, `salesforce-crm`, `google-analytics-search-console`, `cms-social-publisher`, and the `marketing-suite` preset under `ah-lib/extensions/`. (The `marketing-suite` preset is blocked on decision K, the tiering of `cms-social-publisher`'s and `hubspot-crm`'s draft tools on decision P.)
-    - [ ] Implement the Marketing & CRM MCP connector handlers supporting HubSpot/Salesforce pipeline queries, GA4/Search Console CTR and funnel anomaly detection into `specs/Marketing/`, and Ghost/WordPress/Webflow/X/LinkedIn/Bluesky staging drafts vs `publication.approve`-gated live publishing. (The staging-draft half is blocked on decision P.)
+    - [x] Package `hubspot-crm`, `salesforce-crm`, `google-analytics-search-console` and `cms-social-publisher` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions, without the staging-draft tools (next item).
+    - [ ] (Blocked on decision P.) The staging-draft tools `wordpress.posts.create_draft`, `webflow.items.create_draft` (`cms-social-publisher`) and `hubspot.marketing_emails.create_draft` (`hubspot-crm`): their tier, and therefore whether they are listed, executed directly or held, and how their request is sent. Until P is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`), and no function sends a draft. `cms.preview.render`, which sends nothing, is the local preview.
+    - [ ] (Blocked on decision K.) Package the `marketing-suite` preset under `ah-lib/extensions/`.
+    - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) The `salesforce-crm` tenant egress host (`${options.<key>}` with a `.my.salesforce.com` suffix) and a Salesforce API base the `salesforce` handler can reach; until then it declares only `login.salesforce.com` and sends nothing. The same template would serve Ghost and self-hosted WordPress in `cms-social-publisher`.
+    - [x] Implement the Marketing & CRM MCP connector handlers (`hubspot`, `salesforce`, `google-analytics`, `cms-social`): HubSpot contacts, companies, deals, pipelines, deal search and a pipeline summary (stage funnel, amounts, win cycle); bounded structured SOQL with a 2000-row hard cap and a pipeline hygiene audit (Salesforce, in process only, above); GA4 reports and landing pages, Search Console sites, search analytics, URL inspection and CTR regression detection as a pure function; WordPress.com, Webflow, X and LinkedIn reads and a local preview renderer; and the write tools as transport-independent functions with the proposal id as idempotency key (deal stage, notes, tasks, sequence enrolment, opportunity stage, call-prep notes, live publication; staging drafts are decision P, above). The skills direct the agent to file records under `departments/marketing/inbox/` and findings into `specs/Marketing/`.
+    - [ ] (Unspecified; Outstanding Tasks.) Ghost and Bluesky publishing, sitemap inventory and broken-link verification, renewal risk summaries.
+    - [ ] (Blocked on decision I, M7e.) Execute an approved write-gated call through the write functions.
     - [ ] (Blocked on decisions L and N.) Wire `X-HubSpot-Signature-v3` webhook verification, Salesforce CDC polling, and Search Console CTR regression triggers.
 
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Marketing and CRM connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
+      summary: New section specifying the four marketing and CRM handlers. Modes, arguments and provider errors as for finance; each credential is a bearer value sent only to its own compile-time base, with one independent credential per CMS/social provider. `cms-social` serves WordPress.com, Webflow, X and LinkedIn only (Ghost and self-hosted WordPress wait for the tenant host template; Bluesky's credentials are not bearer values). The `salesforce` handler has no API base until the tenant host template lands, so it checks arguments and sends nothing. SOQL is built from a structured query (four objects, field-name grammar, AND-ed typed filters, escaped literals) with a `LIMIT` always present and at most 2000; GA4 reports are capped at 10000 rows, Search Console at 25000, HubSpot pipeline summaries at 1000 deals. It specifies the normalized record kinds, the pipeline summary funnel, the CTR regression rule, the local preview, that the staging-draft tools are in no tier, listed by no handler and sent by no function until decision P, and that every write routes to `publication.approve` as a function taking the proposal id, which no provider deduplicates, so results carry `provider_deduplicates: false` and only naturally idempotent writes are listed as such (how an executor learns that is part of decision I).
+      commits: 8ad7ebfd2a
+      approval: pending
+
 *** Verification
+    - test_name: each_marketing_connector_lists_exactly_its_manifest_tiers_in_each_mode
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: The built binary for hubspot, salesforce, google-analytics and cms-social lists exactly the packaged Extension's read tier in read-only mode and its read and write tiers in write-gated mode, in manifest order and never a forbidden tool; a write tool is -32602 in read-only mode and an unexecuted tool error in write-gated mode; nothing reaches the network
+      status: passing 2026-11-15
+    - test_name: hubspot_reads_replay_the_documented_endpoints_and_summarise_the_pipeline
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: Through the binary and a TLS-intercepting proxy replaying hand-authored fixtures from HubSpot's API reference, contacts, companies and deals are read with their property lists and after-cursor paging, pipelines in display order, a stage-filtered deal search, a pipeline summary (counts, exact amounts, funnel reached and conversion, win cycle) and email statistics; a 429 is a tool error with HubSpot's status; malformed arguments are -32602 with nothing sent
+      status: passing 2026-11-15
+      allowed_mocks: The intercepting proxy stands in for the M7c broker and replays the HubSpot API; the binary, TLS and certificate checks are real
+    - test_name: ga4_and_search_console_reads_reach_each_api_and_detect_ctr_regressions
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: GA4 runReport requests reach analyticsdata.googleapis.com with the exact body and are normalized to named columns and rows with offset paging; Search Console sites, a two-dimension query, URL inspection and a two-period CTR regression check reach searchconsole.googleapis.com with the site URL percent-encoded as one segment; only the page whose CTR fell 60 % on enough impressions is reported; bad property ids, inverted ranges, non-identifier metric names, oversized limits and malformed sites are -32602
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the GA4 Data and Search Console APIs
+    - test_name: cms_and_social_reads_reach_each_provider_with_its_own_token_and_previews_stay_local
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: WordPress.com scheduled posts, Webflow items, X posts with engagement and LinkedIn posts (with the LinkedIn-Version header) each reach only their own host with their own token; the X and WordPress previews send nothing and escape HTML; malformed sites, ids, URNs and channels are -32602
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the WordPress.com, Webflow, X and LinkedIn APIs
+    - test_name: the_salesforce_connector_checks_queries_but_sends_nothing_without_a_tenant_host
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: With the credential present, valid Salesforce reads are tool errors saying nothing was sent and no tunnel is opened, while an object outside the four, a limit over 2000 and a raw soql argument are -32602
+      status: passing 2026-11-15
+    - test_name: a_missing_marketing_credential_is_a_tool_error_and_sends_nothing
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: Without HUBSPOT_ACCESS_TOKEN the connector lists its tools, a call is a tool error naming the variable and no tunnel opens; with only the X token, WordPress.com tools fail the same way and the X read works
+      status: passing 2026-11-15
+    - test_name: hubspot_writes_send_exactly_the_approved_crm_change
+      file: crates/ah-mcp-connector/tests/marketing_write_functions.rs
+      description: In process against the fixture-replay server, update_deal_stage PATCHes only dealstage, create_note and create_task POST their properties with UTC timestamps and HubSpot-defined association types, the sequence enrolment sends exactly its body, each result carries the idempotency key with provider_deduplicates false, a 404 is a tool error, and bad keys, ids, unknown arguments, missing associations, bad instants, priorities, blank subjects and sender addresses send nothing
+      status: passing 2026-11-15
+      allowed_mocks: The fixture-replay server stands in for the HubSpot API (hand-authored answers); the functions, client and sockets are real
+    - test_name: salesforce_queries_are_bounded_and_writes_send_exactly_the_approved_change
+      file: crates/ah-mcp-connector/tests/marketing_write_functions.rs
+      description: A structured query is sent as one escaped SOQL statement with its LIMIT and normalized without attributes; the handler given a client runs the hygiene audit and flags the overdue and the stale, incomplete opportunity; the stage update PATCHes StageName and NextStep and the note POSTs ParentId, Title and Body; a raw soql argument, a limit over 2000, malformed ids, an oversized title and a bad key send nothing
+      status: passing 2026-11-15
+      allowed_mocks: As above, for the Salesforce REST API
+    - test_name: cms_and_social_publications_send_exactly_the_approved_content
+      file: crates/ah-mcp-connector/tests/marketing_write_functions.rs
+      description: The publication of an existing WordPress.com draft by id and a scheduled new post (status future, date_gmt in UTC); a Webflow item publication; an X post; and a public LinkedIn post send exactly their bodies; both a draft id and content, bad sites, slugs, schedules, duplicate item ids, a 281-character post, a bad reply id or author and a bad key send nothing (no function creates a staging draft: decision P)
+      status: passing 2026-11-15
+      allowed_mocks: As above, for the WordPress.com, Webflow, X and LinkedIn APIs
+    - test_name: the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publication
+      file: crates/ah-mcp-connector/tests/marketing_gateway_policy.rs
+      description: The production gateway proxy (run_proxy) with the policy load_connector_policy resolves from the built-in cms-social-publisher, in front of the built binary: tools/list is the read and write tiers; a scheduled-queue read reaches WordPress.com with the placeholder credential; a post deletion is refused by the gateway; a publication is held by a real REST server as a pending publication.approve proposal with no amount, its artifact under departments/marketing/outbox/posts in the session's workspace; a staging draft (wordpress.posts.create_draft, in no tier while decision P is open) is refused as unclassified with no proposal; and WordPress.com saw only the read
+      status: passing 2026-11-15
+      allowed_mocks: The intercepting proxy replays the WordPress.com API; the REST server is the RestHarness with a stand-in task controller, as in connector_gateway_cli.rs
+    - test_name: test_marketing_connector_packages_load_and_validate
+      file: crates/ah-extensions/src/builtin.rs
+      description: The four packages resolve from the embedded tier and validate as marketing saas-connectors that are not enabled by default, start ah-mcp-connector <handler> --mode with exactly that grammar, list exact egress hosts, inject every credential as an environment variable, and ship a README and skills whose option references resolve
+      status: passing 2026-11-15
+    - test_name: test_marketing_connector_tiers_and_read_only_floor
+      file: crates/ah-extensions/src/builtin.rs
+      description: Each package's read and write tiers are exactly the M5 lists and every read tool is read-only to the gateway; google-analytics-search-console forbids "*" with no write tier, runs read-only with no mode option, refuses unlisted tools by the catch-all, and a write tier added to it fails validation
+      status: passing 2026-11-15
+    - test_name: test_marketing_write_tools_route_to_publication_approve
+      file: crates/ah-extensions/src/builtin.rs
+      description: Every write tool of hubspot-crm, salesforce-crm and cms-social-publisher, sequence enrolment included, routes to publication.approve with no amount field under the marketing outbox and is held under that rule; every forbidden tool (bulk contact archive, deletions) is refused by name
+      status: passing 2026-11-15
+    - test_name: test_marketing_egress_hosts_are_the_fixed_documented_hosts
+      file: crates/ah-extensions/src/builtin.rs
+      description: The egress hosts are exactly the fixed hosts of each handler's compile-time bases, salesforce-crm declares only login.salesforce.com, and a ${options.…} tenant host template still fails validation
+      status: passing 2026-11-15
+    - test_name: test_marketing_shield_patterns_resolve_in_the_department_registry
+      file: crates/ah-extensions/src/builtin.rs
+      description: Every shield_patterns name of the four connectors resolves in the ah-active-proxy department registry, and the two CRM connectors shield crm_contact_pii
+      status: passing 2026-11-15
+    - test_name: test_with_expands_each_marketing_connector
+      file: crates/ah-extensions/src/builtin.rs
+      description: --with through the layered store resolves each marketing connector to itself, all four in request order with a duplicate folded and a version pin kept, and still refuses the unpackaged marketing-suite listing the four as known
+      status: passing 2026-11-15
+    - test_name: test_decision_c_refuses_each_credentialed_write_gated_marketing_connector
+      file: crates/ah-extensions/src/builtin.rs
+      description: The launch refusal of decision C refuses hubspot-crm, salesforce-crm and cms-social-publisher naming each first credential, lets google-analytics-search-console launch, and refuses a launch combining it with hubspot-crm
+      status: passing 2026-11-15
     - test_name: test_marketing_connectors_allow_staging_drafts_and_gate_live_publication
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that cms-social-publisher and hubspot-crm allow reading pipelines and creating local/staging previews while intercepting live publish and sequence-enrollment calls into publication.approve proposals (whether a staging draft on the external system is allowed or held is decision P; the test moves with it)
+      description: Verifies that cms-social-publisher and hubspot-crm allow reading pipelines and creating local/staging previews while intercepting live publish and sequence-enrollment calls into publication.approve proposals (blocked on decision P: whether a staging draft on the external system is allowed or held; until then the two tests below assert that the drafts are in no tier and never run)
       status: pending
+    - test_name: staging_draft_tools_are_in_no_tier_and_never_run
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: The built binary for hubspot and cms-social, in both modes and with the credential present, lists none of wordpress.posts.create_draft, webflow.items.create_draft and hubspot.marketing_emails.create_draft, answers a valid call of each -32602 and sends nothing; no manifest tier names them (decision P)
+      status: passing 2026-11-15
+    - test_name: test_marketing_staging_drafts_are_unclassified_until_decision_p
+      file: crates/ah-extensions/src/builtin.rs
+      description: No tier of hubspot-crm or cms-social-publisher names a staging-draft tool, so the gateway decision for each is Forbidden(Unlisted); cms.preview.render stays read-only
+      status: passing 2026-11-15
 
     - test_name: test_search_console_anomaly_poll_and_hubspot_webhook_trigger_workflows
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that X-HubSpot-Signature-v3 webhooks and GA4/GSC CTR anomaly polls emit typed trigger events for the marketing-ops-cycle workflow
+      description: Verifies that X-HubSpot-Signature-v3 webhooks and GA4/GSC CTR anomaly polls emit typed trigger events for the marketing-ops-cycle workflow (blocked on decisions L and N)
       status: pending
 
 *** Implementation Details
@@ -1518,27 +1786,106 @@
     `validate_egress_host` and end in a manifest-declared suffix
     (`.my.salesforce.com`). Extend `ConnectorPolicy::validate` and the broker's
     resolution accordingly, with a test that a workspace-scope value and an
-    off-suffix value are refused.
+    off-suffix value are refused. Not implemented yet (2026-11-15): the rule
+    is pending approval, so `salesforce-crm` declares only
+    `login.salesforce.com` (Outstanding Tasks).
 
     Integrate the Marketing connectors with `ah-lib/skills/Marketing-Operations.md`
     and `ah-lib/workflows/marketing-ops-cycle.md` so every outward claim cites
     the workspace's evidence-tagged knowledge base.
+
+    Built (2026-11-15, the decision-independent part, modelled on M4):
+    - The four packages are built-in Extensions in `ah-lib/extensions/`
+      (manifest, one skill, README), department `marketing`. Tool tiers,
+      `publication.approve` rules (no `amount_field`, artifact directories
+      under `departments/marketing/outbox/`), egress hosts and
+      `shield_patterns` (`crm_contact_pii`, resolving in the department
+      registry) are as the M5 tests list. `google-analytics-search-console`
+      is `forbidden_tools = ["*"]` with no write tier and a fixed `--mode
+      read-only`; the other three have the `access_mode` option. Deliberately
+      not declared, as in M4: `broker_only` (G), `[[trigger_adapters]]` (L,
+      N), a `service` key on `[[credentials]]` (H), the `marketing-suite`
+      preset (K). The manifests request read scopes; the write scopes M7e
+      needs are named in each manifest's header comment.
+    - Handlers: `crates/ah-mcp-connector/src/connectors/{hubspot,salesforce,
+      google_analytics,cms_social}.rs`, registered in `registry.rs`, over a
+      shared bearer-JSON client `JsonApi` (`support.rs`). Each API base is a
+      `const`; `google-analytics` has two clients and `cms-social` four, each
+      with its own credential. The pure functions `summarize_pipeline`,
+      `build_soql`, `hygiene_findings`, `detect_ctr_anomalies` and
+      `render_preview` carry the logic and have unit tests in their modules.
+      The Salesforce handler is built with no client (`api: None`), so its
+      calls are tool errors that send nothing; the read and write functions
+      take a `JsonApi` and are exercised in process.
+    - Staging drafts (decision P): `wordpress.posts.create_draft`,
+      `webflow.items.create_draft` and `hubspot.marketing_emails.create_draft`
+      are in no manifest tier, so the gateway refuses them as unclassified;
+      the handlers list them in no mode (`STAGING_DRAFT_TOOLS` names them),
+      so the server answers `-32602`; and no write function creates a draft,
+      because how one is sent (directly, or as an approved proposal's
+      execution with an idempotency key) depends on P's option. An earlier
+      draft of this work classified them write-gated (P's recommended
+      option); that was reverted, since an open decision is not picked
+      ahead of the operator.
+    - Write functions return `{record, raw, idempotency: {key,
+      provider_deduplicates: false}}`: none of these providers takes an
+      idempotency key. Each module lists `IDEMPOTENT_WRITE_TOOLS` (HubSpot and
+      Salesforce stage updates, Webflow item publication) as information
+      about the providers; nothing consumes the lists, and how an executor
+      learns that a write is idempotent is part of decision I (M7e).
+    - Test support: a fixture may name the `request_body` it answers (two
+      calls of one endpoint that differ only in their body, such as a search
+      or two report periods), a `204` is written without a body, and the
+      fixture loader and the proxied connector `Session` moved into
+      `tests/common` for both the finance and marketing suites.
+    - Verified 2026-11-15 (uncommitted tree): `just test-rust-package-focused`
+      ah-mcp-connector 56/56, ah-extensions 245/245, and the ah-cli
+      selection (`connector_gateway_cli`, `extras::gateway`,
+      `workspace_cmd::tests`, `with_expansion`) 43/43; clippy `-D warnings`
+      on the three packages clean; the pre-commit hooks pass on every
+      changed file; `cargo fmt --all --check` fails only on the upstream
+      `crates/ah-cli/tests/daemon_installed_version_activation.rs`.
+    - The `ah-cli` `workspace init --with` test named `cms-social-publisher`
+      as a connector no store holds; it is built in now, so the test names
+      `docusign-pandadoc-legal` (M6), also recommended by
+      `solo-full-company`. The `stdio_server` usage test names `notion` as
+      the unserved connector.
 
 *** Key Source Files
     - ah-lib/extensions/hubspot-crm/extension.toml - HubSpot CRM connector manifest and skill
     - ah-lib/extensions/salesforce-crm/extension.toml - Salesforce CRM connector manifest and skill
     - ah-lib/extensions/google-analytics-search-console/extension.toml - GA4 & GSC telemetry connector
     - ah-lib/extensions/cms-social-publisher/extension.toml - CMS & social publishing connector
-    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle
+    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle (not yet: decision K)
     - ah-lib/skills/Marketing-Operations.md - Marketing operating loop skill
+    - crates/ah-mcp-connector/src/connectors/hubspot.rs - `hubspot` handler, `summarize_pipeline`, write functions
+    - crates/ah-mcp-connector/src/connectors/salesforce.rs - `salesforce` handler, `build_soql`, `hygiene_findings`, write functions
+    - crates/ah-mcp-connector/src/connectors/google_analytics.rs - `google-analytics` read-only handler, `detect_ctr_anomalies`
+    - crates/ah-mcp-connector/src/connectors/cms_social.rs - `cms-social` handler, `render_preview`, write functions
+    - crates/ah-mcp-connector/src/connectors/support.rs - `JsonApi`, `write_output` and the shared argument checks
+    - crates/ah-mcp-connector/src/test_support.rs - Fixture `request_body` matching
+    - crates/ah-mcp-connector/tests/common/mod.rs - Fixture loader and the proxied connector `Session`
+    - crates/ah-mcp-connector/tests/marketing_connectors.rs - The four connectors through the binary
+    - crates/ah-mcp-connector/tests/marketing_write_functions.rs - The write functions and Salesforce reads in process
+    - crates/ah-mcp-connector/tests/marketing_gateway_policy.rs - The packaged cms-social-publisher policy through the production gateway
+    - crates/ah-mcp-connector/tests/fixtures/marketing/ - Hand-authored provider fixtures
+    - crates/ah-extensions/src/builtin.rs - `marketing_connector_tests`
 
 *** Outstanding Tasks
     Open operator decisions, relayed to the operator by fm-mgr on 2026-11-14
     with the recommendations given; the answers are pending.
     - [ ] Decision K (blocks the `marketing-suite` preset): the preset `depends_on` the `marketing-operations` practice, which no Extension provides, so `--with marketing-suite` is refused by § `--with` Selection item 2. Options and recommendation under M4's Outstanding Tasks (recommended: package the practice as an Extension wrapping `ah-lib/skills/Marketing-Operations.md`).
     - [ ] Decision L (blocks the `X-HubSpot-Signature-v3` webhook): where webhook deliveries are received and which process holds the signing secret; `[[trigger_adapters]]` names no secret credential. Options and recommendation under M4's Outstanding Tasks (recommended: GW8's webhook intake with a server-only `credential` reference).
-    - [ ] Decision N (blocks the Salesforce CDC poll on `OpportunityChangeEvent` and the Search Console `0 7 * * *` CTR anomaly poll): the polling adapter schema (schedule, cursor, the read tool it calls), which § Manifest Validation Rules leaves to M4. Options and recommendation under M4's Outstanding Tasks.
-    - [ ] Decision P (blocks the staging-draft tools of `cms-social-publisher` and HubSpot's marketing email draft creation, and the first Verification entry): is a staging draft read-only or write-gated? § Read-Only Default vs. Write-Gated Tool Policies defines `read_only_tools` as tools "that only query or export state" and `write_gated_tools` as tools "that mutate external state or send outward communications"; a draft uploaded to Ghost, WordPress, Webflow or HubSpot mutates the external system (it creates a record there, outside the workspace and outside any later approval). Yet the catalog lists "Staging draft upload (unrestricted preview)" in the write-gated column, and this milestone's first Verification entry has the connectors "allow ... creating local/staging previews". Options: (a) write-gated: drafts on the external system go through `publication.approve` like live publishing (the test changes: only a local preview rendered into the workspace runs without approval, and it needs no SaaS tool); (b) read-only: amend the tier definition to admit tools that create unpublished drafts on a staging or preview target, and require the connector to refuse a draft call aimed at a production target; (c) a fourth tier for reversible external writes, with its own audit but no approval. Recommended: (a), which follows the tier definition as written and needs no schema change; (b) or (c) would widen what runs without consent and needs a spec change.
+    - [ ] Decision N (blocks the Salesforce CDC poll on `OpportunityChangeEvent` and the Search Console `0 7 * * *` CTR anomaly poll): the polling adapter schema (schedule, cursor, the read tool it calls), which § Manifest Validation Rules leaves to M4. Options and recommendation under M4's Outstanding Tasks. The poll would call `gsc.ctr_anomalies.detect`, which exists.
+    - [ ] Decision P (blocks the staging-draft tools of `cms-social-publisher` and HubSpot's marketing email draft creation, and the first Verification entry): is a staging draft read-only or write-gated? § Read-Only Default vs. Write-Gated Tool Policies defines `read_only_tools` as tools "that only query or export state" and `write_gated_tools` as tools "that mutate external state or send outward communications"; a draft uploaded to Ghost, WordPress, Webflow or HubSpot mutates the external system (it creates a record there, outside the workspace and outside any later approval). Yet the catalog lists "Staging draft upload (unrestricted preview)" in the write-gated column, and this milestone's first Verification entry has the connectors "allow ... creating local/staging previews". Options: (a) write-gated: drafts on the external system go through `publication.approve` like live publishing (the test changes: only a local preview rendered into the workspace runs without approval, and it needs no SaaS tool); (b) read-only: amend the tier definition to admit tools that create unpublished drafts on a staging or preview target, and require the connector to refuse a draft call aimed at a production target; (c) a fourth tier for reversible external writes, with its own audit but no approval. Recommended: (a), which follows the tier definition as written and needs no schema change; (b) or (c) would widen what runs without consent and needs a spec change. Not built (2026-11-15): the three draft tools are in no tier, listed by no handler and sent by no function (Implementation Details); `cms.preview.render` is the local preview, a read tool that sends nothing. Once P is decided the tools are added to the chosen tier, the handlers' lists and, with the request shape that option implies, a send function.
+    Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:
+    - [ ] Approve and implement the per-tenant egress host template (§ Manifest Validation Rules, agent-proposed): until then `salesforce-crm` declares only `login.salesforce.com` and its handler sends nothing. Implementing it also needs a spec rule for the handler side, which § The connector server does not have: how a connector's API base may be the resolved tenant host (today a base is a compile-time constant that nothing at run time changes). Options: (a) the gateway passes the resolved, suffix-checked host to the connector as part of its fixed command line (widening the closed `<connector> --mode` grammar by one validated argument); (b) the connector sends to a fixed placeholder origin and the broker (M7c) maps it to the tenant host it resolved; (c) per-tenant connectors are not built in. The same answer covers Ghost and self-hosted WordPress in `cms-social-publisher`.
+    - [ ] Unspecified: Bluesky. Its app-password sessions are access JWTs that expire within hours and are refreshed at the user's PDS (`com.atproto.server.refreshSession`), and its OAuth tokens are DPoP-bound; neither is a long-lived bearer value the broker substitutes in a header. Options: a broker-side session refresher for atproto, or leaving Bluesky out of the catalog's deliverable.
+    - [ ] Unspecified: sitemap inventory and broken-link verification (catalog "Read-Only Capabilities" of `cms-social-publisher`). Both fetch arbitrary URLs of the site and of the pages it links to, which `allowed_egress_hosts` cannot express and a connector must not reach. Options: an agent-side fetch tool outside the connector, or a site-host option under the tenant host template.
+    - [ ] Unspecified: "renewal risk summaries" (catalog, `salesforce-crm`) has no definition of risk or of the fields it reads (renewal date fields are org-specific custom fields). The structured SOQL query and the hygiene audit cover the reads; a risk rule needs a spec.
+    - [ ] A launch needs every declared credential, so `cms-social-publisher` (four providers) cannot launch for an operator who uses only some of them; the same item as `mercury-brex-treasury` in M4. Options there (optional `[[credentials]]`, or one connector per provider).
+    - [ ] None of the marketing providers deduplicates by idempotency key, so the proposal id cannot make a retried publication or note safe. M7e's mapping (a lost answer is `ambiguous` unless the connector is declared idempotent) applies per tool here: each module's `IDEMPOTENT_WRITE_TOOLS` names the naturally idempotent ones. Whether the registration that declares idempotency is per tool is part of decision I.
+    - [ ] The HubSpot association type ids, the LinkedIn API version (`LINKEDIN_VERSION = "202610"`, which LinkedIn serves for about a year) and the Salesforce API version (`v61.0`) are constants in the handlers taken from the providers' documentation; a live check needs registered applications (the human step M7 already records for OAuth providers).
 
 ** M6: Built-In Legal & Knowledge Connectors (Google Workspace, Notion, DocuSign/PandaDoc) and WebUI Connector Hub
    :PROPERTIES:

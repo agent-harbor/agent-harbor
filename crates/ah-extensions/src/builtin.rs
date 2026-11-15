@@ -1333,3 +1333,836 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod finance_connector_tests {
+    //! The four built-in Finance & Billing connector Extensions of milestone M4
+    //! (`specs/Department-SaaS-Connectors.md` § "Finance & Billing
+    //! Connectors"), as shipped: the manifests and payloads embedded in the
+    //! binary, read through the real catalog, the real schema validation, the
+    //! real `--with` expansion and the real launch refusal. Nothing is mocked;
+    //! the only fixture is an empty installed-Extension store in a tempdir, so
+    //! that what resolves is the built-in.
+
+    use super::*;
+    use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
+    use crate::schema::{FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY, WriteGatedToolRule};
+    use crate::store::DirExtensionStore;
+    use crate::with_selection::expand_connector_selection_in;
+
+    /// The four connector ids, and the `ah-mcp-connector` handler each serves
+    /// its MCP server with.
+    const FINANCE_CONNECTORS: [(&str, &str); 4] = [
+        ("stripe-finance", "stripe"),
+        ("quickbooks-accounting", "quickbooks"),
+        ("xero-accounting", "xero"),
+        ("mercury-brex-treasury", "mercury-brex"),
+    ];
+
+    fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
+        let cache = tempfile::tempdir().unwrap();
+        let catalog = BuiltinCatalog::discover(&AhLib::embedded())
+            .with_cache_root(cache.path().to_path_buf());
+        (catalog, cache)
+    }
+
+    fn policy<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c crate::schema::ConnectorPolicy {
+        catalog
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is a built-in"))
+            .manifest
+            .connector_policy
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} declares [connector_policy]"))
+    }
+
+    /// Each package resolves from the embedded tier, validates, is a
+    /// `saas-connector` of the finance department that is not enabled by
+    /// default, launches its MCP server as `ah-mcp-connector <handler> --mode
+    /// …`, injects every credential as an environment variable, and ships the
+    /// README and skills its manifest names; the payload loader accepts the
+    /// materialized copy.
+    #[test]
+    fn test_finance_connector_packages_load_and_validate() {
+        let (catalog, _cache) = catalog();
+        assert_eq!(catalog.problems(), &[] as &[String]);
+        for (name, handler) in FINANCE_CONNECTORS {
+            let entry = catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in"));
+            assert_eq!(entry.tier, AssetTier::Embedded, "{name}");
+            let manifest = &entry.manifest;
+            manifest.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(manifest.has_category(SAAS_CONNECTOR_CATEGORY), "{name}");
+            assert_eq!(manifest.default_enabled, None, "{name} is opt-in");
+            assert_eq!(policy(&catalog, name).department, "finance", "{name}");
+
+            assert_eq!(manifest.mcp_servers.len(), 1, "{name}");
+            let server = &manifest.mcp_servers[0];
+            assert_eq!(
+                server.command.as_deref(),
+                Some("ah-mcp-connector"),
+                "{name}"
+            );
+            let args = server.args.clone().unwrap_or_default();
+            assert_eq!(
+                args.first().map(String::as_str),
+                Some(handler),
+                "{name}: {args:?}"
+            );
+            assert_eq!(
+                args.get(1).map(String::as_str),
+                Some("--mode"),
+                "{name}: {args:?}"
+            );
+            assert_eq!(
+                args.len(),
+                3,
+                "{name}: the command line is exactly the closed grammar"
+            );
+
+            assert!(
+                !manifest.credentials.is_empty(),
+                "{name} declares its credential"
+            );
+            for credential in &manifest.credentials {
+                assert!(
+                    matches!(credential.inject_as, crate::schema::InjectTarget::Env(_)),
+                    "{name}: {} is injected as the environment variable the handler reads",
+                    credential.name
+                );
+            }
+
+            let dir = catalog.materialized_dir(name).unwrap().unwrap();
+            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(loaded.name(), name);
+            assert!(dir.join("README.md").is_file(), "{name} ships its README");
+            assert!(!manifest.skills.is_empty(), "{name} ships a skill");
+            for skill in &manifest.skills {
+                let text = std::fs::read_to_string(dir.join(&skill.path))
+                    .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
+                assert!(
+                    text.starts_with("---\nname: "),
+                    "{name}: {} has front matter",
+                    skill.path
+                );
+                // The skill's `${options.…}` references resolve with the defaults.
+                let values = manifest.resolve_options(&BTreeMap::new()).unwrap();
+                crate::schema::interpolate_options(&text, &values)
+                    .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
+            }
+        }
+    }
+
+    /// `mercury-brex-treasury` is read-only at the protocol floor: it forbids
+    /// every tool it does not list as read-only and has no write tier, and the
+    /// schema refuses a write tier added beside the catch-all. Its MCP server
+    /// is started in `read-only` mode with no option to change it.
+    #[test]
+    fn test_treasury_connector_has_no_write_tier() {
+        let (catalog, _cache) = catalog();
+        let treasury = policy(&catalog, "mercury-brex-treasury");
+        assert_eq!(treasury.forbidden_tools, [FORBID_ALL_TOOLS]);
+        assert!(treasury.write_gated_tools.is_empty());
+        assert!(!treasury.read_only_tools.is_empty());
+        let manifest = &catalog.get("mercury-brex-treasury").unwrap().manifest;
+        assert_eq!(
+            manifest.mcp_servers[0].args.as_deref(),
+            Some(
+                &[
+                    "mercury-brex".to_string(),
+                    "--mode".into(),
+                    "read-only".into()
+                ][..]
+            )
+        );
+        assert!(manifest.option("access_mode").is_none());
+        // Every tool it does not list, a transfer in particular, is refused.
+        for tool in [
+            "mercury.wires.create",
+            "brex.transfers.create",
+            "mercury.accounts.list.x",
+        ] {
+            assert!(
+                matches!(
+                    crate::capability::evaluate_connector_tool(treasury, tool),
+                    crate::capability::ConnectorToolDecision::Forbidden(
+                        crate::capability::ForbiddenReason::CatchAll
+                    )
+                ),
+                "{tool}"
+            );
+        }
+        let mut widened = manifest.clone();
+        widened
+            .connector_policy
+            .as_mut()
+            .unwrap()
+            .write_gated_tools
+            .push(WriteGatedToolRule {
+                tool: "mercury.transfers.create".into(),
+                approval_category: "spend.approve".into(),
+                amount_field: Some("$.amount_usd".into()),
+                artifact_dir: "departments/finance/outbox/transfers".into(),
+            });
+        let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
+        assert!(error.contains("write_gated_tools must be empty"), "{error}");
+    }
+
+    /// Every write tool of the three write-gated finance connectors routes to
+    /// `spend.approve`; the ones that move money name the amount the spend
+    /// envelope is checked against; each writes its proposal under the finance
+    /// outbox; and the gateway decision for each is "hold", under that rule.
+    #[test]
+    fn test_finance_write_tools_route_to_spend_approve_with_amount_fields() {
+        let (catalog, _cache) = catalog();
+        // (connector, [(write tool, its amount field)])
+        type Expected<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
+        let expected: [Expected<'_>; 3] = [
+            (
+                "stripe-finance",
+                &[
+                    ("stripe.refunds.create", Some("$.amount_usd")),
+                    ("stripe.credit_notes.create", Some("$.amount_usd")),
+                    ("stripe.disputes.submit_evidence", None),
+                ],
+            ),
+            (
+                "quickbooks-accounting",
+                &[
+                    ("quickbooks.journal_entries.create", Some("$.total_usd")),
+                    ("quickbooks.bills.categorize", None),
+                    ("quickbooks.invoices.create", None),
+                ],
+            ),
+            (
+                "xero-accounting",
+                &[
+                    ("xero.bills.create_draft", Some("$.total_usd")),
+                    ("xero.credit_notes.create_draft", Some("$.total_usd")),
+                ],
+            ),
+        ];
+        for (name, tools) in expected {
+            let policy = policy(&catalog, name);
+            let actual: Vec<(&str, Option<&str>)> = policy
+                .write_gated_tools
+                .iter()
+                .map(|rule| (rule.tool.as_str(), rule.amount_field.as_deref()))
+                .collect();
+            assert_eq!(actual, tools, "{name}");
+            for rule in &policy.write_gated_tools {
+                assert_eq!(
+                    rule.approval_category, "spend.approve",
+                    "{name}: {}",
+                    rule.tool
+                );
+                assert!(
+                    rule.artifact_dir.starts_with("departments/finance/outbox/"),
+                    "{name}: {}",
+                    rule.artifact_dir
+                );
+                match crate::capability::evaluate_connector_tool(policy, &rule.tool) {
+                    crate::capability::ConnectorToolDecision::WriteGated(held) => {
+                        assert_eq!(held, rule, "{name}")
+                    }
+                    other => panic!("{name}: {} is {other:?}, not held", rule.tool),
+                }
+            }
+            // A Stripe payout or any money-moving tool the connector forbids
+            // is refused, never held.
+            assert!(
+                !policy.forbidden_tools.is_empty(),
+                "{name} forbids its money movers"
+            );
+        }
+        assert!(
+            policy(&catalog, "stripe-finance")
+                .forbidden_tools
+                .iter()
+                .any(|tool| tool == "stripe.payouts.create")
+        );
+    }
+
+    /// Every `shield_patterns` name of every finance connector is a pattern of
+    /// the Outbound Secret Shielding department registry, so none would
+    /// silently not apply once the patterns are applied live (decision E).
+    #[test]
+    fn test_finance_shield_patterns_resolve_in_the_department_registry() {
+        let (catalog, _cache) = catalog();
+        for (name, _) in FINANCE_CONNECTORS {
+            let names = &policy(&catalog, name).shield_patterns;
+            assert!(!names.is_empty(), "{name} shields its department data");
+            let resolved = ah_active_proxy::shield::resolve_patterns(names)
+                .unwrap_or_else(|unknown| panic!("{name}: {unknown}"));
+            assert_eq!(resolved.len(), names.len(), "{name}");
+        }
+    }
+
+    /// `--with <connector>` through the layered store (an empty installed
+    /// store over the built-ins) resolves each packaged finance connector to
+    /// itself (they declare no `depends_on`), all four together in the order
+    /// given with a duplicate folded, an explicit version pin kept, and the
+    /// unpackaged `finance-suite` preset still refused, listing the four as
+    /// known.
+    #[test]
+    fn test_with_expands_each_finance_connector() {
+        let (catalog, _cache) = catalog();
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed = DirExtensionStore::new(vec![installed_root.path().to_path_buf()]);
+        let store = LayeredExtensionStore::new(&installed, &catalog);
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (name, _) in FINANCE_CONNECTORS {
+            assert_eq!(
+                expand_connector_selection_in(&strings(&[name]), &store).unwrap(),
+                [name],
+                "{name}"
+            );
+        }
+        let all: Vec<&str> = FINANCE_CONNECTORS.iter().map(|(name, _)| *name).collect();
+        let mut requested = strings(&all);
+        requested.push("stripe-finance".into());
+        assert_eq!(
+            expand_connector_selection_in(&requested, &store).unwrap(),
+            all
+        );
+        assert_eq!(
+            expand_connector_selection_in(&strings(&["xero-accounting@1.0.0"]), &store).unwrap(),
+            ["xero-accounting@1.0.0"]
+        );
+        let error = expand_connector_selection_in(&strings(&["finance-suite"]), &store)
+            .expect_err("finance-suite is not packaged (decision K)")
+            .to_string();
+        for (name, _) in FINANCE_CONNECTORS {
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    /// Operator decision C, as it stands until credential brokering (M7d): a
+    /// launch refuses every packaged write-gated finance connector because it
+    /// declares a credential a launch would put into the sandbox in
+    /// cleartext, naming the connector and its credential, while the
+    /// read-only treasury connector launches. The refusal does not depend on
+    /// the access mode option: it is about the declared write tier.
+    #[test]
+    fn test_decision_c_refuses_each_credentialed_write_gated_finance_connector() {
+        let (catalog, _cache) = catalog();
+        for (name, credential) in [
+            ("stripe-finance", "stripe-restricted-key"),
+            ("quickbooks-accounting", "qbo-oauth"),
+            ("xero-accounting", "xero-oauth"),
+        ] {
+            let manifest = &catalog.get(name).unwrap().manifest;
+            assert_eq!(
+                refuse_cleartext_write_gated_credentials([(name, manifest)]),
+                Err(GatewayLaunchError::CleartextWriteGatedCredential {
+                    extension: name.to_string(),
+                    credential: credential.to_string(),
+                }),
+                "{name}"
+            );
+        }
+        let treasury = &catalog.get("mercury-brex-treasury").unwrap().manifest;
+        assert_eq!(
+            refuse_cleartext_write_gated_credentials([("mercury-brex-treasury", treasury)]),
+            Ok(())
+        );
+        // In one launch with the treasury connector, the first write-gated one
+        // is what refuses it.
+        let stripe = &catalog.get("stripe-finance").unwrap().manifest;
+        assert!(matches!(
+            refuse_cleartext_write_gated_credentials([
+                ("mercury-brex-treasury", treasury),
+                ("stripe-finance", stripe),
+            ]),
+            Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
+                if extension == "stripe-finance"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod marketing_connector_tests {
+    //! The four built-in Marketing, Growth & CRM connector Extensions of
+    //! milestone M5 (`specs/Department-SaaS-Connectors.md` § "Marketing,
+    //! Growth & CRM Connectors"), as shipped: the manifests and payloads
+    //! embedded in the binary, read through the real catalog, the real schema
+    //! validation, the real tool-tier decision, the real `--with` expansion
+    //! and the real launch refusal. Nothing is mocked; the only fixture is an
+    //! empty installed-Extension store in a tempdir, so that what resolves is
+    //! the built-in.
+
+    use super::*;
+    use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
+    use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
+    use crate::schema::{FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY, WriteGatedToolRule};
+    use crate::store::DirExtensionStore;
+    use crate::with_selection::expand_connector_selection_in;
+
+    /// The four connector ids, and the `ah-mcp-connector` handler each serves
+    /// its MCP server with.
+    const MARKETING_CONNECTORS: [(&str, &str); 4] = [
+        ("hubspot-crm", "hubspot"),
+        ("salesforce-crm", "salesforce"),
+        ("google-analytics-search-console", "google-analytics"),
+        ("cms-social-publisher", "cms-social"),
+    ];
+
+    fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
+        let cache = tempfile::tempdir().unwrap();
+        let catalog = BuiltinCatalog::discover(&AhLib::embedded())
+            .with_cache_root(cache.path().to_path_buf());
+        (catalog, cache)
+    }
+
+    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtraManifest {
+        &catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in")).manifest
+    }
+
+    fn policy<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c crate::schema::ConnectorPolicy {
+        manifest(catalog, name)
+            .connector_policy
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} declares [connector_policy]"))
+    }
+
+    /// Each package resolves from the embedded tier, validates, is a
+    /// `saas-connector` of the marketing department that is not enabled by
+    /// default, launches its MCP server as exactly `ah-mcp-connector
+    /// <handler> --mode <mode>`, injects every credential as an environment
+    /// variable, lists only exact egress hosts, and ships the README and
+    /// skills its manifest names (their option references resolve); the
+    /// payload loader accepts the materialized copy.
+    #[test]
+    fn test_marketing_connector_packages_load_and_validate() {
+        let (catalog, _cache) = catalog();
+        assert_eq!(catalog.problems(), &[] as &[String]);
+        for (name, handler) in MARKETING_CONNECTORS {
+            let entry = catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in"));
+            assert_eq!(entry.tier, AssetTier::Embedded, "{name}");
+            let manifest = &entry.manifest;
+            manifest.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(manifest.has_category(SAAS_CONNECTOR_CATEGORY), "{name}");
+            assert_eq!(manifest.default_enabled, None, "{name} is opt-in");
+            let policy = policy(&catalog, name);
+            assert_eq!(policy.department, "marketing", "{name}");
+            for host in &policy.allowed_egress_hosts {
+                assert!(
+                    ah_domain_types::egress_host::validate_egress_host(host).is_ok(),
+                    "{name}: {host} is an exact host"
+                );
+            }
+
+            assert_eq!(manifest.mcp_servers.len(), 1, "{name}");
+            let server = &manifest.mcp_servers[0];
+            assert_eq!(
+                server.command.as_deref(),
+                Some("ah-mcp-connector"),
+                "{name}"
+            );
+            let args = server.args.clone().unwrap_or_default();
+            assert_eq!(
+                args.len(),
+                3,
+                "{name}: exactly the closed grammar: {args:?}"
+            );
+            assert_eq!(args[0], handler, "{name}: {args:?}");
+            assert_eq!(args[1], "--mode", "{name}: {args:?}");
+
+            assert!(
+                !manifest.credentials.is_empty(),
+                "{name} declares its credentials"
+            );
+            for credential in &manifest.credentials {
+                assert!(
+                    matches!(credential.inject_as, crate::schema::InjectTarget::Env(_)),
+                    "{name}: {} is injected as the environment variable the handler reads",
+                    credential.name
+                );
+            }
+
+            let dir = catalog.materialized_dir(name).unwrap().unwrap();
+            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(loaded.name(), name);
+            assert!(dir.join("README.md").is_file(), "{name} ships its README");
+            assert!(!manifest.skills.is_empty(), "{name} ships a skill");
+            let values = manifest.resolve_options(&BTreeMap::new()).unwrap();
+            for skill in &manifest.skills {
+                let text = std::fs::read_to_string(dir.join(&skill.path))
+                    .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
+                assert!(
+                    text.starts_with("---\nname: "),
+                    "{name}: {} has front matter",
+                    skill.path
+                );
+                crate::schema::interpolate_options(&text, &values)
+                    .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
+            }
+        }
+    }
+
+    /// The tool tiers as M5 packages them: each connector's read and write
+    /// tiers, the analytics connector read-only at the protocol floor (`"*"`,
+    /// no write tier, a fixed `read-only` mode and no option to change it),
+    /// and the others with the `access_mode` option of the spec example.
+    #[test]
+    fn test_marketing_connector_tiers_and_read_only_floor() {
+        let (catalog, _cache) = catalog();
+        type Tiers<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+        let expected: [Tiers<'_>; 4] = [
+            (
+                "hubspot-crm",
+                &[
+                    "hubspot.contacts.list",
+                    "hubspot.companies.list",
+                    "hubspot.deals.list",
+                    "hubspot.pipelines.list",
+                    "hubspot.deals.search",
+                    "hubspot.pipelines.summary",
+                    "hubspot.marketing_emails.list",
+                ],
+                &[
+                    "hubspot.deals.update_stage",
+                    "hubspot.notes.create",
+                    "hubspot.tasks.create",
+                    "hubspot.sequences.enroll",
+                ],
+            ),
+            (
+                "salesforce-crm",
+                &["salesforce.soql.query", "salesforce.pipeline.hygiene"],
+                &[
+                    "salesforce.opportunities.update_stage",
+                    "salesforce.notes.create",
+                ],
+            ),
+            (
+                "google-analytics-search-console",
+                &[
+                    "ga4.reports.run",
+                    "ga4.reports.landing_pages",
+                    "gsc.sites.list",
+                    "gsc.search_analytics.query",
+                    "gsc.url_inspection.inspect",
+                    "gsc.ctr_anomalies.detect",
+                ],
+                &[],
+            ),
+            (
+                "cms-social-publisher",
+                &[
+                    "wordpress.posts.list",
+                    "webflow.items.list",
+                    "x.posts.list",
+                    "linkedin.posts.list",
+                    "cms.preview.render",
+                ],
+                &[
+                    "wordpress.posts.publish",
+                    "webflow.items.publish",
+                    "x.posts.create",
+                    "linkedin.posts.create",
+                ],
+            ),
+        ];
+        for (name, read, write) in expected {
+            let policy = policy(&catalog, name);
+            assert_eq!(policy.read_only_tools, read, "{name}");
+            let writes: Vec<&str> =
+                policy.write_gated_tools.iter().map(|rule| rule.tool.as_str()).collect();
+            assert_eq!(writes, write, "{name}");
+            for tool in read {
+                assert_eq!(
+                    evaluate_connector_tool(policy, tool),
+                    ConnectorToolDecision::ReadOnly,
+                    "{name}: {tool}"
+                );
+            }
+            let has_mode_option = manifest(&catalog, name).option("access_mode").is_some();
+            assert_eq!(has_mode_option, !write.is_empty(), "{name}");
+        }
+
+        let analytics = policy(&catalog, "google-analytics-search-console");
+        assert_eq!(analytics.forbidden_tools, [FORBID_ALL_TOOLS]);
+        let manifest_ga = manifest(&catalog, "google-analytics-search-console");
+        assert_eq!(
+            manifest_ga.mcp_servers[0].args.as_deref(),
+            Some(
+                &[
+                    "google-analytics".to_string(),
+                    "--mode".into(),
+                    "read-only".into()
+                ][..]
+            )
+        );
+        for tool in [
+            "ga4.properties.delete",
+            "gsc.sitemaps.submit",
+            "ga4.reports.run.x",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_connector_tool(analytics, tool),
+                    ConnectorToolDecision::Forbidden(ForbiddenReason::CatchAll)
+                ),
+                "{tool}"
+            );
+        }
+        let mut widened = manifest_ga.clone();
+        widened
+            .connector_policy
+            .as_mut()
+            .unwrap()
+            .write_gated_tools
+            .push(WriteGatedToolRule {
+                tool: "gsc.sitemaps.submit".into(),
+                approval_category: "publication.approve".into(),
+                amount_field: None,
+                artifact_dir: "departments/marketing/outbox/sitemaps".into(),
+            });
+        let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
+        assert!(error.contains("write_gated_tools must be empty"), "{error}");
+    }
+
+    /// Every write tool of the three write-gated connectors, sequence
+    /// enrolment included, routes to
+    /// `publication.approve` with no amount field and an artifact directory
+    /// under the marketing outbox, and the gateway decision for each is a
+    /// hold under exactly that rule; the forbidden destructive tools (bulk
+    /// contact purges, record and post deletion) are refused by name.
+    #[test]
+    fn test_marketing_write_tools_route_to_publication_approve() {
+        let (catalog, _cache) = catalog();
+        for name in ["hubspot-crm", "salesforce-crm", "cms-social-publisher"] {
+            let policy = policy(&catalog, name);
+            assert!(!policy.write_gated_tools.is_empty(), "{name}");
+            for rule in &policy.write_gated_tools {
+                assert_eq!(
+                    rule.approval_category, "publication.approve",
+                    "{name}: {}",
+                    rule.tool
+                );
+                assert_eq!(
+                    rule.amount_field, None,
+                    "{name}: {} moves no money",
+                    rule.tool
+                );
+                assert!(
+                    rule.artifact_dir.starts_with("departments/marketing/outbox/"),
+                    "{name}: {}",
+                    rule.artifact_dir
+                );
+                match evaluate_connector_tool(policy, &rule.tool) {
+                    ConnectorToolDecision::WriteGated(held) => assert_eq!(held, rule, "{name}"),
+                    other => panic!("{name}: {} is {other:?}, not held", rule.tool),
+                }
+            }
+            assert!(!policy.forbidden_tools.is_empty(), "{name}");
+            for tool in &policy.forbidden_tools {
+                assert!(
+                    matches!(
+                        evaluate_connector_tool(policy, tool),
+                        ConnectorToolDecision::Forbidden(ForbiddenReason::Listed)
+                    ),
+                    "{name}: {tool}"
+                );
+            }
+        }
+        // Sequence enrolment and a social post are held, never read-only.
+        for (name, tool) in [
+            ("hubspot-crm", "hubspot.sequences.enroll"),
+            ("cms-social-publisher", "x.posts.create"),
+        ] {
+            assert!(
+                matches!(
+                    evaluate_connector_tool(policy(&catalog, name), tool),
+                    ConnectorToolDecision::WriteGated(_)
+                ),
+                "{name}: {tool}"
+            );
+        }
+        assert!(
+            policy(&catalog, "hubspot-crm")
+                .forbidden_tools
+                .iter()
+                .any(|tool| tool == "hubspot.contacts.batch_archive")
+        );
+    }
+
+    /// The staging-draft tools (a draft created on HubSpot, WordPress.com or
+    /// Webflow) wait on operator decision P, which settles whether such a
+    /// draft is read-only, write-gated or a tier of its own. No tier names
+    /// them, so the gateway refuses each as unclassified (fail closed); the
+    /// local preview, which sends nothing, stays a read tool.
+    #[test]
+    fn test_marketing_staging_drafts_are_unclassified_until_decision_p() {
+        let (catalog, _cache) = catalog();
+        for (name, tool) in [
+            ("cms-social-publisher", "wordpress.posts.create_draft"),
+            ("cms-social-publisher", "webflow.items.create_draft"),
+            ("hubspot-crm", "hubspot.marketing_emails.create_draft"),
+        ] {
+            let policy = policy(&catalog, name);
+            assert!(
+                !policy.read_only_tools.iter().any(|t| t == tool)
+                    && !policy.write_gated_tools.iter().any(|rule| rule.tool == tool)
+                    && !policy.forbidden_tools.iter().any(|t| t == tool),
+                "{name} classifies {tool}"
+            );
+            assert!(
+                matches!(
+                    evaluate_connector_tool(policy, tool),
+                    ConnectorToolDecision::Forbidden(ForbiddenReason::Unlisted)
+                ),
+                "{name}: {tool}"
+            );
+        }
+        assert_eq!(
+            evaluate_connector_tool(
+                policy(&catalog, "cms-social-publisher"),
+                "cms.preview.render"
+            ),
+            ConnectorToolDecision::ReadOnly
+        );
+    }
+
+    /// The egress hosts are the fixed hosts the spec and the handlers'
+    /// compile-time bases name. Salesforce declares only
+    /// `login.salesforce.com`: the per-tenant My Domain host template is
+    /// pending approval, and the exact-host rule still refuses a template.
+    #[test]
+    fn test_marketing_egress_hosts_are_the_fixed_documented_hosts() {
+        let (catalog, _cache) = catalog();
+        for (name, hosts) in [
+            ("hubspot-crm", &["api.hubapi.com"][..]),
+            ("salesforce-crm", &["login.salesforce.com"][..]),
+            (
+                "google-analytics-search-console",
+                &[
+                    "analyticsdata.googleapis.com",
+                    "searchconsole.googleapis.com",
+                ][..],
+            ),
+            (
+                "cms-social-publisher",
+                &[
+                    "public-api.wordpress.com",
+                    "api.webflow.com",
+                    "api.x.com",
+                    "api.linkedin.com",
+                ][..],
+            ),
+        ] {
+            assert_eq!(policy(&catalog, name).allowed_egress_hosts, hosts, "{name}");
+        }
+        let mut templated = manifest(&catalog, "salesforce-crm").clone();
+        templated
+            .connector_policy
+            .as_mut()
+            .unwrap()
+            .allowed_egress_hosts
+            .push("${options.instance_host}".into());
+        assert!(
+            templated.validate().is_err(),
+            "the tenant host template is not implemented"
+        );
+    }
+
+    /// Every `shield_patterns` name of every marketing connector is a pattern
+    /// of the Outbound Secret Shielding department registry, and every
+    /// connector that reads CRM people shields `crm_contact_pii`.
+    #[test]
+    fn test_marketing_shield_patterns_resolve_in_the_department_registry() {
+        let (catalog, _cache) = catalog();
+        for (name, _) in MARKETING_CONNECTORS {
+            let names = &policy(&catalog, name).shield_patterns;
+            assert!(!names.is_empty(), "{name} shields its department data");
+            let resolved = ah_active_proxy::shield::resolve_patterns(names)
+                .unwrap_or_else(|unknown| panic!("{name}: {unknown}"));
+            assert_eq!(resolved.len(), names.len(), "{name}");
+        }
+        for name in ["hubspot-crm", "salesforce-crm"] {
+            assert!(
+                policy(&catalog, name).shield_patterns.iter().any(|p| p == "crm_contact_pii"),
+                "{name}"
+            );
+        }
+    }
+
+    /// `--with <connector>` through the layered store resolves each packaged
+    /// marketing connector to itself, all four in the order given with a
+    /// duplicate folded and a version pin kept, and still refuses the
+    /// unpackaged `marketing-suite` preset (decision K), listing the four as
+    /// known.
+    #[test]
+    fn test_with_expands_each_marketing_connector() {
+        let (catalog, _cache) = catalog();
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed = DirExtensionStore::new(vec![installed_root.path().to_path_buf()]);
+        let store = LayeredExtensionStore::new(&installed, &catalog);
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (name, _) in MARKETING_CONNECTORS {
+            assert_eq!(
+                expand_connector_selection_in(&strings(&[name]), &store).unwrap(),
+                [name],
+                "{name}"
+            );
+        }
+        let all: Vec<&str> = MARKETING_CONNECTORS.iter().map(|(name, _)| *name).collect();
+        let mut requested = strings(&all);
+        requested.push("hubspot-crm".into());
+        assert_eq!(
+            expand_connector_selection_in(&requested, &store).unwrap(),
+            all
+        );
+        assert_eq!(
+            expand_connector_selection_in(&strings(&["cms-social-publisher@1.0.0"]), &store)
+                .unwrap(),
+            ["cms-social-publisher@1.0.0"]
+        );
+        let error = expand_connector_selection_in(&strings(&["marketing-suite"]), &store)
+            .expect_err("marketing-suite is not packaged (decision K)")
+            .to_string();
+        for (name, _) in MARKETING_CONNECTORS {
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    /// Operator decision C, as it stands until credential brokering (M7d): a
+    /// launch refuses each credentialed write-gated marketing connector,
+    /// naming the connector and its first credential, while the read-only
+    /// analytics connector launches; combined with it, the write-gated one
+    /// refuses the launch.
+    #[test]
+    fn test_decision_c_refuses_each_credentialed_write_gated_marketing_connector() {
+        let (catalog, _cache) = catalog();
+        for (name, credential) in [
+            ("hubspot-crm", "hubspot-oauth"),
+            ("salesforce-crm", "sf-oauth"),
+            ("cms-social-publisher", "wordpress-com-oauth"),
+        ] {
+            assert_eq!(
+                refuse_cleartext_write_gated_credentials([(name, manifest(&catalog, name))]),
+                Err(GatewayLaunchError::CleartextWriteGatedCredential {
+                    extension: name.to_string(),
+                    credential: credential.to_string(),
+                }),
+                "{name}"
+            );
+        }
+        let analytics = manifest(&catalog, "google-analytics-search-console");
+        assert_eq!(
+            refuse_cleartext_write_gated_credentials([(
+                "google-analytics-search-console",
+                analytics
+            )]),
+            Ok(())
+        );
+        assert!(matches!(
+            refuse_cleartext_write_gated_credentials([
+                ("google-analytics-search-console", analytics),
+                ("hubspot-crm", manifest(&catalog, "hubspot-crm")),
+            ]),
+            Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
+                if extension == "hubspot-crm"
+        ));
+    }
+}

@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `salesforce-crm` Department SaaS Connector
+# (specs/Department-SaaS-Connectors.md, "Marketing, Growth & CRM
+# Connectors"; milestone M5).
+#
+# The connector's MCP server is the `salesforce` handler of
+# `ah-mcp-connector`. Reads are bounded SOQL built from structured
+# arguments (four objects, named fields, escaped literals, LIMIT at most
+# 2000); writes are held as `publication.approve` proposals.
+#
+# Egress: Salesforce serves an org's API from its My Domain host
+# (<tenant>.my.salesforce.com). The per-tenant host template that would
+# list it here (`${options.<key>}` with a `.my.salesforce.com` suffix,
+# § Manifest Validation Rules) is pending human approval and not
+# implemented, so only the documented fixed host is declared and the
+# handler, which has no compile-time API base for a tenant, answers every
+# call with a tool error and sends nothing. Each read and write function is
+# implemented and tested in process.
+#
+# Not declared yet: `broker_only` (decision G), the CDC polling adapter on
+# `OpportunityChangeEvent` (decision N), a `service` key on [[credentials]]
+# (decision H).
+name = "salesforce-crm"
+version = "1.0.0"
+title = "Salesforce Sales Cloud Connector"
+description = "Bounded SOQL reads of accounts, opportunities, contacts and tasks, a pipeline hygiene audit, and write-gated opportunity stage and call-prep note proposals."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/salesforce-pipeline.md"
+
+[[mcp_servers]]
+name = "salesforce"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["salesforce", "--mode", "${options.access_mode}"]
+
+[[credentials]]
+name = "sf-oauth"
+kind = "oauth_subscription"
+scopes = ["api", "refresh_token"]
+inject_as = { env = "SALESFORCE_ACCESS_TOKEN" }
+
+[[options]]
+key = "access_mode"
+type = "enum"
+enum = ["read-only", "write-gated"]
+default = "write-gated"
+label = "Connector access policy mode"
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/marketing/inbox/salesforce"
+label = "Workspace directory for ingested Salesforce query results and audits"
+
+[connector_policy]
+department = "marketing"
+allowed_egress_hosts = ["login.salesforce.com"]
+shield_patterns = ["crm_contact_pii"]
+read_only_tools = ["salesforce.soql.query", "salesforce.pipeline.hygiene"]
+write_gated_tools = [
+  { tool = "salesforce.opportunities.update_stage", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-opportunities" },
+  { tool = "salesforce.notes.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-activity" },
+]
+forbidden_tools = [
+  "salesforce.records.delete",
+  "salesforce.records.mass_update",
+  "salesforce.soql.raw",
+  "salesforce.apex.execute",
+]
+
+[requires]
+mcp = true
+skills = true
+credentials = true

@@ -431,7 +431,22 @@ so no adapter invents its own:
    - The branch id is derived from the session id, so a retry names the same
      branch. The obligation records it as both `branch_id` and owner identity
      (the branch is the ownership root), and the allocator is handed the same
-     id.
+     id. The allocator accepts a handed id only if an open obligation names it,
+     and it looks for that obligation in the ledger the launch committed it to,
+     not in a ledger of its own choosing. The launcher says which ledger that
+     is. When the ledger is a SQLite file, the launcher sets
+     `AH_WORKSPACE_RESERVATION_DB_PATH` to the file's path in the environment
+     of the allocator process, and the allocator opens the file read-only. A
+     launcher that sets nothing is the daemon's own server, whose ledger is the
+     daemon's default database. The path is not a credential, and it never goes
+     on a command line. The allocator refuses an id that the named ledger does
+     not name, before it allocates anything. That covers another session's id,
+     an id no launch reserved and an obligation that is already terminal. A
+     launcher whose ledger is not a SQLite file (PostgreSQL, or in memory)
+     cannot name it to another process. Its allocator accepts only an id that
+     the daemon's default database names, so such a server cannot allocate a
+     workspace this way until the hosted ledger path (milestone M4) gives the
+     allocator a way to reach that ledger.
    - Before the allocator runs, the adapter commits the obligation with a
      _provisional_ capsule: everything known without the workspace, with
      `workspaceBinding` = `provisional`, no arguments, and as working directory

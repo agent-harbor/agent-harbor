@@ -338,8 +338,12 @@ import type {
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
   AccountPickerItems,
+  SessionUsageSummary,
+  UsageSummaryEnd,
+  UsageSummaryStreamHandlers,
   AccountPickerQuery,
 } from './types.js';
+import { USAGE_SUMMARY_END_SSE_EVENT, USAGE_SUMMARY_SSE_EVENT } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
   LlmTrafficAvailability,
@@ -1826,6 +1830,64 @@ export class ApiClient {
   /** The plan-worth listing (`GET /api/v1/account-limits/plan-worth`, AL-AREQ12). */
   async getPlanWorth(): Promise<PlanWorthList> {
     return this.request('/account-limits/plan-worth');
+  }
+
+  /**
+   * A session's cost, spending rate and context occupancy as the server computed
+   * them (`GET /api/v1/sessions/{id}/usage-summary`, REST-Service/API.md
+   * § Session Usage Summary): the initial state, before the stream connects.
+   * `401` and `404` (a session the caller may not read, or none) throw
+   * `ApiClientError`.
+   */
+  async getSessionUsageSummary(id: string): Promise<SessionUsageSummary> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/usage-summary`);
+  }
+
+  /** The URL of a session's usage-summary stream, for an `EventSource`. */
+  getSessionUsageSummaryStreamUrl(id: string): string {
+    return this.activeTeamUrl(
+      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/usage-summary/stream`,
+    );
+  }
+
+  /**
+   * Subscribes to a session's usage-summary stream with the browser's
+   * EventSource (`GET /api/v1/sessions/{id}/usage-summary/stream`): a `summary`
+   * frame is the whole state and replaces any earlier one, `end` closes the
+   * stream for good (the source is closed here, so it does not reconnect), and
+   * a dropped connection is reconnected by the browser, which gets a full
+   * `summary` first (a frame carries no id; nothing is replayed). Authenticates
+   * as the session event stream does.
+   *
+   * @returns EventSource instance (call .close() to unsubscribe)
+   */
+  subscribeToSessionUsageSummary(id: string, handlers: UsageSummaryStreamHandlers): EventSource {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client outside the browser.',
+      );
+    }
+    const eventSource = new EventSource(this.getSessionUsageSummaryStreamUrl(id));
+    eventSource.addEventListener(USAGE_SUMMARY_SSE_EVENT, (event: MessageEvent<string>) => {
+      try {
+        handlers.onSummary(JSON.parse(event.data) as SessionUsageSummary);
+      } catch (error) {
+        console.error('Failed to parse a usage summary frame:', error);
+      }
+    });
+    eventSource.addEventListener(USAGE_SUMMARY_END_SSE_EVENT, (event: MessageEvent<string>) => {
+      eventSource.close();
+      try {
+        handlers.onEnd?.(JSON.parse(event.data) as UsageSummaryEnd);
+      } catch (error) {
+        console.error('Failed to parse the usage summary end frame:', error);
+        handlers.onEnd?.({ reason: 'session_ended' });
+      }
+    });
+    eventSource.onerror = () => {
+      handlers.onError?.(eventSource.readyState === EventSource.CLOSED);
+    };
+    return eventSource;
   }
 
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */

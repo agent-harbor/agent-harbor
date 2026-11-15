@@ -7356,6 +7356,12 @@ export interface UserPreferences {
   open_ide_preference?: OpenIdePreference;
   /** Persisted WebUI voice settings */
   voice_preferences?: UserVoicePreferences;
+  /**
+   * The WebUI's **Show real cost** choice (WPAR-AREQ1): the cost and spending-rate
+   * chips show the real figure when `true` and the API-equivalent one when `false`.
+   * Unset reads as `true`.
+   */
+  show_real_cost?: boolean;
 }
 
 /**
@@ -9828,4 +9834,163 @@ export interface ApprovalDecisionRequest {
   editedText?: string;
   /** Required for a rejection. */
   reason?: string;
+}
+
+// =============================================================================
+// Session usage summary (specs/REST-Service/API.md § Session Usage Summary and
+// § The usage-summary stream; specs/WebUI-PRD.md WPAR-AREQ1, WPAR-AREQ2)
+// Mirrors crates/ah-rest-api-contract/src/usage_summary.rs and the
+// `SessionUsage*` schemas of public-repo/api/openapi.json (camelCase wire form;
+// `tests/usage-summary-types.test.ts` fails when a field is added to or removed
+// from one side only). Dollars are integer millionths of a dollar. The server
+// computes every figure; a client renders what the summary carries.
+// =============================================================================
+
+/** The SSE event name of a frame that carries a complete {@link SessionUsageSummary}. */
+export const USAGE_SUMMARY_SSE_EVENT = 'summary';
+
+/** The SSE event name of the frame that ends the stream of a finished session. */
+export const USAGE_SUMMARY_END_SSE_EVENT = 'end';
+
+/** One row of a cost breakdown (by model, role or account). */
+export interface SessionUsageCostRow {
+  /** The model, role or account the row groups by. */
+  key: string;
+  /** The group's API-equivalent cost, millionths of a dollar. */
+  apiEquivalentMicroUsd: number;
+  /** The group's real cost, millionths of a dollar. */
+  realMicroUsd: number;
+  /** The group's requests. */
+  requests: number;
+}
+
+/** The cost of the earlier sessions a resumed conversation continues, with this session's. */
+export interface SessionUsageLineage {
+  apiEquivalentMicroUsd: number;
+  realMicroUsd: number;
+  /** How many earlier sessions it covers. */
+  sessions: number;
+  /** Some earlier session's cost could not be read: the total is at least this. */
+  partial: boolean;
+}
+
+/** The API-equivalent cost by token kind, millionths of a dollar. */
+export interface SessionUsageCostByKind {
+  uncachedInput: number;
+  cacheRead: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+  cacheWriteDefault: number;
+  output: number;
+  webSearch: number;
+}
+
+/** How many requests have each real-cost basis. */
+export interface SessionUsageCostByBasis {
+  apiKey: number;
+  planWithoutEstimate: number;
+  unknown: number;
+}
+
+/** The session's cost in both figures, and the cost popup's breakdowns. */
+export interface SessionUsageCost {
+  apiEquivalentMicroUsd: number;
+  realMicroUsd: number;
+  /** The `~` mark: the real figure is the API-equivalent one for some requests. */
+  realApproximate: boolean;
+  requestsWithoutReal: number;
+  providerReportedMicroUsd: number;
+  lineage?: SessionUsageLineage;
+  byModel: SessionUsageCostRow[];
+  byRole: SessionUsageCostRow[];
+  byAccount: SessionUsageCostRow[];
+  byKind: SessionUsageCostByKind;
+  byBasis: SessionUsageCostByBasis;
+}
+
+/** The rate over the session's life, one bucket per minute, oldest first. */
+export interface SessionUsageRateHistory {
+  apiEquivalentMicroUsdPerHour: number[];
+  realMicroUsdPerHour: number[];
+}
+
+/** The spending rate at `asOfMs`. */
+export interface SessionUsageRate {
+  /** The trailing window the rate is the cost of, minutes. */
+  windowMinutes: number;
+  apiEquivalentMicroUsdPerHour: number;
+  realMicroUsdPerHour: number;
+  history: SessionUsageRateHistory;
+}
+
+/** A model's context window and where it came from. */
+export interface SessionUsageContextWindow {
+  tokens: number;
+  /** `record`, `catalog`, `one-million-variant` or `default`. */
+  source: string;
+}
+
+/** One compaction with the occupancy before and after it. */
+export interface SessionUsageCompaction {
+  requestId: string;
+  completedAtMs: number;
+  /** Omitted when no main request completed before it. */
+  beforePercent?: number;
+  /** Omitted until a main request has completed after it. */
+  afterPercent?: number;
+}
+
+/** The context occupancy of the last measurable main request. */
+export interface SessionUsageContext {
+  requestId: string;
+  model: string;
+  /** Whole percent of the window, at most 100: the `N` of `N% ctx`. */
+  percent: number;
+  tokens: number;
+  window: SessionUsageContextWindow;
+  estimated: boolean;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWrite5mTokens: number;
+  cacheWrite1hTokens: number;
+  cacheWriteDefaultTokens: number;
+  outputTokens: number;
+  compactions: SessionUsageCompaction[];
+}
+
+/**
+ * A session's cost, spending rate and context occupancy
+ * (`GET /api/v1/sessions/{id}/usage-summary`, and each `summary` frame of its
+ * `/stream`).
+ */
+export interface SessionUsageSummary {
+  sessionId: string;
+  /** When the summary was computed, Unix milliseconds. */
+  asOfMs: number;
+  /** `false` means a client shows no cost or context chip. */
+  usageSource: boolean;
+  requests: number;
+  partial: boolean;
+  estimated: boolean;
+  unpricedRequests: number;
+  priceTableVersion: string;
+  cost: SessionUsageCost;
+  rate: SessionUsageRate;
+  /** Absent before the first measurable main request. */
+  context?: SessionUsageContext;
+}
+
+/** The data of the `end` frame of the usage-summary stream. */
+export interface UsageSummaryEnd {
+  reason: string;
+}
+
+/** What a usage-summary stream reports to its consumer. */
+export interface UsageSummaryStreamHandlers {
+  /** A `summary` frame: the whole state, replacing any earlier one. */
+  onSummary: (summary: SessionUsageSummary) => void;
+  /** The `end` frame: the session ended and the server closed the stream. */
+  onEnd?: (end: UsageSummaryEnd) => void;
+  /** The connection broke; the browser reconnects by itself unless the stream is closed. */
+  onError?: (closed: boolean) => void;
 }

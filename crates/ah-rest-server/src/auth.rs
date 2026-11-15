@@ -86,6 +86,12 @@ pub struct AuthConfig {
     /// removing the key revokes that client only. `Some(empty)` still requires
     /// authentication.
     pub named_api_keys: Option<NamedApiKeys>,
+    /// The owner's bootstrap-redeemed API key (One-Click-Cloud-Launchers.md):
+    /// stored as a SHA-256 verifier, and honoured the moment a redemption
+    /// mints it, with no restart. `Some` also means API-key authentication is
+    /// configured, so a hub that has not been claimed yet still refuses
+    /// everything but the redemption.
+    pub bootstrap_state: Option<std::sync::Arc<crate::bootstrap_token::BootstrapState>>,
     /// JWT secret for token validation (Bearer header)
     pub jwt_secret: Option<String>,
     /// Expected JWT issuer(s). If set, tokens must have a matching `iss` claim.
@@ -117,6 +123,8 @@ impl std::fmt::Debug for AuthConfig {
             )
             // Names only; `NamedApiKeys`' own Debug never renders key material.
             .field("named_api_keys", &self.named_api_keys)
+            // Paths only; the verifier it holds is a hash.
+            .field("bootstrap_state", &self.bootstrap_state)
             .field(
                 "jwt_secret",
                 &self.jwt_secret.as_ref().map(|_| "[REDACTED]"),
@@ -134,6 +142,7 @@ impl AuthConfig {
             api_key: Some(api_key),
             api_keys: None,
             named_api_keys: None,
+            bootstrap_state: None,
             jwt_secret: None,
             jwt_issuers: None,
             jwt_audiences: None,
@@ -150,6 +159,7 @@ impl AuthConfig {
             api_key: None,
             api_keys: Some(api_keys),
             named_api_keys: None,
+            bootstrap_state: None,
             jwt_secret: None,
             jwt_issuers: None,
             jwt_audiences: None,
@@ -162,6 +172,7 @@ impl AuthConfig {
             api_key: None,
             api_keys: None,
             named_api_keys: None,
+            bootstrap_state: None,
             jwt_secret: Some(secret),
             jwt_issuers: None,
             jwt_audiences: None,
@@ -177,6 +188,7 @@ impl AuthConfig {
             api_key: config.api_key.clone(),
             api_keys: config.api_keys.clone(),
             named_api_keys: config.named_api_keys.clone(),
+            bootstrap_state: config.bootstrap_state.clone(),
             jwt_secret: config.jwt_secret.clone(),
             jwt_issuers: config.jwt_issuers.clone(),
             jwt_audiences: config.jwt_audiences.clone(),
@@ -218,7 +230,10 @@ impl AuthConfig {
     /// Whether API-key authentication is configured, including an empty
     /// per-user allowlist that currently authorizes no keys.
     fn api_key_auth_configured(&self) -> bool {
-        self.api_key.is_some() || self.api_keys.is_some() || self.named_api_keys.is_some()
+        self.api_key.is_some()
+            || self.api_keys.is_some()
+            || self.named_api_keys.is_some()
+            || self.bootstrap_state.is_some()
     }
 
     /// Emit a single startup log line summarising how the server will
@@ -315,6 +330,15 @@ impl AuthConfig {
                         key_name: None,
                     });
                 }
+            }
+        }
+
+        // The bootstrap-redeemed owner key authenticates as the deployment
+        // owner, exactly like the shared scalar key. Checked unconditionally
+        // for the same no-early-exit reason as the loops above.
+        if let Some(state) = &self.bootstrap_state {
+            if state.verify_owner_key(provided_key) {
+                matched = Some(ApiKeyIdentity::default());
             }
         }
 
@@ -649,7 +673,7 @@ fn map_jwt_error(error: jsonwebtoken::errors::Error) -> ServerError {
 /// # References
 /// - <https://en.wikipedia.org/wiki/Timing_attack>
 /// - <https://codahale.com/a-lesson-in-timing-attacks/>
-fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
     // If lengths differ, we still need to compare something to avoid
     // timing leaks from the length check. We'll compare using the
     // shorter length but always return false.
@@ -1007,6 +1031,7 @@ mod tests {
             named_api_keys: Some(
                 NamedApiKeys::new([("laptop".to_string(), secret_named.to_string())]).unwrap(),
             ),
+            bootstrap_state: None,
             jwt_secret: Some(secret_jwt.to_string()),
             jwt_issuers: Some(vec!["issuer-a".to_string()]),
             jwt_audiences: Some(vec!["audience-a".to_string()]),

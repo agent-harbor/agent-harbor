@@ -745,6 +745,20 @@ export type {
   AccountPickerDisabled,
   AccountPickerAccount,
   AccountPickerItems,
+  // Session usage summary (specs/REST-Service/API.md § Session Usage Summary)
+  SessionUsageSummary,
+  SessionUsageCost,
+  SessionUsageCostRow,
+  SessionUsageCostByKind,
+  SessionUsageCostByBasis,
+  SessionUsageLineage,
+  SessionUsageRate,
+  SessionUsageRateHistory,
+  SessionUsageContext,
+  SessionUsageContextWindow,
+  SessionUsageCompaction,
+  UsageSummaryEnd,
+  UsageSummaryStreamHandlers,
   // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
   AccountLimitsSort,
   AccountLimitsQuery,
@@ -827,6 +841,7 @@ export type {
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
 export { SESSION_PRIORITIES } from './types.js';
+export { USAGE_SUMMARY_SSE_EVENT, USAGE_SUMMARY_END_SSE_EVENT } from './types.js';
 
 // Self-Hosted-Fleet M14 — launching on a connected server through the daemon
 export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL, sessionOrigin } from './types.js';

@@ -177,6 +177,10 @@ export default defineConfig({
         // task entry card with the picker endpoint doubled via the mock control API
         // and the launch body read back from the mock's request log.
         '**/status-row-parity-launch-account.spec.ts',
+        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WPAR-AREQ2): the cost, spending-rate and
+        // context chips and popups of the task details page, over the mock's real usage-summary
+        // routes with usage records pushed into a seeded session.
+        '**/status-row-parity-cost-context.spec.ts',
         // New Task form: no validation messages until an edit or a launch attempt.
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',

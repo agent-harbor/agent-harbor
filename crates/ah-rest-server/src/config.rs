@@ -522,6 +522,13 @@ pub struct ServerConfig {
     /// [`crate::auth::NamedApiKeys`].
     pub named_api_keys: Option<crate::auth::NamedApiKeys>,
 
+    /// The hub's bootstrap-token and owner-key state
+    /// (`specs/One-Click-Cloud-Launchers.md`), opened from
+    /// `AH_HUB_STATE_DIR` by `ah server start`. `Some` mounts
+    /// `POST /api/v1/auth/bootstrap-token/redeem` and makes the owner key it
+    /// mints authenticate. `None` for every other deployment.
+    pub bootstrap_state: Option<std::sync::Arc<crate::bootstrap_token::BootstrapState>>,
+
     /// Additional configuration file to load
     pub config_file: Option<String>,
 
@@ -749,6 +756,14 @@ pub struct ServerConfig {
     /// `POST /api/v1/inbox/items/{itemId}/claim` and by the evaluation
     /// scheduler. A shared handle, empty when the server starts.
     pub inbox_claims: crate::inbox_claims::InboxClaims,
+
+    /// Where the Manager's sessions are made from: the workspace whose
+    /// journal seeds them and the directory they run in
+    /// (`specs/Manager-Agent.md` § The seed). With a resolved
+    /// [`Self::manager_agent`], the server starts its Manager over the
+    /// fresh-spawn mechanism ([`crate::manager_fresh_spawn::install`]).
+    /// `None` by default: no Manager session is made.
+    pub manager_spawn: Option<crate::manager_fresh_spawn::ManagerSpawnConfig>,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1374,6 +1389,7 @@ impl Default for ServerConfig {
             api_key: None,
             api_keys: None,
             named_api_keys: None,
+            bootstrap_state: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
@@ -1408,6 +1424,7 @@ impl Default for ServerConfig {
             manager_evaluation: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
+            manager_spawn: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
