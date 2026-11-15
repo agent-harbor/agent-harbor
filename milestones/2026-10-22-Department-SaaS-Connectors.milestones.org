@@ -1917,12 +1917,12 @@
     - spec: specs/REST-Service/API.md
       sections: Extensions (`GET /api/v1/extensions?category=saas-connector` and `?category=department-preset`, new; the template listing's 400 sentence)
       summary: The listing that the WebUI Surface's Department Connectors tab filters by `categories = ["saas-connector", "department-preset"]` had no REST contract: the endpoint served only `workspace-template` and answered 400 for any other category. It now serves both categories as `ConnectorCatalogResponse`: name, title, version, description, categories, source, `dependsOn`, the `[connector_policy]` as written (`connectorPolicy`, connectors only) and `accessMode`, the `--mode` argument of the manifest's first `ah-mcp-connector` server (fixed when literal; selectable with its option key, default and enum values when it is exactly `${options.<key>}`; absent otherwise, and never the effective value at a scope). It reports nothing about credentials (decision R).
-      commits: uncommitted
+      commits: 95d8c0ac96
       approval: pending
     - spec: specs/Department-SaaS-Connectors.md
       sections: WebUI Surface (status paragraph, new); Implementation; Key Integration Tests
       summary: Records what the read-only part of the WebUI Surface is and fixes three things the section left open. Grouping: `finance`, `marketing`, and `legal` with `ops` (the catalog's "Legal, Ops & Knowledge"; Notion is `ops`) form the three named groups, and a connector of any other department goes to a fourth group, Other Departments, so no installed connector is hidden; a preset goes to the group its listed members share, else Other Departments. The card's "active access policy" is the catalog's `accessMode` default (the effective value at a scope is configuration state no endpoint serves). The proposal cards show the recorded arguments, session, category badge, amount, route levels, escalations, decision and receipt, and a 404 is reported as a server that serves no proposals. It states that the badges and the remaining envelope (R), the wizard (H, F) and every WebUI decision path (Q) are not built.
-      commits: uncommitted
+      commits: 95d8c0ac96
       approval: pending
 
 *** Verification
