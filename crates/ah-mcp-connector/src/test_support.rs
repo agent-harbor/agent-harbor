@@ -68,6 +68,13 @@ pub struct Fixture {
     /// The JSON response body.
     #[serde(default)]
     pub body: Value,
+    /// When set, the fixture answers only a request whose body is this JSON
+    /// value (compared as parsed JSON, so key order and spacing do not
+    /// matter). Two calls of one endpoint that differ only in their body (a
+    /// search API's two date ranges) are told apart this way. Absent: any
+    /// body matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<Value>,
 }
 
 fn default_status() -> u16 {
@@ -86,10 +93,16 @@ impl FixtureSet {
         serde_json::from_str(text)
     }
 
-    fn find(&self, method: &str, path: &str) -> Option<&Fixture> {
-        self.0
-            .iter()
-            .find(|fixture| fixture.method.eq_ignore_ascii_case(method) && fixture.path == path)
+    fn find(&self, method: &str, path: &str, body: &[u8]) -> Option<&Fixture> {
+        let parsed = serde_json::from_slice::<Value>(body).ok();
+        self.0.iter().find(|fixture| {
+            fixture.method.eq_ignore_ascii_case(method)
+                && fixture.path == path
+                && fixture
+                    .request_body
+                    .as_ref()
+                    .is_none_or(|expected| parsed.as_ref() == Some(expected))
+        })
     }
 }
 
@@ -237,6 +250,7 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
         body.extend_from_slice(&chunk[..read]);
     }
     body.truncate(length);
+    let fixture = fixtures.find(&head.method, &head.target, &body);
     push(
         log,
         RecordedRequest {
@@ -247,7 +261,7 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
             body,
         },
     );
-    match fixtures.find(&head.method, &head.target) {
+    match fixture {
         Some(fixture) => {
             write_response(&mut stream, fixture.status, &fixture.headers, &fixture.body).await
         }
@@ -264,7 +278,12 @@ async fn write_response<S: AsyncWrite + Unpin>(
     headers: &[(String, String)],
     body: &Value,
 ) -> std::io::Result<()> {
-    let body = serde_json::to_vec(body).map_err(std::io::Error::other)?;
+    // A 204 carries no body (RFC 9110 § 15.3.5), so none is written.
+    let body = if status == 204 {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).map_err(std::io::Error::other)?
+    };
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         reason(status),
@@ -284,6 +303,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        204 => "No Content",
         302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",

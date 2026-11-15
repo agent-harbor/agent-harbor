@@ -821,7 +821,7 @@
 
 ** EWS8: The 5-hour (binding-window) admission gate before the expiry boost
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: EWS4
    :complexity: large
    :requires: os.linux
@@ -833,17 +833,22 @@
    no behavior of its own.
 
 *** Deliverables
-    - [ ] A hard admission filter (=MAS-AREQ2=, =MAS-INV1= stage 2, =MAS-INV2=) in
+    - [-] A hard admission filter (=MAS-AREQ2=, =MAS-INV1= stage 2, =MAS-INV2=) in
       =crates/ah-credentials=: the inputs, window state, reading hygiene, projected spend
       =E_i=, gate load =L_a= against =θ_a= with the margin =μ= (default 0.15) and the
       closed-state hysteresis of =#mas-admission= (=OD-10=), on the binding window of 24
       hours or less (=OD-5=). An account with no 5-hour limit gets no invented one: the
-      gate reads the window that binds (=AL48-SEL=).
-    - [ ] Availability and the cap (=OD-10=, =MAS-INV4=): with the gate unavailable (no
+      gate reads the window that binds (=AL48-SEL=). — Step 1 (2026-11-15): the library
+      is done (=crates/ah-credentials/src/admission.rs=, =admit=); the filter is not yet
+      wired into selection (step 2).
+    - [-] Availability and the cap (=OD-10=, =MAS-INV4=): with the gate unavailable (no
       capacity, a reading older than =telemetry-max-age=, no estimator level) the shipped
       per-account cap applies as today; with it available the fixed cap is replaced by
       the admission decision, bounded only by a very conservative fail-safe hard cap (the
-      fleet's configured cap, 25).
+      fleet's configured cap, 25). — Step 1 (2026-11-15): the availability test and the
+      cap-or-fail-safe choice are library functions (=concurrency_bound=,
+      =within_concurrency_bound=); which configuration feeds the fail-safe, and
+      replacing the cap in =score_account=, are step 2.
     - [ ] The gate runs before the scores and the overdue boost, which rank only what it
       admits (=MAS-INV28=); named, affinity, restored and load-fallback bindings are not
       gated but join the live set (=MAS-INV5=); several slots are placed one at a time.
@@ -856,14 +861,17 @@
       local launcher call the same admission entry point; the admission outcome
       (=Admitted=, =Denied=, =Unavailable=, =Overridden=) is in the decision reason and
       logged.
-    - [ ] Burn inputs from the estimator of =#mas-burn= at the rungs available today; any
+    - [-] Burn inputs from the estimator of =#mas-burn= at the rungs available today; any
       rung the code cannot yet supply is named in the Notes with the value used instead.
+      — Step 1 (2026-11-15): rung 4 (=default_forecast=) and the live-session refinement
+      (=refine_live_session=) are library functions, and the missing rungs are named in
+      the Notes; feeding them to the gate at both sites is step 2.
 
 *** Verification
     - test_name: test_admission_gate_worked_examples_and_soundness
       file: crates/ah-credentials/src/admission.rs
       description: SEL-T-1xx tests of the test strategy that cover the gate (the five worked examples of #mas-admission, SEL-P-S01 soundness, hysteresis, unavailability falling back to the cap, a window with no 5-hour limit, a stale or contradictory reading) over pure inputs.
-      status: pending
+      status: passed 2026-11-15 (step 1, the library)
       allowed_mocks: none (pure functions)
       falsifying_mutation: MUT-01 and MUT-02 of the test strategy (the admission comparison changed) turn it red.
     - test_name: test_admission_filters_before_the_boost_at_both_sites
@@ -872,6 +880,137 @@
       status: pending
       allowed_mocks: none (the real proxy selection over a recorded registry and limit book)
       falsifying_mutation: MUT-20 (the boost or the scores before admission) turns it red.
+
+*** Notes
+    - 2026-11-15 (implementation agent, step 1 of 3: the pure gate library; no wiring, no
+      proxy change, no product behaviour change). New module
+      =crates/ah-credentials/src/admission.rs= (registered in =lib.rs=), pure functions of
+      explicit inputs and an injected clock (=now_ms=, Unix ms) for =MAS-INV7=. The entry
+      point step 2 calls as =MAS-INV1= stage 2 from =select_assignments_*= is
+      =admit(&AccountGateInput, &SessionForecast, Option<&GateStateRow>, now_ms,
+      &AdmissionConfig) -> AdmissionDecision= (outcome =Admitted { load }= / =Denied { load
+      }= / =Unavailable { why }=, the threshold, the binding window's =T= and =R_eff=, the
+      next closed-state row, the hygiene notes). Around it: =admission_windows= (AL48-SEL:
+      drops the superseded =rolling_5h= row of an =absent= account), =effective_reading=
+      (the reading hygiene), =window_state= / =window_budget= (open, closed, none open,
+      rolling; =R_eff= with the staleness correction), =projected_spend= (=E_i=),
+      =effective_gate_state= / =admission_threshold= (hysteresis and its releases),
+      =admission_eta= / =closed_form_eta_hours= (=Δ*= checked minute by minute),
+      =join_live_set= (several slots), =concurrency_bound= / =within_concurrency_bound=
+      (the shipped cap when unavailable, the fail-safe when the gate decided),
+      =default_forecast= (rung 4) and =refine_live_session= (=#mas-burn= § Progress).
+    - Coverage (all in =admission.rs=; the umbrella
+      =test_admission_gate_worked_examples_and_soundness= runs every table test below plus a
+      4 096-seed soundness sweep and asserts each outcome occurs at least 200 times, so the
+      oracle is not vacuous): SEL-T-101 =sel_t_101_gate_table_w1_to_w5= (W1..W5 to the
+      digit, W5 equality admits); 102 =sel_t_102_gate_soundness_property= (S01, proptest
+      1 024 cases over seeds, half with hostile numerics, against an oracle that recomputes
+      =R_eff=, =T=, =E_i=, =θ= from the spec, plus "decided iff available"); 103
+      =sel_t_103_gate_numeric_edge_set= (the edge set incl. =L = 1 ± 1e-12=, =1 + 1e-8=,
+      the exact tolerance edge, 0/1/1e9-second windows, epoch and 2^62 clocks, 10^6
+      sessions); 104 =sel_t_104_gate_monotonicity= (the L12 gate parts); 105
+      =sel_t_105_gate_staleness_correction= and =_property= (W3, the cap at
+      =telemetry-max-age=, never looser); 106 =sel_t_106_gate_availability_and_cap= (every
+      reason, the boundary at 14:59, 15:00 and 15:00.001, cap against fail-safe); 107
+      =sel_t_107_gate_hysteresis_state= (W9 2 flips against 4, the three releases at their
+      millisecond edges); 108 =sel_t_108_gate_sequential_slots= (W16 5/5/5 with 35 waiting,
+      1/1/1 with 47, cap-only 6); 109 =sel_t_109_gate_eta_closed_form= and =_property= (W1,
+      W20, the clamp to =T=, totals make the re-evaluation win); 120
+      =sel_t_120_window_state_mapping= and =_property=; 121
+      =sel_t_121_default_burn_equals_cap= (exactly 2, and exactly 25); 122
+      =sel_t_122_gate_closed_idle_account=; 123 =sel_t_123_eta_with_threshold=. Also
+      =admission_reading_hygiene_od11=, =admission_binding_window_od5_al48_sel= and
+      =admission_live_session_refinement_w17=. No test double.
+    - Burn rungs (=#mas-burn=): rung 4 is implemented (=default_forecast=, =b_def = (1 - μ)
+      Ĉ / (W n_cap)=, total unbounded; SEL-T-121 holds for =n_cap= 2 and 25). Not available
+      and not built: rung 1 (no labelled-session store or trained heads exist), rungs 2 and
+      3 (no per-session served-units series to take empirical quantiles of; C4 and data
+      question 12). The value used instead is rung 4. =refine_live_session= implements the
+      Progress rule; no code yet computes a session's 10- and 30-minute rates (=b_obs=), and
+      with none the session keeps its launch-time upper quantile (the =E8= fallback). Ĉ
+      calibration (Theil-Sen of =#mas-forecast=) is not built either: the gate takes Ĉ as
+      an input (=limit_value=, else the calibrated value) and is =Unavailable { NoCapacity
+      }= without it.
+    - Mutations, each applied alone to =admission.rs=, then =just test-rust-package-focused
+      ah-credentials admission:: --lib --no-fail-fast=, then the file restored and checked
+      by sha256 (identical every time): all 24 turned it red (exit 100). MUT-01 (~<=~ → ~<~,
+      and the tolerance dropped), MUT-02 (the comparison inverted), MUT-03 (μ dropped),
+      MUT-04 (the candidate, or the live sessions, left out), MUT-05 (=min= → =max= in
+      =E_i=), MUT-06 (the staleness correction dropped, or its sign flipped), MUT-07 (~>~ →
+      ~>=~ at the max age), MUT-08 (=Unavailable= fails closed), MUT-09 (the band's sign,
+      the 10-minute release never fires), MUT-13 (rung 4 without =(1 - μ)=, or without the
+      cap divisor), MUT-16 (~reset_at <= now~ → ~<~), MUT-17 (the closed branch reads the
+      old share), MUT-18 (the rolling branch uses =reset - now=), MUT-34 (the eta's =μB=
+      sign, no clamp), MUT-41 (an idle denial closes; the row survives the last session's
+      end, or the window's reset), MUT-42 (the eta ignores =θ=). After the umbrella was made
+      to run every table test, MUT-01 (both forms), MUT-02, MUT-09 (release), MUT-34
+      (clamp) and MUT-41 (both releases and the idle close) were re-run and each turns the
+      umbrella itself red too.
+    - Evidence (host nixos-ci-bare-002, =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4=):
+      =just test-rust-package-focused ah-credentials admission::=: 20 passed, exit 0.
+      =cargo fmt -p ah-credentials -- --check=: exit 0. =cargo clippy --locked -p
+      ah-credentials --all-targets --all-features -- -D warnings=: exit 0.
+      =just test-rust-package ah-credentials=: 792 run, 786 passed, 6 failed, 0 skipped
+      (exit 100). The six failures are the =tests/enrollment_m17.rs= browser tests
+      (=launch Chromium over CDP: ... the browser exited=); the same six fail identically
+      on a clean detached =origin/agents= =c7cc943b8c= worktree (=just
+      test-rust-package-focused ah-credentials -E 'binary(enrollment_m17)'=: 14 run, 8
+      passed, the same 6 failed), so they predate this step. Nothing else fails.
+    - Spec gaps and readings (no spec edited; for the manager):
+      1. Absent 5-hour limit. AL48-SEL clause 4 says stage 2 "does not apply: the candidate
+         passes it as not applicable", Credentials-Management.md § Expiry-weighted ordering
+         says such an account's binding window "is the weekly one", and OD-5 bounds the gate
+         to windows of 24 hours or less. Implemented: the =rolling_5h= row is dropped, a
+         window of 24 hours or less (daily, per-minute) is tested if there is one, and with
+         none the gate is =Unavailable { NoBindingWindow }= and the shipped cap applies (as
+         OD-5's last sentence and AL48-SEL row 3 say). The weekly window is never gated
+         (SC-WM-09).
+      2. Several gated windows. The spec speaks of "the" binding window. Implemented: the
+         candidate must pass every gated window and the one with the largest load binds.
+         Burns, totals and capacities share the account's unit across its windows.
+      3. Percent-only windows. C4 says the gate stays =Unavailable= until Ĉ5 is calibrated,
+         and no served-units series exists, so on subscription accounts (percent only) the
+         gate as specified is =Unavailable= and the cap applies: step 2 alone does not make
+         the boost decide. Rung 4 is unit-free (=b_def= scales with Ĉ), so with rung-4 burns
+         a window read in percent with Ĉ = 100 is self-consistent; whether step 2 may do that
+         before calibration needs the manager's or the operator's decision.
+      4. Availability of a closed window. The spec requires the newest reading to be no
+         older than =telemetry-max-age= even when the window has closed and =R_eff= comes
+         from Agent Harbor's own served count. Readings arrive with served responses, so an
+         account idle for 15 minutes is =Unavailable= (the cap applies) until its next
+         served response. Implemented as written.
+      5. The fail-safe hard cap has no setting or number in the spec ("this design writes no
+         ceiling number"; the =concurrency-ceiling= default 8 is superseded by OD-10). The
+         library takes both bounds as parameters (=ConcurrencyBounds=) and never lets the
+         fail-safe fall below the shipped cap (E20: "down to the cap"); step 2 must name the
+         configuration that feeds it (the plan's "the fleet's configured cap, 25" is today's
+         =max-concurrent-per-account=, which is also the no-telemetry cap).
+      6. Staleness reference. With the lag rule the used share can come from an older
+         reading than the newest. Implemented: =α= is measured from the reading the share
+         came from (capped at =telemetry-max-age=); availability from the newest reading.
+      7. Contradiction against a credit. Silent in the spec. Implemented: a contradiction
+         that touches a reading in use makes the larger share win, so it can undo a
+         credit; =limited= outranks a credit.
+      8. Unusable inputs. The spec makes a non-finite or negative reading =Unavailable=.
+         Implemented for any such reading of a gated window, and likewise for a live
+         session's burn, spent or total, the candidate's burn or total, the drain and the
+         capacity (=MAS-INV4=: missing or unparsable input falls back to the cap).
+      9. The candidate clamp (=E_c ≤ (1 - μ) Ĉ=) is stated for the scheduled queue;
+         SEL-T-122 tests it generally, and it applies to every launch class here.
+      10. =t_first= and the units served since the reset are inputs; no code supplies them
+          yet. With neither, a closed window reads =T = W= and =R_eff = Ĉ=, the spec's rule
+          with nothing served; step 2 must feed the served count or accept that.
+      11. A fixed window whose reading gives no reset instant ("none open"). The spec gives
+          it =R_eff = Ĉ= less the units served since the reset. Implemented: the smaller of
+          that and the observed remainder, so a reading that gives no reset but a non-zero
+          used share is not read as an idle window. For the idle reading the spec describes
+          the two are equal; the soundness oracle encodes the same reading.
+    - 2026-11-15 (review agent). Re-ran MUT-01 (~>~ → ~>=~, and the tolerance dropped) and
+      MUT-02 (the comparison inverted), each alone, the file restored and checked by
+      sha256 after each: all three red (exit 100). SEL-T-102's oracle now checks the
+      converse of S01 as well (a usable state that fits with a 10^-6 margin is not
+      denied); a mutant that squares =(1 - μ)= in the load turns SEL-T-102 alone red
+      through that check. The proptest seed files the mutants left were deleted.
 
 * Decisions that shape later campaigns
 
