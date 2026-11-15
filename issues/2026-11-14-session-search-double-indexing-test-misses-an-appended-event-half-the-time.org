@@ -1,0 +1,43 @@
+#+TITLE: The session-search no-double-indexing test misses an appended event about half the time
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= =616b769482= on nixos-ci-bare-003, by =ah-cli::session_search_server repeated_appends_and_finalizes_never_index_an_event_twice=
+  :area: =crates/ah-cli/tests/session_search_server.rs= (the test), =crates/ah-rest-server/src/session_index.rs= (indexing on append)
+  :END:
+
+* Observed
+
+  The test appends frames 1-2, the same batch again, then frames 1-4 to a
+  live session and expects each of =UNIQUE-OCELOT-2=, =-3= and =-4= exactly
+  once in the session's search-index entry. Every append is answered
+  =200 OK= (=acknowledged_seq= 2, 2, 4), yet about half the runs fail:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/session_search_server.rs:1115:9:
+  assertion `left == right` failed: UNIQUE-OCELOT-3 after the appends
+    left: 0
+   right: 1
+  #+end_example
+
+  Six direct runs of the test binary built from clean =616b769482= gave
+  =101 0 101 0 0 101= (3 failures); the same test built with unrelated NSP9
+  changes failed 4 of 6. In the nextest runs of the whole =ah-cli= package it
+  passed on the clean tree twice, so a single green run proves nothing.
+
+* Expected
+
+  An event in an acknowledged append is in the session's index entry once
+  the append returns, or the test waits for the indexing it depends on. The
+  test's own purpose (FSA5: retransmitted and overlapping appends never index
+  an event twice) also requires that an event in an overlapping batch is
+  indexed once, not zero times.
+
+* Not yet known
+
+  Whether the overlapping 1-4 batch skips frame 3 (a dedup that keys on the
+  previous acknowledged sequence) or the index write is asynchronous and the
+  test reads it too early. Not investigated further: found while measuring
+  the NSP9 ah-cli baseline (=milestones/2026-11-13-NSP9-ah-cli-baseline-failures.txt=).
