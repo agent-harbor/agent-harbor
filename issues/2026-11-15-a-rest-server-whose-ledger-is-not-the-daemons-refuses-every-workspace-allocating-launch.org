@@ -1,0 +1,101 @@
+#+TITLE: A REST server whose ledger is not the daemon's default database refuses every workspace-allocating launch, because ah branch create --branch-id looks for the obligation in the daemon's database
+
+* Issue
+  :PROPERTIES:
+  :status: open (blocks closing supervision M1; the fix needs a design choice, see Suggested direction)
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 16b3e8f7dd6 (agents)
+  :area: crates/ah-rest-server/src/executor.rs (=provision_workspace=), crates/ah-rest-server/src/executor/managed_launch.rs (=commit_workspace_intent=), crates/ah-cli/src/rest_branch_cmd.rs (=ensure_open_obligation_names_branch=), crates/ah-cli/src/agent/branch.rs (=open_branch_intent_db=), specs/Agent-Session-Supervision.md §3.1 rule 7
+  :END:
+
+* Observed
+
+  Closing supervision M1 re-ran, on 2026-11-15, the focused =ah-rest-server= command
+  the plan recorded for its REST launch entries, which also selects the three tests
+  of =crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs=:
+
+  #+begin_example
+  just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)'
+  FAIL ... rest_session_releases_its_git_workspace_on_cancel_after_a_restart
+  FAIL ... rest_session_releases_its_git_workspace_on_stop_after_a_restart
+  FAIL ... rest_session_releases_its_git_workspace_on_stop_without_a_restart
+  Summary 14 tests run: 11 passed, 3 failed        (exit 100)
+  #+end_example
+
+  Each fails with =Error: the stand-in agent's session completes: Failed=. The
+  session's workspace event carries the cause:
+
+  #+begin_example
+  Workspace prepare failed: Error: --branch-id 'branch-87230910-ea51-555a-865a-cdc2afc62f26' is not named by an open session obligation; the flag hands the allocator the branch a launch already reserved and cannot choose one
+  #+end_example
+
+  The tree was =origin/agents= at 16b3e8f7dd6 with only plan and issue edits, so the
+  failure is on the mainline. The tests drive the real server and the real =ah=; the
+  server runs on =rest.sqlite= (=ServerConfig.database_path=) and exports
+  =AH_DAEMON_DB_PATH= = =daemon.sqlite= to its subprocesses.
+
+  The cause, read from the code (not bisected): =TaskExecutor::provision_workspace=
+  commits the session's obligation, naming the branch, through the server's own
+  database handle (=commit_workspace_intent=, =self.db=) and then runs
+  =ah branch create --branch-id <id>=. That command, when it receives the flag, opens
+  =Database::open_daemon_default()= (=open_branch_intent_db=, which honours
+  =AH_DAEMON_DB_PATH=, then =AH_HOME=, then the per-user default) and asks
+  =SessionObligationStore::open_obligation_names_branch= there. The two databases are the
+  same only when the server is the daemon's own (the daemon's REST server opens the
+  default daemon database). Any other REST server, such as one built with
+  =ServerConfig::default()= (an in-memory database, which no other process can open) or
+  one configured with another =database_path=, commits the obligation where the child
+  never looks, so every workspace-allocating launch (=git_worktree=, isolated and the other
+  modes that run =ah branch create=) fails before it starts anything.
+
+  Before the guard (commit 0addfe7d3de, "commit the obligation before the REST launch
+  allocates its workspace") these tests did not pass the flag, so this is a regression of
+  the M1 work. No M1 verification entry caught it: the REST entries use a stand-in =ah=
+  script that creates real worktrees without the guard, and the guard's own entries seed
+  the ledger the real =ah= reads directly.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §3.1 rule 7: the obligation records the branch
+  as =branch_id= and owner identity "and the allocator is handed the same id"; the
+  allocator the launch runs must accept the id its own obligation names. Nothing in the
+  specification says the allocator may look in a different database from the one the
+  launch committed to, so a launch whose obligation was committed must not be refused
+  for that reason.
+
+* Evidence
+
+  - The three failing runs above, on 2026-11-15, with the logs under
+    =crates/ah-rest-server/target/test-logs/rest_session_releases_git_workspace_after_restart/=.
+  - The same command with the filter narrowed to =test(test_session_supervision_)= passes
+    (12 tests), because those tests use the stand-in =ah=.
+  - Code: =ensure_open_obligation_names_branch= is called only when =--branch-id= is given,
+    and opens =open_branch_intent_db=; =commit_workspace_intent= writes to =self.db=.
+  - Not run: the same three tests on the parent of 0addfe7d3de.
+
+* Suggested direction
+
+  Pick one way for the allocator to learn that the reservation exists in the ledger the
+  launch committed to, and make the real-=ah= tests above the proof:
+
+  - hand the child the ledger location explicitly (a variable read only by the guard, set
+    by the executor when its database is a file). It fixes file-backed servers and leaves
+    in-memory and PostgreSQL-backed servers unable to use the flag;
+  - hand the child a one-shot proof of the reservation instead of a ledger path, the way
+    =AH_MANAGED_LAUNCH_DELEGATION= hands a child entrypoint the consumed launch fence. It
+    works for every database, at the cost of a second bearer-token mechanism;
+  - require the REST server that runs =ah branch create= to share the daemon's ledger, and
+    refuse (with a clear error before committing anything) a server that does not. It is
+    the narrowest change, and it makes the standalone REST server unable to provision
+    workspaces.
+
+  Changing the three tests to point =database_path= at =AH_DAEMON_DB_PATH= would make them
+  pass without addressing the defect, and is not proposed.
+
+* Related
+
+  - =milestones/Agent-Session-Supervision.milestones.org= M1 (Outstanding Tasks, and the
+    pending entry =test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator=).
+  - =issues/2026-11-14-image-backed-starting-point-launches-allocate-a-workspace-before-any-session-obligation.org=
+    (the launch paths the workspace intent does not cover).
+  - =specs/Agent-Session-Supervision.md= §3.1 rules 4 and 7.
