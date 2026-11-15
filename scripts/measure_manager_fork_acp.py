@@ -7,12 +7,15 @@
 proxy-fed baseline and prefix normalization).
 
 One ACP agent process holds a baseline session fed the Manager journal (the same
-journal and events as scripts/measure_manager_fork_live.py). Every event is a
-`session/fork` of the baseline (ACP unstable `session/fork`,
-https://agentclientprotocol.com/rfds/session-fork), asked the event's question.
+journal and events as scripts/measure_manager_fork_live.py).
 
-- `B`: the baseline's feed turns are real model turns.
-- `E`: the feed turns are answered by the locally run llm-api-proxy built with the
+- `continue-forward`: the reference (operator, 2026-11-14): the baseline answers each
+  event itself as its next turn, with no fork. Every other mechanism is judged
+  against it.
+- `native-fork`: every event is a `session/fork` of the baseline (ACP unstable
+  `session/fork`, https://agentclientprotocol.com/rfds/session-fork), asked the
+  event's question; the baseline's feed turns are real model turns.
+- `proxy-fed-baseline`: as `native-fork`, but the feed turns are answered by the locally run llm-api-proxy built with the
   TEST-ONLY `manager-feed-poc` feature (crates/llm-api-proxy/src/manager_feed_poc.rs),
   so no feed reaches the provider. Anthropic Messages agents only.
 - `--normalize` adds prefix normalization (crates/llm-api-proxy/src/manager_prefix_norm_poc.rs).
@@ -28,7 +31,7 @@ Nothing here reads, stores or prints a credential.
 
 Usage:
   measure_manager_fork_acp.py run --agent claude-code-acp --mechanism native-fork [--normalize] \
-      --proxy-bin BIN --out DIR
+      [--journal-entries N] --proxy-bin BIN --out DIR
   measure_manager_fork_acp.py report DIR...
 """
 
@@ -148,8 +151,8 @@ class Run:
         return reply
 
     def run(self) -> None:
-        journal = [journal_entry(i) for i in range(1, SEED_ENTRIES + 1)]
-        next_entry = SEED_ENTRIES + 1
+        journal = [journal_entry(i) for i in range(1, self.args.journal_entries + 1)]
+        next_entry = self.args.journal_entries + 1
         new = self.acp.call("session/new", {"cwd": str(self.work), "mcpServers": []}, timeout=120)
         (self.out / "acp-session-new.json").write_text(json.dumps(new, indent=2))
         baseline = new["sessionId"]
@@ -159,6 +162,9 @@ class Run:
                 for _ in range(FEEDS_BETWEEN_EVENTS):
                     self.turn("feed", baseline, journal_entry(next_entry))
                     next_entry += 1
+            if self.args.mechanism == "continue-forward":
+                self.turn(f"event{event}", baseline, event_question(event))
+                continue
             time.sleep(self.args.fork_delay)
             started = time.time()
             fork = self.acp.call("session/fork", {"sessionId": baseline, "cwd": str(self.work),
@@ -176,7 +182,7 @@ class Run:
 def cmd_run(args: argparse.Namespace) -> int:
     run = Run(args)
     mechanism = args.mechanism + ("+prefix-normalization" if args.normalize else "")
-    meta = {"agent": args.agent, "mechanism": mechanism, "path": "local", "seed_entries": SEED_ENTRIES,
+    meta = {"agent": args.agent, "mechanism": mechanism, "path": "local", "seed_entries": args.journal_entries,
             "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     (run.out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -199,7 +205,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def summarize(run: Path) -> dict[str, Any]:
     meta = json.loads((run / "meta.json").read_text())
     calls = [json.loads(line) for line in (run / "calls.jsonl").read_text().splitlines()]
-    events = [c for c in calls if c["role"].startswith("fork")]
+    events = [c for c in calls if c["role"].startswith(("fork", "event"))]
     upkeep = [c for c in calls if c not in events]
 
     def total(rows: list[dict[str, Any]], key: str) -> int:
@@ -215,7 +221,7 @@ def summarize(run: Path) -> dict[str, Any]:
             "event_read": total(events, "cache_read"), "event_write": total(events, "cache_write"),
             "event_uncached": total(events, "input"),
             "event_read_share": round(total(events, "cache_read") / max(prompt, 1), 3),
-            "first_fork": f"{first.get('cache_read')} / {first.get('cache_write')}",
+            "first_event": f"{first.get('cache_read')} / {first.get('cache_write')}",
             "upkeep_read": total(upkeep, "cache_read"), "upkeep_write": total(upkeep, "cache_write"),
             "equiv_events": round(equivalent(events)), "equiv_total": round(equivalent(calls)),
             "event_wall_ms_avg": int(total(events, "wall_ms") / max(len(events), 1))}
@@ -237,8 +243,11 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--agent", choices=sorted(AGENTS), required=True)
-    run.add_argument("--mechanism", choices=["native-fork", "proxy-fed-baseline"], required=True)
+    run.add_argument("--mechanism", choices=["continue-forward", "native-fork", "proxy-fed-baseline"],
+                     required=True)
     run.add_argument("--normalize", action="store_true")
+    run.add_argument("--journal-entries", type=int, default=SEED_ENTRIES,
+                     help="journal entries the baseline is seeded with")
     run.add_argument("--proxy-bin", required=True)
     run.add_argument("--out", required=True)
     run.add_argument("--request-log", action="store_true",

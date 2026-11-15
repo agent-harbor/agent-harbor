@@ -5459,6 +5459,7 @@ where
         AgentFacingTransform::new(note_stage, rehydrator).with_content_tap(content_tap);
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
+    let mut saw_sse_terminal = false;
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
@@ -5479,34 +5480,77 @@ where
             traffic.push_response_bytes(&chunk);
         }
         let outbound = transform.push(&chunk).await;
+        let chunk_has_sse_terminal =
+            terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk));
         if !outbound.is_empty() {
-            writer.write_all(format!("{:x}\r\n", outbound.len()).as_bytes()).await?;
-            writer.write_all(&outbound).await?;
-            writer.write_all(b"\r\n").await?;
-            writer.flush().await?;
+            if let Err(error) = write_http11_chunk(writer, &outbound).await {
+                // The agent may close as soon as it has read the terminal
+                // event, before this chunk's flush returns (see below).
+                if !chunk_has_sse_terminal {
+                    return Err(error);
+                }
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    "the agent closed its HTTP/1.1 connection with the SSE terminal event"
+                );
+            }
         }
-        if terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk)) {
+        if chunk_has_sse_terminal {
+            saw_sse_terminal = true;
             break;
         }
     }
+    // Once the SSE terminal event has reached the agent, the response is
+    // complete from its side: Codex `exec` closes the connection as soon as it
+    // has read `response.completed` and exits, so the held tail, the chunked
+    // terminator and the shutdown below may find the connection gone. That is
+    // no failure of the exchange, which is still recorded (the HTTP/2 path,
+    // `send_h2_upstream_response_stream`, tolerates the same reset).
+    let tolerate_agent_close = |error: anyhow::Error, step: &str| -> Result<()> {
+        if !saw_sse_terminal {
+            return Err(error);
+        }
+        tracing::debug!(
+            error = %format!("{error:#}"),
+            step,
+            "the agent closed its HTTP/1.1 connection after the SSE terminal event"
+        );
+        Ok(())
+    };
     let (tail, outcome) = transform.finish().await;
     if !tail.is_empty() {
-        writer.write_all(format!("{:x}\r\n", tail.len()).as_bytes()).await?;
-        writer.write_all(&tail).await?;
-        writer.write_all(b"\r\n").await?;
-        writer.flush().await?;
+        if let Err(error) = write_http11_chunk(writer, &tail).await {
+            tolerate_agent_close(error, "held response tail")?;
+        }
     }
     if let Some(outcome) = outcome {
         emit_rehydration_events(context, session_id, &outcome);
     }
-    writer.write_all(b"0\r\n\r\n").await?;
-    writer.shutdown().await?;
+    let terminator = async {
+        writer.write_all(b"0\r\n\r\n").await?;
+        writer.shutdown().await
+    };
+    if let Err(error) = terminator.await {
+        tolerate_agent_close(error.into(), "chunked terminator")?;
+    }
     let first_usage_at_ns = response_summary.first_usage_at_ns();
     Ok((
         response_body_bytes,
         response_summary.finish(),
         first_usage_at_ns,
     ))
+}
+
+/// Write `data` to an HTTP/1.1 agent as one chunk of a chunked body, flushed.
+async fn write_http11_chunk<W>(writer: &mut W, data: &[u8]) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer.write_all(format!("{:x}\r\n", data.len()).as_bytes()).await?;
+    writer.write_all(data).await?;
+    writer.write_all(b"\r\n").await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12295,6 +12339,161 @@ data: [DONE]
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
         }
+    }
+
+    /// An agent-facing writer that closes, as Codex does, once it has read
+    /// the Responses API's `response.completed` event: every later write,
+    /// flush or shutdown fails with a broken pipe.
+    struct ClosesAfterCompleted {
+        written: Vec<u8>,
+        closed: bool,
+    }
+
+    impl ClosesAfterCompleted {
+        fn broken() -> std::io::Error {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "agent closed the connection",
+            )
+        }
+    }
+
+    impl tokio::io::AsyncWrite for ClosesAfterCompleted {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.closed {
+                return std::task::Poll::Ready(Err(Self::broken()));
+            }
+            self.written.extend_from_slice(buf);
+            if String::from_utf8_lossy(&self.written).contains("\"response.completed\"") {
+                self.closed = true;
+            }
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(if self.closed {
+                Err(Self::broken())
+            } else {
+                Ok(())
+            })
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(if self.closed {
+                Err(Self::broken())
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    /// Regression: an HTTP/1.1 agent that closes its connection as soon as it
+    /// has read `response.completed` (Codex `exec`, which then exits) still
+    /// leaves the exchange recorded. The response is complete from the
+    /// agent's side; only the redundant chunked terminator and the shutdown
+    /// fail. Before, that failure discarded the exchange before its capture
+    /// was published, so `captures.ndjson` and `requests.jsonl` of a Codex
+    /// run under `raw-tls-mitm-launch` lacked most of its inference requests
+    /// (the HTTP/2 path already tolerated the same reset).
+    #[tokio::test]
+    async fn http11_agent_closing_after_the_sse_terminal_keeps_the_exchange() {
+        let mut log = TestLog::new("http11_agent_closing_after_the_sse_terminal");
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",",
+            "\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+        );
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(sse)
+                .expect("upstream response"),
+        );
+        let headers = response.headers().clone();
+        let mut agent = ClosesAfterCompleted {
+            written: Vec::new(),
+            closed: false,
+        };
+        let context = plain_context();
+        let result = write_http11_upstream_response_stream(
+            &mut agent,
+            reqwest::StatusCode::OK,
+            &headers,
+            response,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+            &context,
+            "session",
+            None,
+        )
+        .await;
+        log.record("result", &result.as_ref().map(|(bytes, _, _)| *bytes));
+        log.record("agent_saw", &String::from_utf8_lossy(&agent.written));
+        let (response_body_bytes, summary, _) =
+            result.expect("an agent closing after the SSE terminal keeps the exchange");
+        assert_eq!(response_body_bytes, sse.len());
+        assert!(
+            String::from_utf8_lossy(&summary).contains("response.completed"),
+            "the exchange's summary holds the whole response"
+        );
+    }
+
+    /// The counterpart: an agent that closes before the SSE terminal reached
+    /// it still fails the exchange, as an interrupted response.
+    #[tokio::test]
+    async fn http11_agent_closing_before_the_sse_terminal_fails_the_exchange() {
+        let mut log = TestLog::new("http11_agent_closing_before_the_sse_terminal");
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body("event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
+                .expect("upstream response"),
+        );
+        let headers = response.headers().clone();
+        let mut agent = ClosesAfterCompleted {
+            written: Vec::new(),
+            closed: true,
+        };
+        let context = plain_context();
+        let result = write_http11_upstream_response_stream(
+            &mut agent,
+            reqwest::StatusCode::OK,
+            &headers,
+            response,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+            &context,
+            "session",
+            None,
+        )
+        .await;
+        log.record("is_err", &result.is_err());
+        assert!(
+            result.is_err(),
+            "nothing reached the agent: the exchange failed"
+        );
     }
 
     fn runtime_with_secret(
