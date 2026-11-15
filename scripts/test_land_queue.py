@@ -15,7 +15,7 @@ directory:
 * one checkout and one store clone per **queue instance**. The queue pushes
   with the checkout's own ``pre-push`` hook, exactly as in production.
 
-**The one stand-in, and why.** ``QueueTests`` install a *recording gate* as
+**The stand-in, and why.** ``QueueTests`` install a *recording gate* as
 the queue checkout's pre-push hook instead of the repository's hook set. The
 real gate is a whole-workspace clippy taking minutes, and these tests need to
 choose its verdict, its delay and its diagnostics to drive ordering, races,
@@ -36,7 +36,10 @@ reverse dependencies, not by touched files:
 * a crate change is linted;
 * a candidate that breaks a crate it never touched, through a dependency,
   is caught;
-* a lost race onto a docs-only interloper reuses the passed tree (rule 2).
+* a lost race onto a docs-only interloper reuses the passed tree (rule 2);
+* a registered branch pushed through the real hook under rule 0, from a
+  worktree sharing the queue's pass cache, records no pass, so the queue's
+  rule 2 takes the landed tip, never the candidate, as the passed side.
 
 **A second stand-in: GitHub's API.** ``GitHubAppTests`` serve the
 installation-token endpoint from a local HTTP server, because a test cannot
@@ -44,6 +47,11 @@ call GitHub as a real App. Everything around it is real: the JWT is signed by
 ``openssl`` with a key generated for the test and verified with its public
 half, and the token's git configuration is read back by ``git config
 --get-urlmatch``, which is git's own URL matching.
+
+**A third: the lock command.** ``repro workspace lock`` needs a whole
+reprobuild workspace and publishes to a real record store, so the test of
+§3.4's records below the tip passes a command that records only where it ran
+and what was checked out: the two facts the queue is responsible for.
 """
 
 from __future__ import annotations
@@ -340,6 +348,39 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(len(self.gate_log()), 1)
         self.assertEveryTipGated()
 
+    def test_each_merge_below_the_tip_is_locked_from_the_workspace_root(self) -> None:
+        """§3.4: the push records the tip; the queue records each merge below it.
+
+        ``repro workspace lock`` takes no commit and reads the workspace state
+        from its working directory, so the queue checks each merge out and runs
+        it from the workspace root (the store's ``<root>/.repro/records``). The
+        stand-in lock command records where it ran and what was checked out.
+        """
+
+        shas = []
+        for i, name in enumerate(("one", "two")):
+            shas.append(self.push(self.session(name), (f"{name}.rs", f"fn {name}\n")))
+        workspace = self.tmp / "queue-workspace"
+        store = workspace / ".repro" / "records"
+        store.parent.mkdir(parents=True)
+        self.run_git(self.tmp, "clone", "-q", "-b", "latest", str(self.records), str(store))
+        calls = self.tmp / "lock-calls"
+        q = self.make_queue(store=store, lock_command=[
+            sys.executable, "-c",
+            "import os, subprocess, sys; head = subprocess.run(['git', '-C', sys.argv[2], 'rev-parse', 'HEAD'], "
+            "capture_output=True, text=True, check=True).stdout.strip(); "
+            "open(sys.argv[1], 'a').write(os.getcwd() + ' ' + head + chr(10))",
+            str(calls), str(self.tmp / "q-checkout"),
+        ])
+        for i, name in enumerate(("one", "two")):
+            q.state["seen"][name] = {"sha": shas[i], "first_seen": 100.0 + i}
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), shas)
+        tip = self.agents()
+        below = self.out(self.origin, "rev-parse", f"{tip}^1")
+        self.assertEqual(calls.read_text().split(), [str(workspace), below])
+        self.assertEqual(self.out(self.tmp / "q-checkout", "rev-parse", "HEAD"), tip, "the checkout is back at the tip")
+
     def test_batch_max_bounds_a_batch(self) -> None:
         for name in ("a1", "a2", "a3"):
             self.push(self.session(name), (f"{name}.rs", "x\n"))
@@ -378,6 +419,43 @@ class QueueTests(Harness, unittest.TestCase):
         clock[0] += 1801
         self.assertTrue(q.step())
         self.assertEqual(self.landed_snapshots(self.base)[-1], second)
+        self.assertEveryTipGated()
+
+    def test_an_R2_bounce_during_the_interval_names_the_branch_s_newest_tip(self) -> None:
+        """§3.8: R2 is checked on the current tip every round, before any deferral.
+
+        A deferral remembers no snapshot, so a bounce always names the tip the
+        branch has at that round, never one it has since replaced; and the
+        session hears of the violation at once, not when the interval ends.
+        """
+
+        clock = [time.time()]
+        s = self.session("feat")
+        self.push(s, ("one.rs", "fn one\n"))
+        q = self.make_queue(min_interval=3600, clock=lambda: clock[0])
+        q.step()
+        landed = self.agents()
+        stale = self.push(s, ("two.rs", "fn two\n"))  # no pull of agents: lacks the landing merge
+        newer = self.push(s, ("three.rs", "fn three\n"))
+        clock[0] += 60
+        self.assertTrue(q.step(), "a bounce is work done")
+        self.assertIsNone(self.bounce("feat", stale), "a replaced tip is never bounced")
+        self.assertEqual(self.bounce("feat", newer)["reason"], lq.R2, "bounced inside the interval")
+        newest = self.push(s, ("four.rs", "fn four\n"))
+        clock[0] += 60
+        self.assertTrue(q.step())
+        self.assertEqual(self.bounce("feat", newest)["reason"], lq.R2)
+        self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")
+        self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        fixed = self.out(s, "rev-parse", "HEAD")
+        clock[0] += 60
+        self.assertFalse(q.step())
+        self.assertIsNone(self.bounce("feat", fixed))
+        self.assertEqual(self.metric("landing_deferred_candidates"), 1, "the fixed tip waits out the interval")
+        self.assertEqual(self.agents(), landed)
+        clock[0] += 3600
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base)[-1], fixed)
         self.assertEveryTipGated()
 
     def test_the_interval_rises_while_the_queue_is_behind_and_relaxes_once_it_catches_up(self) -> None:
@@ -901,6 +979,49 @@ class RealGateTests(Harness, unittest.TestCase):
         record = self.bounce(bounced[0], csha if bounced[0] == "caller" else rsha)
         self.assertEqual(record["reason"], lq.RED)
         self.assertIn("crates/gamma/src/lib.rs", record["detail"], Path(record["log"]).read_text())
+
+    def test_a_tip_pushed_under_rule_0_is_never_the_passed_side_of_a_merge(self) -> None:
+        """§3.3 rule 2 with rule 0: the passed side of the queue's merge is only ``A``.
+
+        The session pushes its registered branch through the real pre-push
+        hook, from a worktree of the queue's own checkout, so the two share
+        the gate's pass cache: anything rule 0 recorded there would be found
+        by the queue's gate. Rule 0 records nothing, and the queue's gate
+        lints the candidate's change against the landed tip ``A``.
+        """
+
+        q = self.make_queue()
+        first = self.push(self.session("first"), ("crates/alpha/src/lib.rs", "pub fn value() -> i32 {\n    4\n}\n"))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [first])
+        landed = self.agents()
+
+        lq.register(self.manager_store, "driver", "host-driver:driver@mgr", "test")
+        workspace = self.tmp / "driver-workspace"
+        workspace.mkdir()
+        self.run_git(self.tmp, "clone", "-q", "-b", "latest", str(self.records), str(workspace / ".repro" / "records"))
+        driver = workspace / "agent-harbor"
+        self.run_git(q.c.checkout, "worktree", "add", "-q", "-b", "driver", str(driver), landed)
+        cache = Path(self.out(q.c.checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "ah-clippy-push-gate"  # the gate's CACHE_DIR_NAME
+        passes = lambda: sorted(p.name for p in cache.glob("*") if not p.name.startswith("report-"))  # noqa: E731
+        before = passes()
+        self.assertTrue(before, "the first landing recorded its pass")
+
+        tip = self.write_commit(driver, {"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    5\n}\n"}, "driver work")
+        pushed = self.fixture.sh(driver, "git", "push", "origin", "HEAD:refs/heads/driver", check=False,
+                                 env={**self.fixture.env, "CARGO_TARGET_DIR": str(self.tmp / "driver-target")})
+        output = pushed.stdout + pushed.stderr
+        self.assertEqual(pushed.returncode, 0, output)
+        self.assertIn("registered with the landing queue", output)
+        self.assertEqual(set(self.gate.CHECKING.findall(output)), set(), output)
+        self.assertEqual(passes(), before, "rule 0 recorded no pass")
+
+        q.step()
+        self.assertEqual(self.landed_snapshots(landed), [tip])
+        gated = self.last_log(q)
+        self.assertIn(f"is the clean merge of {landed[:12]}, which passed", gated)
+        self.assertNotIn(f"clean merge of {tip[:12]}", gated)
+        self.assertIn("beta", self.gate.CHECKING.findall(gated), gated)
 
     def test_a_lost_race_onto_a_docs_only_interloper_reuses_the_passed_tree(self) -> None:
         q = self.make_queue()
