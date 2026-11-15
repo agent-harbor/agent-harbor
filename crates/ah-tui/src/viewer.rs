@@ -454,10 +454,12 @@ impl ViewerContextBreakdown {
     }
 
     /// A key: while a popup is open it takes every key and `Esc` closes it
-    /// (`Space` or `Enter` toggles the cost popup's checkbox); otherwise
-    /// `keys:toggle-context-sidebar` (`F2`) opens the breakdown when the row
-    /// shows `N% ctx` (the post-record viewer keeps its bare keys,
-    /// `specs/ah-agent-record.md` §6.0.5). Returns whether the key was taken.
+    /// (`Space` or `Enter` toggles the cost popup's checkbox); otherwise no
+    /// key is taken. The popups open from the row's segments only: the
+    /// context breakdown's key is the live recorder's leader follower `c`, and
+    /// `F2` is the Agent Activity view's context sidebar, not a key of this
+    /// viewer (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3). Returns
+    /// whether the key was taken.
     pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
         if self.widgets.popup_open() {
             if key.code == KeyCode::Esc {
@@ -471,14 +473,6 @@ impl ViewerContextBreakdown {
                 KeyCode::Char(' ') | KeyCode::Enter if self.cost_popup => self.toggle_real_cost(),
                 _ => {}
             }
-            return true;
-        }
-        let opens = Settings::default().keymap().matches(
-            crate::settings::KeyboardOperation::ToggleContextSidebar,
-            key,
-        );
-        if opens && self.usage.attached() {
-            self.popup = true;
             return true;
         }
         false

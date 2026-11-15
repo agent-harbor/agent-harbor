@@ -971,3 +971,50 @@ fn usage_event_for(index: u64, role: &str) -> SessionEvent {
         ),
     )
 }
+
+/// § Cost popup, LRK-AREQ2: the leader followed by `$`
+/// (`keys:show-cost-breakdown`) opens the cost popup, typed with or without
+/// Shift (a kitty-protocol terminal reports Shift with `$`); a bare `$` is the
+/// agent's, and the palette names the follower.
+#[test]
+fn the_leader_and_dollar_open_the_cost_popup() {
+    let mut session = live_session(Settings::default(), 202);
+    let mut switch = NoSwitch;
+    let leader = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
+    let dollar = key(KeyCode::Char('$'));
+    assert!(
+        matches!(
+            session.handle_live_key(dollar, false, &mut switch).expect("bare $"),
+            LiveKeyOutcome::Forward(_)
+        ),
+        "a bare $ is the agent's"
+    );
+    assert!(!session.cost_popup_open());
+    for (label, follower) in [
+        ("$", dollar),
+        (
+            "Shift+$",
+            KeyEvent::new(KeyCode::Char('$'), KeyModifiers::SHIFT),
+        ),
+    ] {
+        session.handle_live_key(leader, false, &mut switch).expect("leader");
+        let outcome = session.handle_live_key(follower, false, &mut switch).expect("$");
+        assert_eq!(outcome, LiveKeyOutcome::Consumed, "{label}");
+        assert!(
+            session.cost_popup_open(),
+            "leader {label} opened the cost popup"
+        );
+        session.handle_live_key(key(KeyCode::Esc), false, &mut switch).expect("esc");
+        assert!(!session.cost_popup_open());
+    }
+    session.handle_live_key(leader, false, &mut switch).expect("leader");
+    session.handle_live_key(key(KeyCode::Char('h')), false, &mut switch).expect("h");
+    let keys = session
+        .palette()
+        .expect("leader h opened the palette")
+        .entries()
+        .into_iter()
+        .find(|entry| entry.name == "Show the session cost")
+        .map(|entry| entry.keys.clone());
+    assert_eq!(keys.as_deref(), Some("Ctrl+6 $"));
+}
