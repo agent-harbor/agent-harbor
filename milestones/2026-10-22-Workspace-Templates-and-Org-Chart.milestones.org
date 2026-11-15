@@ -951,8 +951,8 @@
    applies a workspace template by writing =.agents/workspace.toml= on the server
    host, so the WebUI template picker can apply templates. The rules (authorization,
    path trust, tenancy, merge, preview parity, idempotency) are new, so the
-   specification came first and is =approval: pending= below; an agent cannot
-   approve it.
+   specification came first; it was approved 2026-11-15 by operator (relayed by
+   fm-mgr), as written.
 
 *** Deliverables
     - [X] Specify =POST /api/v1/workspaces/{id}/template= in =specs/Workspace-Templates.md= (new "Server-Side Template Apply") and =specs/REST-Service/API.md=: request and response, the authorization rule (=AdministerWorkspaces=; the local owner on a single-user server), the path-trust rules (no caller path; only a hosted checkout whose =.ah-workspace= identity is the catalog workspace; canonicalized; the CLI's symlink and =..= refusals), tenancy (fail closed, another team's or organization's workspace is =404=), merge semantics, dry-run parity, idempotency and the status table.
@@ -962,24 +962,31 @@
     - [X] Add =applyWorkspaceTemplate= and its types to =js-libs/rest-client= and wire the WebUI =WorkspaceTemplatePicker= to apply through it on submit (=viewmodel/workspace-template-submit.ts=), falling back to the CLI command with the server's reason when the server cannot apply.
     - [X] Close the check-then-write window recorded by the 2026-11-12 security review: specify "Write confinement" in =specs/Workspace-Templates.md= and make every write of =ah-workspace-template= descriptor-relative (=confined.rs=: the root opened once, =cap-std= handle-relative confined resolution, =O_EXCL= README and marker creation, temporary file plus =renameat= inside the held directory handle for the workspace file), shared by =ah workspace init --template= and the endpoint, with tests that swap =.agents=, a template directory and =.ah-workspace= for symlinks after the checks.
 
+    - [ ] Close the race completely (operator decision 2026-11-15): make every read and probe under the workspace root handle-relative as well (plan-time path checks, directory and README probes, the =.ah-workspace= read behind =plan_marker= and =read_marker_identity=), define the anchor (root canonicalized once, opened once =O_DIRECTORY= and =O_NOFOLLOW=, all later access relative to the handle; only the CLI creates a missing root; the hosted-checkout apply never does), with a swap-between-check-and-use test for each newly handle-based path.
 *** Spec Changes
     - spec: specs/Workspace-Templates.md
       sections: Server-Side Template Apply (new, under CLI Surface and Materialization Semantics); WebUI Implementation Details (the Submitting and dry-run preview bullets); Projection Details (live-state owners)
       summary: Adds the server-side apply endpoint and its rules: authorization (AdministerWorkspaces), path trust (no caller-supplied path; only a hosted checkout whose .ah-workspace identity is the addressed catalog workspace, canonicalized, with the CLI's symlink refusals), tenancy (fail closed, 404 for another team), merge/preview/idempotency parity with ah workspace init, and the 400/403/404/409/422 table; the picker now applies through it; the not-yet-existing live sources name the plans that own them.
       commits: 0bdcf92681f
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
 
     - spec: specs/REST-Service/API.md
       sections: Workspaces (new entry POST /api/v1/workspaces/{id}/template)
       summary: Documents the endpoint, its request and response, its permission and status codes, and that it returns no host path.
       commits: 0bdcf92681f
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
 
     - spec: specs/Workspace-Templates.md
       sections: Server-Side Template Apply (new subsection "Write confinement", replacing the open decision on check-then-write symlink refusals); Materialization Details (Directories and READMEs)
       summary: Specifies that the template apply performs every write descriptor-relative and confined to the workspace root (root opened once; handle-relative resolution that refuses a symlink leaving the workspace at the moment of use; O_EXCL README and marker; temporary file plus renameat in the held directory for the workspace file, compare-and-swap by re-read), for the CLI and the endpoint alike, and records the one trade (an edit landing between the final re-read and the rename is lost; no kernel atomic exchange exists in the handle-relative API). Closes the previously open decision.
       commits: 764fe189919
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+
+    - spec: specs/Workspace-Templates.md
+      sections: Server-Side Template Apply, Write confinement (the open-question text on path-based reads and probes is replaced by the final rule)
+      summary: Closes the check-then-write race completely. All access under the workspace root is handle-relative, reads and probes as well as writes (plan-time path checks, directory and README probes, the workspace-file read, the .ah-workspace read and parse behind plan_marker and read_marker_identity). The anchor is the one ambient lookup, defined precisely - the root path is canonicalized once, then opened once with O_DIRECTORY and O_NOFOLLOW and every later access is relative to that handle; only the CLI creates a missing root (before opening it), and the hosted-checkout apply is told the root must exist and never creates it. Records the consequence that an absolute symlink pointing back inside the workspace, accepted by the old plan-time check, is now refused at plan time as it already was at write time.
+      commits: PENDING
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: test_apply_template_endpoint_result_equals_the_cli_init_result
