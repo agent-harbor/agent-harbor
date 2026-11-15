@@ -919,22 +919,22 @@
    :depends_on: M4 M12a
    :END:
 
-   Part of M12 (WebUI parity). Needs M4's =GET /api/v1/sessions/{id}/context-breakdown= and the =N% ctx= chip of M12a.
+   Part of M12 (WebUI parity). Needs M4's =GET /api/v1/sessions/{id}/context-breakdown= and the =N% ctx= chip of M12a. What M12b uses from M12a is the =N% ctx= chip, its popup and the usage-summary stream's frames, landed in M12a part 2; the card chip and the usage-row percentage shares of M12a are not needed. A later main request is told from the stream's =context.requestId=, so the stale mark carries no request count (issues/2026-11-15-the-usage-summary-carries-no-main-request-count-for-the-stale-mark-of-the-context-breakdown.org).
 
 *** Deliverables
-    - [ ] The context popup asks the breakdown endpoint when it opens, shows the usage rows at once and a =counting...= state, then the files still in the context with their line ranges first, the parts (system, tool sets, memory files, messages), the largest tool results and attachments, the cache lifetime, the time left and the cost if cold; keeps the answer per =(session, requestId)=, marks it stale when a later main request completes with a Refresh action, shows =~= for estimated counts and each error in words (Session-Viewer-Status-Bar.md § Context breakdown).
+    - [x] The context popup asks the breakdown endpoint when it opens, shows the usage rows at once and a =counting...= state, then the files still in the context with their line ranges first, the parts (system, tool sets, memory files, messages), the largest tool results and attachments, the cache lifetime, the time left and the cost if cold; keeps the answer per =(session, requestId)=, marks it stale when a later main request completes with a Refresh action, shows =~= for estimated counts and each error in words (Session-Viewer-Status-Bar.md § Context breakdown).
 
 *** Verification
     - test_name: Playwright test against the real hub and a replay provider (justified in the test header: only the provider is a replay, as in M2's e2e)
       file: webui/e2e-tests/tests/status-row-parity-context-breakdown.spec.ts
       description: For a recorded Claude Code session that read =src/foo.rs= lines 1-200 and 410-460, the popup lists =src/foo.rs 1-200, 410-460= first, below the usage rows, a second open asks nothing, a later main request marks the answer stale and Refresh asks again, and a =409=, a =503= and an ended session are each shown in words without hiding the usage rows.
-      status: pending
+      status: pending; the page half passes 2026-11-15 (9 passed, 0 failed) against the mock server, which serves the endpoint's answers and refusals (the literals of =crates/ah-tui/tests/context_breakdown_endpoint.rs=) through the mock-control surface and logs the asks; the real hub, the replayed conversation's own tool calls and the ask count the hub received are not covered (issues/2026-11-14-webui-e2e-cannot-prove-an-account-pinned-launch-reaches-the-replayed-provider.org)
       vacuity_guard: The expected files and ranges come from the replayed conversation's own tool calls; the test counts the asks the hub received.
       negative_control: A viewer who may not see the session gets =not available= and no file name reaches the page; the page never asks by itself when a request completes.
     - test_name: just webui-test-unit
-      file: webui/shared/src/view-models/context-breakdown-popup.test.ts
+      file: webui/app/src/viewmodel/__tests__/context-breakdown-vm.test.ts
       description: The popup's view model over stub answers: loading, answered, stale, estimated counts with =~=, and each error state.
-      status: pending
+      status: passing 2026-11-15 (24 passed, 0 failed); the view model is =webui/shared/src/viewmodel/context-breakdown-vm.ts=, and the client's types are checked against =public-repo/api/openapi.json= by =js-libs/rest-client/tests/context-breakdown.test.ts= (24 passed)
       vacuity_guard: Rows asserted as literals for each state; the stub counts its asks (justified in the test header: the endpoint is covered by the Playwright test above).
       negative_control: A completing main request leaves the ask count at 1.
 

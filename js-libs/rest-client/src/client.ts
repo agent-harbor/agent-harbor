@@ -344,6 +344,8 @@ import type {
   SessionUsageSummary,
   UsageSummaryEnd,
   UsageSummaryStreamHandlers,
+  ContextBreakdown,
+  ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
 import { USAGE_SUMMARY_END_SSE_EVENT, USAGE_SUMMARY_SSE_EVENT } from './types.js';
@@ -1839,6 +1841,27 @@ export class ApiClient {
    */
   async getSessionUsageSummary(id: string): Promise<SessionUsageSummary> {
     return this.request(`/sessions/${encodeURIComponent(id)}/usage-summary`);
+  }
+
+  /**
+   * The context breakdown of a session's request: the files still in the context
+   * with their line ranges, the parts, the largest results and the cache
+   * (`GET /api/v1/sessions/{id}/context-breakdown`, REST-Service/API.md
+   * § Context Breakdown). The component holding the request counts it, so the
+   * call may take seconds. A refusal (`401`, `404`, `409`, `410`, `422`, `429`,
+   * `502` to `504`) throws `ApiClientError`; {@link readContextBreakdownRefusal}
+   * reads its `code` and its own fields.
+   */
+  async getContextBreakdown(
+    id: string,
+    query: ContextBreakdownQuery = {},
+  ): Promise<ContextBreakdown> {
+    const params = new URLSearchParams();
+    if (query.requestId !== undefined) params.set('requestId', query.requestId);
+    if (query.refresh) params.set('refresh', 'true');
+    const text = params.toString();
+    const suffix = text ? `?${text}` : '';
+    return this.request(`/sessions/${encodeURIComponent(id)}/context-breakdown${suffix}`);
   }
 
   /** The URL of a session's usage-summary stream, for an `EventSource`. */
