@@ -2399,6 +2399,7 @@ dependencies = [
 name = "ah-extensions"
 version = "0.6.17"
 dependencies = [
+ "ah-active-proxy",
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
@@ -3137,8 +3138,14 @@ dependencies = [
 name = "ah-mcp-connector"
 version = "0.6.17"
 dependencies = [
+ "ah-cli",
+ "ah-local-db",
  "ah-mcp-connector",
+ "ah-rest-api-contract",
+ "ah-rest-client",
+ "ah-rest-server",
  "async-trait",
+ "chrono",
  "rcgen",
  "reqwest 0.12.28",
  "serde",
@@ -3147,6 +3154,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls 0.26.4",
+ "toml 0.8.2",
  "url",
 ]
 
@@ -14741,7 +14749,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "oq-core"
 version = "0.1.0"
-source = "git+https://github.com/agent-harbor/oq.git?rev=fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc#fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc"
+source = "git+https://github.com/agent-harbor/oq.git?rev=7f255222e6d39d8c2fc1aa130dac297829dae97d#7f255222e6d39d8c2fc1aa130dac297829dae97d"
 dependencies = [
  "jaq-core",
  "jaq-json",

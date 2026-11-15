@@ -1035,8 +1035,17 @@ stores, searches and excerpts entries).
 
 - **Never twice.** An append adds only events whose `event_idx` is newer than
   the newest the entry holds, and writes the entry back with a
-  compare-and-set on its content hash (a lost race reads again); a rebuild
-  replaces the entry. A rebuild holds the session's events lock (the lock a
+  compare-and-set on its content hash and the `index_source_seq` it read (a
+  lost race reads again; the sequence is in the guard because a rebuild can
+  write identical content while marking the entry pending); a rebuild
+  replaces the entry. The read and the write are two transactions: the read
+  only fetches the sealed row and ends, and the entry is decrypted, merged,
+  resealed and tokenized with no transaction open (no read snapshot holds
+  back a WAL checkpoint meanwhile); the
+  write's first statement is the compare-and-set, so on SQLite it waits for
+  the writer instead of failing a read-to-write upgrade with
+  `database is locked` (State-Persistence.md "Concurrency and Locking";
+  `append_session_index_retrying`). A rebuild holds the session's events lock (the lock a
   re-import's truncation holds, §3) from reading `events.ahr` to committing
   the entry.
 - **Re-import.** The re-import's transaction that truncates the recording

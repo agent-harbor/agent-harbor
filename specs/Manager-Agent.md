@@ -388,7 +388,18 @@ that Agent Harbor can build, combining the options and techniques of
 § How a Manager Session Is Made (forks, proxy feeding, proxy prefix normalization,
 account pinning) rather than settling for the agent's native behaviour. An agent whose
 measured mechanism still rewrites its seed per event is an open problem, not an
-accepted result. Observed (☐ not yet): the per-agent recommendation table of
+accepted result.
+
+Operator decisions (2026-11-14, part 3), as relayed by the Manager's upgrade agent:
+"Every mechanism must get equal caching results; any shortfall is a defect to fix at
+the proxy or in ah. [...] don't choose a per-agent mechanism on cost." And: descriptive
+names replace the letters: fresh spawn (A), native fork (B), session-file seeding (C),
+agy in-process fork and agy rewind (D), proxy-fed baseline (E), prefix normalization
+(G). Stated as an outcome: a mechanism that caches less than another for the same
+agent is a defect in the proxy or in Agent Harbor, recorded and fixed there, not a
+reason to prefer the other; an agent's choice among mechanisms that reach parity is
+made on other grounds (what can be built, concurrency, start-up), after the
+cache-parity measurements report. Observed (☐ not yet): the per-agent recommendation table of
 § How a Manager Session Is Made lists, for every agent, live cache figures for each
 technique that applies to it, and no agent's recommendation is the fresh spawn while a technique
 that could keep its prefix is unmeasured.
@@ -421,6 +432,30 @@ that keeps it apart.
 
 Once their costs are equal, the mechanisms are chosen on other grounds:
 latency, robustness to agent upgrades, simplicity and concurrency.
+
+### FM-AREQ36: Claude Code's Manager sessions are made by the proxy-fed baseline
+
+Operator decision (2026-11-14), as relayed by the Manager's upgrade agent: the
+official Claude Code mechanism for the Manager's `ManagerSessionHost` is the
+**proxy-fed baseline**. A baseline Claude Code session runs through Agent
+Harbor's proxy; the proxy itself answers every journal-feed turn, with no model
+call, so the baseline holds exactly the journal; each event is a native fork
+(`--resume <baseline> --fork-session`) of that baseline, on one pinned account.
+The grounds are § Results (2026-11-14, part 4): at 200 entries it is at cache
+parity with continuing forward, each journal entry written once, and costs about
+2.8 times less per event in steady state than the native fork.
+
+Stated as an outcome: the proxy's feed stage is a production part of the proxy,
+not a test-only measurement build
+([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
+It is off unless the Manager host enables it for the sessions it launches; it
+answers a turn only of a session launched as a baseline, recognised by that
+launch and the conversation it names, never by the request's content, so a real
+turn is always forwarded; the baseline and all its forks use one account; and a
+feed turn is sent to the provider only to keep the next fork within Anthropic's
+cache lookback. Observed (☐ not yet): through the production proxy, a baseline
+fed and forked as § Results (2026-11-14, part 4) measured it reads and writes
+the cache within run-to-run noise of that table's proxy-fed row.
 
 ## Manager Roles
 
@@ -721,14 +756,16 @@ last**, and only ever appends to it between two rolling restarts.
 
 **The seed says what the prefix holds, not how a session gets it.** A spawned
 session may be a fresh session given the seed, a native fork of a session already
-holding it, a reconstructed session, one made through an agent's RPC, or one forked
-from a baseline the LLM proxy holds in memory. **The mechanism is chosen per agent**
-(`FM-AREQ34`, operator decision 2026-11-14): each agent gets the most efficient mechanism that can be
-built for it, using every technique, so the Manager's agent decides which mechanism
-makes its sessions. The candidates and their measurements are in [How a Manager
+holding it (native fork), a session written from the agent's own session file
+(session-file seeding), one made through agy's RPC (agy in-process fork, agy rewind),
+or one forked from a baseline the LLM proxy holds in memory (proxy-fed baseline).
+**The mechanism is chosen per agent** (`FM-AREQ34`, operator decisions 2026-11-14), so
+the Manager's agent decides which mechanism makes its sessions. Every mechanism must
+reach the same caching results, so the choice is not made on cost. The candidates and their measurements are in [How a Manager
 Session Is Made: Candidates Under
 Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation), where the
-mechanism each agent gets is to be recorded. The order and
+mechanism each agent gets is to be recorded. For Claude Code it is decided: the
+proxy-fed baseline (`FM-AREQ36`). The order and
 the append-only rule below hold for every mechanism: they define the prefix each must
 produce.
 
@@ -746,29 +783,71 @@ agent's prefix.
 
 ☐ Proposed: **which mechanism an agent uses** (`crates/ah-manager-agent/src/mechanism.rs`).
 Each agent declares its mechanisms in order of preference, and the server uses the first
-one built for that agent. The order is the recommendation, then the fallback, of the
-latest per-agent table in [How a Manager Session Is
+one built for that agent. Every mechanism must reach the same caching results (operator,
+2026-11-14, part 3), so the order is not a choice on cost, and each agent's choice is
+made after the cache-parity measurements report. **Claude Code's is decided** (operator,
+2026-11-14): the proxy-fed baseline, in its process-fork variant (§ Results, part 4).
+Its baseline runs through the proxy, which answers the journal-feed turns, and each
+event is a fork of the baseline on one pinned account. Claude Code then declares a
+fresh spawn and nothing else, because native fork and session-file seeding will not be
+built for it. Until the other agents' measurements report, their order is provisional:
+the order of the latest per-agent table in [How a Manager Session Is
 Made](#how-a-manager-session-is-made-candidates-under-evaluation) (2026-11-14, part 2),
-then the **fresh spawn** (spawn per event) as the last resort for every agent (operator,
-2026-11-14: the fresh spawn is "the fallback for everyone"), since any agent that takes a
-prompt can run it. An agent the table does not list declares the fresh spawn alone. Where a row offers two recommendations,
-the one it names first comes first: for Claude Code they are equal on tokens; for agy
-the `ForkConversation` fork is recommended on Claude and named first on Gemini, where
-the rewind measured about 6% cheaper, because it allows concurrent forks and a rewind
-serves one event at a time. agy's Gemini and Claude rows declare the same order, so
-agy is one agent here. A declaration names mechanisms, not their implementations: a
-native fork is a process fork for one agent and an ACP `session/fork` for another,
-each built and registered for its own agent. An agent is the one its launch names; an
-ACP launch (claude-code-acp, `opencode acp`) is the agent its command bridges.
+then a **fresh spawn** as the last resort for every agent (operator, 2026-11-14: "the
+fallback for everyone"), since any agent that takes a prompt can run it. An agent the
+table does not list declares a fresh spawn alone. agy's in-process fork comes before
+its rewind because it allows concurrent forks, and a rewind serves one event at a
+time. agy's Gemini and Claude rows declare the same order, so agy is one agent here. A
+declaration names mechanisms, not their implementations: a native fork is a process
+fork for one agent and an ACP `session/fork` for another, each built and registered for
+its own agent. An agent is the one its launch names; an ACP launch (claude-code-acp,
+`opencode acp`) is the agent its command bridges.
 
-| Agent           | Declared order                                                         |
+| Agent           | Declared order (provisional except Claude Code's)                      |
 | --------------- | ---------------------------------------------------------------------- |
-| Claude Code     | session-file seeding, proxy-fed baseline, native fork, fresh spawn     |
+| Claude Code     | proxy-fed baseline (decided), fresh spawn                              |
 | claude-code-acp | proxy-fed baseline, native fork, fresh spawn                           |
 | Codex           | native fork, fresh spawn                                               |
 | agy             | agy in-process fork with prefix normalization, agy rewind, fresh spawn |
 | goose, opencode | native fork, fresh spawn                                               |
 | any other agent | fresh spawn                                                            |
+
+☐ Proposed: **the fresh spawn host** (`crates/ah-rest-server/src/manager_fresh_spawn.rs`).
+A fresh spawn is built for every agent. Each evaluation launches an ordinary task in
+process, through admission as `POST /api/v1/tasks` launches one, under the launch caller
+`manager` ([Execution Profiles](Execution-Profiles.md), "Callers"). The task has the
+seed and then the event part as its prompt, no repository, and the agent and model that
+`manager.agent` and `manager.model` resolve to. It carries the label
+`ah.manager.role = evaluation` and runs in the default organization, as its owner on a
+single-user deployment. Every session runs in one fixed directory outside any git
+repository, so the agent's start-up puts the same context ahead of the seed each time.
+The directory must be an absolute path that the server's execution settings allow for
+a workspace. A directory inside a repository is refused, because the agent would add
+the repository's changing status there. It is checked before the directory is
+created, through links, and counts a `.git` entry of any kind (a directory, a worktree's
+or submodule's file, a link). It is checked again before every spawn, because the
+Manager's own agent may make a repository there. ☐ Open: an instruction file an agent
+reads from the directory or one above it (`AGENTS.md`, `CLAUDE.md`) is not checked for,
+and one written there changes every later spawn's prefix (part 1 below).
+
+Ending a session cancels its task, found from the session's record, and a cancel that
+fails is retried twice, one second and then two seconds later. At the server's start,
+every running session labelled `evaluation` that a previous run left is ended. An
+evaluation does not survive a restart, and the scheduler would otherwise continue that
+session's turn end like any other's. They are listed before this run's Manager is
+installed, so none of this run's sessions is among them. Its events and status are the
+server's own sessions'. The launch has no idempotency key and no binding, so no
+binding's budget counts the Manager's sessions.
+
+The server starts this Manager when its configuration resolves a Manager agent and
+names where the Manager's sessions are made from: the workspace whose journal seeds
+them and the directory they run in. Without the second, it reports
+`manager_session_unavailable`. It also reports that code, with the reason, when it
+could not start the Manager. It does not start one on a multi-tenant server, which has
+no single organization for it to serve, or for an ACP agent, since `manager.agent`
+names no ACP command to launch one with. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
+its seed from, since one machine may enroll several. Until that is decided, the daemon
+names none and starts no Manager.
 
 ☐ Proposed, for the operator: **the order.**
 
@@ -2096,13 +2175,14 @@ These points the decisions above leave to the implementation:
   including while the session is still being spawned. It carries the task
   label `ah.manager.role = evaluation`. The scheduler evaluates a Manager
   session's ended turn, but no question, permission prompt or login of a
-  session with a Manager role, which go to the operator. No host that
-  spawns with the seed is built yet; until one is, no server installs this
-  Manager. The host to be built must also end, at the server's start, every
-  running session labelled `evaluation` that a previous run left (an
-  evaluation does not survive a restart), and retry an end that failed:
-  such a session would otherwise outlive its hold, and its turn end would
-  be continued like any other's.
+  session with a Manager role, which go to the operator. The fresh spawn
+  host is built (§ The seed, "the fresh spawn host"); a server installs
+  this Manager when it is told where its sessions are made from. The host
+  ends, at the server's start, every running session labelled
+  `evaluation` that a previous run left (an evaluation does not survive a
+  restart), and retries an end that failed: such a session would
+  otherwise outlive its hold, and its turn end would be continued like
+  any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
@@ -2494,7 +2574,10 @@ baseline**, and its LLM requests go through Agent Harbor's
   the journal, and feeds it again at no token cost.
 - **A process-fork variant.** For an agent with no in-process fork, such as
   Claude Code's CLI, the baseline is fed the same way and persists its
-  session, and each event is a process fork of it, as in the native fork.
+  session, and each event is a process fork of it, as in the native fork. This is
+  Claude Code's decided mechanism (`FM-AREQ36`): the baseline is launched
+  with `--session-id <uuid>` and fed as prompts to `--resume <uuid>` (or
+  through `Monitor`), and each event is `--resume <uuid> --fork-session`.
 
 - **Prefix.** It is reproduced if the fork's first request carries the
   scripted turns exactly as the baseline recorded them. That is open question
@@ -2628,6 +2711,13 @@ for the evaluation.
 
 ### Operator decisions (2026-11-14)
 
+- **Claude Code's mechanism is the proxy-fed baseline** (`FM-AREQ36`): a
+  baseline Claude Code session runs through the proxy, which answers every
+  journal-feed turn itself; each event is a native fork (`--resume
+  <baseline> --fork-session`) of it, on one pinned account. Its feed stage is
+  a production part of the proxy
+  ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)),
+  no longer the measurement build's.
 - **Per agent, the most efficient mechanism** (`FM-AREQ34`). The 2026-11-13
   recommendation table below is a starting point. For the agents it leaves
   on the fresh spawn or with a seed rewrite, every technique that could keep the prefix is
@@ -3196,6 +3286,8 @@ other grounds.
 | native fork          | equal to the reference  | 9,994                        | no proxy stage; Claude Code's own fork; robust to agent upgrades | a real model turn per feed, each reading the whole prefix         |
 | proxy-fed baseline   | parity, each entry once | 3,941                        | cheapest; no model call per feed; forks run concurrently         | needs the proxy's feed stage, so depends on the proxy for feeding |
 | session-file seeding | parity, each entry once | 3,940                        | as cheap; no proxy stage                                         | writes Claude Code's private session format                       |
+
+The operator chose the proxy-fed baseline (2026-11-14, `FM-AREQ36`).
 
 This table replaces the Claude Code row of the part 2 recommendation; the
 other agents' rows stand until they are measured against their own reference.
