@@ -622,7 +622,7 @@ serves (on its own listener), with the WebUI's page. The server serves no
 
 - `GET /api/v1/healthz` → liveness probe. Returns `200 OK` when the HTTP server is running.
 - `GET /api/v1/readyz` → readiness probe. Returns `200 OK` only when required server dependencies are initialized.
-- `GET /api/v1/version` → build/version metadata for clients and diagnostics.
+- `GET /api/v1/version` → build/version metadata for clients and diagnostics. It needs no authentication and no tenant, in every deployment mode, so a client can ask any hub it knows the address of. The answer is `200` with `{"version": "<string>", "build_info": {"pkg_version", "git_sha", "git_branch", "git_dirty", "git_describe", "build_profile", "build_timestamp", "is_release"}}`: `version` is the server build's version as `ah --version` prints it, without the parenthesised build details (`0.6.17`, or `0.6.17-dev+a1b2c3d.main` for a development build), `pkg_version` the Cargo package version, and the `git_*` fields `null` (`git_dirty` `false`) when the build embeds no Git metadata. The session viewer's version popup shows `version` ([Session-Viewer-Status-Bar.md § Version popup](../Session-Viewer-Status-Bar.md#version-popup)).
 - `GET /api/v1/openapi.json` → generated OpenAPI schema for the REST service. `/openapi.json` remains available as a compatibility alias for tools that expect the schema at the server root.
 - `GET /docs/` → Swagger UI for the generated schema.
 
@@ -2589,8 +2589,7 @@ Behavior:
   consumer when it has one, otherwise through the PTY that wraps its TUI), and a session that
   is not running is resumed and then consumes the queued message. The caller does not need to
   know which launcher started the session.
-- A paused session is therefore **resumed**, not rejected. (This replaces the earlier
-  "`400 Bad Request` if the session is paused" rule, which contradicted Session-Lifecycle.)
+- A paused session is therefore **resumed**, not rejected.
 - Rate limited per tenant/project (same bucket as `session/prompt` over ACP); bodies are capped at 16 KiB to align with recorder guardrails.
 
 Participant attribution (`from`):

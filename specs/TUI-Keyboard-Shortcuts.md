@@ -125,6 +125,7 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | After the leader: open the command palette                                          | `open-command-palette`           | h                                                                               |
 |                                 | After the leader: open the context breakdown popup                                  | `show-context-breakdown`         | c                                                                               |
 |                                 | After the leader: open the session cost popup                                       | `show-cost-breakdown`            | $                                                                               |
+|                                 | After the leader: open the Agent Harbor versions popup                              | `show-version-popup`             | v                                                                               |
 |                                 | After the leader: switch to the AH TUI (runs `toggle-agent-activity-ui`)            | `switch-to-ah-tui`               | t                                                                               |
 |                                 | Toggle the Agent Activity view's context sidebar                                    | `toggle-context-sidebar`         | F2 (Agent Activity view only)                                                   |
 |                                 | Toggle between the native agent TUI and the Agent Harbor Activity UI                | `toggle-agent-activity-ui`       | F4 (in the live recorder's native view: leader, then `t` or F4)                 |
@@ -148,8 +149,8 @@ In the live recorder's native view (the third-party agent's terminal, as
 `ah claude` and every recorded `ah <agent>` launch show it) every key is the
 agent's. Agent Harbor's commands there are reached as `keys:ah-leader`
 followed by its mnemonic follower (leader `h` the command palette, `c` the
-context breakdown, `$` the session cost, `a` the account popup, `t` the switch
-to the AH TUI) or the command's own key from this table (leader `F4`, leader
+context breakdown, `$` the session cost, `a` the account popup, `v` the Agent
+Harbor versions, `t` the switch to the AH TUI) or the command's own key from this table (leader `F4`, leader
 `F10`, leader `PgUp`, ...); leader `h` or `?` opens the command palette, which
 lists and runs every command by name. `F2` (`toggle-context-sidebar`) is a key
 of the Agent Activity view only. The one exception is `keys:inbox-next` /
