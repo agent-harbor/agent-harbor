@@ -891,7 +891,11 @@ describe('milestone utilities', () => {
     it('rejects a plan with no prose sections by default', () => {
       // The default is the right answer for anything that WRITES a plan: a file
       // missing them is malformed and should be reported before it is committed.
-      expect(() => parseStatusFile(MILESTONES_ONLY)).toThrow(/Missing \* Document section/);
+      // The message is the schema's (`sections.required` in
+      // ah-lib/specs/milestones-file.schema.toml), not one this parser words.
+      expect(() => parseStatusFile(MILESTONES_ONLY)).toThrow(
+        /^Missing required section: \* Document$/,
+      );
     });
 
     it('parses the milestones when the caller only needs them', () => {
@@ -908,7 +912,9 @@ describe('milestone utilities', () => {
       // Relaxing the prose sections must not relax the part that makes it a plan.
       expect(() =>
         parseStatusFile('#+TITLE: Empty\n\n* Document\n', { requireProseSections: false }),
-      ).toThrow(/Missing \* Milestones section/);
+      ).toThrow(
+        /^Missing required section: \* Milestones, \* Milestone Index, or \* Milestone Groups$/,
+      );
     });
   });
 
