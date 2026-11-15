@@ -1908,7 +1908,7 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Legal and knowledge connector handlers (new); The connector server (status); Department Preset Bundles (legal-suite status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying the three legal and knowledge handlers. Modes, arguments, provider errors and the server writing no file as for finance; none of the three connectors has a write tier, so each has a fixed read-only mode (and none is refused at launch by decision C), without the `"*"` catch-all (which would classify the decision-O tools as forbidden). Credentials and hosts (one Google token for Drive, Docs and Sheets; Notion with a pinned `Notion-Version`; PandaDoc as an OAuth bearer token); DocuSign has no API base until the tenant host template, so its tools check arguments and send nothing. It specifies the Google Docs to Markdown rendering (heading levels, lists, CriticMarkup suggestions, comment threads, page caps), the Notion mirror (block depth and size caps, property flattening, the edited-after cursor), PandaDoc contract records, the clause diff (heading segmentation, title rule, significant heading words, greedy pairing at score 0.5, CriticMarkup line redlines, 1500-line cap), and that the eight decision-O tools (including the PandaDoc and DocuSign drafts from a template) are in no tier, listed by no handler and sent by no function. The `google-workspace` OAuth profile's defaults gain the Sheets read scope and host.
-      commits: uncommitted
+      commits: 8276648f32
       approval: pending
 
 *** Verification
