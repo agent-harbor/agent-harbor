@@ -6,10 +6,11 @@
 //! mechanism an agent uses"; `FM-AREQ34`).
 //!
 //! Every mechanism must reach the same caching results (operator,
-//! 2026-11-14), so the order is not a choice on cost. Until the cache-parity
-//! measurements settle each agent's choice, it is the order of the per-agent
-//! table in § How a Manager Session Is Made (2026-11-14, part 2), then a
-//! fresh spawn as the last resort for every agent. The server uses the first
+//! 2026-11-14), so the order is not a choice on cost. Claude Code's is the
+//! operator's decision: the proxy-fed baseline. Until the cache-parity
+//! measurements settle the other agents' choices, theirs is the order of the
+//! per-agent table in § How a Manager Session Is Made (2026-11-14, part 2).
+//! Every agent declares a fresh spawn last, as its last resort. The server uses the first
 //! mechanism built for the agent. A declaration names mechanisms, not
 //! implementations: a native fork is a process fork for one agent and an
 //! ACP `session/fork` for another, each built and registered for its own
@@ -18,9 +19,7 @@
 use ah_domain_types::model_defaults::acp_agent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 
-use Mechanism::{
-    AgyInProcessFork, AgyRewind, FreshSpawn, NativeFork, ProxyFedBaseline, SessionFileSeeding,
-};
+use Mechanism::{AgyInProcessFork, AgyRewind, FreshSpawn, NativeFork, ProxyFedBaseline};
 
 /// A way of making a Manager session that holds the seed (§ How a Manager
 /// Session Is Made).
@@ -122,7 +121,9 @@ impl ManagerAgent {
     /// Its mechanisms, most preferred first.
     pub fn declared(self) -> &'static [Mechanism] {
         match self {
-            Self::ClaudeCode => &[SessionFileSeeding, ProxyFedBaseline, NativeFork, FreshSpawn],
+            // The operator's choice for Claude Code (2026-11-14): forks of a
+            // baseline the proxy feeds, on one pinned account.
+            Self::ClaudeCode => &[ProxyFedBaseline, FreshSpawn],
             Self::ClaudeCodeAcp => &[ProxyFedBaseline, NativeFork, FreshSpawn],
             Self::Codex | Self::Goose | Self::Opencode => &[NativeFork, FreshSpawn],
             // An in-process fork allows concurrent forks, a rewind serves one

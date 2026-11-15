@@ -785,7 +785,12 @@ agent's prefix.
 Each agent declares its mechanisms in order of preference, and the server uses the first
 one built for that agent. Every mechanism must reach the same caching results (operator,
 2026-11-14, part 3), so the order is not a choice on cost, and each agent's choice is
-made after the cache-parity measurements report. Until then the order is provisional:
+made after the cache-parity measurements report. **Claude Code's is decided** (operator,
+2026-11-14): the proxy-fed baseline, in its process-fork variant (§ Results, part 4).
+Its baseline runs through the proxy, which answers the journal-feed turns, and each
+event is a fork of the baseline on one pinned account. Claude Code then declares a
+fresh spawn and nothing else, because native fork and session-file seeding will not be
+built for it. Until the other agents' measurements report, their order is provisional:
 the order of the latest per-agent table in [How a Manager Session Is
 Made](#how-a-manager-session-is-made-candidates-under-evaluation) (2026-11-14, part 2),
 then a **fresh spawn** as the last resort for every agent (operator, 2026-11-14: "the
@@ -798,9 +803,9 @@ fork for one agent and an ACP `session/fork` for another, each built and registe
 its own agent. An agent is the one its launch names; an ACP launch (claude-code-acp,
 `opencode acp`) is the agent its command bridges.
 
-| Agent           | Declared order (provisional)                                           |
+| Agent           | Declared order (provisional except Claude Code's)                      |
 | --------------- | ---------------------------------------------------------------------- |
-| Claude Code     | session-file seeding, proxy-fed baseline, native fork, fresh spawn     |
+| Claude Code     | proxy-fed baseline (decided), fresh spawn                              |
 | claude-code-acp | proxy-fed baseline, native fork, fresh spawn                           |
 | Codex           | native fork, fresh spawn                                               |
 | agy             | agy in-process fork with prefix normalization, agy rewind, fresh spawn |
