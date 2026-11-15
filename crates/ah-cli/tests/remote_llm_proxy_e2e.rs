@@ -5240,13 +5240,8 @@ fn turn_request_id(turn: &str) -> String {
     format!("req_e2e_{turn}")
 }
 
-/// Each turn's answer: the fixture stream with the turn's message id and
-/// usage, and Anthropic's `request-id` and a usage-window header.
-fn usage_replay() -> ReplayAnswers {
-    replay_for(USAGE_TURNS)
-}
-
-/// The replay of `turns` (see [`usage_replay`]).
+/// Each turn's answer for `turns`: the fixture stream with the turn's message
+/// id and usage, and Anthropic's `request-id` and a usage-window header.
 fn replay_for(turns: &[(&str, &str, u64, u64)]) -> ReplayAnswers {
     let answers = turns
         .iter()
@@ -5272,14 +5267,33 @@ fn replay_for(turns: &[(&str, &str, u64, u64)]) -> ReplayAnswers {
     Arc::new(answers)
 }
 
-/// The probe's script: each turn's request as Claude Code sends it, and the
-/// transcript entries Claude Code writes for it (none for the compaction
-/// call: the transcript omits it, which is why figures from it are partial).
-fn usage_script(path: &Path) {
+/// The Claude Code title request the side-call catalogue recognises (LRC-AREQ1,
+/// "The side-call catalogue"): the body and client headers of the capture of
+/// Claude Code 2.1.322 (`crates/ah-llm-cost/tests/fixtures/side-calls/`), sent
+/// without any request-class header.
+const CAPTURED_TITLE: &str =
+    include_str!("../../ah-llm-cost/tests/fixtures/side-calls/claude-code/2.1.322/title.json");
+
+/// The probe's script for `turns`: each turn's request as Claude Code sends it,
+/// and the transcript entries Claude Code writes for it (none for the
+/// compaction call: the transcript omits it, which is why figures from it are
+/// partial). An `auxiliary` turn sends the captured title request, and Claude
+/// Code writes no transcript entry for it.
+fn usage_script_for(turns: &[(&str, &str, u64, u64)], path: &Path) {
     let tools = json!([{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}]);
-    let requests: Vec<Value> = USAGE_TURNS
+    let requests: Vec<Value> = turns
         .iter()
         .map(|(turn, role, input, output)| {
+            if *role == "auxiliary" {
+                let captured: Value = serde_json::from_str(CAPTURED_TITLE).expect("captured title");
+                let mut headers = json!({"x-e2e-turn": turn, "anthropic-version": "2023-06-01"});
+                for (name, value) in captured["headers"].as_object().expect("headers") {
+                    if name == "user-agent" || name == "x-app" {
+                        headers[name.as_str()] = value.clone();
+                    }
+                }
+                return json!({"headers": headers, "body": captured["body"], "transcript": []});
+            }
             let mut headers = json!({"x-e2e-turn": turn, "anthropic-version": "2023-06-01"});
             let last_user = match *role {
                 "compaction" => format!(
@@ -5407,20 +5421,31 @@ enum UsageRecorder {
 }
 
 /// The recorded session against a topology whose proxy service token has
-/// `scopes`: the provider replays [`usage_replay`], the probe plays
-/// [`usage_script`] with monitoring on, recorded as `recorder` says (with
+/// `scopes`: the provider replays [`replay_for`], the probe plays
+/// [`usage_script_for`] with monitoring on, recorded as `recorder` says (with
 /// the live viewer, the probe stays running until the live view counted the
 /// requests it expects).
 async fn usage_session(test: &str, scopes: &[&str], recorder: UsageRecorder) -> UsageSession {
+    usage_session_for(test, scopes, recorder, USAGE_TURNS).await
+}
+
+/// [`usage_session`] for the session `turns` (turn, role, input tokens, output
+/// tokens) describe.
+async fn usage_session_for(
+    test: &str,
+    scopes: &[&str],
+    recorder: UsageRecorder,
+    turns: &[(&str, &str, u64, u64)],
+) -> UsageSession {
     let mut log = TestLog::new(test);
     let work = tempfile::tempdir().expect("work");
     let server = Server::start_with_scopes(scopes).await;
-    let mut provider = Provider::start_with(work.path(), Some(usage_replay())).await;
+    let mut provider = Provider::start_with(work.path(), Some(replay_for(turns))).await;
     let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
     let mut device = Device::new(&server);
     device.write_config(&server, Some(&proxy.url()), None);
     let script = device.dir.path().join("usage-script.json");
-    usage_script(&script);
+    usage_script_for(turns, &script);
     let recording = device.dir.path().join("session.ahr");
     let live_log = device.dir.path().join("recorder.log");
     let release = device.dir.path().join("usage-release");
@@ -5840,6 +5865,88 @@ async fn e2e_remote_proxy_usage_reaches_the_post_record_replay_and_session_views
              ctx: {:?}",
             viewed.context_percent_opt()
         ),
+    );
+}
+
+/// The session of [`e2e_remote_proxy_unlabelled_side_call_is_auxiliary`]: a
+/// main turn, an unlabelled title call (the captured Claude Code title, which
+/// carries no request-class header), and a main turn after it. The title's
+/// input is high on purpose: a title counted as `main` would move the figure,
+/// so the test can tell the two roles apart (the title's real usage is small).
+const SIDE_CALL_TURNS: &[(&str, &str, u64, u64)] = &[
+    ("main-1", "main", 101, 201),
+    ("title-1", "auxiliary", 150_000, 202),
+    ("main-2", "main", 60_000, 204),
+];
+
+/// LRC-AREQ1 and the side-call catalogue (`specs/LLM-Request-Capture.md`, "The
+/// side-call catalogue") through the real remote proxy and the hub: an
+/// unlabelled Claude Code title call is an `auxiliary` record, it reaches the
+/// live view and the recording, and it does not move the status row's
+/// `N% ctx`, which the last main request sets (the main turns around it do).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_unlabelled_side_call_is_auxiliary() {
+    let UsageSession {
+        mut log,
+        server,
+        recorded,
+        live,
+        served,
+        session_id,
+        ..
+    } = usage_session_for(
+        "e2e_remote_proxy_unlabelled_side_call_is_auxiliary",
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        UsageRecorder::LiveView {
+            expect_counted: SIDE_CALL_TURNS.len(),
+        },
+        SIDE_CALL_TURNS,
+    )
+    .await;
+    log.check(
+        served == SIDE_CALL_TURNS.len(),
+        format!("the provider served the {served} requests"),
+    );
+    let expected: Vec<String> = SIDE_CALL_TURNS
+        .iter()
+        .map(|(turn, role, _, _)| format!("{} {role} remote-proxy", turn_request_id(turn)))
+        .collect();
+    log.check(
+        describe_usage(&recorded) == expected,
+        format!(
+            "the recording's roles: the title is auxiliary, the turns around it main: {:?}",
+            describe_usage(&recorded)
+        ),
+    );
+    log.check(
+        describe_live(&live) == expected,
+        format!(
+            "the live view counted the same three records, each once, in order: {:?}",
+            describe_live(&live)
+        ),
+    );
+    // The status row's figure: the last main request's `N% ctx`. After the
+    // first main turn it is that turn's; the title does not move it; the
+    // second main turn does.
+    let after_main_1 = expected_ctx(&recorded[..1]);
+    let after_title = expected_ctx(&recorded[..2]);
+    let after_main_2 = expected_ctx(&recorded);
+    log.check(
+        after_title == after_main_1,
+        format!("the title does not move N% ctx: {after_main_1}% then {after_title}%"),
+    );
+    log.check(
+        after_main_2 != after_main_1,
+        format!("the second main turn does: {after_main_1}% then {after_main_2}%"),
+    );
+    let forwarded = hub_forwarded(&server, &session_id, &mut log).await;
+    log.check(
+        forwarded
+            == SIDE_CALL_TURNS
+                .iter()
+                .map(|(turn, ..)| turn_request_id(turn))
+                .collect::<Vec<_>>(),
+        format!("the hub forwarded the three records on the session's stream: {forwarded:?}"),
     );
 }
 
