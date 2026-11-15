@@ -622,7 +622,7 @@ pub struct ServerConfig {
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
-    /// `AH_VAULT_PASSPHRASE` or the OS keystore
+    /// `AH_VAULT_PASSPHRASE` (or `AH_VAULT_PASSPHRASE_FILE`) or the OS keystore
     /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
