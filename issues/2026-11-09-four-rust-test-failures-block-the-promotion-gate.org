@@ -728,3 +728,121 @@
   next session does not spend a round on the lever the earlier section
   proposed. The three fixes above are the part that belongs in the tree, and
   they are what make the cells indifferent to it.
+
+* The draw on 77b2e3b8d1: three cells became one, and two claims above were wrong
+
+  The first Linux draw carrying all three verdicts above ran on
+  =gpu-server-002-agent-harbor-001= for 2 h 40 m (job 132706917151). Of the
+  22,142 cells in the main run, *22,142 passed*; the =ah-hang-diag= and
+  =ah-history-adapters= cells that recurred on three consecutive draws are
+  gone from the failure set. The shard's whole failure list is now one cell:
+
+  : FAIL [ 278.645s] (26/75) ah-cli::recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux
+  : the view's first content took 4.7645545s
+
+  That is the cell this campaign has deliberately not touched, and the
+  section below says why it cannot be fixed here. So the two fixes did what
+  they were meant to, and the Linux shard is down to the one cell that is a
+  specification question rather than a defect.
+
+  Two things recorded above are *wrong*, and the next session should not
+  build on them:
+
+  1. "The =garm-*= runners take only the =test-distro= matrix and =summary=,
+     while every heavy nix build [...] runs on bare metal." Not so. On this
+     draw =Build package | x86_64-linux= ran in a container
+     (=runner_name: garm-nxj2izfj1zdj=, on =nixos-ci-bare-003=) and was
+     *OOM-killed building =.#packages.x86_64-linux.agent-harbor=*:
+
+     : [ERROR] Nix build failed for .#packages.x86_64-linux.agent-harbor
+     : ##[error]Process completed with exit code 137.
+     : nixos-ci-bare-003: this job reached 20 GiB memory cap and the kernel
+     : OOM-killed 1 process(es) in it.
+
+     So which host class a job lands on is a per-draw scheduling outcome, not
+     a property of the job, and the container cap *does* reach a heavy nix
+     build. The cap in force here is 20 GiB, not the 10240 MB floor the
+     earlier section dismissed. The peak-RSS question owed to infra-fc is
+     therefore *not* moot after all: this is the measurement that was wanted,
+     taken by the kernel, and it says the package build's peak exceeds 20 GiB
+     when it is given =NIX_BUILD_CORES: 6=.
+
+  2. The watcher this campaign used to follow the gate was reading the wrong
+     set of contexts. =dev='s =required_status_checks.contexts= is exactly
+     ten, and two of them -- =lint= and =webui= -- were not in it, while four
+     =Deploy= checks and three per-platform =Rust tests= shards were, none of
+     which are required on their own. The authoritative list is:
+
+     : Build devshell | aarch64-darwin (macOS, self-hosted)
+     : Build devshell | x86_64-linux (NixOS, self-hosted)
+     : Build package | aarch64-darwin (macOS, self-hosted)
+     : Build package | x86_64-linux (NixOS, self-hosted)
+     : Deploy Docs site / deploy-site
+     : Deploy WebUI / deploy-site
+     : Deploy Website / deploy-site
+     : Rust tests
+     : lint
+     : webui
+
+     Only the =Rust tests= *aggregate* gates; =Rust tests | windows-x64= is
+     =continue-on-error= and the other shards gate only through it.
+     =Deploy WebUI Storybook= is not required at all.
+
+** The lint failure was this campaign's own, and macOS clippy could not see it
+
+   =lint= went red on 77b2e3b8d1 with one error, in the file this campaign
+   fixed:
+
+   : error: could not compile `ah-hang-diag` (lib) due to 1 previous error
+   :   --> crates/ah-hang-diag/src/linux/l0_quick.rs:149:9
+   :   clippy::field_reassign_with_default
+
+   The L0 fix moved the process-state read out of the budget guard and so
+   made it the first statement after =L0Evidence::default()=, which is the
+   shape that lint names; before the fix the first statement was an =if=, so
+   it never fired.
+
+   The reason it reached CI is worth keeping: the pre-push hook's
+   =clippy-workspace= ran, and passed, on *macOS*, where
+   =crates/ah-hang-diag/src/linux/= is behind =#[cfg(target_os = "linux")]=
+   and is therefore never compiled. A whole-workspace clippy pass on one
+   platform says nothing about code gated to another, and this campaign's
+   only product change lived entirely inside such a gate. Verified the fix
+   where it counts -- =cargo clippy --locked -p ah-hang-diag --all-targets --
+   -D warnings= on x86_64-linux, exit 0.
+
+** Why =tmux_areq2= cannot be fixed in this campaign
+
+   The measured window is not a test artefact. =specs/Terminal-Multiplexers/tmux.md=
+   TMUX-AREQ2 says: "the viewer shows the session's current terminal content
+   *within 1 s of the click*, however long the recording is." The test starts
+   its clock before =PrivateTmux::start= -- that is the click, which is what
+   creates the split -- and the spec's own design notes have the split's
+   command print its placeholder *before* it starts =ah=. So charging the
+   product for the split's creation is what the requirement asks for, and
+   there is no narrower window that still measures AREQ2.
+
+   The resource-group lever is also already spent: these cells sit in
+   =host-interactive-e2e= with two slots, which bounds concurrency *inside*
+   the suite. It cannot bound the 86% of =gpu-server-002='s CPU that the
+   census above found going to work that is not CI at all.
+
+   What remains is a decision that is not this campaign's to take, because
+   both branches change what the specification requires or where it is
+   measured:
+
+   - *Quiet hardware.* Keep the assertion and measure it on a host that is
+     not starved. This is fleet scheduling (main-manager), not =ci.yml=.
+   - *Assert the invariant instead of the constant.* The requirement's own
+     words -- "however long the recording is" -- name what the 1 s is
+     protecting: first-content latency must not grow with recording length.
+     That was the reported defect ("it started with quite a bit of delay",
+     from scanning the whole recording). A growth assertion over two
+     recording sizes, the shape =hostile_markup= now uses, would test that
+     purpose and be indifferent to host load. It would also stop asserting
+     the 1 s wall-clock number the spec states, and the =_Observed:= list
+     prescribes particular measurements, so this is a spec amendment and
+     needs the operator's agreement.
+
+   Until one of those is chosen, the Linux shard stays red on this one cell,
+   and =Rust tests= with it.
