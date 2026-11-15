@@ -2149,3 +2149,180 @@ async fn e2e_a_manager_sessions_ended_turn_is_evaluated_like_any_other() {
         "the Manager session's ended turn is evaluated: {delivered:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Spend-Circuit-Breakers M4 (`specs/Spend-Circuit-Breakers.md` §"Boundary 2"):
+// every Manager turn is admitted against the spend caps of the evaluated
+// session's hierarchy before the Manager is asked, and an admitted turn's
+// context carries the soft spend warning.
+//
+// Beyond the stand-ins in the module documentation, the organization's spend
+// cap and its committed spend are written straight to the server's database:
+// the cap as the org configuration layer `PUT /api/v1/config` stores, and the
+// spend as the ledger rows the proxies' turn settlement stores (no proxy runs
+// here). Both are the rows production reads.
+// ---------------------------------------------------------------------------
+
+/// The organization's daily token cap in the spend tests.
+const ORG_DAILY_TOKENS: u64 = 1_000_000;
+
+impl Fixture {
+    /// Set the organization's `[spend] daily_tokens` cap.
+    async fn install_org_daily_token_cap(&self, cap: u64) {
+        use ah_local_db::{ConfigFragmentsStore, FragmentScope, NewConfigFragment};
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        ConfigFragmentsStore::for_database(&self.harness.db)
+            .upsert_fragment(
+                &org,
+                &NewConfigFragment {
+                    scope: FragmentScope::Org,
+                    scope_key: String::new(),
+                    fragment_name: "spend-m4".to_string(),
+                    document: serde_json::json!({ "spend": { "daily_tokens": cap } }),
+                    enforced: Vec::new(),
+                    updated_by: None,
+                },
+            )
+            .await
+            .expect("install the org spend cap");
+    }
+
+    /// Commit `tokens` of the organization's spend today, as a settled turn.
+    async fn commit_org_spend(&self, tokens: u64) {
+        use ah_domain_types::spend::SpendTurnUsage;
+        use ah_local_db::{SpendLedgerStore, SpendTurn, SpendTurnScopes};
+        SpendLedgerStore::new(self.harness.db.pool())
+            .record_turn(&SpendTurn {
+                scopes: SpendTurnScopes {
+                    org_id: ah_local_db::TenantContext::default().org_id().as_str().to_string(),
+                    team_id: None,
+                    campaign_id: None,
+                    session_id: "spend-m4-worker".to_string(),
+                    role: "implementer".to_string(),
+                },
+                request_id: uuid::Uuid::new_v4().to_string(),
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-5-5".to_string(),
+                credential_account: None,
+                usage: SpendTurnUsage {
+                    uncached_input: tokens,
+                    ..SpendTurnUsage::default()
+                },
+                cost_microdollars: None,
+                recorded_at_ms: Utc::now().timestamp_millis(),
+            })
+            .await
+            .expect("record the turn");
+    }
+}
+
+/// Below the soft threshold the Manager's decision prompt carries no spend
+/// notice; at 80% of the organization's daily cap it ends with the notice
+/// (scope, window, percentage, what is left, and the instruction to avoid
+/// speculative forks and ask for a top-up). Once committed spend leaves no
+/// room for the Manager turn's own reservation, the turn is refused before
+/// the Manager is asked, and nothing is delivered.
+///
+/// @spec specs/Spend-Circuit-Breakers.md#boundary-2-ah-manager-agent-and-task-orchestration-sdk-dispatch-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_manager_turn_is_spend_gated_and_its_context_carries_the_soft_warning() {
+    let mut log = TestLog::new("spend-warning");
+    let fixture = Fixture::start().await;
+    fixture.install_org_daily_token_cap(ORG_DAILY_TOKENS).await;
+    let heartbeat_prompts = |fixture: &Fixture| -> Vec<String> {
+        fixture
+            .llm
+            .recorded_prompts()
+            .into_iter()
+            .filter(|(situation, _)| *situation == ManagerSituation::HeartbeatDecision)
+            .map(|(_, prompt)| prompt)
+            .collect()
+    };
+
+    // 79%: the turn is admitted and its prompt carries no notice.
+    fixture.commit_org_spend(790_000).await;
+    let (quiet_session, _) = fixture.ended_turn().await;
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&quiet_session, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the Manager decided at 79%: {delivered:?}"
+    );
+    let prompts = heartbeat_prompts(&fixture);
+    assert_eq!(prompts.len(), 1, "one evaluation so far");
+    assert!(
+        !prompts[0].contains("SPEND NOTICE"),
+        "no notice below 80%: {}",
+        prompts[0]
+    );
+
+    // 80%: the notice is in the Manager's context, after the prompt.
+    fixture.commit_org_spend(10_000).await;
+    let (warned_session, _) = fixture.ended_turn().await;
+    let delivered = fixture.delivered_within(&warned_session, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the Manager decided at 80%: {delivered:?}"
+    );
+    let prompts = heartbeat_prompts(&fixture);
+    assert_eq!(prompts.len(), 2, "two evaluations so far");
+    let warned = &prompts[1];
+    log.record(format!("warned prompt: {warned}"));
+    assert!(
+        warned.contains(
+            "# Spend notice\n\nSPEND NOTICE: the org budget for the daily window is at 80.0% and has \
+             200000 tokens left."
+        ),
+        "the notice names the scope, window, percentage and remainder: {warned}"
+    );
+    assert!(
+        warned.contains("speculative parallel forks") && warned.contains("feedback.ask"),
+        "{warned}"
+    );
+    assert!(
+        warned.trim_end().ends_with("rather than after the cap trips."),
+        "the notice comes last, after the cache-stable prompt: {warned}"
+    );
+
+    // 97.5%: the Manager turn's own 30,000-token reservation does not fit, so
+    // the turn is refused before the Manager is asked.
+    fixture.commit_org_spend(175_000).await;
+    let (refused_session, _) = fixture.ended_turn().await;
+    // The evaluation ran and ended deferred: its point is used up (an
+    // evaluated position) and nothing was delivered. A turn the spend read
+    // failed on would instead be retried with no evaluated position, and an
+    // evaluation that never ran would leave no record, so neither passes here.
+    let until = tokio::time::Instant::now() + DUE;
+    let record = loop {
+        let records = ah_local_db::ManagerItemEvaluations::all(fixture.harness.db.pool())
+            .await
+            .expect("read the scheduler's records");
+        if let Some(record) = records.into_iter().find(|record| {
+            record.session_id == refused_session && record.evaluated_position_ms.is_some()
+        }) {
+            break record;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the refused session's evaluation was not recorded as evaluated"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    log.record(format!("refused evaluation record: {record:?}"));
+    assert!(
+        !record.delivered,
+        "the refused evaluation is deferred, not delivered: {record:?}"
+    );
+    let delivered = fixture.delivered(&refused_session).await;
+    assert!(
+        delivered.is_empty(),
+        "a refused Manager turn delivers nothing: {delivered:?}"
+    );
+    assert_eq!(
+        heartbeat_prompts(&fixture).len(),
+        2,
+        "the Manager is not asked when its turn is refused"
+    );
+}

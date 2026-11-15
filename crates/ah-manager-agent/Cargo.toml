@@ -14,11 +14,13 @@ repository.workspace = true
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-lib-loader = { workspace = true }
+ah-llm-cost = { workspace = true }
 ah-local-db = { workspace = true }
 ah-notification-routing = { workspace = true }
 ah-process-output = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-running-agent = { workspace = true }
+ah-spend-gate = { workspace = true }
 
 async-trait = { workspace = true }
 reqwest = { workspace = true }
