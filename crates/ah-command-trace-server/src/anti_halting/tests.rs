@@ -1648,7 +1648,24 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
             ));
             L0_ONLY_CONFIDENCE
         };
-        assert_eq!(conclusion.category, category, "{name}: {log}");
+        // Say what the verdict actually was, in the message. This suite
+        // writes its detail to a log under the process's temp dir, which the
+        // Rust-shard job does not collect (its artifact takes
+        // `target/test-logs/`), and every runner has a private `/tmp`, so on
+        // a CI failure that path names a file no one can ever read. When this
+        // last went red on the promotion gate -- `Unknown` where
+        // `DeadlockOrContention` was required -- the level the diagnosis
+        // reached and whether its evidence was degraded were the two facts
+        // that would have identified the cause, and both were already in
+        // hand here and thrown away.
+        assert_eq!(
+            conclusion.category,
+            category,
+            "{name}: reached {level:?}, degraded={degraded}, bundle={bundle:?}; {log}",
+            level = conclusion.diagnostic_level,
+            degraded = conclusion.degraded,
+            bundle = conclusion.bundle_path,
+        );
 
         // The engine ran level by level, and only the conclusion is one.
         let (conclusions, escalations): (Vec<_>, Vec<_>) =
