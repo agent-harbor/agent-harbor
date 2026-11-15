@@ -40,23 +40,30 @@ guide decides the shape and the spelling of a record.
 
 Answer these once, and write the answers at the top of the ledger.
 
-1. **Can you write to the tracker?** Try it before you rely on it. If you cannot, you file
-   nothing anywhere: carry on, hold every checked finding in the ledger, and put the full text
-   of each in your report.
-2. **Is the tracker's history there?** `git rev-parse --is-shallow-repository` must print
-   `false`. A shallow clone hides every resolved issue.
-3. **How does the project spell a record?** Read its filing guide. Find where the provisional
+1. **Can you read the scope?** Obtain every repository the scope names, all of them at the
+   very start: a request that has to wait for a person is then seen once, and early. If what
+   the scope is about cannot be obtained, stop here and report, because there is no scope
+   unit. If only part of it cannot, narrow the scope to what you can read, and say so. Do not
+   wait on a request nobody answers.
+2. **Can you write to the tracker?** A dry-run push shows that the remote accepts you. The
+   first issue you push is the real test, so push it as soon as it exists. If you cannot
+   write, you file nothing anywhere: carry on, hold every checked finding in the ledger, and
+   put the full text of each in your report.
+3. **Is the tracker's history there?** `git rev-parse --is-shallow-repository` must print
+   `false`. A shallow clone hides every resolved issue. If it prints `true`, run
+   `git fetch --unshallow` first.
+4. **How does the project spell a record?** Read its filing guide. Find where the provisional
    state, the kind, the severity, the source and the confirmation section go in its record
    (`guides/Provisional-Issues.md`, "Trackers and filing guides with their own shape"). If
    its status vocabulary is closed and has no provisional state, you file nothing: say so
    and report your findings in full.
-4. **Can a test be run here, and where would it be kept?** For each repository that owns
+5. **Can a test be run here, and where would it be kept?** For each repository that owns
    behaviour in scope, build it and run one existing test. Where that fails, confirmation is
    deferred for that repository whatever the parameter says. Find out also whether you may
    push a branch there. If you may not, ask the owner once. Without an answer, tests are kept
    as patches in their issues.
-5. **Which repositories can the public read?** Check each one yourself.
-6. **What is already waiting?** Count the tracker's provisional issues that wait for a test,
+6. **Which repositories can the public read?** Check each one yourself.
+7. **What is already waiting?** Count the tracker's provisional issues that wait for a test,
    and those that await a decision. They count against your bounds.
 
 ## 2. The ledger
