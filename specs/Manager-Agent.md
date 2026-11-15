@@ -433,6 +433,30 @@ that keeps it apart.
 Once their costs are equal, the mechanisms are chosen on other grounds:
 latency, robustness to agent upgrades, simplicity and concurrency.
 
+### FM-AREQ36: Claude Code's Manager sessions are made by the proxy-fed baseline
+
+Operator decision (2026-11-14), as relayed by the Manager's upgrade agent: the
+official Claude Code mechanism for the Manager's `ManagerSessionHost` is the
+**proxy-fed baseline**. A baseline Claude Code session runs through Agent
+Harbor's proxy; the proxy itself answers every journal-feed turn, with no model
+call, so the baseline holds exactly the journal; each event is a native fork
+(`--resume <baseline> --fork-session`) of that baseline, on one pinned account.
+The grounds are § Results (2026-11-14, part 4): at 200 entries it is at cache
+parity with continuing forward, each journal entry written once, and costs about
+2.8 times less per event in steady state than the native fork.
+
+Stated as an outcome: the proxy's feed stage is a production part of the proxy,
+not a test-only measurement build
+([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
+It is off unless the Manager host enables it for the sessions it launches; it
+answers a turn only of a session launched as a baseline, recognised by that
+launch and the conversation it names, never by the request's content, so a real
+turn is always forwarded; the baseline and all its forks use one account; and a
+feed turn is sent to the provider only to keep the next fork within Anthropic's
+cache lookback. Observed (☐ not yet): through the production proxy, a baseline
+fed and forked as § Results (2026-11-14, part 4) measured it reads and writes
+the cache within run-to-run noise of that table's proxy-fed row.
+
 ## Manager Roles
 
 ☐ Open, for the operator (2026-11-13): this section gives a manager role to a
@@ -740,7 +764,8 @@ the Manager's agent decides which mechanism makes its sessions. Every mechanism 
 reach the same caching results, so the choice is not made on cost. The candidates and their measurements are in [How a Manager
 Session Is Made: Candidates Under
 Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation), where the
-mechanism each agent gets is to be recorded. The order and
+mechanism each agent gets is to be recorded. For Claude Code it is decided: the
+proxy-fed baseline (`FM-AREQ36`). The order and
 the append-only rule below hold for every mechanism: they define the prefix each must
 produce.
 
@@ -2544,7 +2569,10 @@ baseline**, and its LLM requests go through Agent Harbor's
   the journal, and feeds it again at no token cost.
 - **A process-fork variant.** For an agent with no in-process fork, such as
   Claude Code's CLI, the baseline is fed the same way and persists its
-  session, and each event is a process fork of it, as in the native fork.
+  session, and each event is a process fork of it, as in the native fork. This is
+  Claude Code's decided mechanism (`FM-AREQ36`): the baseline is launched
+  with `--session-id <uuid>` and fed as prompts to `--resume <uuid>` (or
+  through `Monitor`), and each event is `--resume <uuid> --fork-session`.
 
 - **Prefix.** It is reproduced if the fork's first request carries the
   scripted turns exactly as the baseline recorded them. That is open question
@@ -2678,6 +2706,13 @@ for the evaluation.
 
 ### Operator decisions (2026-11-14)
 
+- **Claude Code's mechanism is the proxy-fed baseline** (`FM-AREQ36`): a
+  baseline Claude Code session runs through the proxy, which answers every
+  journal-feed turn itself; each event is a native fork (`--resume
+  <baseline> --fork-session`) of it, on one pinned account. Its feed stage is
+  a production part of the proxy
+  ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)),
+  no longer the measurement build's.
 - **Per agent, the most efficient mechanism** (`FM-AREQ34`). The 2026-11-13
   recommendation table below is a starting point. For the agents it leaves
   on the fresh spawn or with a seed rewrite, every technique that could keep the prefix is
@@ -3246,6 +3281,8 @@ other grounds.
 | native fork          | equal to the reference  | 9,994                        | no proxy stage; Claude Code's own fork; robust to agent upgrades | a real model turn per feed, each reading the whole prefix         |
 | proxy-fed baseline   | parity, each entry once | 3,941                        | cheapest; no model call per feed; forks run concurrently         | needs the proxy's feed stage, so depends on the proxy for feeding |
 | session-file seeding | parity, each entry once | 3,940                        | as cheap; no proxy stage                                         | writes Claude Code's private session format                       |
+
+The operator chose the proxy-fed baseline (2026-11-14, `FM-AREQ36`).
 
 This table replaces the Claude Code row of the part 2 recommendation; the
 other agents' rows stand until they are measured against their own reference.
