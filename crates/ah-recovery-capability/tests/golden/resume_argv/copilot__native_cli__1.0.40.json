@@ -1,0 +1,213 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "launch": {
+        "argv": [
+          "--allow-all-tools",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GH_TOKEN": "<redacted:agent-credential:copilot>"
+        },
+        "program": "copilot"
+      }
+    },
+    "approval_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the CLI has no value flag for it",
+        "setting": "approval"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for copilot",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GH_TOKEN": "<redacted:agent-credential:copilot>"
+        },
+        "program": "copilot"
+      }
+    },
+    "id_leading_dash": {
+      "launch": {
+        "argv": [
+          "--resume=--help"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GH_TOKEN": "<redacted:agent-credential:copilot>"
+        },
+        "program": "copilot"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GH_TOKEN": "<redacted:agent-credential:copilot>"
+        },
+        "program": "copilot"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GH_TOKEN": "<redacted:agent-credential:copilot>"
+        },
+        "program": "copilot"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GH_TOKEN": "<redacted:agent-credential:copilot>"
+        },
+        "program": "copilot"
+      }
+    },
+    "model_option_like": {
+      "launch": {
+        "argv": [
+          "--model=--dangerously-skip-permissions",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GH_TOKEN": "<redacted:agent-credential:copilot>"
+        },
+        "program": "copilot"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "copilot"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for copilot",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for copilot",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GH_TOKEN": "<redacted:agent-credential:copilot>"
+        },
+        "program": "copilot"
+      }
+    }
+  },
+  "key": "copilot/native_cli@1.0.40..=1.0.40",
+  "program": "copilot",
+  "revision_id": "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508",
+  "version_boundaries": {
+    "above_max": {
+      "refused": {
+        "key": "copilot/native_cli@1.0.40..=1.0.40",
+        "refusal": "version_outside_range",
+        "version": "1.0.41"
+      },
+      "version": "1.0.41"
+    },
+    "at_max": {
+      "selected": "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508",
+      "version": "1.0.40"
+    },
+    "at_min": {
+      "selected": "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508",
+      "version": "1.0.40"
+    },
+    "below_min": {
+      "refused": {
+        "key": "copilot/native_cli@1.0.40..=1.0.40",
+        "refusal": "version_outside_range",
+        "version": "1.0.39"
+      },
+      "version": "1.0.39"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "copilot/native_cli@1.0.40..=1.0.40",
+        "refusal": "version_outside_range",
+        "version": "1.0.40-rc.1"
+      },
+      "version": "1.0.40-rc.1"
+    }
+  }
+}

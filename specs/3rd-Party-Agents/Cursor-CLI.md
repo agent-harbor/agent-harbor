@@ -145,6 +145,24 @@ Cursor CLI supports session management:
 - **Persistence**: Sessions are tracked and can be listed
 - **Limitations**: Exact resumption command and session format to be determined through testing
 
+**Measured on 2026.09.28-64d2043 (2026-11-15), against the mocked endpoint.**
+A one-turn `cursor-agent --print --output-format json <prompt>` run, pointed
+at Agent Harbor's mocked Cursor endpoint (`llm-api-proxy test-server
+--agent-type cursor`) with `--endpoint`, `--agent-endpoint`,
+`--repo-endpoint`, `--http-version 1.1` and `--auth-token`, reports the chat
+id as the result's `session_id` and records the chat as
+`$XDG_CONFIG_HOME/cursor/chats/<md5>/<session_id>/meta.json`. That mock
+serves no conversation state, so the chat is recorded with
+`"hasConversation": false` and no other file. A run with `--resume <session_id>`
+(the id as a separate word) exits 0 under the same id, and the request it
+sends carries only its new prompt. Whether a resumed request carries the
+earlier turns against Cursor's real service is not measured. Source: a
+manual run of the dev shell's binary on 2026-11-15 (Agent Session
+Supervision M2 P6). The Cursor native-id cell of
+`test_session_supervision_native_resume_history_matrix`
+(`tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs`)
+reports it as its gap.
+
 ### Where are chat sessions stored?
 
 **Confirmed locations:**
