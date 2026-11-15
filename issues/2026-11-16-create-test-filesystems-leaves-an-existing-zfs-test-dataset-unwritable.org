@@ -1,0 +1,40 @@
+#+TITLE: create-test-filesystems leaves an existing ZFS test dataset unwritable
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor nsp-wa3 (73c084c77d4), host nixos-ci-bare-003
+  :area: scripts/create-test-filesystems.sh, scripts/lib/zfs-test-delegation.sh, specs/Test-Filesystem.md
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-003 the native dataset =zfs_root/AH_test_zfs/test_dataset=
+  already existed, with the complete delegation
+  (=clone,create,destroy,mount,mountpoint,snapshot,userprop=) for the user,
+  and was unmounted. The operator ran =zfs mount= and
+  =just create-test-filesystems= (exit 0, "Test filesystems setup
+  complete!"). The mounted dataset's root is =root:root 0755=, so every
+  real-ZFS test that puts its fixtures on the dataset (as
+  [[file:../specs/Test-Filesystem.md][Test-Filesystem.md § Real-ZFS tests stay on the test dataset]]
+  requires) fails at its first =TempDir::new_in= with =PermissionDenied=,
+  e.g. =e2e_wa3_two_subsets_from_one_baseline=
+  (crates/ah-session-view/tests/wa3_session_views_e2e.rs:971).
+
+  =ah_ensure_zfs_test_dataset_access= chowns the mountpoint only when the
+  dataset was just created or the delegation was repaired. An existing
+  dataset with a complete delegation is never checked for writability.
+
+* Expected
+
+  After =just create-test-filesystems= reports success, the invoking user can
+  create a directory on the ZFS test dataset. The setup checks that (for
+  example =test -w= on the mountpoint as the user) and repairs the ownership
+  of the dataset root when it is not writable, or fails naming the command
+  to run; it does not report a ready filesystem the tests cannot use.
+  Test-Filesystem.md states this alongside the delegation paragraph.
+
+* Workaround on the host
+
+  A one-off =sudo chown zahary:users /zfs_root/AH_test_zfs/test_dataset=
+  (not recursive), asked of the operator on 2026-11-16.
