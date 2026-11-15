@@ -1731,8 +1731,9 @@ event stream.
 - **Where it runs.** On the hub, for a session a remote proxy serves: the hub
   queues the ask for that proxy (below) and waits for its answer for at most
   60 seconds. On the daemon, for a local-MITM session: the daemon asks the
-  recorder that holds the capture, over a channel only the session's own user
-  can open. A session in local-MITM mode is answered only by its own device's
+  capture wrapper (the `llm-api-proxy` process that runs the MITM and holds the
+  capture), over a channel only the session's own user can open. A wrapper
+  that has ended answers `body_unavailable` (`session_ended`). A session in local-MITM mode is answered only by its own device's
   daemon; the hub has no route to it (`503` `holder_unreachable`). The hub
   and the daemon hold no answer: not in a store, a cache or a log.
 - **Latency.** It may take seconds (a large request is tokenized locally, and
@@ -1819,10 +1820,9 @@ event stream.
   exactly; a request that offers no tools has a `tools` part of `0`. `estimated`
   on a part, tool set, file or item is `false` only under `tiktoken` with the
   fragment counted.
-- `counting.method` is `tiktoken` (OpenAI models), `sentencepiece-gemma`
-  (Gemini models, only once the license question of LRC-AREQ4 is settled),
-  `claude-legacy-bpe` (Claude models) or `estimated` (every fragment,
-  characters divided by 4 rounded up). Counting is offline: no provider
+- `counting.method` is `tiktoken` (OpenAI models), `claude-legacy-bpe` (Claude
+  models) or `estimated` (every fragment, characters divided by 4 rounded up;
+  Gemini models use it too). Counting is offline: no provider
   endpoint is called. `counting.estimated` is `true` for every method but
   `tiktoken`, and `counting.reason` says why: `proportional` (the tokenizer is
   not the model's own, so each part is a proportional share of the provider's
@@ -2048,8 +2048,8 @@ part of the session event stream.
   otherwise; the native recorder's attached-before-any-record state is not visible to the
   server.
 - `lineage` is omitted: the server holds no cost of the sessions a conversation continues.
-  `context.window.source` is `catalog`, `one-million-variant` or `default`; `record` is not
-  produced, because the usage record carries no window.
+  `context.window.source` is `record` when the usage record carries its own context window,
+  else `catalog`, `one-million-variant` or `default`.
 - A caller the session's row rules admit (a member of the owning team; for a session no team
   owns, an organization owner or operator, or any user of a deployment without organization
   roles) reads
@@ -2201,7 +2201,7 @@ Task-level lifecycle control fans out to every active session belonging to the t
 - `POST /api/v1/tasks/{id}/stop` → `POST /api/v1/sessions/{sessionId}/stop` (graceful) for every active session.
 - `DELETE /api/v1/tasks/{id}` → `DELETE /api/v1/sessions/{sessionId}` (immediate cancel) for every active session.
 
-A stop or cancel is honoured at every point of a session's launch, not only once its agent runs. A session stopped or cancelled while `queued` is never claimed; one stopped or cancelled after the executor claimed it — while it is `provisioning`, or once it reads `running` but before its agent process is started — ends `stopped` or `cancelled`, its provisioned workspace is released, and its agent is never started. A stop or cancel that arrives while the executor is spawning the agent waits for the spawn and then stops the started agent.
+A stop or cancel is honoured at every point of a session's launch, not only once its agent runs. A session stopped or cancelled while `queued` is never claimed; one stopped or cancelled after the executor claimed it — while it is `provisioning`, or once it reads `running` but before its agent process is started — ends `stopped` or `cancelled`, its provisioned workspace is released, and its agent is never started. A stop or cancel that arrives while the executor is spawning the agent waits for the spawn and then stops the started agent. The spawn and the registration of the started agent do not depend on the task or request that began the launch: when that is abandoned after the agent started (a shutdown, a timeout, an aborted task), the agent is still registered, so a later stop or cancel finds it and returns only after the agent's process tree is retired.
 
 The release of a provisioned workspace does not depend on the memory of the executor that provisioned it. The executor records the workspace's cleanup token on the session record, in the same write that records the workspace's mount path and before the agent starts (a hand-over to a continuation moves it; a successful release clears it), so a stop or cancel that reaches the server after it restarted still releases the workspace. On start the executor reconciles the records: it finishes the release of every session already `stopped` or `cancelled` whose record still holds a token — a release the restart interrupted — and keeps every other session's token, so a `completed` or `failed` session keeps its workspace across a restart, as it does without one, until a stop or cancel.
 
@@ -2438,6 +2438,135 @@ about 60 seconds after the last heartbeat.
   timeline.
 - The hold lasts 60 s after the last heartbeat, and a surface sends one every
   20 s while the item is visible (operator decision, 2026-11-11).
+
+#### Proposals (write-gated connector tool calls)
+
+- `POST /api/v1/proposals`
+- `GET /api/v1/proposals`
+- `GET /api/v1/proposals/{id}`
+- `POST /api/v1/proposals/{id}/approve`
+- `POST /api/v1/proposals/{id}/reject`
+
+The Connector Tool Gateway's server half
+([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md#read-only-default-vs-write-gated-tool-policies)).
+A write-gated tool of a Department SaaS connector is never run by the agent that
+calls it: `POST /api/v1/proposals` holds the call, and `approve` runs it, once.
+The surface exists on single-operator servers only (a multi-tenant server
+answers `404`): the integration action an approval runs is the operator's own,
+with the operator's credentials, as for `integration` operations
+([Graph-Workflows.md](../Graph-Workflows.md)).
+
+`POST /api/v1/proposals` (the gateway):
+
+```json
+{
+  "extension": "stripe-finance",
+  "tool": "stripe.refunds.create",
+  "arguments": { "amount_usd": 150, "charge": "ch_123" },
+  "session_id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+  "supporting_documents": ["departments/finance/inbox/stripe/ch_123.json"]
+}
+```
+
+The request names the connector and the tool, never the tool's tier: the server
+loads the connector's `[connector_policy]` from its own Extension store and
+re-evaluates it, so a client cannot present a write-gated tool as another kind.
+The request names no workspace either: `session_id` is required and must name a
+live session the server knows in the caller's tenant, and the proposal is held in
+the workspace the server recorded for that session, routed by that workspace's
+org configuration (a `workspace_path` a caller sends is ignored). A blank
+`session_id` is `400`, an unknown or ended session `403`, and a session with no
+recorded workspace directory `422`; none of these answers names a path.
+Anything that is not a write-gated tool of that connector is `422`; an
+`amount_field` that yields no JSON number (missing, `null`, a string, negative)
+is `400`, because a spend that cannot be measured cannot be checked against an
+envelope. A workspace whose `[org]` configuration does not resolve is `422`; the
+configuration's error is logged by the server, not returned to the caller (the
+requesting agent). The answer is `201`, the structured result the agent receives in place
+of the tool's own:
+
+```json
+{
+  "status": "proposal_queued",
+  "proposal_id": "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+  "artifact_path": "departments/finance/outbox/refunds/prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B.md",
+  "approval_category": "spend.approve",
+  "proposal": { "...": "the Proposal below" }
+}
+```
+
+A `Proposal` (snake_case) carries `id`, `extension`, `department`, `tool`,
+`approval_category`, the exact `arguments` that run on approval, `amount_usd`,
+`session_id`, `artifact_path`, `summary`, `supporting_documents`, `created_at`,
+the approval `routing` (`category`, `amount_usd`, the escalation `chain` of
+roles, each `levels[]` entry with its `people`, the `covering` subset whose spend
+envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
+`unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
+(`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
+`note`), `escalations[]`, and `execution`:
+
+| `execution.state` | Meaning                                                                                                   |
+| ----------------- | --------------------------------------------------------------------------------------------------------- |
+| `not_started`     | Not approved (or rejected): nothing was sent.                                                             |
+| `executing`       | An approval claimed the effect and has not recorded its outcome.                                          |
+| `executed`        | The receiver answered 2xx: the effect happened exactly once. `receipt` says how.                          |
+| `failed`          | The effect did not happen. `retryable` is true only when nothing was sent (approve again to retry).       |
+| `ambiguous`       | The call may have reached the receiver and no answer came back, and the registration gives no safe retry. |
+
+`GET /api/v1/proposals` lists proposals oldest first, filtered by `?department=`
+and `?status=`; `GET /api/v1/proposals/{id}` returns one (`400` for an id that is
+not `prop_` and a ULID, `404` for none).
+
+`POST /api/v1/proposals/{id}/approve` and `…/reject` take `{ "note": "…" }`; a
+rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
+
+- **Who may decide.** The authenticated principal is mapped to an organization
+  person through `ah_user_ids` in the proposal's workspace's merged `[org]`
+  configuration. A person in the category's `[escalation]` chain, or holding the
+  category's grant, may decide; anyone else gets `403`. Approving a proposal with
+  an amount also needs the person's own `[spend]` envelope to cover it. An
+  unauthenticated caller on the single-user default tenant is the local owner and
+  holds every grant ([Organizational-Context.md](../Organizational-Context.md))
+  **only when it sends the local approver credential** in the
+  `X-AH-Proposal-Approver` header (the `approver.token` file of the connector
+  proposal directory, which every sandbox hides); without it the decision is
+  `403` and nothing changes, so a sandboxed agent that reaches the API
+  unauthenticated cannot approve or reject its own proposal. The server only
+  reads the credential: it is created with the directory by its owner before any
+  session can launch (the daemon at startup), never by a request, and a request
+  against a directory that does not exist fails without creating it.
+- **Over the envelope is escalation, not approval.** Approving above the caller's
+  envelope is `403` and is recorded on the proposal (`escalations[]`); the next
+  chain level whose envelope covers the amount is sent a `DraftApproval`
+  notification. A proposal is routed past levels that cannot cover its amount
+  from the start, so the first notification already goes to a level that can
+  approve.
+- **Executed once.** Approval claims the effect and the decision in one
+  compare-and-swap transition in the server's proposal store, then sends the
+  held call to the integration action registered under the tool's name (`[operations.integration-actions."stripe.refunds.create"]`) as
+  an MCP `tools/call` JSON-RPC request, with the proposal id as its
+  idempotency key. An approval whose tool has no registered action is `422` and
+  claims nothing. A second approval, or a rejection, of a decided proposal is
+  `409`; so is an approval of one already executed. A lost answer is recovered
+  only as the registration allows (re-sent under the same key to an `idempotent`
+  receiver, or looked up through its `reconcile-url`); otherwise the effect is
+  `ambiguous` and **is not re-sent**, because that could do it twice. A `502`,
+  `503` or `504` answer is treated as a lost answer, not as a failure: a gateway
+  in front of the connector may have forwarded the call. Each claim of the
+  effect has a random token and a lease of at least the executor's worst-case
+  send time; an approval whose claim lapsed and was taken over cannot record its
+  outcome over the newer claim's, and answers `409`. Every claim and its outcome
+  is kept in the proposal's effect log.
+- **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
+  human-readable view. The decision and the execution receipt are appended to
+  it after the effect has run and its outcome is in the proposal store, through
+  one handle that refuses a symlink, a FIFO and a multiply linked file; an append
+  that fails or stalls is logged and never delays or changes the effect. What
+  runs is the call recorded in the server's own database (the proposal store:
+  `connector_proposals` and its effect log `connector_proposal_effects`, on
+  SQLite and PostgreSQL alike), never the workspace file, which the requesting
+  agent can edit. A proposal the server cannot record is not held (`500`), and
+  its artifact is removed.
 
 #### Send Prompt to Existing Session
 
@@ -2766,7 +2895,7 @@ session made, whichever proxy served it, with no request or response body
   from the hub: records may have been lost on the way to this reader. It carries
   no `requestId` and no `usage`, counts no request, and marks the figures partial.
 - `estimated`: the response stream was cut before its final usage.
-- `contextWindowTokens` (optional; M4): the context window the request ran with, as
+- `contextWindowTokens` (optional): the context window the request ran with, as
   the holder of the request decided it (1,000,000 when the request asked for the
   1M window, else the model's catalog window, absent when unknown). A reader
   measures occupancy against it when present
@@ -2901,6 +3030,8 @@ them identically:
 
   Required request header `X-AH-Device-Id`: the calling machine's device id (the one `ah` keeps for this machine, as for account-limit batches). It is the session's **origin**: the first registration of `{id}` records it, and every later registration and every `recording/append` and `recording/finalize` of the session must name the same one. The device id is a label the caller declares, not a credential: on a single-user server the credential already carries the user's whole authority, and the origin keeps the sessions of the user's machines apart (one machine's daemon does not overwrite or answer for another's); it does not authenticate the machine.
 
+  The first registration also records the session's **launcher on record**: the user it is authenticated as (none for a credential without a user, such as a single-user server's owner key). A direct session has no task, so this is whose remote-proxy usage records the session takes and serves (`POST /api/v1/llm-proxy/usage`, LRC-AREQ1); the registering machine's device token is issued by the same user. A re-registration never changes it.
+
   Request — only what the server needs to list the session; no working directory, prompt, repository or environment:
 
   ```json
@@ -2956,7 +3087,7 @@ them identically:
   - `fileMetadata`: `{"id", "kind": "fileMetadata", "sessionId", "path", "query": {"snapshotId"?}}` — one file's metadata, as `GET /api/v1/sessions/{id}/files/{path}` would answer it there.
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
-  - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
+  - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
 
@@ -6859,7 +6990,8 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   capture session is bound to, as the proxy authenticated it; the item's owner is
   that token's issuing user (or, for a token issued without a user, its device).
   For a session the hub holds a row for, only an item of the session's launcher
-  on record (the creator of its task) is taken; it replaces a binding anyone else
+  on record (the creator of its task; for a direct session, the user its first
+  registration was authenticated as) is taken; it replaces a binding anyone else
   made before the row existed, and that binding's records are dropped. A session
   with no row is bound
   to the owner of its first item, for a day after that owner's last item. Not

@@ -595,6 +595,15 @@ pub struct ServerConfig {
     /// password can be set, so password sign-in is refused.
     pub webui_password_path: Option<PathBuf>,
 
+    /// The connector proposal directory, holding the approver credential the
+    /// local owner presents to decide a write-gated tool proposal
+    /// (`specs/Department-SaaS-Connectors.md` §"Approval Proposals", milestone
+    /// M3; `ah_extensions::proposal::ApproverCredentialDir`). The proposals
+    /// themselves are in the server's database. `None` uses
+    /// `connector-proposals/` beside the daemon database or under the Agent
+    /// Harbor home (`$AH_HOME`).
+    pub connector_proposals_dir: Option<PathBuf>,
+
     /// The WebUI sign-in mode, relying party and passkey file (Self-Hosted-Fleet
     /// §3.9, step 2b; `crate::webui_passkey`). The default is the password alone.
     pub webui_sign_in: crate::webui_passkey::WebuiSignInConfig,
@@ -1383,6 +1392,7 @@ impl Default for ServerConfig {
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
             webui_password_path: None,
+            connector_proposals_dir: None,
             webui_sign_in: Default::default(),
             webui_session: Default::default(),
             event_storage_policy: EventStoragePolicy::default(),

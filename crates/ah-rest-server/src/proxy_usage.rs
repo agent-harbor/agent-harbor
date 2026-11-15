@@ -266,6 +266,10 @@ struct Update {
 
 struct Backlog {
     owner: UsageOwner,
+    /// The capture session of the proxy that posted the session's latest item:
+    /// where that proxy holds the session's request bodies, which the hub names
+    /// when it asks for a context breakdown (LRC-AREQ4). Not text of a request.
+    capture_session_id: String,
     events: VecDeque<(SessionEvent, usize)>,
     bytes: usize,
     /// How many records were dropped off the front (count or byte bound).
@@ -476,6 +480,7 @@ impl ProxyUsageBus {
         let now = Instant::now();
         let owner_key = owner.key();
         let session_id = item.ah_session_id;
+        let capture_session_id = item.capture_session_id;
         let record = item.record;
         let cost = record.as_ref().map(record_bytes).unwrap_or(0);
         let mut guard = self.lock();
@@ -514,6 +519,7 @@ impl ProxyUsageBus {
                 session_id.clone(),
                 Backlog {
                     owner: owner.clone(),
+                    capture_session_id: capture_session_id.clone(),
                     events: VecDeque::new(),
                     bytes: 0,
                     cut: 0,
@@ -529,6 +535,7 @@ impl ProxyUsageBus {
         let Some(record) = record else {
             if let Some(backlog) = org.sessions.get_mut(&session_id) {
                 backlog.touched = now;
+                backlog.capture_session_id = capture_session_id;
             }
             return Accepted::Attached;
         };
@@ -547,6 +554,7 @@ impl ProxyUsageBus {
             return Accepted::NoRoom;
         };
         backlog.touched = now;
+        backlog.capture_session_id = capture_session_id;
         let mut freed = 0;
         while !backlog.events.is_empty()
             && (backlog.events.len() >= SESSION_BACKLOG_MAX
@@ -598,6 +606,18 @@ impl ProxyUsageBus {
     /// owner refuses the item.
     pub fn accept(&self, org_id: &str, owner: &UsageOwner, item: LlmProxyUsageItem) -> Accepted {
         self.accept_with(org_id, owner, item, false)
+    }
+
+    /// The capture session a remote proxy of `org_id` last posted for
+    /// `session_id`: where the proxy holds the session's request bodies, which
+    /// a context-breakdown ask names (LRC-AREQ4). `None` when no proxy has
+    /// posted for the session.
+    pub fn capture_session_of(&self, org_id: &str, session_id: &str) -> Option<String> {
+        self.lock()
+            .orgs
+            .get(org_id)
+            .and_then(|org| org.sessions.get(session_id))
+            .map(|backlog| backlog.capture_session_id.clone())
     }
 
     /// The owner a remote proxy of `org_id` bound `session_id` to, if any.
@@ -1098,6 +1118,7 @@ mod tests {
                     "s".into(),
                     Backlog {
                         owner: owner("alice"),
+                        capture_session_id: "cs".into(),
                         events: VecDeque::new(),
                         bytes: 0,
                         cut: 0,

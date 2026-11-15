@@ -979,6 +979,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionEnded(_) => "session_ended",
         SessionEvent::ProxyCredentialRotated(_) => "proxy_credential_rotated",
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
+        SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -4917,6 +4918,7 @@ impl TaskExecutor {
             &workspace_root,
             &self.entitlement_source,
             None,
+            Some(session_id),
         )
         .await
         {
@@ -6313,11 +6315,11 @@ impl TaskExecutor {
         // exists (`managed_launch`, Agent Session Supervision SS-1).
         let task_id = self.session_task_id(&internal_session.session).await.ok().flatten();
         let managed = managed_launch::ManagedSpawn {
-            session: &internal_session.session,
+            session: internal_session.session.clone(),
             task_id,
-            agent_type: &agent_type,
-            model: &launch_model, // The model from agent config, normalized for OpenCode REST providers
-            prompt: &launch_prompt,
+            agent_type: agent_type.clone(),
+            model: launch_model.clone(), // The model from agent config, normalized for OpenCode REST providers
+            prompt: launch_prompt.clone(),
             working_copy_mode, // Use configured working copy mode
             workspace: std::path::PathBuf::from(&internal_session.session.workspace.mount_path),
             task_manager_socket: tm_socket,
@@ -6327,9 +6329,37 @@ impl TaskExecutor {
             extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             headless: true, // REST API execution has no terminal
         };
-        let handle = match self.spawn_managed_agent(managed).await {
-            Ok(handle) => handle,
-            Err(managed_launch::ManagedSpawnError::Refused(error)) => {
+        // From the spawn until the process is registered in `running_tasks` the
+        // launch is not cancellable: it runs in a task of its own, which
+        // owns the fence guard. A launch future that is dropped in that interval
+        // (a shutdown, a timeout, an aborted request task) would otherwise drop
+        // the only handle to a process that is already running: the handle's
+        // drop requests its retirement, but nothing registered would give a
+        // later stop or cancel a joined-retirement barrier, and the workspace
+        // could be released while the process tree still runs in it. The task
+        // registers the process whatever happens to this future, and a stop or
+        // cancel waits on the guard it holds until then.
+        let launched = {
+            let executor = self.clone_for_background_task();
+            let launched_session_id = session_id.to_string();
+            tokio::spawn(async move {
+                match executor.spawn_managed_agent(managed).await {
+                    Ok(handle) => {
+                        executor.running_tasks.write().await.insert(launched_session_id, handle);
+                        drop(held);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        drop(held);
+                        Err(error)
+                    }
+                }
+            })
+            .await
+        };
+        match launched {
+            Ok(Ok(())) => {}
+            Ok(Err(managed_launch::ManagedSpawnError::Refused(error))) => {
                 // Nothing was started: the session fails with the reason on its
                 // own record, as every other refused launch does.
                 let error = error.context(format!(
@@ -6347,7 +6377,6 @@ impl TaskExecutor {
                         ),
                     )
                     .await;
-                drop(held);
                 self.fail_task_start_after_workspace_error(
                     session_id,
                     &mut internal_session,
@@ -6360,12 +6389,13 @@ impl TaskExecutor {
             }
             // Whether a process exists is ambiguous until reconciled; the
             // consumed fence stays outstanding and nothing launches again.
-            Err(managed_launch::ManagedSpawnError::Ambiguous(error)) => return Err(error),
-        };
-
-        // Store the running task handle
-        self.running_tasks.write().await.insert(session_id.to_string(), handle);
-        drop(held);
+            Ok(Err(managed_launch::ManagedSpawnError::Ambiguous(error))) => return Err(error),
+            Err(join_error) => {
+                return Err(anyhow::anyhow!(
+                    "the launch task of session {session_id} failed: {join_error}"
+                ));
+            }
+        }
         drop(fence);
 
         // Native discovery is owned exclusively by the recorder process. It
@@ -7675,6 +7705,27 @@ impl TaskExecutor {
             )
         })?;
 
+        // SS-1 write-ahead: the workspace is an allocation, so the obligation
+        // that will own it is committed, naming the branch the workspace is
+        // created as, before `ah branch create` runs. A crash from here on
+        // leaves an obligation a reconciler can match to the branch; the id is
+        // derived from the session, so a retry names the same branch.
+        let branch_id = ah_session_supervision::workspace_branch_id(&session.id);
+        self.commit_workspace_intent(session, &source, &branch_id, Path::new(&ah_path))
+            .await
+            .with_context(|| {
+                format!(
+                    "refusing to provision a workspace for session {}: its supervision \
+                     obligation could not be committed first",
+                    session.id
+                )
+            })?;
+        self.launch_reached(
+            &session.id,
+            crate::launch_fence::LaunchStage::WorkspaceIntentCommitted,
+        )
+        .await;
+
         // Build the branch-create command (M17: supersedes `agent workspace prepare`)
         let mut cmd = tokio::process::Command::new(&ah_path);
         apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
@@ -7689,6 +7740,8 @@ impl TaskExecutor {
         cmd.arg("branch")
             .arg("create")
             .arg("--json")
+            .arg("--branch-id")
+            .arg(&branch_id)
             .arg("--working-copy")
             .arg(cli_mode)
             .arg("--cwd")
@@ -7734,6 +7787,17 @@ impl TaskExecutor {
         let workspace_output: ah_domain_types::WorkspacePrepareOutput =
             serde_json::from_str(&stdout)
                 .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
+
+        // The obligation names `branch_id`; a workspace allocated under any
+        // other id would be one no obligation names.
+        if let Some(allocated) = workspace_output.branch_id.as_deref() {
+            if allocated != branch_id {
+                return Err(anyhow::anyhow!(
+                    "workspace prepare allocated branch '{allocated}' but the session's \
+                     obligation names '{branch_id}'"
+                ));
+            }
+        }
 
         info!(
             "Provisioned workspace at: {} (mode: {}, provider: {})",
@@ -8753,6 +8817,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::ProxySilence(_))
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
+                            | Ok(ExpectedEventRequest::SpendSignal(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -9363,6 +9428,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
+        TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -10327,6 +10393,11 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
                 debug!(session = %session_id, "Received a recorder-control verdict on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::PtyExitSignal(_)) => {
+                // Only the remote-session daemon's command-exec channel
+                // carries it, to the recorder that reads that channel.
+                debug!(session = %session_id, "Received a PtyExitSignal frame on REST executor socket; ignoring");
             }
             Ok(
                 TaskManagerMessage::PrepareUpgrade(_)

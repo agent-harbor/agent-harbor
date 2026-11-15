@@ -70,6 +70,7 @@ fn row(key: &str, pair: &CostPair) -> SessionUsageCostRow {
 
 fn window_source(basis: WindowBasis) -> &'static str {
     match basis {
+        WindowBasis::Record => "record",
         WindowBasis::Catalog => "catalog",
         WindowBasis::OneMillionVariant => "one-million-variant",
         WindowBasis::Default => "default",
@@ -450,6 +451,40 @@ mod tests {
         assert_eq!(micro_usd(-1.0), 0);
         assert_eq!(micro_usd(f64::NAN), 0);
         assert_eq!(micro_usd(f64::INFINITY), 0);
+    }
+
+    /// A usage record that carries its own context window is measured against
+    /// it, and the summary says so (`window.source` `record`); one that does
+    /// not falls back to the price table's.
+    #[test]
+    fn the_window_of_a_record_that_carries_one_is_the_records() {
+        use ah_rest_api_contract::{SessionLlmUsageEvent, TokenUsage};
+        let table = PriceTable::builtin().expect("table");
+        let event = |id: &str, window: Option<u64>| {
+            SessionEvent::LlmUsage(SessionLlmUsageEvent {
+                request_id: id.as_bytes().to_vec(),
+                role: b"main".to_vec(),
+                model: b"claude-opus-5-5".to_vec(),
+                usage: Some(std::sync::Arc::new(TokenUsage {
+                    input_tokens: Some(1_000),
+                    output_tokens: Some(10),
+                    ..TokenUsage::default()
+                })),
+                context_window_tokens: window,
+                completed_at_ms: 1,
+                ..Default::default()
+            })
+        };
+        let window_of = |window: Option<u64>| {
+            let mut state = UsageSummaryState::new();
+            state.fold(&event("req_w", window));
+            let context = state.summary("s", 2, &table).context.expect("context");
+            (context.window.tokens, context.window.source)
+        };
+        assert_eq!(window_of(Some(200_000)), (200_000, "record".to_string()));
+        let (tokens, source) = window_of(None);
+        assert_ne!(source, "record");
+        assert!(tokens > 0);
     }
 
     #[test]

@@ -585,7 +585,8 @@ jobs:
       # suite's floor (20) and this one (40) a suite can still pass, so a hard
       # failure here would turn a recoverable run red. It must not stay silent
       # either -- that silence is the whole defect above.
-      - name: Keep the Cargo target root above the suite's disk floor
+      - &keep-cargo-target-above-suite-floor
+        name: Keep the Cargo target root above the suite's disk floor
         run: |
           floor=40
           . scripts/lib/cargo-target-root.sh
@@ -932,6 +933,14 @@ jobs:
 
       - name: Check cross-tree generated artifacts agree
         run: just check-cross-tree-generated-artifacts
+
+      # Every Rust suite below starts through scripts/run-test-suite.sh, whose
+      # disk pre-flight (AH_TEST_MIN_FREE_DISK_GB=20) refuses a suite with exit
+      # 78 on a nearly full Cargo target root -- the two `*-pg` gates included,
+      # since they stopped waiving the guard by hand. This bare-metal job keeps
+      # a warm target root and reclaimed nothing, so reuse the `test` job's
+      # sweep (which carries the measurements and the reasoning).
+      - *keep-cargo-target-above-suite-floor
 
       # AH_REQUIRE_PLATFORM=1 turns "submodule absent" into a hard failure. This
       # job exists solely to run those tests, so a checkout that silently failed

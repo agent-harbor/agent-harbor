@@ -46,6 +46,8 @@ local state = {
   -- Newest-last ring of sweep-leaf failures; see `record_rest_failure`.
   rest_errors = {},
   line_map = {},
+  -- Task id -> id of the session whose resume request is in flight.
+  resuming = {},
   render = {
     timeline_cards = {},
     modified_files = {},
@@ -186,9 +188,22 @@ local function session_has_timeline(session)
   return #(state.session_events[sid] or {}) > 0 or (state.session_history_counts[sid] or 0) > 0
 end
 
--- `interrupted` (a lost execution) reads as `stopped` did before it existed.
 local function is_failure_status(status)
-  return status == "failed" or status == "cancelled" or status == "stopped" or status == "interrupted"
+  return status == "failed" or status == "cancelled"
+end
+
+-- `stopped` and `interrupted` (a lost execution) are dormant: the execution
+-- ended and the session did not, and it can be resumed. Neither is a failure
+-- (operator decision 2026-11-12, specs/Session-Activity-States.md § How an
+-- execution ends, decision 5).
+local function is_dormant_status(status)
+  return status == "stopped" or status == "interrupted"
+end
+
+-- A failure or a dormant status: either one decides the task's status over a
+-- sibling session's progress.
+local function is_settled_status(status)
+  return is_failure_status(status) or is_dormant_status(status)
 end
 
 -- `finished` and `reclaimed` are the resource-axis terminal states: the work
@@ -198,7 +213,46 @@ local function is_terminal_status(status)
   return status == "completed"
     or status == "finished"
     or status == "reclaimed"
-    or is_failure_status(status)
+    or is_settled_status(status)
+end
+
+-- Every status of an execution that has not settled: one still starting,
+-- running, waiting or changing state. A resume beside it would start a second
+-- execution. `SessionStatus` plus the task-level spellings; the VS Code, Emacs
+-- and Vim 9 clients keep the same list.
+local live_statuses = {
+  queued = true,
+  pending = true,
+  provisioning = true,
+  running = true,
+  in_progress = true,
+  pausing = true,
+  paused = true,
+  resuming = true,
+  stopping = true,
+  needs_input = true,
+  waiting_for_input = true,
+  blocked = true,
+}
+
+local function is_live_status(status)
+  return live_statuses[status] == true
+end
+
+local status_highlights = {
+  failed = "AgentHarborStatusFailed",
+  cancelled = "AgentHarborStatusFailed",
+  stopped = "AgentHarborStatusStopped",
+  interrupted = "AgentHarborStatusInterrupted",
+}
+
+--- The highlight group for a status word, or nil for a plain one.
+function M.status_highlight(status)
+  return status_highlights[status]
+end
+
+function M.is_failure_status(status)
+  return is_failure_status(status)
 end
 
 local function task_sessions_for(id)
@@ -463,20 +517,89 @@ local function latest_event_status_for_task(id)
   return latest_status
 end
 
+-- A session's start time as an ISO-8601 string, or "" when unknown.
+local function session_start(session)
+  local value = get(session, "started_at") or get(session, "startedAt") or get(session, "created_at")
+    or get(session, "createdAt")
+  return type(value) == "string" and value or ""
+end
+
+-- The sessions newest first: by start time (ISO-8601 strings from one server
+-- compare as text), a session with none counting as oldest, ties broken by
+-- id. The order the daemon lists a task's sessions in means nothing:
+-- `GET /tasks/{id}/sessions` builds it from a hash map.
+local function sessions_newest_first(sessions)
+  local sorted = {}
+  for index, session in ipairs(sessions) do
+    sorted[index] = session
+  end
+  table.sort(sorted, function(left, right)
+    local left_start, right_start = session_start(left), session_start(right)
+    if left_start ~= right_start then
+      return left_start > right_start
+    end
+    return tostring(session_id(left) or "") > tostring(session_id(right) or "")
+  end)
+  return sorted
+end
+
+--- Whether a session can be resumed. An explicit boolean `resumable` field
+--- decides, as the `session.finished` event carries one
+--- (specs/Agent-Notification-Channel.md § Event shape); otherwise exactly the
+--- dormant statuses `stopped` and `interrupted` are resumable, and `failed`,
+--- `cancelled` and `completed` are not.
+function M.is_session_resumable(session)
+  local flag = get(session, "resumable")
+  if type(flag) == "boolean" then
+    return flag
+  end
+  return is_dormant_status(session_status(session))
+end
+
+-- The session of a task that a resume continues: its newest resumable
+-- session, and none while any of its sessions, or the task's latest status
+-- event, is live (resuming beside a running execution would start a second
+-- one).
+local function task_resume_session(task)
+  local id = task_id(task)
+  local sessions = sessions_newest_first(task_sessions_for(id))
+  if is_live_status(id and latest_event_status_for_task(id) or nil) then
+    return nil
+  end
+  for _, session in ipairs(sessions) do
+    if is_live_status(session_status(session)) then
+      return nil
+    end
+  end
+  for _, session in ipairs(sessions) do
+    if M.is_session_resumable(session) then
+      return session
+    end
+  end
+  return nil
+end
+
 local function task_status(task)
   local id = task_id(task)
   local raw = get(task, "status") or "unknown"
+  -- A resumable task shows the status of the session a resume continues, so
+  -- "(resumable)" never stands beside a failure, however its other sessions
+  -- ended. The VS Code, Emacs and Vim 9 clients apply the same rule.
+  local resume_session = task_resume_session(task)
+  if resume_session then
+    return session_status(resume_session)
+  end
   local event_state = id and latest_event_status_for_task(id) or nil
-  if is_failure_status(event_state) then
+  if is_settled_status(event_state) then
     return event_state
   end
 
   local statuses = {}
-  for _, session in ipairs(task_sessions_for(id)) do
+  for _, session in ipairs(sessions_newest_first(task_sessions_for(id))) do
     table.insert(statuses, session_status(session))
   end
   for _, status in ipairs(statuses) do
-    if is_failure_status(status) then
+    if is_settled_status(status) then
       return status
     end
   end
@@ -489,7 +612,7 @@ local function task_status(task)
   -- window between two loop-driver phases the newest one is the phase that just
   -- ended — and returning it here reported the whole task completed while its
   -- supervisor was still blocked on an unanswered feedback request. Failure
-  -- statuses are already handled above and still win.
+  -- and dormant statuses are handled above and still win.
   if event_state and event_state ~= "completed" then
     return event_state
   end
@@ -516,6 +639,15 @@ local function task_status(task)
     end
   end
   return raw
+end
+
+-- A task's status word as the panel shows it, marked when resumable.
+local function task_status_text(task)
+  local resuming = state.resuming[task_id(task)]
+  if resuming then
+    return task_status(task) .. " (resuming " .. resuming .. "…)"
+  end
+  return task_status(task) .. (task_resume_session(task) and " (resumable)" or "")
 end
 
 local function event_key(session, event)
@@ -1216,7 +1348,11 @@ end
 local function render_task_row(lines, task, selected)
   local id = task_id(task)
   local pending_feedback = id and pending_feedback_for_task(id) or nil
-  add_line(lines, ("%s %s  %s"):format(selected and "*" or " ", task_status(task), task_title(task)), { task_id = id })
+  add_line(
+    lines,
+    ("%s %s  %s"):format(selected and "*" or " ", task_status_text(task), task_title(task)),
+    { task_id = id, status = task_status(task), status_col = 2 }
+  )
   if pending_feedback then
     state.line_map[#lines].pending_feedback = true
   end
@@ -1362,7 +1498,7 @@ function M.render()
   local task = selected_task()
   if task then
     add_line(lines, "Focused: " .. (task_title(task) or ""))
-    add_line(lines, "Status: " .. task_status(task))
+    add_line(lines, "Status: " .. task_status_text(task), { status = task_status(task), status_col = #"Status: " })
     add_line(lines, "Task: " .. (task_id(task) or ""))
     if selected_session_id() then
       add_line(lines, "Session: " .. selected_session_id())
@@ -1371,6 +1507,10 @@ function M.render()
       add_line(lines, "Branch: " .. selected_branch_id())
     end
     add_line(lines, "Actions: [Share Task] [Reply] [New Task]", { task_id = task_id(task), share_action = true })
+    -- On its own line, with its own action: `<CR>` on the Actions line shares.
+    if task_resume_session(task) then
+      add_line(lines, "         [Resume]", { task_id = task_id(task), resume_action = true })
+    end
   else
     add_line(lines, "Focused: none")
   end
@@ -1434,6 +1574,13 @@ function M.render()
   vim.bo[state.bufnr].readonly = true
   timeline.apply_extmarks(state.bufnr, extmarks)
   for line, meta in pairs(state.line_map) do
+    local status_group = meta.status and M.status_highlight(meta.status)
+    if status_group then
+      vim.api.nvim_buf_set_extmark(state.bufnr, timeline.namespace, line - 1, meta.status_col, {
+        end_col = meta.status_col + #meta.status,
+        hl_group = status_group,
+      })
+    end
     if meta.pending_feedback then
       vim.api.nvim_buf_set_extmark(state.bufnr, timeline.namespace, line - 1, 0, {
         line_hl_group = "AgentHarborFeedbackTaskRow",
@@ -1782,6 +1929,8 @@ function M.select_task_at_cursor()
   local meta = state.line_map[row]
   if meta and meta.docs_action then
     vim.cmd("AgentHarborDocs")
+  elseif meta and meta.resume_action then
+    M.resume_session(meta.task_id)
   elseif meta and meta.share_action then
     M.share_task(meta.task_id)
   elseif meta and meta.task_id then
@@ -1799,6 +1948,88 @@ end
 
 function M.quick_reject(comment)
   return reply.quick_reject(comment)
+end
+
+--- Resume the stopped or interrupted session of task `id` (default: the
+--- focused task) through `POST /api/v1/sessions/{id}/resume`. A task with no
+--- resumable session is refused with a warning and no request: only a
+--- `stopped` or `interrupted` session resumes. Returns the resumed session's
+--- id, or nil when refused.
+function M.resume_session(id)
+  local target_task_id = id or selected_task_id()
+  if not target_task_id then
+    vim.notify("No Agent Harbor task is selected", vim.log.levels.WARN)
+    return nil
+  end
+  local task
+  for _, candidate in ipairs(state.tasks) do
+    if task_id(candidate) == target_task_id then
+      task = candidate
+    end
+  end
+  if state.resuming[target_task_id] then
+    vim.notify(
+      ("Agent Harbor is already resuming session %s of task %s"):format(state.resuming[target_task_id], target_task_id),
+      vim.log.levels.WARN
+    )
+    return nil
+  end
+  local session = task and task_resume_session(task) or nil
+  if not session then
+    vim.notify(
+      ("Agent Harbor task %s (%s) is not resumable"):format(target_task_id, task and task_status(task) or "unknown"),
+      vim.log.levels.WARN
+    )
+    return nil
+  end
+  -- Resolve the daemon endpoint before marking the task as resuming, so an
+  -- unknown endpoint is a message and leaves no resume in flight.
+  if type(daemon.endpoint) ~= "string" or daemon.endpoint == "" then
+    vim.notify(
+      ("Agent Harbor cannot resume task %s: the daemon endpoint is not known"):format(target_task_id),
+      vim.log.levels.ERROR
+    )
+    return nil
+  end
+  local sid = session_id(session)
+  -- The request runs asynchronously: the daemon answers only once the session
+  -- is forked and launched, which can take a long time. Until it answers the
+  -- task shows as resuming and a second resume of it is refused. Every
+  -- outcome is a message, never a Lua error, and is followed by a refresh.
+  state.resuming[target_task_id] = sid
+  vim.notify("Agent Harbor: resuming " .. sid .. "…", vim.log.levels.INFO)
+  M.render()
+  rest.resume_session_async(daemon.endpoint, sid, function(outcome)
+    state.resuming[target_task_id] = nil
+    M.report_resume(sid, outcome)
+    M.refresh()
+  end)
+  return sid
+end
+
+--- Report the outcome of the resume of session `sid`. A timeout does not say
+--- the resume will happen: the daemon runs it inside the request, and a
+--- client that stops waiting may stop it partway.
+function M.report_resume(sid, outcome)
+  if outcome.ok then
+    vim.notify("Agent Harbor resumed session " .. sid, vim.log.levels.INFO)
+  elseif outcome.timed_out then
+    vim.notify(
+      ("Agent Harbor stopped waiting for the resume of session %s after %ds; the server may not have finished it; refresh to see its state"):format(
+        sid,
+        math.floor(rest.resume_timeout_ms / 1000)
+      ),
+      vim.log.levels.WARN
+    )
+  else
+    vim.notify(("Agent Harbor could not resume session %s: %s"):format(sid, tostring(outcome.error)), vim.log.levels.ERROR)
+  end
+end
+
+--- Resume the task on the cursor's row, else the focused task.
+function M.resume_session_at_cursor()
+  local meta = state.line_map[vim.api.nvim_win_get_cursor(0)[1]]
+  return M.resume_session(meta and meta.task_id or nil)
 end
 
 function M.share_task(id, ttl)
@@ -1859,6 +2090,7 @@ function M.side_panel_state()
     table.insert(tasks, {
       id = id,
       status = task_status(task),
+      resumable = task_resume_session(task) ~= nil,
       title = task_title(task),
       sessionIds = session_ids,
       branchIds = branch_ids,
@@ -1928,6 +2160,8 @@ function M.side_panel_state()
     },
     focusedTitle = task and task_title(task) or nil,
     focusedStatus = task and task_status(task) or nil,
+    focusedResumable = task ~= nil and task_resume_session(task) ~= nil,
+    focusedResuming = task and state.resuming[task_id(task)] or nil,
     pendingFeedbackTaskIds = pending_feedback_task_ids(),
     feedbackBanner = feedback and {
       feedbackId = feedback_id(feedback),

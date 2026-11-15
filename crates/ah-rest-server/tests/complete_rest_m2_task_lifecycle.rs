@@ -234,12 +234,14 @@ async fn spawn_m2_server_with_recordings_dir(
         ))
     });
     let state = AppState {
+        context_asks: Default::default(),
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
         session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
+        badge_service_pool: None,
         config: config.clone(),
         session_store: store.clone(),
         background_session_store: store.clone(),
@@ -268,6 +270,9 @@ async fn spawn_m2_server_with_recordings_dir(
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
+        browser_hosts: None,
+        direct_sessions: Default::default(),
+        handoff_hosts: Default::default(),
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),

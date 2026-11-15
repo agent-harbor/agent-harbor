@@ -15,6 +15,7 @@ pub mod collection_mode;
 pub mod compaction;
 pub mod config;
 pub mod content_coding;
+pub mod context_breakdown;
 pub mod converters;
 /// TPWI M20: the credential broker as a **process**, and the
 /// `upstream_request_builder` seam the proxy reaches it through.
@@ -31,6 +32,8 @@ pub mod expected_events;
 /// TEST-ONLY: the Manager option E journal-feed measurement stage (M12).
 #[cfg(feature = "manager-feed-poc")]
 pub mod manager_feed_poc;
+#[cfg(feature = "manager-feed-poc")]
+pub mod manager_prefix_norm_poc;
 pub mod metrics;
 pub mod mitm;
 /// Agent Notification Channel M9: the first-response `ah agent monitor`
@@ -62,6 +65,7 @@ pub mod secret_shielding;
 /// Halt Discovery HD-AREQ2: a session that stops making LLM requests is
 /// noticed, and the silence is classified by how its last exchange ended.
 pub mod silence;
+pub mod spend_gate;
 pub mod subscription_mode;
 /// The capture wrapper's stderr reservation while the agent draws on the
 /// terminal they share, and the stops that end it.

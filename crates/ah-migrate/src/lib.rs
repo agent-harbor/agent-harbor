@@ -650,6 +650,14 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `spend_window_rollups`: per-scope, per-window running totals;
 /// * `spend_budget_overrides`: the audit log of approved top-ups.
 ///
+/// The deletions of direct sessions their origin has not acknowledged
+/// (Session-Activity-States.md § How an execution ends, decision 6;
+/// migration `20261114000200_direct_session_deletions`), which only a
+/// single-user server, the one that serves the reverse stream, keeps:
+///
+/// * `direct_session_deletions`: each deletion its origin has not
+///   acknowledged yet.
+///
 /// Recording summaries (Session-Activity-States.md § "Recording summaries
 /// are kept as recordings are written"; migration
 /// `20261111000100_recording_summaries`), which only a single-user server,
@@ -680,6 +688,24 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   its approval request.
 /// * `email_suppressions`: the addresses an organization no longer writes to.
 ///
+/// Write-gated connector proposals (Department-SaaS-Connectors.md § Approval
+/// Proposals, "The proposal store is what runs"; migration
+/// `20261113000900_connector_proposals`), a single-operator feature: a
+/// multi-tenant server answers `404` on every proposal route, so no hosted
+/// path reads or writes them:
+///
+/// * `connector_proposals`: each held call, its decision and its effect state;
+/// * `connector_proposal_effects`: the effect log, one row per execution claim.
+///
+/// The record of each external thread an agent conducts, with the replies it
+/// received (Communication-Channels.md EML-AREQ3; migration
+/// `20261114000100_email_correspondence`), kept by the same server and no
+/// other:
+///
+/// * `email_threads`: one row per thread: counterparty, whose turn, the next
+///   follow-up, the outcome.
+/// * `email_thread_replies`: each reply, new until its summary is recorded.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -687,7 +713,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 30] = [
+const UNSERVED_TENANT_TABLES: [&str; 35] = [
     "agents",
     "runtimes",
     "operations",
@@ -709,6 +735,7 @@ const UNSERVED_TENANT_TABLES: [&str; 30] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "direct_session_deletions",
     "spend_ledger_entries",
     "spend_window_rollups",
     "spend_budget_overrides",
@@ -718,6 +745,10 @@ const UNSERVED_TENANT_TABLES: [&str; 30] = [
     "email_agent_messages",
     "email_outbound_messages",
     "email_suppressions",
+    "connector_proposals",
+    "connector_proposal_effects",
+    "email_threads",
+    "email_thread_replies",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

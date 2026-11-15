@@ -58,6 +58,10 @@ pub mod references;
 pub mod refresh;
 pub mod registry;
 pub mod remote_policy;
+// The replay reader of recorded proxy series (milestone EWS2): test support of
+// the expiry-weighted selection backtests, not part of the product.
+#[cfg(any(test, feature = "test-support"))]
+pub mod replay;
 pub mod reset;
 pub mod rotation;
 pub mod routing;
@@ -155,9 +159,10 @@ pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
     AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
-    LiveSessionCounts, NoPermittedAccountError, PolicyFilteredCandidates, PolicyWeights,
-    ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
-    plan_concentrate_to_unlock, plan_reset_spend, reset_spend_priority, score_account,
+    LiveSessionCounts, LoadFallbackDecider, NoPermittedAccountError, PolicyFilteredCandidates,
+    PolicyWeights, ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
+    overdue_boost, plan_concentrate_to_unlock, plan_reset_spend, rank_load_fallback,
+    reset_ordering_decided, reset_ordering_decided_with_tiers, reset_spend_priority, score_account,
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
     select_assignments_with_tiers, select_permitted_fallback,
 };

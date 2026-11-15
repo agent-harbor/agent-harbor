@@ -172,6 +172,15 @@ pub fn session_event_to_notification(
             "[proxy rate-limit absorbed] {} attempts, {} ms",
             evt.attempts, evt.cumulative_wait_ms
         )),
+        ApiSessionEvent::SpendWarning(evt) => agent_chunk(&format!(
+            "[spend warning] {} {} at {}% of {} {} (spent {})",
+            bytes_to_string(&evt.scope),
+            bytes_to_string(&evt.window),
+            evt.soft_warn_percent,
+            bytes_to_string(&evt.unit),
+            evt.limit,
+            evt.spent
+        )),
         ApiSessionEvent::DispatcherRestarted(evt) => agent_chunk(&format!(
             "[dispatcher restarted] campaign {} seq {}",
             bytes_to_string(&evt.campaign_id),
@@ -1376,6 +1385,16 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "upstreamRequestId": bytes_to_string(&evt.upstream_request_id),
             "attempts": evt.attempts,
             "cumulativeWaitMs": evt.cumulative_wait_ms,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SpendWarning(evt) => json!({
+            "type": "spend_warning",
+            "scope": bytes_to_string(&evt.scope),
+            "window": bytes_to_string(&evt.window),
+            "unit": bytes_to_string(&evt.unit),
+            "limit": evt.limit,
+            "spent": evt.spent,
+            "softWarnPercent": evt.soft_warn_percent,
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::DispatcherRestarted(evt) => json!({

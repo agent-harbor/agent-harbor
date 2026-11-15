@@ -67,7 +67,13 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved for the 0.6.17 version bump, which rewrites the `version` field of
+  # Moved for the VS Code extension's `Agent Harbor: Resume Session` command,
+  # which adds a `contributes.commands` entry, a `contributes.menus` entry and
+  # an activation event to ide-plugins/vscode/package.json. No dependency
+  # changed and yarn.lock is untouched, so the fixed-output hash below did not
+  # move.
+  #
+  # Moved before that for the 0.6.17 version bump, which rewrites the `version` field of
   # every workspace member's package.json. No dependency changed and yarn.lock
   # is untouched, so the fixed-output hash below did not move. The platform
   # input moved with the same bump, to a commit that changes only its
@@ -102,7 +108,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "d0c099fbfa78a6292a921324cb06b56b95bb927bc5cb94124579b76dc6625357";
+  expectedDependencyManifestFingerprint = "3215dd64ec9dbe63f7cc4d897f8a4e2ebe29c5b4b5b8f72cfe074b824a0bc4b7";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

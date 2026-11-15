@@ -530,6 +530,7 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SessionEnded(_)
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
+        | SessionEvent::SpendWarning(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)

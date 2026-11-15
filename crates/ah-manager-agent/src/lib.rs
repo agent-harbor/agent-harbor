@@ -50,9 +50,11 @@
 
 pub mod decision;
 pub mod delivery;
+pub mod mechanism;
 pub mod openai_chat;
 pub mod seed;
 pub mod seed_source;
+pub mod spawn;
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -51,6 +51,7 @@ pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
 pub mod router;
+pub mod session_handoff;
 pub mod sink;
 pub mod sinks;
 pub mod state_machine;
@@ -158,7 +159,7 @@ pub use request_attention::{
     DesktopHandoffUrlResolver, RequestHumanAttentionOpts, SessionTtlGuard, ampa_publish_rate_limit,
     ampa_request_human_attention, build_ampa_new_notification, build_ampa_rate_limit_notification,
     build_new_notification, desktop_request_human_attention, request_human_attention,
-    request_human_attention_via_store,
+    request_human_attention_via_store, request_human_attention_via_store_with_extras,
 };
 pub use resolver::{ResolverError, RouteResolver, match_filter};
 pub use router::{

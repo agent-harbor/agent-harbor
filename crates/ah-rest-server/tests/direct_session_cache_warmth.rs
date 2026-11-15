@@ -100,6 +100,7 @@ async fn hub_with_direct_session(dir: &std::path::Path) -> AppState {
     let (state, _abort) = deps.into_state_with_abort_handles();
     let registered = direct_sessions::register_direct_session(
         Extension(TenantContext::default()),
+        None,
         State(state.clone()),
         Path(SESSION.to_string()),
         origin_headers(),

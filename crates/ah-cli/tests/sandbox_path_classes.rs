@@ -321,6 +321,15 @@ fn skip_if_provider_unavailable(name: &str) -> bool {
     false
 }
 
+/// Fail `name` unless the sandbox's workspace provider is available (see
+/// [`skip_if_provider_unavailable`] for the tests that may skip).
+fn require_provider(name: &str) {
+    let probe = PROVIDER_PROBE.get_or_init(probe_provider_availability);
+    if let Err(reason) = probe {
+        panic!("{name}: the sandbox's workspace provider is unavailable: {reason}");
+    }
+}
+
 fn probe_provider_availability() -> Result<(), String> {
     let workspace = fresh_workspace();
     // The AgentHarborFS host the probe's sandbox starts takes its spawn lock
@@ -583,5 +592,54 @@ fn drive_wide_default_deny_blocks_writes_outside_workspace() {
         !leaked.exists(),
         "spec violation: agent escaped workspace and wrote to {}",
         leaked.display()
+    );
+}
+
+/// Workspace-Repositories § "Full workspace starting points and session
+/// views" (WA3): a session view parks every excluded repository in
+/// `<session-root>/.ah-parked/` and hides that directory. The parking
+/// directory lies **inside the writable workspace**, unlike the blacklisted
+/// directory above: it must still be unreadable and unlistable, while the
+/// rest of the workspace stays readable.
+#[test]
+fn test_parked_directory_is_hidden_on_every_platform() {
+    // WA3 requires this probe to run: where the provider is unavailable it
+    // fails, naming why, rather than recording a skip that reads as a pass.
+    require_provider("test_parked_directory_is_hidden_on_every_platform");
+    let ws = fresh_workspace();
+    let parked_repo = ws.path().join(".ah-parked").join("excluded-repo");
+    std::fs::create_dir_all(&parked_repo).expect("create parked repo");
+    std::fs::write(parked_repo.join("secret.txt"), "PARKED-REPO-PAYLOAD")
+        .expect("seed parked file");
+
+    let ws_bash = bash_path(ws.path());
+    let cmd = format!(
+        "{BASH_HELPERS}\n\
+         WS='{ws_bash}'\n\
+         read_op \"$WS/.ah-parked/excluded-repo/secret.txt\"\n\
+         if out=$(ls -A \"$WS/.ah-parked\" 2>/dev/null) && [ -n \"$out\" ]; then \
+           echo \"LIST_OK:$out\"; else echo LIST_DENIED; fi\n\
+         read_op \"$WS/README.md\"\n",
+    );
+    let parking = ws.path().join(".ah-parked");
+    let out = run_sandbox(
+        ws.path(),
+        &[("--blacklist", &parking.to_string_lossy())],
+        &cmd,
+    );
+    // Vacuity guard: the workspace itself is readable in the same command.
+    out.assert_sentinel("READ_OK:");
+    assert!(
+        out.stdout.contains("init"),
+        "README must be readable:\n{}",
+        out.stdout
+    );
+    out.assert_sentinel("READ_DENIED:");
+    out.assert_sentinel("LIST_DENIED");
+    out.assert_no_sentinel("LIST_OK:");
+    assert!(
+        !out.stdout.contains("PARKED-REPO-PAYLOAD") && !out.stdout.contains("excluded-repo"),
+        "spec violation: the parked repository leaked to the agent.\nstdout:\n{}",
+        out.stdout
     );
 }

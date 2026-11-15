@@ -70,7 +70,7 @@ stop_server() {
 # time, so the next run in this checkout can stop a sidecar a crashed run left
 # behind, and nothing else. Nothing here kills by name, command-line pattern
 # or port: those used to reach every other checkout's dev server too
-# (issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org).
+# (fixed in 08d8c70d2cc).
 SSR_GROUP_RECORD="$SCRIPT_DIR/.tmp/ssr-sidecar.pgid"
 
 # The start time of PID $1 (empty once it has exited).

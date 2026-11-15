@@ -110,7 +110,125 @@ is documented in [CLI/login.md](CLI/login.md#unattended-enrollment-and-enrollmen
 and Executor-Enrollment §2.3. The NixOS
 enrollment-daemon module accepts the token from a file so that headless hosts
 enroll declaratively. A headless host that keeps a long-lived API key instead
-enrolls through the standard per-user daemon (§3.2.1, to be written).
+enrolls through the standard per-user daemon (§3.2.1).
+
+#### 3.2.1 Headless enrollment through the per-user daemon
+
+Product-owner rule: the standard installation creates a single service, the
+per-user daemon (`agent-harbor-daemon`, which runs
+`ah server start --no-access-point-loop --at-startup`). It may start other
+processes, and keeping the executor enrolled is part of its job. Nobody writes
+a service of their own to stay enrolled.
+
+A headless host has nobody to run `ah login`. Its configuration declares the
+enrollment instead, and holds a long-lived, revocable API key in a file:
+
+```toml
+[daemon]
+autostart = true
+
+[servers.hub]
+url = "https://hub.example"
+auth_mode = "api_key"
+api_key_file = "/run/secrets/agent-harbor-hub.key"
+enroll = true
+```
+
+**The declaration.** `enroll = true` is valid only with
+`auth_mode = "api_key"` and `api_key_file`. An inline `api_key` is refused, so
+that the secret stays out of configuration files. The daemon reports an entry
+that sets `enroll` and cannot be honoured in its log, and on the server's
+enrollment row (`ah login status`). The report names the key at fault and
+never quotes a value. Declarations are read from the system, managed and user
+layers only ([Configuration.md](Configuration.md#the-managed-layer)), never
+from a repository's, a workspace's or the environment's, because a
+declaration names a key file and a server to send the key to.
+
+**What every reconciliation pass does.** For each declaration, before the
+§2.4 reconciliation of Executor-Enrollment.md:
+
+1. No session for the entry's `url` in the session store: the daemon exchanges
+   the key (`POST /api/v1/auth/api-key/session`, §3.1). It runs the same code
+   `ah login` runs, and stores the session in the same shape (kind
+   `oss_api_key`).
+2. A session exists, and this pass is about to mint (no usable SVID and no
+   redeemable capability staged): if the access token has expired, or the
+   last attempt failed, the daemon renews the session
+   (`POST /api/v1/auth/token`). When the renewal is refused (refresh token
+   expired, key revoked), it exchanges the key again.
+3. Otherwise nothing. A restart, or a pass that finds a usable SVID, makes no
+   exchange and no mint.
+
+The ordinary pass then keeps or creates the `source = "auto"` row and
+self-enrolls (Executor-Enrollment.md §2.4.2). A revocation re-mint (§2.4.1)
+runs step 2 first. A declared row is wanted whether or not a session exists,
+so it is never torn down as an orphan.
+
+The key file is read on every attempt, trimmed. An empty or unreadable file is
+an error naming the file. A rotated key is therefore picked up without a
+restart. The key reaches no log line, error message, session store or
+enrollment registry; the session store holds only the tokens the hub minted.
+
+**Failures.** A failed exchange (refused key, unreachable hub, a hub without a
+signing key) is recorded as the row's `last_error`, which `ah login status`
+shows, and in the daemon log. It never stops the daemon. A pass runs at daemon
+start and on every `ReconcileFleet` poke. A daemon that started with a
+declaration also runs a retry loop. While a declared enrollment is unsettled
+(no session, or no usable identity), the loop runs a pass after 30 s, then
+doubles the wait up to 30 minutes. When a key file changes it runs a pass at
+once and starts the schedule over from 30 s. A settled enrollment costs no pass at all. The declarations are
+re-read from the host configuration on each retry and each poke. A
+declaration added to a running daemon applies at its next start or the next
+`ah` command that pokes it.
+
+**Lifecycle.**
+
+- _Idle._ A declared enrollment holds the daemon up, connected or not, while
+  `daemon.accept-remote-tasks` is true. The daemon is what retries it, and an
+  idle exit is status 0, which the service manager does not restart
+  (Auto-Daemonization.md § _Activity and idle shutdown_).
+- _Run at startup._ A declaration does **not** imply `daemon.autostart`. The
+  startup service's gate stays one boolean that the user and the settings
+  screens own, and the two settings answer different questions. So a
+  headless host's configuration sets both, and a deployment module that
+  writes the declaration writes `daemon.autostart = true` beside it. If the
+  key is off, the startup service exits as always. Its message then also
+  names the declaration and the missing setting.
+- _Accept remote tasks._ Defaults to true, so a headless host sets nothing
+  else. Set to false, it withholds the machine: no sign-in for declarations,
+  and no auto rows.
+- _Logout._ `ah logout --server <name>` on a declared server removes the
+  session and locks the vault, but the declaration wins. The row and its
+  identity stay, and the daemon's next pass (the poke `ah logout` sends)
+  signs in again with no mint. `ah logout` prints that this will happen
+  instead of being silently undone ([CLI/login.md](CLI/login.md#ah-logout)).
+  To sign out for good, the declaration goes first.
+
+**Vault.** An executor opens accounts sealed for its device only with the
+vault passphrase in the daemon's environment (§3.6.5): `AH_VAULT_PASSPHRASE`
+or `AH_VAULT_PASSPHRASE_FILE` (the file's line terminator is trimmed). A
+headless deployment names a file, so the passphrase is not in the unit's
+environment block.
+
+**Configuration delivery.** A deployment tool must neither own the user file
+(which `ah config set` writes) nor give its settings to every account on a
+multi-user host. It writes the account's **managed** file
+([Configuration.md § The managed layer](Configuration.md#the-managed-layer)),
+which loads above the system layer and below the user layer:
+
+- _NixOS_ (one named account): write `/etc/agent-harbor/users/<account>.toml`
+  (`environment.etc."agent-harbor/users/<account>.toml"`). Every `ah` that
+  account runs reads it, its daemon and its shells alike, and no other
+  account does. The shared `systemd.user.services.agent-harbor-daemon` unit
+  needs no per-user setting. Adding the file to the unit's restart triggers
+  applies a change without waiting for the next poke.
+- _Home Manager_: write the file into the store and set
+  `AH_MANAGED_CONFIG=<path>` both in the daemon unit's `Environment=` and in
+  `home.sessionVariables`, so the daemon and interactive `ah` agree. A unit
+  whose environment changed is restarted by Home Manager's switch.
+
+The key file and the passphrase file are the deployment's secrets: readable by
+the account and by nobody else, and never in the store.
 
 ### 3.3 Durable OSS hub identity
 
@@ -1008,14 +1126,41 @@ counted (WSIGN-AREQ6). The cookie authorizes:
   (SETPW-AREQ4, superseding "does not gain the other routes").
 
 A cookie request that is not `GET` or `HEAD` needs `Sec-Fetch-Site:
-same-origin`, which only the WebUI's own page sends, so a request without the
-header or with `none` (a typed address) cannot change anything; a request from
-another site is refused for every method. Step 2a has no separate
-CSRF token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata
-check together stand in for one. Setting the password over the admin API ends every
+same-origin`, which only the WebUI's own page sends, so a request with `none`
+(a typed address) cannot change anything; a request from another site is
+refused for every method. A request **without** the header can change state
+only through the plain-HTTP fallback below. Step 2a has no separate CSRF
+token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata check
+(or the fallback's `Origin` check) together stand in for one. Setting the password over the admin API ends every
 WebUI session; writing it to the hub's file does not (SETPW-AREQ2,
 WSIGN-AREQ3). `POST /api/v1/auth/webui/sign-out` ends the cookie's own
 session.
+
+**Plain-HTTP fallback: the `Origin` check.** Decision of the operator,
+2026-11-14: "Both: Origin now, HTTPS next." A browser sends Fetch Metadata only
+to a potentially trustworthy origin (HTTPS or `localhost`;
+[Fetch Metadata](https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header),
+[Secure Contexts](https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy)).
+The hub's WebUI is served on plain HTTP on the home LAN, so its own requests
+carry no `Sec-Fetch-Site`, and under the rule above every change the WebUI made
+there was refused: the viewing heartbeat on every task page, approvals,
+prompts, stop and priority. So, for the routes beyond the data endpoints, a
+cookie request that is not `GET` or `HEAD` and carries **no** `Sec-Fetch-Site`
+is admitted when its `Origin` header exactly equals the hub's own origin:
+scheme, host and port, compared as an origin
+([RFC 6454 §4](https://www.rfc-editor.org/rfc/rfc6454#section-4)). The hub's
+origin is the request's `Host` with the scheme the hub was reached over:
+`https` only through a trusted TLS proxy (WSIGN-AREQ5), `http` otherwise. A
+missing `Origin`, `Origin: null`, or any other origin is still refused, and a
+request that does carry `Sec-Fetch-Site` is judged by that header alone. A
+browser sends `Origin` on every request that is not `GET` or `HEAD`
+([Fetch § Origin header](https://fetch.spec.whatwg.org/#origin-header)), and a
+page on another origin cannot set it, so this check stands in for the Fetch
+Metadata one where the browser omits it. The data endpoints' state-changing
+routes (step-up, factor enrolment) keep requiring `Sec-Fetch-Site:
+same-origin`. The fallback is removed once the hub is reached over HTTPS
+([SHF-AREQ1](#shf-areq1-clients-reach-the-hub-over-https-on-port-443)), where
+the browser sends Fetch Metadata again.
 
 **Secure-context constraint (passkeys).** A browser runs WebAuthn only in a
 secure context: HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP

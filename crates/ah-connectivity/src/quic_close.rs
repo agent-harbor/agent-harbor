@@ -46,8 +46,11 @@ pub struct QuicCloseDescription {
     pub kind: &'static str,
     /// The application or transport error code, when the cause carries one.
     pub code: Option<u64>,
-    /// The QUIC name of a transport error code (`PROTOCOL_VIOLATION`, …);
-    /// `None` for application codes, which only the application can name.
+    /// The QUIC name of a transport error code (`PROTOCOL_VIOLATION`, …), or,
+    /// for an application close, the name of an Agent Harbor close code this
+    /// build knows ([`application_close_code_name`]: a gateway's `Hello`
+    /// refusal such as `hello_refused_tenant_mismatch`). `None` for an
+    /// application code this build cannot name.
     pub code_name: Option<String>,
     /// The peer's (or the local transport's) reason phrase, sanitized with
     /// [`sanitize_reason`]. `None` when the cause carries no reason or it was
@@ -144,13 +147,32 @@ pub fn sanitize_reason(raw: &[u8]) -> String {
     out
 }
 
+/// The name of a QUIC application close code an Agent Harbor peer closes the
+/// executor connection with: one of the gateway's `Hello` refusals
+/// ([`HelloRefusal`], `specs/Executor-Enrollment.md` §4.2.1), which include the
+/// code a live connection whose SVID stopped being active is closed with.
+/// `None` for any other code.
+///
+/// Only connection-level application closes are named. Stream reset and stop
+/// codes are a separate space (RFC 9000 §20.2 leaves both to the application),
+/// and this protocol defines none.
+///
+/// [`HelloRefusal`]: crate::control_messages::HelloRefusal
+pub fn application_close_code_name(code: u64) -> Option<&'static str> {
+    crate::control_messages::HelloRefusal::from_close_code(code).map(|refusal| refusal.name())
+}
+
 /// Describe why a QUIC connection was lost.
 pub fn describe_connection_error(error: &quinn::ConnectionError) -> QuicCloseDescription {
     use quinn::ConnectionError as E;
     match error {
         E::ApplicationClosed(close) => {
-            QuicCloseDescription::with_code("application_closed", close.error_code.into_inner())
-                .with_reason(&close.reason)
+            let code = close.error_code.into_inner();
+            QuicCloseDescription {
+                code_name: application_close_code_name(code).map(str::to_string),
+                ..QuicCloseDescription::with_code("application_closed", code)
+            }
+            .with_reason(&close.reason)
         }
         E::ConnectionClosed(close) => QuicCloseDescription {
             code_name: Some(format!("{:?}", close.error_code)),
@@ -261,6 +283,40 @@ mod tests {
         );
     }
 
+    /// A gateway's `Hello` refusal is named next to its code, so the status
+    /// surface says which refusal it was; an unknown application code is not.
+    #[test]
+    fn known_hub_refusal_codes_are_named() {
+        use crate::control_messages::{HELLO_REFUSED_TENANT_MISMATCH_CLOSE_CODE, HelloRefusal};
+        let refusal = HelloRefusal::TenantMismatch;
+        let close = describe_connection_error(&app_close(
+            HELLO_REFUSED_TENANT_MISMATCH_CLOSE_CODE,
+            refusal.close_reason().as_bytes(),
+        ));
+        assert_eq!(
+            close.code_name.as_deref(),
+            Some("hello_refused_tenant_mismatch")
+        );
+        assert_eq!(
+            close.to_string(),
+            "quic application_closed code=0x4852544e (hello_refused_tenant_mismatch) \
+             reason=\"hello refused: tenant mismatch\""
+        );
+        for refusal in HelloRefusal::ALL {
+            let close = describe_connection_error(&app_close(refusal.close_code(), b""));
+            assert_eq!(close.code_name.as_deref(), Some(refusal.name()));
+        }
+        // A stream reset carrying the same number is not a connection close.
+        let reset = describe_read_error(&ReadError::Reset(VarInt::from_u32(
+            HELLO_REFUSED_TENANT_MISMATCH_CLOSE_CODE,
+        )));
+        assert_eq!(reset.code_name, None);
+        assert_eq!(
+            describe_connection_error(&app_close(0x2a, b"")).code_name,
+            None
+        );
+    }
+
     #[test]
     fn empty_reason_is_absent_and_code_zero_is_kept() {
         let close = describe_connection_error(&app_close(0, b""));
@@ -342,7 +398,7 @@ mod tests {
         assert_eq!(
             text,
             "read HelloAck reply: quic application_closed code=0x53564944 \
-             reason=\"refused\\r\\n\""
+             (svid_not_active) reason=\"refused\\r\\n\""
         );
         assert_eq!(close.map(|c| c.kind), Some("application_closed"));
 

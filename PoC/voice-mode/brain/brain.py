@@ -206,6 +206,11 @@ class AcpAgent:
         self.current = None  # the Turn in flight
         self.session_id = None
         self.warmup = None  # the warm-up turn's outcome (start())
+        # Set when the agent's output has ended (_read_loop): a request still
+        # waiting then fails at once instead of after its timeout, so a brain
+        # whose agent dies while starting (ah-acp-agent.sh with no access
+        # point) exits promptly.
+        self.exited = threading.Event()
         threading.Thread(target=self._read_loop, daemon=True).start()
 
     # -- JSON-RPC plumbing ------------------------------------------------
@@ -219,8 +224,20 @@ class AcpAgent:
         reply = queue.Queue(maxsize=1)
         self.pending[request_id] = reply
         self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        deadline = time.time() + timeout
         try:
-            message = reply.get(timeout=timeout)
+            while True:
+                # The read loop delivers every reply before it sets `exited`,
+                # so a reply that came is in the queue by then.
+                exited = self.exited.is_set()
+                try:
+                    message = reply.get(timeout=0 if exited else min(0.5, max(0.0, deadline - time.time())))
+                    break
+                except queue.Empty:
+                    if exited:
+                        raise RuntimeError(f"{method}: the agent process exited") from None
+                    if time.time() >= deadline:
+                        raise
         finally:
             self.pending.pop(request_id, None)
         if "error" in message:
@@ -257,6 +274,7 @@ class AcpAgent:
             elif message.get("id") in self.pending:
                 self.pending[message["id"]].put(message)
         log("agent process exited")
+        self.exited.set()
         current = self.current
         if current is not None:
             self._end_turn(current, {"error": {"message": "agent process exited"}})

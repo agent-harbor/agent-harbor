@@ -17,11 +17,7 @@
 //! server's router-construction code mounts the router only when
 //! present.
 
-use crate::config::ServerConfig;
-use crate::middleware::tenant::{
-    AuthenticatedTenantPrincipal, RequestPrincipal, TenantMiddlewareConfig, create_tenant_layer,
-    tenant_middleware,
-};
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
 use ah_notification_routing::{
@@ -80,58 +76,28 @@ pub fn build_inner_router(state: &AppState) -> Option<Router> {
     Some(routes.merge(inbox).layer(axum::middleware::from_fn(inject_tenant_id)))
 }
 
-/// Build the notification-routes router pre-nested under `/api/v1`,
-/// with the tenant middleware applied so the handlers see the same
-/// `TenantContext` extension as the rest of the API.
+/// Build the notification-routes router pre-nested under `/api/v1`.
 ///
-/// Returns a fully-stated [`Router`] that the rest-server can `merge`
-/// into the main app after the main router has been collapsed to
-/// `Router<()>` via `.with_state(state)`.  Returns `None` when the
-/// store wasn't initialized.
-///
-/// The tenant middleware is layered here (rather than relying on the
-/// outer middleware stack) because this router is merged AFTER the
-/// outer `.layer(middleware_stack)` call — see `server.rs` for the
-/// rationale (`nest` requires identical state types; we lift the
-/// router AFTER the parent has been collapsed to `Router<()>`).
-pub fn build_nested_router(
-    state: &AppState,
-    config: &ServerConfig,
-    hosted_request_pool: Option<sqlx::AnyPool>,
-) -> Option<Router> {
+/// Returns a fully-stated [`Router`] that the rest-server merges into the
+/// main app after the main router has been collapsed to `Router<()>` via
+/// `.with_state(state)`, and **before** the main middleware stack is applied
+/// (`server.rs`), so these routes are authenticated like every other route:
+/// the data-auth layer refuses a session capability token here, the tenant
+/// middleware resolves the caller (on a single-user daemon without REST
+/// authentication, the unauthenticated tenant-zero path of
+/// `specs/Sensitive-Data-Sources.md` § "Daemon authentication as
+/// implemented"), and the SDK layer holds an SDK token to its route
+/// allowlist, which names none of these routes. What a request only the
+/// person answers additionally needs is the person's UI credential
+/// ([`inject_person_credential`], checked by the handlers). Returns `None`
+/// when the store wasn't initialized.
+pub fn build_nested_router(state: &AppState) -> Option<Router> {
     let inner = build_inner_router(state)?;
     let nested: Router = Router::new().nest("/api/v1", inner);
-
-    // Apply the same tenant middleware that the rest of the API uses.
-    // Without this layer, requests would never have `TenantContext`
-    // injected and our `inject_tenant_id` middleware would 500.
-    let auth_config = crate::auth::AuthConfig::from_server_config(config);
-    let recording_upload_tokens = crate::recording_upload_auth::RecordingUploadTokens::for_server(
-        config.recording_upload_tokens.as_ref(),
-        auth_config.jwt_secret.as_deref(),
-    );
-    let tenant_config = TenantMiddlewareConfig {
-        deployment_mode: config.deployment_mode,
-        auth_config,
-        hosted_platform: Some(state.hosted_platform.clone()),
-        hosted_request_pool,
-        sdk_tokens: Some(state.sdk_tokens.clone()),
-        recording_upload_tokens,
-        // The same WebUI password sessions the other routes admit (§3.9).
-        ui_auth: Some(state.ui_auth.clone()),
-    };
-    Some(
-        nested
-            .layer(axum::middleware::from_fn_with_state(
-                create_tenant_layer(tenant_config),
-                tenant_middleware,
-            ))
-            // Outermost, so it sees the request before the tenant middleware.
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                inject_person_credential,
-            )),
-    )
+    Some(nested.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        inject_person_credential,
+    )))
 }
 
 /// Mark a request that carries the person's UI credential

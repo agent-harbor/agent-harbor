@@ -25,6 +25,7 @@ pub mod live_mouse;
 pub mod live_relay;
 pub mod live_usage_feed;
 pub mod llm_traffic;
+pub mod local_context_source;
 pub mod msg;
 pub mod native_tui_question_pipe;
 pub mod notification_inject;
@@ -51,6 +52,7 @@ pub mod shell_completion;
 /// boundary, its per-session budget and the verdict it ends with.
 /// @spec specs/Halt-Discovery.md
 pub mod silence_investigation;
+pub mod status_widgets;
 pub mod switchable;
 pub mod task;
 pub mod terminal;

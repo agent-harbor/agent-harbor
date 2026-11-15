@@ -1986,6 +1986,100 @@ impl RestClient {
         self.get("/api/v1/inbox").await
     }
 
+    /// Hold a write-gated connector tool call as an approval proposal
+    /// (`POST /api/v1/proposals`): the Connector Tool Gateway's entry point.
+    pub async fn create_proposal(
+        &self,
+        request: &ah_rest_api_contract::CreateProposalRequest,
+    ) -> RestClientResult<ah_rest_api_contract::CreateProposalResponse> {
+        self.post("/api/v1/proposals", request).await
+    }
+
+    /// List write-gated tool proposals (`GET /api/v1/proposals`), optionally
+    /// of one department and/or one status (`pending`, `approved`, `rejected`).
+    pub async fn list_proposals(
+        &self,
+        department: Option<&str>,
+        status: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ProposalListResponse> {
+        let mut query: Vec<String> = Vec::new();
+        if let Some(department) = department {
+            query.push(format!("department={}", path_component(department)));
+        }
+        if let Some(status) = status {
+            query.push(format!("status={}", path_component(status)));
+        }
+        let path = if query.is_empty() {
+            "/api/v1/proposals".to_string()
+        } else {
+            format!("/api/v1/proposals?{}", query.join("&"))
+        };
+        self.get(&path).await
+    }
+
+    /// One proposal (`GET /api/v1/proposals/{id}`).
+    pub async fn get_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.get(&format!(
+            "/api/v1/proposals/{}",
+            path_component(proposal_id)
+        ))
+        .await
+    }
+
+    /// Approve a proposal and execute its held call
+    /// (`POST /api/v1/proposals/{id}/approve`). `approver_token` is the local
+    /// approver credential an unauthenticated owner presents
+    /// (`X-AH-Proposal-Approver`); a signed-in caller passes `None`.
+    pub async fn approve_proposal(
+        &self,
+        proposal_id: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.decide_proposal(proposal_id, "approve", note, approver_token).await
+    }
+
+    /// Reject a proposal (`POST /api/v1/proposals/{id}/reject`); see
+    /// [`Self::approve_proposal`] for `approver_token`.
+    pub async fn reject_proposal(
+        &self,
+        proposal_id: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.decide_proposal(proposal_id, "reject", note, approver_token).await
+    }
+
+    async fn decide_proposal(
+        &self,
+        proposal_id: &str,
+        verb: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        let body = ah_rest_api_contract::DecideProposalRequest {
+            note: note.map(str::to_string),
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = approver_token {
+            let mut value = reqwest::header::HeaderValue::from_str(token).map_err(|_| {
+                RestClientError::Auth("the approver credential is not a header value".to_string())
+            })?;
+            value.set_sensitive(true);
+            headers.insert("x-ah-proposal-approver", value);
+        }
+        self.request_json_with_headers(
+            Method::POST,
+            &format!("/api/v1/proposals/{}/{verb}", path_component(proposal_id)),
+            headers,
+            Some(&body),
+        )
+        .await
+    }
+
     /// What the account picker lists for `agent`
     /// (`GET /api/v1/account-picker?agent=…[&sessionId=…][&repo=…]`,
     /// `specs/REST-Service/API.md` § "Account Picker Items"). `session_id` is
@@ -2371,6 +2465,62 @@ impl RestClient {
         session_id: &str,
     ) -> RestClientResult<SessionEventStream> {
         SessionEventStream::connect(self, session_id).await
+    }
+
+    /// `GET /api/v1/sessions/{id}/context-breakdown` (LRC-AREQ4): the context
+    /// breakdown of the session's last `main` request, computed on demand
+    /// where its plaintext is (the answer may take seconds). `request_id` is
+    /// the request the caller's figure describes (without it the holder
+    /// answers for the last one); `refresh` recomputes instead of answering
+    /// from the holder's cache.
+    ///
+    /// A refusal is a [`ContextBreakdownClientError`]: the status, the body's
+    /// `code` (and the code's own fields) and `Retry-After`, which the
+    /// generic [`RestClientError`] would drop.
+    pub async fn get_context_breakdown(
+        &self,
+        session_id: &str,
+        request_id: Option<&str>,
+        refresh: bool,
+    ) -> Result<ah_rest_api_contract::ContextBreakdown, ContextBreakdownClientError> {
+        let mut url = self
+            .base_url
+            .join(&format!("/api/v1/sessions/{session_id}/context-breakdown"))
+            .map_err(|error| ContextBreakdownClientError::transport(error.to_string()))?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(request_id) = request_id {
+                query.append_pair("requestId", request_id);
+            }
+            if refresh {
+                query.append_pair("refresh", "true");
+            }
+        }
+        let response = self
+            .send_authenticated(self.http_client.get(url))
+            .await
+            .map_err(|error| ContextBreakdownClientError::transport(error.to_string()))?;
+        let status = response.status();
+        let retry_after_secs = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse().ok());
+        let text = response
+            .text()
+            .await
+            .map_err(|error| ContextBreakdownClientError::transport(error.to_string()))?;
+        if status.is_success() {
+            return serde_json::from_str(&text).map_err(|error| {
+                ContextBreakdownClientError::transport(format!("the answer is malformed: {error}"))
+            });
+        }
+        Err(ContextBreakdownClientError {
+            status: Some(status.as_u16()),
+            problem: serde_json::from_str(&text).ok(),
+            retry_after_secs,
+            transport: None,
+        })
     }
 
     /// Stream session events via SSE after a durable event cursor.
@@ -3296,6 +3446,47 @@ impl RestClient {
     }
 }
 
+/// Why [`RestClient::get_context_breakdown`] failed: the server refused (its
+/// status, and the body's `code` and the code's own fields when the body is a
+/// context-breakdown problem), or the request did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextBreakdownClientError {
+    /// The HTTP status; `None` when the request never completed.
+    pub status: Option<u16>,
+    /// The body's `code`, `reason` and `latestRequestId`.
+    pub problem: Option<ah_rest_api_contract::ContextBreakdownProblem>,
+    /// The `Retry-After` of a `429`, seconds.
+    pub retry_after_secs: Option<u64>,
+    /// What went wrong when there was no answer to read.
+    pub transport: Option<String>,
+}
+
+impl ContextBreakdownClientError {
+    fn transport(detail: String) -> Self {
+        Self {
+            status: None,
+            problem: None,
+            retry_after_secs: None,
+            transport: Some(detail),
+        }
+    }
+}
+
+impl std::fmt::Display for ContextBreakdownClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.problem, self.status, &self.transport) {
+            (Some(problem), _, _) => {
+                write!(f, "context breakdown refused: {}", problem.code.as_str())
+            }
+            (None, Some(status), _) => write!(f, "context breakdown refused (HTTP {status})"),
+            (None, None, Some(detail)) => write!(f, "context breakdown request failed: {detail}"),
+            (None, None, None) => f.write_str("context breakdown request failed"),
+        }
+    }
+}
+
+impl std::error::Error for ContextBreakdownClientError {}
+
 fn header_to_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned)
 }
@@ -3463,6 +3654,21 @@ fn confined_url_on(base_url: &Url, path: &str) -> RestClientResult<Url> {
         return refuse("the request path leaves the base URL");
     }
     Ok(url)
+}
+
+/// Percent-encode one URL path segment or query value: every byte outside the
+/// RFC 3986 unreserved set becomes `%XX`, so an id or filter cannot add path
+/// segments or query parameters.
+fn path_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

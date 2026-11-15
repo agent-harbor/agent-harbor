@@ -12,10 +12,12 @@ pub mod account_picker;
 pub mod approvals;
 pub mod bindings;
 pub mod channels;
+pub mod context_breakdown;
 pub mod cross_agent_messaging;
 pub mod direct_sessions;
 pub mod domain;
 pub mod email_outbound;
+pub mod email_threads;
 pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
@@ -27,6 +29,7 @@ pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
+pub mod proposals;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
@@ -54,10 +57,12 @@ pub use ah_domain_types::{
 pub use approvals::*;
 pub use bindings::*;
 pub use channels::*;
+pub use context_breakdown::*;
 pub use cross_agent_messaging::*;
 pub use direct_sessions::*;
 pub use domain::*;
 pub use email_outbound::*;
+pub use email_threads::*;
 pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
@@ -73,6 +78,11 @@ pub use login_mailboxes::{
     LoginMailboxArrival, LoginMailboxView, NegativeProbeRecord, OpenPendingLoginRequest,
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
+};
+pub use proposals::{
+    CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
+    ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
+    ProposalListResponse, ProposalRoutedLevel, ProposalRouting, ProposalStatus,
 };
 pub use recording::*;
 pub use session_handles::*;
@@ -127,7 +137,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             LlmProviderConfig,
             StatisticsConfig,
             ContextFileSource,
-            ContextFile,
+            ContextBreakdownFile,
             ListContextFilesResponse,
             AppendContextFileRequest,
             CreateTaskRequest,
@@ -241,6 +251,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxItem,
             InboxResponse,
             InboxDegradedServer,
+            CreateProposalRequest,
+            CreateProposalResponse,
+            DecideProposalRequest,
+            Proposal,
+            ProposalDecisionInfo,
+            ProposalEscalation,
+            ProposalExecution,
+            ProposalExecutionReceipt,
+            ProposalListResponse,
+            ProposalRoutedLevel,
+            ProposalRouting,
+            ProposalStatus,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -505,6 +527,21 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FirstEmailStatus,
             EmailSuppressionView,
             EmailSuppressionList,
+            // Tracked correspondence (EML-AREQ3)
+            EmailThreadTurn,
+            EmailThreadOutcome,
+            EmailReplyState,
+            EmailThreadOwnerView,
+            EmailThreadReply,
+            EmailFollowUp,
+            EmailReminder,
+            EmailThreadView,
+            EmailThreadList,
+            EmailThreadQuery,
+            ScheduleFollowUpRequest,
+            RecordReplyRequest,
+            CloseThreadRequest,
+            UpdateThreadRequest,
             // Interactive login request types
             LoginStatus,
             CreateLoginRequest,
@@ -746,6 +783,31 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             llm_proxy::LlmProxyHeldAccount,
             llm_proxy::LlmProxyHeldState,
             llm_proxy::LlmProxyCustodianHealth,
+            // Context breakdown (LRC-AREQ4) — GET /api/v1/sessions/{id}/context-breakdown and the proxy's context-requests routes
+            llm_proxy::LlmProxyContextRequest,
+            llm_proxy::LlmProxyContextRequests,
+            llm_proxy::LlmProxyContextError,
+            llm_proxy::LlmProxyContextAnswer,
+            context_breakdown::ContextBreakdown,
+            context_breakdown::ContextBreakdownWindow,
+            context_breakdown::ContextBreakdownTokens,
+            context_breakdown::ContextBreakdownCountingMethod,
+            context_breakdown::ContextBreakdownCountingReason,
+            context_breakdown::ContextBreakdownCounting,
+            context_breakdown::ContextBreakdownPartKind,
+            context_breakdown::ContextBreakdownPart,
+            context_breakdown::ContextBreakdownToolSet,
+            context_breakdown::ContextBreakdownLineRange,
+            context_breakdown::ContextBreakdownFile,
+            context_breakdown::ContextBreakdownFilesOmitted,
+            context_breakdown::ContextBreakdownOtherToolResults,
+            context_breakdown::ContextBreakdownLargestItem,
+            context_breakdown::ContextBreakdownCacheLifetime,
+            context_breakdown::ContextBreakdownCache,
+            context_breakdown::ContextBreakdownPriceBasis,
+            context_breakdown::ContextBreakdownErrorCode,
+            context_breakdown::ContextBodyUnavailableReason,
+            context_breakdown::ContextBreakdownProblem,
             // Account limits dashboard (specs/Account-Limits-Dashboard.md) — /api/v1/account-limits/*
             account_limits::AccountLimitsSort,
             account_limits::AccountLimitsQuery,

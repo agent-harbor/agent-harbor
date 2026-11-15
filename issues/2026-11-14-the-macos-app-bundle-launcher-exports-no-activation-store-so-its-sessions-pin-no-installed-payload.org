@@ -34,8 +34,8 @@
   - the host has no current build (=specs/Live-Upgrades.md= § "What is
     current" reads it from =AH_ACTIVATION_STORE=).
 
-  Until =2026-11-14-a-daemon-a-source-built-ah-spawned-refuses-every-session-it-launches=
-  was fixed, the same launch refused every session instead, because the CLI's
+  Until =01028bb1100= (a daemon a source-built =ah= spawned refused every
+  session it launched), the same launch refused every session instead, because the CLI's
   =AH_DAEMON_PAYLOAD_VERSION= was counted as an installed marker. That marker
   never made this path resolve as installed.
 

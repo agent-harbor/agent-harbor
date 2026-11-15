@@ -49,7 +49,7 @@
 use ah_domain_types::practice_owner::{InstantiationScope, PracticeOwnerKey};
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, OnRetire, RunState, ScheduleSpec,
-    ScheduledTask, ScheduledTaskOwner, ScheduledTaskRun, ScheduledTaskRunExtras,
+    ScheduleTrigger, ScheduledTask, ScheduledTaskOwner, ScheduledTaskRun, ScheduledTaskRunExtras,
     ScheduledTaskRunId, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use chrono::{DateTime, Utc};
@@ -1358,6 +1358,14 @@ impl<'a> ScheduledTasksStore<'a> {
             Some(next) => (1_i64, next),
             None => (0_i64, None),
         };
+        // A one-shot (`at`) whose instant was handled has no next fire and is
+        // finished: `Completed`, under the same guard as the advance (an edit
+        // or a pause that landed during the dispatch decides for itself).
+        let completes = i64::from(
+            advance == 1
+                && next_fire_at.is_none()
+                && matches!(task.schedule.trigger, ScheduleTrigger::At { .. }),
+        );
         let sql = portable_conn(
             tx.as_mut(),
             r#"
@@ -1368,6 +1376,11 @@ impl<'a> ScheduledTasksStore<'a> {
                          AND retired_at IS NULL THEN ?
                     ELSE next_fire_at
                 END,
+                status = CASE
+                    WHEN ? = 1 AND schedule_spec_json = ? AND status = 'Enabled'
+                         AND retired_at IS NULL THEN 'Completed'
+                    ELSE status
+                END,
                 updated_at = ?
             WHERE id = ? AND org_id = ?
             "#,
@@ -1376,8 +1389,10 @@ impl<'a> ScheduledTasksStore<'a> {
             .bind(last_fire_at.to_rfc3339())
             .bind(last_run_state.as_db_str())
             .bind(advance)
-            .bind(schedule_json)
+            .bind(schedule_json.clone())
             .bind(next_fire_at.map(|t| t.to_rfc3339()))
+            .bind(completes)
+            .bind(schedule_json)
             .bind(now.to_rfc3339())
             .bind(task_id)
             .bind(org_id)
@@ -1484,6 +1499,31 @@ impl<'a> ScheduledTasksStore<'a> {
             .bind(task_id)
             .bind(org_id)
             .bind(paused_until.to_rfc3339())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Finish a one-shot (`at`) task whose instant passed while it was held:
+    /// `status = Completed`, no next fire. Only an `Enabled` row with no next
+    /// fire is written, so a concurrent edit that re-armed it stands.
+    pub async fn complete_one_shot(
+        &self,
+        org_id: &str,
+        task_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE scheduled_tasks SET status = 'Completed', next_fire_at = NULL, updated_at = ? \
+             WHERE id = ? AND org_id = ? AND status = 'Enabled' AND next_fire_at IS NULL",
+        );
+        let result = sqlx::query(&sql)
+            .bind(now.to_rfc3339())
+            .bind(task_id)
+            .bind(org_id)
             .execute(tx.as_mut())
             .await?;
         tx.commit().await?;

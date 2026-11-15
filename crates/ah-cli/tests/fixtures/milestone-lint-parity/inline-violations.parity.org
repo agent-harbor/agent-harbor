@@ -1,0 +1,99 @@
+#+TITLE: Parity Violations Roadmap
+#+PROPERTY: next_steps Do something inline
+#+STARTUP: overview
+
+```org
+#+PROPERTY: fenced_example inside an open Markdown fence
+```
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-1-5
+  :current_milestone: milestone one
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Exercise every structural diagnostic
+  :END:
+
+* Overview
+  Prohibited.
+
+* Milestones
+
+** M1: Invalid status and missing verification
+   :PROPERTIES:
+   :status: wip
+   :END:
+
+*** Deliverables
+    - [ ] Something
+
+*** Random Notes
+    Not an allowed subsection.
+
+*** Verification (E.3)
+    - test_name: test_qualified_verification
+      description: A qualified heading is allowed but is not the required one
+      status: pending
+
+** Bad title without an identifier
+   :PROPERTIES:
+   :depends_on: M1
+   :END:
+
+*** Verification
+    - test_name: test_duplicate
+      description: First
+      status: pending
+    - test_name: test_duplicate
+      description: Second
+      status: maybe
+    - description: Missing a name
+      status: pending
+    - test_name: test_missing_description
+      status: pending
+    - test_name: test_empty_guard
+      description: Has an empty guard
+      status: pending
+      vacuity_guard:
+
+*** Timeline
+    Not an allowed subsection either.
+
+** F.13: Done alias
+   :PROPERTIES:
+   :status: done
+   :END:
+
+*** Deliverables
+    - [X] Done
+
+*** Verification
+    - test_name: test_done_alias
+      description: Done alias is accepted
+      status: done
+
+** S.2: Missing status
+*** Deliverables
+    - [ ] Pending
+*** Verification
+    - test_name: test_missing_status_milestone
+      description: Missing status
+      status: pending
+
+** IP-M3:Stub
+   :PROPERTIES:
+   :status: planned
+   :milestone_file: details/IP-M3.milestones.org
+   :END:
+
+* Future Work Ideas
+  Prohibited by prefix.
+
+* Approach
+  Prohibited.
+
+* Dependencies and Timeline
+  Prohibited.

@@ -15,9 +15,10 @@
 //! * `test_enroll_status_reports_remint_activity`
 //! * `test_remint_episode_does_not_disturb_a_sibling_enrollment`
 //!
-//! plus two regression tests that belong with them,
-//! `test_a_failed_handshake_does_not_reset_the_mint_rate_limit` and
-//! `test_a_hub_closing_the_handshake_reports_its_close_code_and_reason`.
+//! plus three regression tests that belong with them,
+//! `test_a_failed_handshake_does_not_reset_the_mint_rate_limit`,
+//! `test_a_hub_closing_the_handshake_reports_its_close_code_and_reason` and
+//! `test_a_hub_refusal_is_named_and_a_persistent_one_backs_off`.
 //!
 //! The last four are the **recovering** pool — one with a
 //! [`RevocationRecovery`] installed — which is the configuration the per-user
@@ -825,6 +826,156 @@ async fn test_a_hub_closing_the_handshake_reports_its_close_code_and_reason() ->
 }
 
 // =============================================================================
+// test_a_hub_refusal_is_named_and_a_persistent_one_backs_off
+// =============================================================================
+
+/// Regression: a hub that refuses a `Hello` closes the connection with a code
+/// naming the refusal (Executor-Enrollment §4.2.1), and the daemon must
+/// (a) name that refusal on the status surface next to the `HelloAck` message,
+/// and (b) back off along the §6.7.1 schedule when the refusal is one no retry
+/// can lift (a tenant mismatch), while it keeps retrying at the first step for
+/// one that is about the attempt (another gateway holds the lease).
+///
+/// Before, the hub dropped the connection (code 0, no reason) and the daemon
+/// retried every failed handshake at the schedule's first step: a misconfigured
+/// machine hit its hub about once a second, all day, and its status could not
+/// say which refusal it was meeting.
+///
+/// Two enrollments run side by side in one pool against the mock access point,
+/// which refuses each the way the real access point does: a refusing
+/// `HelloAck`, then the close.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_hub_refusal_is_named_and_a_persistent_one_backs_off() -> Result<()> {
+    use ah_connectivity::control_messages::HelloRefusal;
+
+    ah_connectivity::install_default_crypto_provider();
+    let log = TestLog::create("test_a_hub_refusal_is_named_and_a_persistent_one_backs_off");
+
+    const MISMATCHED: &str = "refused-tenant-mismatch";
+    const CONTENDED: &str = "refused-gateway-claim-held";
+    const MISMATCH_MESSAGE: &str = "tenant validation failed: tenant mismatch";
+    const CLAIM_MESSAGE: &str = "executor connection is owned by another gateway";
+    // What `ah login status` shows for each: the HelloAck message, then the
+    // close it came with, named.
+    const MISMATCH_EXPECTED: &str = "Hello/HelloAck handshake failed: HelloAck rejected \
+        enrollment: tenant validation failed: tenant mismatch: quic application_closed \
+        code=0x4852544e (hello_refused_tenant_mismatch) reason=\"hello refused: tenant mismatch\"";
+    const CLAIM_EXPECTED: &str = "Hello/HelloAck handshake failed: HelloAck rejected \
+        enrollment: executor connection is owned by another gateway: quic application_closed \
+        code=0x48524748 (hello_refused_gateway_claim_held) \
+        reason=\"hello refused: executor is owned by another gateway\"";
+
+    let ca = Arc::new(generate_test_ca());
+    let server = MockAccessPoint::spawn(&ca).await?;
+    let connector = Arc::new(TestConnector::new(ca.cert.der().to_vec()));
+    for name in [MISMATCHED, CONTENDED] {
+        let (cert_der, key_der) = issue_leaf(
+            &ca,
+            &format!("spiffe://example.org/ah/executor/{name}"),
+            &[],
+            true,
+        )?;
+        connector
+            .insert(
+                name,
+                TestSvidBlob {
+                    cert_der,
+                    key_der,
+                    target: server.addr(),
+                },
+            )
+            .await;
+    }
+    server
+        .refuse_hello_for(MISMATCHED, HelloRefusal::TenantMismatch, MISMATCH_MESSAGE)
+        .await;
+    server
+        .refuse_hello_for(CONTENDED, HelloRefusal::GatewayClaimHeld, CLAIM_MESSAGE)
+        .await;
+
+    let pool = EnrollmentPool::new(pool_config(connector.clone()));
+    let remote = format!("https://{}", server.addr());
+    pool.start(&registry_with(vec![
+        entry(MISMATCHED, &remote),
+        entry(CONTENDED, &remote),
+    ]))
+    .await;
+
+    // `tight_for_tests`: 10, 20, 50, 100, 150, 200 ms (capped). Four refusals
+    // of each are enough to tell a walked schedule from a flat one. Each
+    // reconnect clears `last_error` the moment QUIC comes up, so the error is
+    // captured on a snapshot that has it.
+    let tight = BackoffPolicy::tight_for_tests();
+    let handles = pool.handles();
+    let seen: Arc<Mutex<std::collections::HashMap<&'static str, String>>> = Arc::default();
+    let settled = wait_until(Duration::from_secs(60), || {
+        let (handles, seen) = (handles.clone(), seen.clone());
+        async move {
+            let map = handles.read().await;
+            let mut done = true;
+            for name in [MISMATCHED, CONTENDED] {
+                let Some(handle) = map.get(name) else {
+                    return false;
+                };
+                let status = handle.current_status().await;
+                if let Some(err) = status.last_error {
+                    seen.lock().await.insert(name, err);
+                }
+                done &= status.backoff_trace.len() >= 4;
+            }
+            done && seen.lock().await.len() == 2
+        }
+    })
+    .await;
+    let (mismatched, contended) = {
+        let map = handles.read().await;
+        (
+            map.get(MISMATCHED).context("mismatched handle")?.current_status().await,
+            map.get(CONTENDED).context("contended handle")?.current_status().await,
+        )
+    };
+    let seen = seen.lock().await.clone();
+    log.record(format!(
+        "settled={settled}\nmismatched={mismatched:?}\ncontended={contended:?}\nseen={seen:?}"
+    ));
+    assert!(
+        settled,
+        "both enrollments must be refused repeatedly; {}",
+        log.context()
+    );
+
+    assert_eq!(
+        seen.get(MISMATCHED).map(String::as_str),
+        Some(MISMATCH_EXPECTED),
+        "the status must name the tenant-mismatch refusal; {}",
+        log.context()
+    );
+    assert_eq!(
+        seen.get(CONTENDED).map(String::as_str),
+        Some(CLAIM_EXPECTED),
+        "the status must name the gateway-claim refusal; {}",
+        log.context()
+    );
+    assert_eq!(
+        &mismatched.backoff_trace[..4],
+        &tight.schedule[..4],
+        "a persistent refusal must walk the reconnect schedule; {}",
+        log.context()
+    );
+    assert!(
+        contended.backoff_trace.iter().all(|delay| *delay == tight.schedule[0]),
+        "a refusal about the attempt retries at the first step; trace={:?}; {}",
+        contended.backoff_trace,
+        log.context()
+    );
+    assert!(!mismatched.svid_revoked && !contended.svid_revoked);
+
+    pool.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+// =============================================================================
 // test_enroll_install_promotes_auto_row_in_place
 // =============================================================================
 
@@ -860,6 +1011,7 @@ impl Host {
             paths: self.paths.clone(),
             session_path: self.session_path.clone(),
             accept_remote_tasks: true,
+            declared: Default::default(),
         }
     }
 

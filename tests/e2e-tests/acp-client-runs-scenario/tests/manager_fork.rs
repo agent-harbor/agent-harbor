@@ -439,6 +439,335 @@ async fn e2e_agy_fork_conversation_prefix() -> Result<()> {
             system.contains(&format!("Conversation ID: {fork}")),
             "agy {version}: the fork's system prompt names its own conversation"
         );
+
+        // Technique G (specs/Manager-Agent.md § G. Proxy prefix normalization):
+        // the TEST-ONLY normalizer of the proxy, applied to the requests agy
+        // really sent, as the proxy applies it before forwarding, puts the
+        // parent's conversation ID back, and the parent's last request is then
+        // a prefix of the fork's first. The live cache is measured by
+        // scripts/measure_manager_fork_agy.py --normalize. Checked with the
+        // crate's TEST-ONLY `manager-feed-poc` feature.
+        #[cfg(feature = "manager-feed-poc")]
+        {
+            use llm_api_proxy::manager_prefix_norm_poc::{AGY_CONVERSATION_ID, Normalizer};
+            let mut normalizer = Normalizer::default();
+            let mut parent_body = parent_last.body.clone();
+            let mut fork_body = fork_first.body.clone();
+            let recorded = normalizer.normalize(&mut parent_body);
+            ensure!(
+                recorded.recorded == [AGY_CONVERSATION_ID] && !recorded.changed(),
+                "the parent is the baseline and is forwarded unchanged: {recorded:?}"
+            );
+            let rewritten = normalizer.normalize(&mut fork_body);
+            ensure!(
+                rewritten.rewrote == [AGY_CONVERSATION_ID]
+                    && rewritten.replaced_id.as_ref().is_some_and(|(from, _)| *from == fork),
+                "the fork's own ID is replaced: {rewritten:?}"
+            );
+            let normalized = compare_fork_prefix(
+                format,
+                &parent_body,
+                "PARENT-ANSWER-2",
+                question,
+                &fork_body,
+            );
+            ensure!(
+                normalized.parent_prefix_reproduced
+                    && normalized.carries_parent_response
+                    && normalized.ends_with_question,
+                "agy {version}: with G the parent's prefix is reproduced: {normalized:#?}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => run.finish().await,
+        Err(error) => {
+            let kept = run.keep().await;
+            Err(error.context(format!("run directory kept at {}", kept.display())))
+        }
+    }
+}
+
+/// Option E for Codex, on the wire the live measurement uses
+/// (`scripts/measure_manager_fork_live.py --path fleet-local`): Codex on Agent Harbor's
+/// HTTP-only Responses provider (`AH_CODEX_DISABLE_WEBSOCKETS=1`,
+/// `crates/ah-agents/src/codex.rs`), whose endpoint the TLS MITM intercepts
+/// through `HTTPS_PROXY` (here `api.openai.com/v1`, the path the mock serves;
+/// live it is `chatgpt.com/backend-api/codex`), with the
+/// TEST-ONLY feed stage (`llm_api_proxy::manager_feed_poc`, the Responses
+/// rule) answering every marked feed. The scenario mock stands in for the
+/// provider behind the MITM.
+///
+/// The baseline is a `codex exec` thread, fed by `codex exec resume` and
+/// forked by `codex exec fork --ephemeral`, one process per call, as the live
+/// B row was measured. It checks, from what Codex really sent:
+///
+/// - **answered**: every feed is answered with the stage's fixed reply, which
+///   Codex accepts as its turn's answer, and no feed reaches the mock;
+/// - **prefix**: each fork's request reproduces the baseline's last feed
+///   request (recorded by the stage, since the mock never sees it), then the
+///   synthesized reply, then the question;
+/// - **reach**: the second fork's request starts with the first fork's
+///   inherited prefix, the request the provider last saw before it.
+///
+/// `prompt_cache_key` is reported, not asserted: Codex keys a fork by its own
+/// thread, and whether the provider still reads across keys is a live result.
+///
+/// Needs `LLM_API_PROXY_BIN` built with `--features manager-feed-poc` (it
+/// also serves the mock) and `codex` on `PATH`.
+///
+/// @tag e2e
+#[cfg(feature = "manager-feed-poc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_codex_feed_turns_answered_by_the_proxy_keep_the_fork_prefix() -> Result<()> {
+    use acp_client_runs_scenario::agent_fork_harness::{CODEX_MODEL, PARENT_KEY};
+    use llm_api_proxy::manager_feed_poc::FEED_REPLY_TEXT;
+    use serde_json::Value;
+
+    let proxy_bin = std::path::PathBuf::from(
+        std::env::var_os("LLM_API_PROXY_BIN")
+            .context("LLM_API_PROXY_BIN must name an llm-api-proxy built with manager-feed-poc")?,
+    );
+    let run = ForkRun::start("mgr-e-codex-mitm", HarnessAgent::Codex).await?;
+    let codex = run.codex_cli()?;
+    let ledger = run.dir().join("feed-ledger.jsonl");
+    let result = async {
+        let mock = run.base_url();
+        // One `codex exec` under its own MITM process, as a live call runs.
+        let call = |index: usize, sub: Vec<String>, prompt: String| {
+            let codex = codex.clone();
+            let proxy_bin = proxy_bin.clone();
+            let mock = mock.clone();
+            let ledger = ledger.clone();
+            let dir = run.dir().join(format!("call-{index:02}"));
+            async move {
+                std::fs::create_dir_all(&dir)?;
+                let mut args: Vec<String> = [
+                    "raw-tls-mitm-launch",
+                    "--origin",
+                    "127.0.0.1:9",
+                    "--inherit-child-stdio",
+                    "--inject-codex-ca",
+                ]
+                .map(String::from)
+                .to_vec();
+                args.extend(["--out-dir".into(), dir.join("mitm").display().to_string()]);
+                args.extend(["--route".into(), format!("api.openai.com={mock},backend={mock}")]);
+                for assignment in [
+                    "HTTPS_PROXY=http://{mitm_addr}",
+                    "https_proxy=http://{mitm_addr}",
+                    "NO_PROXY=localhost,127.0.0.1,::1",
+                    "no_proxy=localhost,127.0.0.1,::1",
+                ] {
+                    args.extend(["--child-env-template".into(), assignment.into()]);
+                }
+                args.extend(["--".into(), codex.program.display().to_string(), "exec".into()]);
+                // Agent Harbor's HTTP-only provider. The mock serves the API's
+                // `/v1/responses`, not ChatGPT's `/backend-api/codex/responses`;
+                // the body is the same Responses request on both.
+                args.extend([
+                    "-c".into(),
+                    "model_providers.agent_harbor_openai_http={ name = \"Agent Harbor OpenAI \
+                     HTTP\", base_url = \"https://api.openai.com/v1\", env_key = \
+                     \"OPENAI_API_KEY\", wire_api = \"responses\" }"
+                        .into(),
+                    "-c".into(),
+                    "model_provider=\"agent_harbor_openai_http\"".into(),
+                    "-c".into(),
+                    format!("model=\"{CODEX_MODEL}\""),
+                    "--disable".into(),
+                    "responses_websockets".into(),
+                    "--disable".into(),
+                    "responses_websockets_v2".into(),
+                    "--skip-git-repo-check".into(),
+                    "--json".into(),
+                ]);
+                args.extend(sub);
+                args.push(prompt);
+                let output = tokio::process::Command::new(&proxy_bin)
+                    .args(&args)
+                    .envs(codex.env(PARENT_KEY))
+                    .env("AH_TEST_MANAGER_FEED_MARKER", "MANAGER-JOURNAL-ENTRY")
+                    .env("AH_TEST_MANAGER_FEED_LEDGER", &ledger)
+                    .env("AH_TEST_MANAGER_FEED_LEDGER_BODIES", "1")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("https_proxy")
+                    .env_remove("SSL_CERT_FILE")
+                    .current_dir(&codex.work)
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output();
+                let output = tokio::time::timeout(Duration::from_secs(150), output)
+                    .await
+                    .context("codex exec under the MITM timed out")??;
+                std::fs::write(dir.join("stdout.log"), &output.stdout)?;
+                std::fs::write(dir.join("stderr.log"), &output.stderr)?;
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let (mut thread, mut answer) = (None, None);
+                for line in stdout.lines() {
+                    let Ok(event) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    match event.get("type").and_then(Value::as_str) {
+                        Some("thread.started") => {
+                            thread = event["thread_id"].as_str().map(str::to_string)
+                        }
+                        Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                            answer = event["item"]["text"].as_str().map(str::to_string)
+                        }
+                        _ => {}
+                    }
+                }
+                ensure!(
+                    output.status.success(),
+                    "call {index} exited {:?}; logs in {}",
+                    output.status,
+                    dir.display()
+                );
+                Ok::<_, anyhow::Error>((
+                    thread.with_context(|| format!("call {index}: no thread id"))?,
+                    answer.with_context(|| format!("call {index}: no answer; {}", dir.display()))?,
+                ))
+            }
+        };
+
+        let (thread, answer) = call(0, vec![], "PARENT-TURN-1".into()).await?;
+        ensure!(answer == "PARENT-ANSWER-1", "baseline answered {answer:?}");
+        let mut index = 1;
+        let mut feed = |n: usize| {
+            let future = call(index, vec!["resume".into(), thread.clone()], journal_entry(n));
+            index += 1;
+            async move {
+                let (_, answer) = future.await?;
+                ensure!(answer == FEED_REPLY_TEXT, "feed {n}: Codex answered {answer:?}");
+                Ok::<_, anyhow::Error>(())
+            }
+        };
+        for n in 1..=FIRST_FEEDS {
+            feed(n).await?;
+        }
+        let first_q = "FORK-QUESTION-mx1: decide the first event".to_string();
+        let total = FIRST_FEEDS + LATER_FEEDS;
+        let fork_args = || vec!["fork".to_string(), thread.clone(), "--ephemeral".to_string()];
+        let (_, answer) = call(90, fork_args(), first_q.clone()).await?;
+        ensure!(answer == "FORK-ANSWER-mx1", "first fork answered {answer:?}");
+        for n in FIRST_FEEDS + 1..=total {
+            feed(n).await?;
+        }
+        let second_q = "FORK-QUESTION-mx2: decide the second event".to_string();
+        let (_, answer) = call(91, fork_args(), second_q.clone()).await?;
+        ensure!(answer == "FORK-ANSWER-mx2", "second fork answered {answer:?}");
+
+        // What the stage answered, and what reached the mock.
+        let fed: Vec<Value> = std::fs::read_to_string(&ledger)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        ensure!(fed.len() == total, "the stage answered {} feeds, not {total}", fed.len());
+        ensure!(fed.iter().all(|record| record["wire"] == "Responses"));
+        let captured = run.captured()?;
+        ensure!(
+            !captured.iter().any(|request| request.asks("MANAGER-JOURNAL-ENTRY")),
+            "a feed reached the mock"
+        );
+        // The ledger is in feed order: record `n - 1` answered entry `n`.
+        for n in 1..=total {
+            ensure!(
+                fed[n - 1]["request"].to_string().contains(&entry_marker(n)),
+                "ledger record {} does not ask entry {n}",
+                n - 1
+            );
+        }
+        // Technique G (`llm_api_proxy::manager_prefix_norm_poc`, rule
+        // `codex_item_id`), applied in the order the requests were sent, as
+        // the proxy applies it before forwarding.
+        let baseline_request = captured
+            .iter()
+            .find(|request| request.asks("PARENT-TURN-1"))
+            .context("no captured baseline request")?;
+        let first_fork = first_fork_request(&captured, &first_q)?;
+        let second_fork = first_fork_request(&captured, &second_q)?;
+        let mut sent: Vec<Value> = vec![baseline_request.body.clone()];
+        sent.extend((1..=FIRST_FEEDS).map(|n| fed[n - 1]["request"].clone()));
+        sent.push(first_fork.body.clone());
+        sent.extend((FIRST_FEEDS + 1..=total).map(|n| fed[n - 1]["request"].clone()));
+        sent.push(second_fork.body.clone());
+        let mut normalizer = llm_api_proxy::manager_prefix_norm_poc::Normalizer::default();
+        let mut normalized = sent.clone();
+        let mut rewrites = 0;
+        for body in normalized.iter_mut() {
+            if normalizer.normalize(body).changed() {
+                rewrites += 1;
+            }
+        }
+        let fork1_at = 1 + FIRST_FEEDS;
+        let fork2_at = fork1_at + 1 + LATER_FEEDS;
+        let format = first_fork.format();
+        let measure = |bodies: &[Value]| {
+            let first = compare_fork_prefix(
+                format, &bodies[fork1_at - 1], FEED_REPLY_TEXT, &first_q, &bodies[fork1_at],
+            );
+            let second = compare_fork_prefix(
+                format, &bodies[fork2_at - 1], FEED_REPLY_TEXT, &second_q, &bodies[fork2_at],
+            );
+            // What the provider last saw before the second fork is the first
+            // fork's request; its inherited part (without the question) must
+            // start the second fork's request.
+            let mut inherited = bodies[fork1_at].clone();
+            if let Some(items) = inherited.get_mut("input").and_then(Value::as_array_mut) {
+                items.pop();
+            }
+            let prefix = cache_prefix_parts(format, &inherited);
+            let parts = cache_prefix_parts(format, &bodies[fork2_at]);
+            let reach = prefix.len() < parts.len()
+                && prefix.iter().zip(&parts).all(|(a, b)| a.bytes == b.bytes);
+            (first, second, reach, parts.len().saturating_sub(prefix.len()))
+        };
+        let (raw_first, raw_second, raw_reach, items_between) = measure(&sent);
+        let (first, second, reach, _) = measure(&normalized);
+        let row = serde_json::json!({
+            "agent": "codex", "version": agent_version(&codex.program).await?,
+            "mechanism": "codex_exec_fork_after_proxy_feed",
+            "raw": {"first": raw_first, "second": raw_second, "reach": raw_reach},
+            "with_g": {"first": first, "second": second, "reach": reach, "rewritten_requests": rewrites},
+            "items_between": items_between,
+        });
+        let out_dir = std::env::var_os("AH_MANAGER_FORK_MATRIX_OUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ah-manager-fork-matrix"));
+        std::fs::create_dir_all(&out_dir)?;
+        let path = out_dir.join("manager-fork-codex-proxy-feed.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&row)?)?;
+        info!(row = %path.display(), "Codex option E row recorded");
+        // Without G the forks carry the synthesized replies and the question
+        // (asserted); whether their prefix survives depends on the Codex
+        // version (recorded: 0.167.1 renames the first developer message per
+        // fork process, 0.154.0 also changes the tools and the cache key).
+        for (what, report) in [("first", &raw_first), ("second", &raw_second)] {
+            ensure!(
+                report.carries_parent_response && report.ends_with_question,
+                "the {what} fork does not carry the synthesized reply and its question: {report:#?}"
+            );
+        }
+        // With G, on a Codex that keeps the parent's cache key (0.167.1),
+        // every fork reproduces the proxy-fed baseline and reaches the last.
+        if raw_first.parent_prompt_cache_key == raw_first.fork_prompt_cache_key {
+            for (what, report) in [("first", &first), ("second", &second)] {
+                ensure!(
+                    report.parent_prefix_reproduced
+                        && report.carries_parent_response
+                        && report.ends_with_question,
+                    "with G the {what} fork does not reproduce the proxy-fed baseline: {report:#?}"
+                );
+            }
+            ensure!(
+                reach,
+                "with G the second fork does not start with the first fork's inherited prefix; {}",
+                path.display()
+            );
+        }
         Ok(())
     }
     .await;

@@ -450,16 +450,30 @@ macro_rules! unproven {
     };
 }
 
+/// An agent whose registry entry `$key` the native resume history matrix
+/// proves (`ah_recovery_capability::NATIVE_RESUME_HISTORY_MATRIX`, M2).
+macro_rules! supported {
+    ($software:ident, $key:literal) => {
+        AgentRecoveryInventoryEntry {
+            software: AgentSoftware::$software,
+            evidence: CapabilityEvidence::Supported {
+                capability_key: $key,
+                evidence_test: "test_session_supervision_native_resume_history_matrix",
+            },
+        }
+    };
+}
+
 pub const AGENT_RECOVERY_INVENTORY: &[AgentRecoveryInventoryEntry] = &[
-    unproven!(Codex),
-    unproven!(Claude),
+    supported!(Codex, "codex/native_cli@0.154.0..=0.154.0"),
+    supported!(Claude, "claude/native_cli@2.1.312..=2.1.312"),
     unproven!(Copilot),
-    unproven!(Gemini),
-    unproven!(Opencode),
-    unproven!(Qwen),
+    supported!(Gemini, "gemini/native_cli@0.40.1..=0.40.1"),
+    supported!(Opencode, "opencode/native_cli@1.14.31..=1.14.31"),
+    supported!(Qwen, "qwen/native_cli@0.23.4..=0.23.4"),
     unproven!(CursorCli),
     unproven!(Cursor),
-    unproven!(Goose),
+    supported!(Goose, "goose/native_cli@1.50.1..=1.50.1"),
     unproven!(Grok),
     unproven!(Amp),
     unproven!(Muse),

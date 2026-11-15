@@ -1364,20 +1364,35 @@ fn siginfo_origin(
 /// (<https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/signal.h>).
 /// The `libc` crate defines `SI_USER` for Linux but not for Apple targets, so
 /// the macOS build names it here. Darwin 25 was measured delivering
-/// `si_code` 0 for a `kill(2)`, so this comparison does not yet match there:
-/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`.
+/// `si_code` 0 for a `kill(2)`, so this comparison alone does not tell a
+/// `kill(2)` there (`specs/CLI/server.md` § Signals and exit status).
 #[cfg(target_os = "macos")]
 const DARWIN_SI_USER: libc::c_int = 0x10001;
 
 /// The origin and sender of a delivery, read in the signal handler.
-/// Async-signal-safe. Darwin fills in `si_code` and `si_pid` for `kill(2)`
-/// only.
+/// Async-signal-safe.
+///
+/// Darwin 25 delivers a `kill(2)`, the terminal's Ctrl-C and its hangup
+/// alike with `si_code` 0 and `si_pid` set (to the sender, or to the process
+/// that wrote the `^C` or closed the terminal; measured, see
+/// [`DARWIN_SI_USER`]). So `si_pid` is read whatever `si_code` says: a
+/// delivery from `tree_sender` (the command supervisor the launch runs under,
+/// `AH_TREE_SIGNAL_SENDER`) is one of its tree-wide stop, which reached the
+/// agent too (`specs/CLI/server.md` § Signals and exit status: "a `kill(2)`
+/// whose sender (`si_pid`) is that supervisor is read as tree-wide"). Any
+/// other delivery is a `kill(2)` only when `si_code` says so, and otherwise
+/// has no origin, which [`agent_already_received`] reads by the terminal rule
+/// (the rule `ah_proc_contain::walk::darwin_command_received_forwarded_signal`
+/// applies for the same reason).
 #[cfg(target_os = "macos")]
 fn siginfo_origin(info: &libc::siginfo_t, tree_sender: libc::pid_t) -> (SignalOrigin, libc::pid_t) {
-    if info.si_code == DARWIN_SI_USER {
-        (killed_by(info.si_pid, tree_sender), info.si_pid)
+    let sender = info.si_pid;
+    if sender > 0 && sender == tree_sender {
+        (SignalOrigin::TreeWide, sender)
+    } else if info.si_code == DARWIN_SI_USER {
+        (killed_by(sender, tree_sender), sender)
     } else {
-        (SignalOrigin::Unknown, 0)
+        (SignalOrigin::Unknown, sender.max(0))
     }
 }
 

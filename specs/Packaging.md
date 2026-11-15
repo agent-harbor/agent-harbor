@@ -571,6 +571,14 @@ Installers and package post-install hooks activate a new version as follows:
 6. Leave older activation directories in place while runner manifests or daemon
    PID files reference them.
 
+**System-managed hosts.** A system activation runs as root and cannot perform
+step 4 for a user's daemon. On such hosts the system integration arranges for
+step 4 to run as each user, in the user's own session, and never runs it as
+root: NixOS through `system.userActivationScripts` (run per user by
+`switch-to-configuration`), nix-darwin through a run-once LaunchAgent that
+nix-darwin loads in the primary user's GUI session when the package changes.
+Details are in `specs/Daemon-Hot-Upgrades.md`, "Nix".
+
 Cleanup is a separate operation. It removes only activation directories with no
 live references and an age greater than the configured retention window. Manual
 cleanup commands must print the live process references that block removal.

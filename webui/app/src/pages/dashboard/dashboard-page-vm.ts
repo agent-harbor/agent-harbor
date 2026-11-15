@@ -27,13 +27,16 @@ export function modelNames(agents: AgentsResponse | undefined): string[] {
 export function createDashboardPageVM(services: DashboardServices) {
   const { data } = services;
 
+  // `ready` and `availableModels` are plain accessors, not memos: a memo evaluates when it
+  // is created, and reading a pending async resource there suspends the boundary above the
+  // page (the app's root, which paints nothing) instead of the View's own.
+
   /** Every read the route makes has settled (a route with no agents read does not wait for one). */
-  const ready = createMemo(
-    () => !!(data.tasks() && data.sessions() && data.drafts() && (!data.agents || data.agents())),
-  );
+  const ready = () =>
+    !!(data.tasks() && data.sessions() && data.drafts() && (!data.agents || data.agents()));
 
   /** Model names, or `undefined` where the route reads no agents (the feed then keeps its own). */
-  const availableModels = createMemo(() => (data.agents ? modelNames(data.agents()) : undefined));
+  const availableModels = () => (data.agents ? modelNames(data.agents()) : undefined);
 
   const teamOptions = () => services.teams?.options() ?? [];
 
@@ -48,6 +51,7 @@ export function createDashboardPageVM(services: DashboardServices) {
     diffSession: services.diffSession,
     createShare: services.createShare,
     pluginInbox: services.pluginInbox,
+    browserHandoffs: services.browserHandoffs,
     /** The team switcher's state, or `undefined` when there is nothing to switch. */
     teamSwitcher: createMemo(() => {
       const teams = services.teams;

@@ -16,7 +16,7 @@ use clap::Parser as _;
 use super::*;
 use crate::runner_upgrade::{
     ABORT_EMBEDDED_VIEWER, ABORT_HANDOFF_WRITE_FAILED, ABORT_PRIVATE_SOCKET, ABORT_QUIT_UNKNOWN,
-    ABORT_RESUME_UNSUPPORTED, ABORT_UNIT_HOSTED, SavedNativeSession,
+    ABORT_RESUME_UNSUPPORTED, ABORT_SANDBOX_NOT_ADOPTABLE, ABORT_UNIT_HOSTED, SavedNativeSession,
 };
 
 /// The host's resume derivation, reduced to its contract: the prompt is the
@@ -28,6 +28,21 @@ fn fake_resume(args: &[String], id: &str) -> Result<Vec<String>, String> {
     let mut kept: Vec<String> = args.iter().filter(|a| !a.starts_with("task:")).cloned().collect();
     kept.extend(["--".into(), "--resume".into(), id.into()]);
     Ok(kept)
+}
+
+/// The host's sandbox answer for a launch on the host.
+fn unsandboxed(_args: &[String]) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+/// The host's sandbox answer for a launch in the default local sandbox.
+fn local_sandbox(_args: &[String]) -> Result<Option<String>, String> {
+    Ok(Some("local".into()))
+}
+
+/// The host's sandbox answer for arguments it cannot read.
+fn unreadable(_args: &[String]) -> Result<Option<String>, String> {
+    Err("does not parse".into())
 }
 
 fn context(dir: &Path) -> HandoverContext {
@@ -53,6 +68,7 @@ fn context(dir: &Path) -> HandoverContext {
             ..RecorderLaunch::default()
         },
         resume_launch: Some(fake_resume),
+        launch_sandbox: Some(unsandboxed),
         own_exe: Some(PathBuf::from("/old/ah")),
         rollback: false,
     }
@@ -164,6 +180,41 @@ fn every_reason_a_runner_cannot_be_replaced_is_named() {
         ),
         Some(ABORT_UNIT_HOSTED)
     );
+}
+
+/// A sandboxed launch is refused before the fence: its successor's launch
+/// would provision a new sandbox rather than adopt this one
+/// (`specs/Live-Upgrades.md` § Stop and resume, step 4), and no backend can
+/// be adopted yet. So is a launch whose sandbox cannot be told.
+#[test]
+fn a_sandboxed_launch_is_refused_until_its_sandbox_can_be_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let refusal = |sandbox: Option<LaunchSandboxFn>| {
+        let mut context = context(dir.path());
+        context.launch_sandbox = sandbox;
+        context.refusal(&HostFacts::default())
+    };
+
+    let sandboxed = refusal(Some(local_sandbox)).expect("a sandboxed launch is refused");
+    assert_eq!(sandboxed.reason, ABORT_SANDBOX_NOT_ADOPTABLE);
+    assert!(
+        sandboxed.detail.contains("\"local\""),
+        "{}",
+        sandboxed.detail
+    );
+
+    let unread = refusal(Some(unreadable)).expect("an unreadable launch is refused");
+    assert_eq!(unread.reason, ABORT_SANDBOX_NOT_ADOPTABLE);
+    assert!(
+        unread.detail.contains("does not parse"),
+        "{}",
+        unread.detail
+    );
+
+    let untold = refusal(None).expect("a launch nobody can judge is refused");
+    assert_eq!(untold.reason, ABORT_SANDBOX_NOT_ADOPTABLE);
+
+    assert_eq!(refusal(Some(unsandboxed)), None);
 }
 
 /// The plan: a hand-off file for the next generation, owner-only, carrying
@@ -832,6 +883,7 @@ fn the_context_is_built_from_the_recorders_arguments() {
     );
     assert_eq!(context.recorder.agent_software.as_deref(), Some("claude"));
     assert!(context.resume_launch.is_some());
+    assert!(context.launch_sandbox.is_none(), "only the CLI sets it");
 
     let no_session = record_args(&["--session-socket", socket.to_str().unwrap(), "--", "x"]);
     assert!(HandoverContext::from_args(&no_session, (80, 24)).is_none());
@@ -1331,6 +1383,7 @@ fn the_pin_of_a_rollback_runner_is_not_handed_on() {
             value: "/pinned/claude".into(),
             original: Some("/the/override".into()),
         }),
+        ledger_rebuild: None,
     });
     let context = HandoverContext::from_args(&args, (80, 24)).unwrap();
     assert!(context.rollback);

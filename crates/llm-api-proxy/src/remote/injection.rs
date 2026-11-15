@@ -2648,6 +2648,11 @@ pub(crate) struct RemoteAccounts {
     /// (`super::usage_feed`, LRC-AREQ1): the server, when the proxy verifies
     /// tokens with one. Set once; unset, no record is emitted.
     pub(crate) usage: std::sync::OnceLock<Arc<dyn super::usage_feed::UsageSink>>,
+    /// The holder of the latest request bodies of each capture session, for
+    /// the on-demand context breakdown (`crate::context_breakdown`,
+    /// LRC-AREQ4). Set once, when the proxy answers the hub's asks; unset, no
+    /// body is kept.
+    pub(crate) context: std::sync::OnceLock<Arc<crate::context_breakdown::ContextHolder>>,
 }
 
 impl RemoteAccounts {
@@ -3850,6 +3855,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
     fn observe_agent_request(&self, _origin_host: &str, headers: &[(String, String)], body: &[u8]) {
         self.observe_switch_adoption(headers, body);
         self.observe_conversation(headers);
+        // LRC-AREQ4: the request in flight is kept aside, in memory only,
+        // until its usage completes.
+        if let Some(holder) = self.accounts.context.get() {
+            holder.hold_in_flight(self.session.id(), body);
+        }
     }
 
     /// Decision Q42: a request outside its host's allowlist
@@ -4073,9 +4083,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
         response_body: &[u8],
         detour: Option<&str>,
     ) {
-        let Some(sink) = self.accounts.usage.get() else {
+        let sink = self.accounts.usage.get();
+        let holder = self.accounts.context.get();
+        if sink.is_none() && holder.is_none() {
             return;
-        };
+        }
         let record = self.session.record();
         let account = self.attempt_credential(detour).account_name().to_string();
         let call = crate::mitm::llm_api_call_data_with(capture, request_body, response_body, None);
@@ -4095,10 +4107,33 @@ impl UpstreamRequestHooks for ConnectionInjection {
                 started_at_ns: call.request_started_at_ns,
                 completed_at_ns: call.received_at_ns,
                 first_usage_at_ns: call.usage_facts.first_usage_at_ns,
+                context_window_tokens: crate::mitm::effective_window_of(
+                    capture,
+                    &String::from_utf8_lossy(&call.model),
+                ),
             },
             ah_llm_usage::UsageSource::RemoteProxy,
         );
-        sink.emit(super::usage_feed::usage_item(&record, Some(event)));
+        // LRC-AREQ4: a `main` request that completed with usage is the one a
+        // context breakdown describes; its body stays in this process's memory.
+        if let Some(holder) = holder {
+            let user_agent = capture
+                .usage_headers
+                .request
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map_or("", |(_, value)| value.as_str());
+            holder.hold_completed(&crate::context_breakdown::HoldCompleted {
+                session: &record.capture_session_id,
+                record: &event,
+                body: request_body,
+                path: &capture.path,
+                user_agent,
+            });
+        }
+        if let Some(sink) = sink {
+            sink.emit(super::usage_feed::usage_item(&record, Some(event)));
+        }
     }
 }
 
@@ -4979,6 +5014,7 @@ mod tests {
             coordinator: SwitchCoordinator::default(),
             traffic: Default::default(),
             usage: std::sync::OnceLock::new(),
+            context: std::sync::OnceLock::new(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -5388,6 +5424,7 @@ mod tests {
             coordinator: super::super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
             usage: std::sync::OnceLock::new(),
+            context: std::sync::OnceLock::new(),
         };
         (session, accounts)
     }
