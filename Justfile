@@ -4739,6 +4739,13 @@ test-background-process-gui:
 test-linux-appimage-background image:
     @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" "{{image}}"
 
+# The AppImage through its own type-2 runtime against a real systemd --user, in an
+# ephemeral Incus Ubuntu container this recipe creates and deletes (FUSE and
+# extract-and-run login starts; specs/Agent-Harbor-GUI.md, "Real runtime").
+# `previous`: an image of the previous build, to test the migration of its unit.
+test-linux-appimage-runtime-incus image previous="":
+    @python3 "{{root-dir}}/tests/linux_appimage_runtime_incus.py" "{{image}}" {{ if previous == "" { "" } else { "--previous-image " + quote(previous) } }}
+
 # The actual portable helper registers its tray with no Nix store or host libs.
 test-linux-background-runtime package:
     @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" --helper-package "{{package}}"
