@@ -16,6 +16,28 @@
 //! * `test_accept_remote_tasks_off_suppresses_auto_rows`
 //! * `test_reconcile_and_enroll_install_do_not_tear_registry`
 //!
+//! plus regression tests for two sign-ins to one hub, which hold one executor
+//! identity (`test_two_sessions_for_one_hub_converge_to_one_live_row`,
+//! `test_a_second_sign_in_to_one_hub_parks_the_older_row_without_reminting_it`),
+//! and for an expired SVID the enrollment cannot renew
+//! (`test_a_refused_svid_renewal_is_final_for_that_serial`,
+//! `test_an_expired_svid_that_cannot_be_renewed_is_not_presented`).
+//!
+//! # Stand-ins
+//!
+//! The platform's self-enroll route and the hub's renewal route are small axum
+//! servers that count requests: the assertions are about how often the daemon
+//! asks, which a real server would not count for the test. The pool's
+//! connector is a stub that records dials and never connects: these tests
+//! decide which rows the pool runs and whether a row dials at all, and a real
+//! QUIC access point adds nothing to either answer. The pool's re-mint
+//! recovery is `CountingRemint`, which counts calls and always fails
+//! transiently: the tests assert only that a refused serial is answered with a
+//! re-mint rather than a renewal or a dial, and the real self-enroll re-mint is
+//! covered end to end in `fleet_connect_m3.rs`. Everything else (the
+//! registry, the session store, the identity files, the pool's supervisor and
+//! renewal code) is the production code against a real temporary directory.
+//!
 //! The end-to-end entries (real server, real daemon, real QUIC) live in
 //! `fleet_connect_m2_e2e.rs`.
 
@@ -344,20 +366,52 @@ async fn test_reconcile_leaves_operator_rows_untouched() -> Result<()> {
 #[derive(Clone, Default)]
 struct MintCounter {
     mints: Arc<AtomicUsize>,
+    /// The executor id every mint answers with, as a real hub does for one
+    /// `(user, device_id)` pair (Executor-Enrollment.md §2.4.1: "the mint is
+    /// keyed by the stable `device_id`"). `None` answers a fresh id per mint.
+    executor_id: Option<String>,
 }
 
 async fn start_mint_counter() -> (SocketAddr, MintCounter, tokio::task::JoinHandle<()>) {
-    let state = MintCounter::default();
+    start_mint_server(None).await
+}
+
+/// [`start_mint_counter`], answering every mint with `executor_id` and
+/// [`SHARED_FLEET_URL`]: one hub, one device, however many URLs reach it.
+async fn start_mint_server(
+    executor_id: Option<&str>,
+) -> (SocketAddr, MintCounter, tokio::task::JoinHandle<()>) {
+    let state = MintCounter {
+        mints: Arc::default(),
+        executor_id: executor_id.map(str::to_string),
+    };
     let app = Router::new()
         .route(
             "/api/v1/executors/self-enroll",
             post(|State(state): State<MintCounter>| async move {
                 let n = state.mints.fetch_add(1, Ordering::SeqCst);
+                let expires_at_unix = chrono::Utc::now().timestamp() + 600;
+                // The shared-executor server answers with a token whose `exp`
+                // the daemon can read, as a real hub's is: the reconciler
+                // treats a staged capability it cannot date as spent, and the
+                // duplicate tests depend on a fresh mint counting as the
+                // newest issuance. The legacy counter keeps its opaque token
+                // so the tests written against it keep their meaning.
+                let token = match state.executor_id {
+                    Some(_) => format!(
+                        "e30.{}.sig-{n}",
+                        base64::Engine::encode(
+                            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                            json!({ "exp": expires_at_unix }).to_string(),
+                        )
+                    ),
+                    None => format!("token-{n}"),
+                };
                 Json(json!({
-                    "executor_id": format!("exec-{n}"),
-                    "bootstrap_token": format!("token-{n}"),
-                    "expires_at_unix": chrono::Utc::now().timestamp() + 600,
-                    "fleet_url": "https://fleet.example:4433",
+                    "executor_id": state.executor_id.clone().unwrap_or_else(|| format!("exec-{n}")),
+                    "bootstrap_token": token,
+                    "expires_at_unix": expires_at_unix,
+                    "fleet_url": SHARED_FLEET_URL,
                 }))
             }),
         )
@@ -490,25 +544,50 @@ async fn test_accept_remote_tasks_off_suppresses_auto_rows() -> Result<()> {
 /// the reconciler also treats as unusable, and the test would then pass without
 /// ever exercising expiry.
 fn stage_redeemed_identity(host: &Host, name: &str, not_after: (i32, u8, u8)) {
-    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+    stage_issued_identity(
+        &host.paths,
+        name,
+        &format!("exec-{name}"),
+        (2020, 1, 1),
+        not_after,
+    );
+}
 
-    let dir = host.paths.per_enrollment_dir(name).join(name);
+/// The organization every staged identity in this file belongs to.
+const TEST_ORG: &str = "org-fleet-reconcile-test";
+
+/// [`stage_redeemed_identity`] for an explicit executor and validity window: a
+/// real SVID (SPIFFE id SAN included, so the renewal path can read it) issued
+/// to `executor_id`, and the redeemed `bootstrap.json` naming that executor.
+fn stage_issued_identity(
+    paths: &EnrollmentPaths,
+    name: &str,
+    executor_id: &str,
+    not_before: (i32, u8, u8),
+    not_after: (i32, u8, u8),
+) {
+    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, SanType};
+
+    let dir = paths.per_enrollment_dir(name).join(name);
     std::fs::create_dir_all(&dir).expect("create identity dir");
-    let (year, month, day) = not_after;
     let mut params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
     params.distinguished_name = DistinguishedName::new();
     params.distinguished_name.push(DnType::CommonName, name);
-    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    params.not_after = rcgen::date_time_ymd(year, month, day);
+    params.subject_alt_names.push(SanType::URI(
+        format!("spiffe://agent-harbor.test/ah/executor/{executor_id}")
+            .try_into()
+            .expect("SPIFFE id is an IA5 string"),
+    ));
+    params.not_before = rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
+    params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
     let key = KeyPair::generate().expect("leaf key");
     let cert = params.self_signed(&key).expect("self-signed leaf");
     std::fs::write(dir.join("cert.pem"), cert.pem()).expect("write cert.pem");
     std::fs::write(dir.join("key.pem"), key.serialize_pem()).expect("write key.pem");
     std::fs::write(dir.join("ca.pem"), cert.pem()).expect("write ca.pem");
     std::fs::write(
-        host.paths.per_enrollment_dir(name).join("bootstrap.json"),
-        json!({ "vm_id": format!("exec-{name}"), "org_id": "org-fleet-reconcile-test" })
-            .to_string(),
+        paths.per_enrollment_dir(name).join("bootstrap.json"),
+        json!({ "vm_id": executor_id, "org_id": TEST_ORG }).to_string(),
     )
     .expect("write redeemed bootstrap");
 }
@@ -877,6 +956,564 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
 
         server.abort();
     }
+    Ok(())
+}
+
+// =============================================================================
+// Two sign-ins to one hub (issues/2026-11-14-two-sign-ins-to-one-hub-hold-one-executor-identity-and-the-stale-row-hammers-the-hub-with-an-expired-svid.org)
+// =============================================================================
+
+/// The fleet URL every mint in this file answers with: one hub.
+const SHARED_FLEET_URL: &str = "https://fleet.example:4433";
+
+/// The executor id the hub derives for this device. Both URLs reach one hub,
+/// so both sessions' mints land on it (Executor-Enrollment.md §2.4.1).
+const HUB_EXECUTOR: &str = "byo-0123456789abcdef-device";
+
+/// Stand-in connector for the duplicate tests: records which enrollments the
+/// pool was asked to run and never connects.
+///
+/// The QUIC transport is not what these tests are about. The question is which
+/// rows the reconciler hands the pool, and a real access point would only add
+/// a gateway whose lease ping-pong the test would then have to time.
+#[derive(Default)]
+struct NeverConnects {
+    dials: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl ah_cli::server::enrollment_pool::Connector for NeverConnects {
+    async fn connect(&self, entry: &EnrollmentEntry) -> anyhow::Result<quinn::Connection> {
+        self.dials.lock().expect("dials lock").push(entry.name.clone());
+        anyhow::bail!("this test's connector never connects")
+    }
+}
+
+fn pool_for_tests(
+    connector: Arc<dyn ah_cli::server::enrollment_pool::Connector>,
+) -> Arc<ah_cli::server::enrollment_pool::EnrollmentPool> {
+    use ah_cli::server::enrollment_pool::{
+        BackoffPolicy, EnrollmentPool, HeartbeatPolicy, PoolConfig,
+    };
+    Arc::new(EnrollmentPool::new(
+        PoolConfig::new(connector)
+            .with_backoff(BackoffPolicy::tight_for_tests())
+            .with_heartbeat(HeartbeatPolicy::tight_for_tests())
+            .with_remint_backoff(BackoffPolicy::tight_for_tests()),
+    ))
+}
+
+async fn pool_rows(pool: &ah_cli::server::enrollment_pool::EnrollmentPool) -> Vec<String> {
+    let mut names: Vec<String> = pool.list().await.into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    names
+}
+
+/// An auto row for `server` that holds (or will hold) the hub's executor.
+fn hub_row(host: &Host, server: &str) -> EnrollmentEntry {
+    let name = ah_cli::enroll::derive_name_from_server(server).expect("server name");
+    let mut row = auto_row(&host.paths, &name, server);
+    row.fleet_url = Some(SHARED_FLEET_URL.to_string());
+    row
+}
+
+/// Executor-Enrollment.md §2.4.4 (one auto row per hub executor) and
+/// Identity-Lifetimes.md §2 rule 4.
+///
+/// The host the hub's log pointed at: the hub was renamed, the user signed in
+/// again under the new name, and the session for the old name stayed. Both
+/// rows hold the hub's one executor for this device. The old row's one-hour
+/// SVID expired and is superseded by the new row's unbounded one, so it can be
+/// neither renewed nor presented. Before the fix every pass re-minted it, which
+/// supersedes the live row in turn, and the pool ran both.
+///
+/// The pass must leave exactly one live row, the one holding the newest
+/// issuance; park the other with a diagnostic naming the row it duplicates and
+/// the command that removes it; and, on every later pass, still mint nothing
+/// for it. Once the live row's session is gone the parked row is the hub's only
+/// holder again and enrolls as usual, which is the positive control: it shows
+/// the parking, not a broken mint path, is what kept the count at zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_two_sessions_for_one_hub_converge_to_one_live_row() -> Result<()> {
+    let log = TestLog::create("test_two_sessions_for_one_hub_converge_to_one_live_row");
+    let host = Host::new();
+    let (addr, counter, server) = start_mint_server(Some(HUB_EXECUTOR)).await;
+    let stale = format!("http://localhost:{}", addr.port());
+    let current = format!("http://127.0.0.1:{}", addr.port());
+    host.write_sessions(&[&stale, &current]);
+
+    let mut registry = EnrollmentRegistry::default();
+    let stale_row = hub_row(&host, &stale);
+    let current_row = hub_row(&host, &current);
+    registry.upsert(stale_row.clone());
+    registry.upsert(current_row.clone());
+    host.save_registry(&registry);
+    stage_issued_identity(
+        &host.paths,
+        &stale_row.name,
+        HUB_EXECUTOR,
+        (2026, 11, 3),
+        (2026, 11, 4),
+    );
+    stage_issued_identity(
+        &host.paths,
+        &current_row.name,
+        HUB_EXECUTOR,
+        (2026, 11, 10),
+        (9999, 12, 31),
+    );
+    let stale_cert = host.identity_bytes(&stale_row.name).expect("stale cert staged");
+
+    let connector = Arc::new(NeverConnects::default());
+    let pool = pool_for_tests(connector.clone());
+    let ctx = host.context(true);
+
+    for pass in 1..=2 {
+        let summary = ah_cli::fleet::reconcile_and_apply(&ctx, Some(&pool)).await?;
+        log.record(format!("pass {pass}: summary={}", summary.to_json()));
+        assert_eq!(
+            counter.mints.load(Ordering::SeqCst),
+            0,
+            "pass {pass} minted for a row whose executor another row already holds; the new \
+             SVID would supersede the live row's; summary={}; {}",
+            summary.to_json(),
+            log.context()
+        );
+        assert_eq!(
+            pool_rows(&pool).await,
+            vec![current_row.name.clone()],
+            "pass {pass}: the pool must run only the row holding the newest issuance; {}",
+            log.context()
+        );
+        let after = host.load_registry();
+        let parked = after.get(&stale_row.name).expect("the parked row is kept");
+        let error = parked.last_error.clone().unwrap_or_default();
+        log.record(format!("pass {pass}: parked row last-error={error}"));
+        for needle in [
+            "duplicate".to_string(),
+            format!("'{}'", current_row.name),
+            format!("ah logout --server {stale}"),
+        ] {
+            assert!(
+                error.contains(&needle),
+                "pass {pass}: the parked row's last-error must contain {needle:?} so \
+                 `ah login status` explains it; got {error:?}; {}",
+                log.context()
+            );
+        }
+        assert_eq!(
+            after.get(&current_row.name).and_then(|row| row.last_error.clone()),
+            None,
+            "pass {pass}: the live row carries no error; {}",
+            log.context()
+        );
+        assert_eq!(
+            host.identity_bytes(&stale_row.name).as_ref(),
+            Some(&stale_cert),
+            "pass {pass}: parking keeps the row's identity material as it was; {}",
+            log.context()
+        );
+    }
+
+    // Positive control: sign out of the current name and the parked row is the
+    // hub's only holder again, so the pass enrolls it (its SVID expired: a mint).
+    host.write_sessions(&[&stale]);
+    let summary = ah_cli::fleet::reconcile_and_apply(&ctx, Some(&pool)).await?;
+    log.record(format!("after logout: summary={}", summary.to_json()));
+    assert_eq!(
+        counter.mints.load(Ordering::SeqCst),
+        1,
+        "with its duplicate gone the row must enroll as usual; summary={}; {}",
+        summary.to_json(),
+        log.context()
+    );
+    assert_eq!(
+        pool_rows(&pool).await,
+        vec![stale_row.name.clone()],
+        "with its duplicate gone the row must be run; {}",
+        log.context()
+    );
+    assert_eq!(
+        host.load_registry().get(&stale_row.name).and_then(|row| row.last_error.clone()),
+        None,
+        "the duplicate diagnostic must clear once the row is the only holder; {}",
+        log.context()
+    );
+
+    pool.shutdown().await;
+    server.abort();
+    Ok(())
+}
+
+/// The way two rows come to hold one executor: a second sign-in to a hub this
+/// host is already enrolled with, under another URL. Its mint names the
+/// executor the existing row holds, and from then on the newest issuance is the
+/// new row's. The old row is parked in the same pass, before the pool can run
+/// both; no later pass mints for it, including once the new row has redeemed
+/// its capability. Two sign-ins that both mint in their first pass converge the
+/// same way: one runs, the other's unredeemed capability is withdrawn so it
+/// cannot outrank the redeemed one later.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_second_sign_in_to_one_hub_parks_the_older_row_without_reminting_it() -> Result<()> {
+    let log = TestLog::create(
+        "test_a_second_sign_in_to_one_hub_parks_the_older_row_without_reminting_it",
+    );
+    let host = Host::new();
+    let (addr, counter, server) = start_mint_server(Some(HUB_EXECUTOR)).await;
+    let first = format!("http://localhost:{}", addr.port());
+    let second = format!("http://127.0.0.1:{}", addr.port());
+    let first_name = ah_cli::enroll::derive_name_from_server(&first)?;
+    let second_name = ah_cli::enroll::derive_name_from_server(&second)?;
+
+    // Enrolled under the first URL, with an unbounded SVID.
+    let mut registry = EnrollmentRegistry::default();
+    registry.upsert(hub_row(&host, &first));
+    host.save_registry(&registry);
+    stage_issued_identity(
+        &host.paths,
+        &first_name,
+        HUB_EXECUTOR,
+        (2026, 11, 3),
+        (9999, 12, 31),
+    );
+
+    let connector = Arc::new(NeverConnects::default());
+    let pool = pool_for_tests(connector.clone());
+    let ctx = host.context(true);
+
+    // `ah login` under the second URL.
+    host.write_sessions(&[&first, &second]);
+    let summary = ah_cli::fleet::reconcile_and_apply(&ctx, Some(&pool)).await?;
+    log.record(format!("sign-in pass: summary={}", summary.to_json()));
+    assert_eq!(
+        counter.mints.load(Ordering::SeqCst),
+        1,
+        "the new sign-in mints once; {}",
+        log.context()
+    );
+    assert_eq!(
+        pool_rows(&pool).await,
+        vec![second_name.clone()],
+        "the pool must not run both holders of one executor; {}",
+        log.context()
+    );
+
+    // A later pass, then the new row's redemption (its SVID is now the newest
+    // issuance and its token is spent), then another pass.
+    let summary = ah_cli::fleet::reconcile_and_apply(&ctx, Some(&pool)).await?;
+    log.record(format!("second pass: summary={}", summary.to_json()));
+    let today = chrono::Utc::now().date_naive();
+    use chrono::Datelike as _;
+    stage_issued_identity(
+        &host.paths,
+        &second_name,
+        HUB_EXECUTOR,
+        (today.year(), today.month() as u8, today.day() as u8),
+        (9999, 12, 31),
+    );
+    let summary = ah_cli::fleet::reconcile_and_apply(&ctx, Some(&pool)).await?;
+    log.record(format!("after redemption: summary={}", summary.to_json()));
+    assert_eq!(
+        counter.mints.load(Ordering::SeqCst),
+        1,
+        "no later pass may mint for the parked row; {}",
+        log.context()
+    );
+    assert_eq!(
+        pool_rows(&pool).await,
+        vec![second_name.clone()],
+        "the redeemed new row stays the live one; {}",
+        log.context()
+    );
+    let error = host
+        .load_registry()
+        .get(&first_name)
+        .and_then(|row| row.last_error.clone())
+        .unwrap_or_default();
+    assert!(
+        error.contains(&format!("ah logout --server {first}")),
+        "the parked row names its remedy; got {error:?}; {}",
+        log.context()
+    );
+    pool.shutdown().await;
+
+    // --- Both sign-ins new: two mints in one pass, then one live row ------
+    let fresh = Host::new();
+    fresh.write_sessions(&[&first, &second]);
+    let connector = Arc::new(NeverConnects::default());
+    let pool = pool_for_tests(connector.clone());
+    let ctx = fresh.context(true);
+    let before = counter.mints.load(Ordering::SeqCst);
+    let summary = ah_cli::fleet::reconcile_and_apply(&ctx, Some(&pool)).await?;
+    log.record(format!("fresh pass 1: summary={}", summary.to_json()));
+    let live = pool_rows(&pool).await;
+    assert_eq!(
+        live.len(),
+        1,
+        "two first enrollments of one executor must leave one live row, got {live:?}; {}",
+        log.context()
+    );
+    let summary = ah_cli::fleet::reconcile_and_apply(&ctx, Some(&pool)).await?;
+    log.record(format!("fresh pass 2: summary={}", summary.to_json()));
+    assert_eq!(
+        counter.mints.load(Ordering::SeqCst),
+        before + 2,
+        "the second pass must not mint again; {}",
+        log.context()
+    );
+    assert_eq!(
+        pool_rows(&pool).await,
+        live,
+        "the live row must not change between passes; {}",
+        log.context()
+    );
+
+    pool.shutdown().await;
+    server.abort();
+    Ok(())
+}
+
+// =============================================================================
+// A refused or impossible SVID renewal does not become a reconnect loop
+// =============================================================================
+
+/// A stand-in for the hub's `POST /api/v1/executors/enroll` that answers every
+/// SVID renewal with `status` and records each proof's `signed_at`. Mocked
+/// because the
+/// behaviour under test is the enrollment's reaction to the answer, and the
+/// real hub's reasons for a `401 renewal_refused` (a superseded serial) are
+/// covered by `hosted_an_expired_superseded_svid_renews_nothing`.
+async fn start_renewal_refuser(
+    status: axum::http::StatusCode,
+) -> (
+    SocketAddr,
+    Arc<std::sync::Mutex<Vec<i64>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let renewals = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = renewals.clone();
+    let app = Router::new().route(
+        "/api/v1/executors/enroll",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let recorded = recorded.clone();
+            async move {
+                let signed_at = body["proof"]["signed_at"].as_i64().unwrap_or(i64::MIN);
+                recorded.lock().expect("renewals lock").push(signed_at);
+                (
+                    status,
+                    Json(json!({ "error": "renewal_refused", "detail": "the SVID renewal was refused" })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind renewal");
+    let addr = listener.local_addr().expect("renewal addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, renewals, handle)
+}
+
+/// Re-mint stand-in that counts and always fails transiently, so the episode
+/// keeps going under its own rate limit for the whole observation window.
+#[derive(Default)]
+struct CountingRemint {
+    remints: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ah_cli::server::enrollment_pool::RevocationRecovery for CountingRemint {
+    async fn remint(
+        &self,
+        _entry: &EnrollmentEntry,
+    ) -> std::result::Result<EnrollmentEntry, ah_cli::server::enrollment_pool::RemintRefusal> {
+        self.remints.fetch_add(1, Ordering::SeqCst);
+        Err(ah_cli::server::enrollment_pool::RemintRefusal::Transient(
+            anyhow::anyhow!("the self-enroll server cannot be resolved"),
+        ))
+    }
+}
+
+/// Run one enrollment holding an expired SVID against a hub that answers its
+/// renewal with `status`, for `window`, and report what it did.
+async fn run_expired_enrollment(
+    status: axum::http::StatusCode,
+    recovery: Option<Arc<CountingRemint>>,
+    window: Duration,
+) -> Result<(
+    Vec<i64>,
+    Vec<String>,
+    ah_cli::server::enrollment_pool::EnrollmentRuntimeStatus,
+)> {
+    use ah_cli::server::enrollment_pool::{
+        BackoffPolicy, EnrollmentPool, HeartbeatPolicy, PoolConfig,
+    };
+    let host = Host::new();
+    let (addr, renewals, server) = start_renewal_refuser(status).await;
+    let remote = format!("http://127.0.0.1:{}", addr.port());
+    let row = hub_row(&host, &remote);
+    stage_issued_identity(
+        &host.paths,
+        &row.name,
+        HUB_EXECUTOR,
+        (2026, 11, 3),
+        (2026, 11, 4),
+    );
+    let mut registry = EnrollmentRegistry::default();
+    registry.upsert(row.clone());
+
+    let connector = Arc::new(NeverConnects::default());
+    let mut config = PoolConfig::new(connector.clone())
+        .with_backoff(BackoffPolicy::tight_for_tests())
+        .with_heartbeat(HeartbeatPolicy::tight_for_tests())
+        .with_remint_backoff(BackoffPolicy::tight_for_tests());
+    if let Some(recovery) = recovery {
+        config = config.with_revocation_recovery(recovery);
+    }
+    let pool = EnrollmentPool::new(config);
+    pool.start(&registry).await;
+    tokio::time::sleep(window).await;
+    let handle = pool
+        .list()
+        .await
+        .into_iter()
+        .find(|(name, _)| *name == row.name)
+        .map(|(_, handle)| handle)
+        .context("the enrollment is in the pool")?;
+    let status = handle.current_status().await;
+    pool.shutdown().await;
+    server.abort();
+    let dials = connector.dials.lock().expect("dials lock").clone();
+    let renewals = renewals.lock().expect("renewals lock").clone();
+    Ok((renewals, dials, status))
+}
+
+/// Identity-Lifetimes.md §2 rule 4: "the key of an expired, superseded
+/// certificate renews nothing". The hub's answer to such a renewal is final
+/// for that serial, so the enrollment must neither ask again nor present the
+/// certificate (the hub's TLS refuses it as expired). Before the fix it did
+/// both before every reconnect attempt: the hub logged a refused renewal and a
+/// refused handshake about once a second per stale row.
+///
+/// With a re-mint recovery (the per-user daemon's auto rows) the refusal is
+/// final for the serial: the episode re-mints under its own rate limit and
+/// never renews or redials the dead serial. Without one (an operator row) the
+/// enrollment still never presents the expired certificate, but it does not
+/// end either: rule 4 keeps an expired, unrevoked identity non-terminal, and
+/// the same refusal answers a client clock outside the proof's freshness
+/// window, which the operator can fix. It backs off and asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_refused_svid_renewal_is_final_for_that_serial() -> Result<()> {
+    let log = TestLog::create("test_a_refused_svid_renewal_is_final_for_that_serial");
+    let window = Duration::from_millis(3000);
+
+    let (renewals, dials, status) =
+        run_expired_enrollment(axum::http::StatusCode::UNAUTHORIZED, None, window).await?;
+    log.record(format!(
+        "no recovery: renewals={renewals:?} dials={dials:?} status={status:?}"
+    ));
+    assert!(
+        renewals.len() >= 2,
+        "without a re-mint the enrollment keeps asking at its backoff, not ending; \
+         renewals={renewals:?}; {}",
+        log.context()
+    );
+    assert!(
+        dials.is_empty(),
+        "an expired SVID whose renewal was refused must not be presented; dials={dials:?}; {}",
+        log.context()
+    );
+    assert!(
+        !status.svid_revoked
+            && status.last_error.as_deref().is_some_and(|error| error.contains("renewal")),
+        "the refusal must be recorded on the status surface, not as a revocation; \
+         status={status:?}; {}",
+        log.context()
+    );
+
+    let recovery = Arc::new(CountingRemint::default());
+    let (renewals, dials, status) = run_expired_enrollment(
+        axum::http::StatusCode::UNAUTHORIZED,
+        Some(recovery.clone()),
+        window,
+    )
+    .await?;
+    let remints = recovery.remints.load(Ordering::SeqCst);
+    log.record(format!(
+        "with recovery: renewals={renewals:?} dials={dials:?} remints={remints} status={status:?}"
+    ));
+    assert_eq!(
+        renewals.len(),
+        1,
+        "the recovering pool must not renew the refused serial again; renewals={renewals:?}; {}",
+        log.context()
+    );
+    assert!(
+        dials.is_empty(),
+        "the recovering pool re-mints instead of presenting the refused SVID; dials={dials:?}; {}",
+        log.context()
+    );
+    assert!(
+        remints >= 1,
+        "the recovering pool must answer the refusal with a re-mint; {}",
+        log.context()
+    );
+    Ok(())
+}
+
+/// Identity-Lifetimes.md §2 rule 3 renews an expired SVID before every
+/// reconnect. When that renewal cannot run (the hub's REST name does not
+/// resolve, or it answers 5xx) the certificate is still expired, and the hub's
+/// TLS refuses it: dialing is pointless, and because TLS 1.3 reports the client
+/// certificate's rejection only after the client's side of the handshake is
+/// done, the failure looked like a dropped `Hello` and was redialled at the
+/// first backoff step, about once a second, forever. The enrollment must not
+/// dial, and must walk the reconnect schedule.
+///
+/// Each retry must also sign its proof in a later second than the last: the
+/// hub spends a proof under its whole-second `signed_at` before it rotates the
+/// SVID, so a retry after a 5xx signed within the same second is refused as a
+/// replay with the `renewal_refused` a superseded serial gets, which a
+/// re-minting pool would read as final.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_expired_svid_that_cannot_be_renewed_is_not_presented() -> Result<()> {
+    let log = TestLog::create("test_an_expired_svid_that_cannot_be_renewed_is_not_presented");
+    let (renewals, dials, status) = run_expired_enrollment(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        Duration::from_millis(4500),
+    )
+    .await?;
+    log.record(format!(
+        "renewals={renewals:?} dials={dials:?} status={status:?}"
+    ));
+    assert!(
+        renewals.len() >= 2,
+        "a transient renewal failure is retried; renewals={renewals:?}; {}",
+        log.context()
+    );
+    assert!(
+        renewals.windows(2).all(|pair| pair[0] < pair[1]),
+        "every retry must sign its proof in a later second; signed_at={renewals:?}; {}",
+        log.context()
+    );
+    assert!(
+        dials.is_empty(),
+        "an expired SVID that could not be renewed must not be presented; dials={dials:?}; {}",
+        log.context()
+    );
+    let trace = &status.backoff_trace;
+    assert!(
+        trace.len() >= 3 && trace.windows(2).take(2).all(|pair| pair[0] < pair[1]),
+        "the retries must walk the reconnect schedule, not repeat its first step; \
+         trace={trace:?}; {}",
+        log.context()
+    );
+    assert!(
+        status.last_error.as_deref().is_some_and(|error| error.contains("expired")),
+        "the status must say the SVID expired and could not be renewed; status={status:?}; {}",
+        log.context()
+    );
     Ok(())
 }
 

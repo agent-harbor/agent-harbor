@@ -139,6 +139,11 @@ fn initialize_shim() {
     if decisions.auto_propagation {
         enable_auto_propagation();
     }
+    // A child may leave the session by carrying the marker only where no exec
+    // veto is configured: with one, every child must meet the hooks.
+    if crate::exec_veto::config().is_none() {
+        stackable_hooks::auto_propagation::honour_leave_marker();
+    }
 
     if decisions.trace_hooks {
         stackable_hooks::enable_hooks();

@@ -229,12 +229,25 @@ class EntryFixture(unittest.TestCase):
         )
         self.env = env
 
+    # The cases that supply their own preload start the entry outside any
+    # session the runner is in. The runner's shim (an Agent Harbor session)
+    # propagates itself into `env`, and `env` would hand it on to the entry
+    # next to the preload the case set, so the case would not see the preload
+    # it set. The marker has the shim leave `env` out
+    # (`stackable_hooks::auto_propagation::LEAVE_MARKER`; a shim without that
+    # support still does not propagate from a process that carries it, as the
+    # entry itself relies on). A session whose hooks are armed ignores it, by
+    # design, and these cases cannot hold there. `RealShimTests` run the real
+    # shim and need it to propagate, so they do not set it.
+    OUTSIDE_SESSION = True
+
     def run_entry(self, preload: dict[str, str], status: int = 0) -> subprocess.CompletedProcess[str]:
         assignments = [f"{name}={value}" for name, value in preload.items()]
+        marker = {"AH_CMDTRACE_DISABLE_AUTO_PROPAGATION": "1"} if self.OUTSIDE_SESSION else {}
         result = subprocess.run(
             ["env", *assignments, *clippy_workspace_argv()],
             cwd=self.repo,
-            env={**self.env, "STUB_CARGO_STATUS": str(status)},
+            env={**self.env, **marker, "STUB_CARGO_STATUS": str(status)},
             capture_output=True,
             text=True,
             timeout=120,
@@ -386,6 +399,8 @@ PRELOAD_VAR = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELO
 
 
 class RealShimTests(EntryFixture):
+    OUTSIDE_SESSION = False
+
     """The entry under the installed command-trace shim (``AH_TEST_REAL_CMDTRACE_SHIM``)."""
 
     def setUp(self) -> None:
