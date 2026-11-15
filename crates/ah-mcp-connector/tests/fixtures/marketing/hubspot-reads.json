@@ -1,0 +1,134 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/contacts",
+    "method": "GET",
+    "path": "/crm/v3/objects/contacts?limit=2&properties=email%2Cfirstname%2Clastname%2Cphone%2Ccompany%2Clifecyclestage",
+    "body": {
+      "results": [
+        {"id": "512", "properties": {"email": "bcooper@biglytics.net", "firstname": "Bryan", "lastname": "Cooper", "phone": "(877) 929-0687", "company": "Biglytics", "lifecyclestage": "customer", "hs_object_id": "512"},
+         "createdAt": "2026-03-02T15:20:01.123Z", "updatedAt": "2026-10-30T09:12:44.512Z", "archived": false},
+        {"id": "513", "properties": {"email": "lead@example.com", "firstname": "Ada", "lastname": "", "phone": null, "company": null, "lifecyclestage": "lead"},
+         "createdAt": "2026-10-01T08:00:00.000Z", "updatedAt": "2026-10-01T08:00:00.000Z", "archived": false}
+      ],
+      "paging": {"next": {"after": "514", "link": "https://api.hubapi.com/crm/v3/objects/contacts?after=514"}}
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/companies",
+    "method": "GET",
+    "path": "/crm/v3/objects/companies?limit=100&properties=name%2Cdomain%2Cindustry%2Clifecyclestage%2Cnumberofemployees%2Cannualrevenue&after=514",
+    "body": {
+      "results": [
+        {"id": "9001", "properties": {"name": "Biglytics", "domain": "biglytics.net", "industry": "COMPUTER_SOFTWARE", "lifecyclestage": "customer", "numberofemployees": "250", "annualrevenue": "12500000.50"},
+         "createdAt": "2025-11-02T10:00:00.000Z", "updatedAt": "2026-10-29T16:45:00.000Z", "archived": false}
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/deals",
+    "method": "GET",
+    "path": "/crm/v3/objects/deals?limit=100&properties=dealname%2Camount%2Cdeal_currency_code%2Cdealstage%2Cpipeline%2Cclosedate%2Ccreatedate%2Chs_lastmodifieddate%2Chubspot_owner_id",
+    "body": {
+      "results": [
+        {"id": "4451", "properties": {"dealname": "Biglytics renewal", "amount": "48000.00", "deal_currency_code": "usd", "dealstage": "contractsent", "pipeline": "default",
+         "closedate": "2026-12-15T17:00:00Z", "createdate": "2026-09-01T09:30:00Z", "hs_lastmodifieddate": "2026-11-10T11:00:00Z", "hubspot_owner_id": "77"},
+         "createdAt": "2026-09-01T09:30:00Z", "updatedAt": "2026-11-10T11:00:00Z", "archived": false}
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/pipelines",
+    "method": "GET",
+    "path": "/crm/v3/pipelines/deals",
+    "body": {
+      "results": [
+        {"id": "default", "label": "Sales Pipeline", "displayOrder": 0, "archived": false,
+         "stages": [
+           {"id": "closedwon", "label": "Closed won", "displayOrder": 3, "metadata": {"isClosed": "true", "probability": "1.0"}},
+           {"id": "qualifiedtobuy", "label": "Qualified to buy", "displayOrder": 0, "metadata": {"isClosed": "false", "probability": "0.2"}},
+           {"id": "contractsent", "label": "Contract sent", "displayOrder": 1, "metadata": {"isClosed": "false", "probability": "0.9"}},
+           {"id": "closedlost", "label": "Closed lost", "displayOrder": 4, "metadata": {"isClosed": "true", "probability": "0.0"}}
+         ]}
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/pipelines",
+    "method": "GET",
+    "path": "/crm/v3/pipelines/deals/default",
+    "body": {"id": "default", "label": "Sales Pipeline", "displayOrder": 0, "archived": false,
+      "stages": [
+        {"id": "qualifiedtobuy", "label": "Qualified to buy", "displayOrder": 0, "metadata": {"isClosed": "false", "probability": "0.2"}},
+        {"id": "contractsent", "label": "Contract sent", "displayOrder": 1, "metadata": {"isClosed": "false", "probability": "0.9"}},
+        {"id": "closedwon", "label": "Closed won", "displayOrder": 3, "metadata": {"isClosed": "true", "probability": "1.0"}},
+        {"id": "closedlost", "label": "Closed lost", "displayOrder": 4, "metadata": {"isClosed": "true", "probability": "0.0"}}
+      ]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/search",
+    "method": "POST",
+    "path": "/crm/v3/objects/deals/search",
+    "request_body": {
+      "filterGroups": [{"filters": [{"propertyName": "pipeline", "operator": "EQ", "value": "default"}, {"propertyName": "dealstage", "operator": "EQ", "value": "contractsent"}]}],
+      "sorts": [{"propertyName": "closedate", "direction": "ASCENDING"}],
+      "properties": ["dealname", "amount", "deal_currency_code", "dealstage", "pipeline", "closedate", "createdate", "hs_lastmodifieddate", "hubspot_owner_id"],
+      "limit": 10
+    },
+    "body": {
+      "total": 1,
+      "results": [
+        {"id": "4451", "properties": {"dealname": "Biglytics renewal", "amount": "48000.00", "deal_currency_code": "USD", "dealstage": "contractsent", "pipeline": "default",
+         "closedate": "2026-12-15T17:00:00Z", "createdate": "2026-09-01T09:30:00Z"}}
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/search",
+    "method": "POST",
+    "path": "/crm/v3/objects/deals/search",
+    "request_body": {
+      "filterGroups": [{"filters": [{"propertyName": "pipeline", "operator": "EQ", "value": "default"}]}],
+      "sorts": [{"propertyName": "closedate", "direction": "ASCENDING"}],
+      "properties": ["dealname", "amount", "deal_currency_code", "dealstage", "pipeline", "closedate", "createdate", "hs_lastmodifieddate", "hubspot_owner_id"],
+      "limit": 200
+    },
+    "body": {
+      "total": 4,
+      "results": [
+        {"id": "4380", "properties": {"dealname": "Ridgeway pilot", "amount": "12000", "deal_currency_code": "USD", "dealstage": "closedwon", "pipeline": "default", "closedate": "2026-08-31T12:00:00Z", "createdate": "2026-07-01T12:00:00Z"}},
+        {"id": "4391", "properties": {"dealname": "Maple expansion", "amount": "5000.50", "deal_currency_code": "USD", "dealstage": "closedlost", "pipeline": "default", "closedate": "2026-09-15T12:00:00Z", "createdate": "2026-06-01T12:00:00Z"}},
+        {"id": "4451", "properties": {"dealname": "Biglytics renewal", "amount": "48000.00", "deal_currency_code": "USD", "dealstage": "contractsent", "pipeline": "default", "closedate": "2026-12-15T17:00:00Z", "createdate": "2026-09-01T09:30:00Z"}},
+        {"id": "4460", "properties": {"dealname": "Rex Media", "amount": "", "deal_currency_code": "USD", "dealstage": "qualifiedtobuy", "pipeline": "default", "closedate": "2027-01-31T17:00:00Z", "createdate": "2026-10-20T09:30:00Z"}}
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/marketing/emails/marketing-emails",
+    "method": "GET",
+    "path": "/marketing/v3/emails?limit=100&includeStats=true",
+    "body": {
+      "total": 1,
+      "results": [
+        {"id": "158730045", "name": "October product update", "subject": "What shipped in October", "state": "PUBLISHED", "publishDate": "2026-10-28T14:00:00Z",
+         "stats": {"counters": {"sent": 1200, "delivered": 1180, "open": 472, "click": 96, "bounce": 20, "unsubscribed": 4},
+                   "ratios": {"openratio": 40.0, "clickratio": 8.13}}}
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/usage-details#rate-limits",
+    "method": "GET",
+    "path": "/crm/v3/objects/contacts?limit=100&properties=email%2Cfirstname%2Clastname%2Cphone%2Ccompany%2Clifecyclestage&after=999",
+    "status": 429,
+    "body": {"status": "error", "message": "You have reached your secondly limit.", "errorType": "RATE_LIMIT", "category": "RATE_LIMITS"}
+  }
+]

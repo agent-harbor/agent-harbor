@@ -45,6 +45,7 @@ fn probe_fixtures() -> FixtureSet {
         status: 200,
         headers: vec![],
         body: json!({"ok": true, "items": [1, 2]}),
+        request_body: None,
     }])
 }
 
