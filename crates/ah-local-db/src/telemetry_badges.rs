@@ -94,6 +94,29 @@ fn not_feeding_predicate(column: &str, exclusions: &BadgeOrgExclusions) -> Strin
     }
 }
 
+/// When `observer`'s observation takes a ledger row over (moves it to
+/// `observer.org_id`): the row's organization no longer feeds the badge
+/// ([`not_feeding_predicate`]) and the observer's own does. An observation of
+/// an excluded organization takes nothing over (§2 "Organization of a row":
+/// a row moves to the next *feeding* session's organization), so a row
+/// counted under one hidden organization does not move to another that is
+/// hidden too and stay uncounted when the first is shown again. Bind
+/// [`takeover_binds`] in order after it.
+fn takeover_predicate(column: &str, observer: &BadgeObserver<'_>) -> String {
+    if observer.feeds() {
+        not_feeding_predicate(column, observer.exclusions)
+    } else {
+        "1 = 0".to_string()
+    }
+}
+
+/// The placeholders [`takeover_predicate`] binds: the excluded organizations
+/// when the observer's organization feeds the badge, none otherwise.
+fn takeover_binds<'b>(observer: &'b BadgeObserver<'_>) -> impl Iterator<Item = &'b str> {
+    let feeds = observer.feeds();
+    observer.exclusions.org_ids().filter(move |_| feeds)
+}
+
 /// The hosted badge service role (`specs/Hosted-Tenant-Isolation.md`, class
 /// B) of the deployment whose request role is `request_role`: the only
 /// principal that reaches the badge relations ([`HOSTED_BADGE_RELATIONS`]).
@@ -427,8 +450,12 @@ const PULL_REQUEST_COLUMNS: &str = "org_id, repo_fingerprint, forge_kind, pr_num
 /// or under no recorded organization, moves to `org_id` when this
 /// observation reaches it, so a commit that a feeding organization's session
 /// also observed keeps counting after another organization opts out or is
-/// hidden. The caller never records an observation of an excluded
-/// organization: those sessions are not replayed at all.
+/// hidden.
+///
+/// An observer whose own organization is excluded (a session of an
+/// organization the owner hid, recorded at recording ingest so that showing
+/// it again counts it) records new rows under that organization, where the
+/// rollup does not count them while it stays excluded, and takes no row over.
 #[derive(Debug, Clone, Copy)]
 pub struct BadgeObserver<'a> {
     /// The badge owner's user id.
@@ -439,6 +466,13 @@ pub struct BadgeObserver<'a> {
     pub exclusions: &'a BadgeOrgExclusions,
 }
 
+impl BadgeObserver<'_> {
+    /// Whether the observing session's organization feeds the owner's badge.
+    pub fn feeds(&self) -> bool {
+        self.exclusions.feeds(Some(self.org_id))
+    }
+}
+
 /// One session of a badge owner, and its organization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BadgeOwnedSession {
@@ -446,6 +480,17 @@ pub struct BadgeOwnedSession {
     pub session_id: String,
     /// The organization the session ran in (`sessions.org_id`).
     pub org_id: String,
+}
+
+/// Whose task one session belongs to: what the ledger write at recording
+/// ingest reads to find the session's badge owner (§ "Who the user is").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeSessionOwnership {
+    /// The organization the session ran in (`sessions.org_id`).
+    pub org_id: String,
+    /// The user who created the session's task (`tasks.created_by_user_id`),
+    /// `None` when the task records no creator (absent or blank).
+    pub created_by_user_id: Option<String>,
 }
 
 /// The per-user attribution ledger (`badge_attributed_commits`,
@@ -486,7 +531,7 @@ impl<'a> BadgeLedgerStore<'a> {
     ) -> Result<CommitLedgerOutcome> {
         let observed_at = to_i64(commit.observed_at, "observation time")?;
         let user_id = observer.user_id;
-        let not_feeding = not_feeding_predicate("org_id", observer.exclusions);
+        let not_feeding = takeover_predicate("org_id", observer);
         for _ in 0..LEDGER_WRITE_ATTEMPTS {
             // 1. The same commit id. A row recorded before its patch id was
             // known gains it here: the patch id arrives in an event of its
@@ -530,7 +575,7 @@ impl<'a> BadgeLedgerStore<'a> {
                 .bind(patch_id)
                 .bind(patch_id)
                 .bind(message_digest);
-            for excluded in observer.exclusions.org_ids() {
+            for excluded in takeover_binds(observer) {
                 query = query.bind(excluded);
             }
             let touched = query
@@ -589,7 +634,7 @@ impl<'a> BadgeLedgerStore<'a> {
                     .bind(observed_at)
                     .bind(observed_at)
                     .bind(message_digest);
-                for excluded in observer.exclusions.org_ids() {
+                for excluded in takeover_binds(observer) {
                     query = query.bind(excluded);
                 }
                 let moved = query
@@ -706,7 +751,7 @@ impl<'a> BadgeLedgerStore<'a> {
         let removed_org: Option<String> = removed.try_get("org_id")?;
         let removed_digest: Option<String> = removed.try_get("message_digest_sha256")?;
         // Every right-hand side reads the holder's old values.
-        let not_feeding = not_feeding_predicate("org_id", observer.exclusions);
+        let not_feeding = takeover_predicate("org_id", observer);
         let sql = portable_conn(
             &mut tx,
             &format!(
@@ -744,7 +789,7 @@ impl<'a> BadgeLedgerStore<'a> {
             .bind(first)
             .bind(removed_org.as_deref())
             .bind(removed_org.as_deref());
-        for excluded in observer.exclusions.org_ids() {
+        for excluded in takeover_binds(observer) {
             query = query.bind(excluded);
         }
         let merged = query
@@ -798,7 +843,7 @@ impl<'a> BadgeLedgerStore<'a> {
                 let Some(head) = head else {
                     return Ok(PullRequestLedgerOutcome::Ignored);
                 };
-                let not_feeding = not_feeding_predicate("org_id", observer.exclusions);
+                let not_feeding = takeover_predicate("org_id", observer);
                 let sql = portable(
                     self.pool,
                     &format!(
@@ -824,7 +869,7 @@ impl<'a> BadgeLedgerStore<'a> {
                     .bind(head)
                     .bind(observed_at)
                     .bind(observed_at);
-                for excluded in observer.exclusions.org_ids() {
+                for excluded in takeover_binds(observer) {
                     query = query.bind(excluded);
                 }
                 let updated = query
@@ -849,7 +894,7 @@ impl<'a> BadgeLedgerStore<'a> {
         // The DO UPDATE right-hand sides name the stored row by its table
         // name and the new values by `excluded`, the spelling SQLite and
         // PostgreSQL share.
-        let not_feeding = not_feeding_predicate("badge_attributed_prs.org_id", observer.exclusions);
+        let not_feeding = takeover_predicate("badge_attributed_prs.org_id", observer);
         let sql = portable(
             self.pool,
             &format!(
@@ -907,7 +952,7 @@ impl<'a> BadgeLedgerStore<'a> {
             .bind(opened_at)
             .bind(merged_at)
             .bind(observer.org_id);
-        for excluded in observer.exclusions.org_ids() {
+        for excluded in takeover_binds(observer) {
             query = query.bind(excluded);
         }
         query.execute(self.pool).await?;
@@ -1092,6 +1137,36 @@ impl<'a> BadgeLedgerStore<'a> {
                 })
             })
             .collect()
+    }
+
+    /// The organization of `session_id` and the creator of its task, read on
+    /// `conn`; `None` for a session that has no row, or whose task has none
+    /// (such a session belongs to no badge, as in [`Self::owned_sessions`]).
+    ///
+    /// It reads `sessions` and `tasks`, which the hosted badge service role
+    /// holds nothing on: the caller passes a connection that may read them —
+    /// on the hosted plane, the session organization's signed request
+    /// transaction — and writes the ledger on the badge pool.
+    pub async fn session_owner_on(
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+    ) -> Result<Option<BadgeSessionOwnership>> {
+        let sql = portable_conn(
+            conn,
+            "SELECT CAST(s.org_id AS TEXT) AS org_id, t.created_by_user_id AS created_by \
+             FROM sessions s JOIN tasks t ON t.id = s.task_id WHERE s.id = ?",
+        );
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(&mut *conn).await?;
+        row.map(|row| {
+            let created_by: Option<String> = row.try_get("created_by")?;
+            Ok(BadgeSessionOwnership {
+                org_id: row.try_get("org_id")?,
+                created_by_user_id: created_by
+                    .map(|user| user.trim().to_string())
+                    .filter(|user| !user.is_empty()),
+            })
+        })
+        .transpose()
     }
 
     /// The organizations `user_id`'s badge could include: those of the

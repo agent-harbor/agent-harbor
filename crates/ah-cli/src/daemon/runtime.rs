@@ -1705,6 +1705,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // The sessions whose launch narrowed the browser's network below
+        // their stored request keep it narrowed across a restart
+        // (`ah_rest_server::browser_network`). A ledger that cannot be read
+        // stops the daemon: without it those sessions' browsers would reach
+        // the network their sandboxes do not.
+        let narrowed_networks_ledger =
+            std::path::Path::new(&lease_db_path).with_file_name("browser-session-networks.json");
+        state
+            .direct_sessions
+            .narrowed_networks()
+            .persist_at(narrowed_networks_ledger.clone())
+            .with_context(|| {
+                format!(
+                    "reading the narrowed browser network ledger {}",
+                    narrowed_networks_ledger.display()
+                )
+            })?;
         // A session's `ah browser` runs its scripts in browser hosts this
         // daemon starts outside the session's sandbox
         // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`

@@ -42,7 +42,9 @@
 //! private, link-local and this host's own addresses, by the address it
 //! actually connects to, unless the profile's own site modes name the site
 //! (`electron-app/src/main/browser-automation/egress-proxy.ts`). The
-//! session's network is read from its record at each call: a stored
+//! session's network is read from its record at each call (narrowed by its
+//! launch when that launch narrowed its sandbox below the stored request,
+//! `crate::browser_network`): a stored
 //! session's `sandbox` configuration, or a direct launch's
 //! `--allow-network` (`crate::direct_sessions`).
 //!
@@ -281,8 +283,12 @@ pub async fn session_browser_network(
         .get_session(session_id)
         .await
         .map_err(|error| ServerError::Internal(format!("look up the session: {error:#}")))?;
+    let narrowed = state.direct_sessions.narrowed_networks().is_narrowed(session_id);
     let allow_network = match stored {
         Some(session) if session.session.status.is_terminal() => return Ok(None),
+        // The launch narrowed the network below the stored request (an
+        // Extras clamp, a Linux egress allowlist): `crate::browser_network`.
+        Some(_) if narrowed => false,
         // An unsandboxed session reaches the network itself; its browser
         // still gets only the public one.
         Some(session) => session
@@ -291,7 +297,7 @@ pub async fn session_browser_network(
             .as_ref()
             .is_none_or(|sandbox| sandbox.effective_allow_network()),
         None => match state.direct_sessions.allow_network(session_id) {
-            Some(allow_network) => allow_network,
+            Some(allow_network) => allow_network && !narrowed,
             None => return Ok(None),
         },
     };
@@ -346,6 +352,18 @@ pub fn spawn_session_reaper(state: AppState) -> Option<tokio::task::JoinHandle<(
                         "could not stop an ended session's browser instances; trying again"
                     ),
                 }
+            }
+            // An ended session's narrowed network is of no more use
+            // (`crate::browser_network`); drop it from the ledger.
+            let narrowed = state.direct_sessions.narrowed_networks();
+            let mut ended = std::collections::BTreeSet::new();
+            for session in narrowed.sessions() {
+                if session_has_ended(&state, &session).await == Some(true) {
+                    ended.insert(session);
+                }
+            }
+            if !ended.is_empty() {
+                narrowed.forget(|session| ended.contains(session));
             }
         }
     }))

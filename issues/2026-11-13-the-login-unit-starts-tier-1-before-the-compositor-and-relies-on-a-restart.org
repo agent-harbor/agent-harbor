@@ -1,0 +1,80 @@
+#+TITLE: The login unit starts Tier 1 before the compositor and relies on a restart
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-13
+  :observed_in: the x64 AppImage 0.6.17 built from bg-packaging (sha256 0571bc81b699839f979bbc1924f1f7c2b07db5acf8960f7bc6978559d1246930); just test-linux-appimage-runtime-incus, Incus Ubuntu 24.04 (systemd 255, sway 1.9 with Ubuntu's stock /etc/sway/config.d/50-systemd-user.conf)
+  :area: crates/ah-core/src/resident/autostart.rs (render_linux_systemd_unit: WantedBy=default.target, After=graphical-session.target); crates/ah-background (the winit backend start)
+  :END:
+
+* Observed
+
+  At every login of the Real runtime test (five logins over three runs, in
+  both the FUSE and the extract-and-run mode), the first start of
+  =agent-harbor-background.service= exits with status 1:
+
+  #+begin_example
+  Error: failed to create Slint launcher window
+  Caused by:
+      Could not initialize backend.
+      Error from Winit backend: Error initializing winit event loop: os error at .../winit-0.30.13/src/platform_impl/linux/mod.rs:765: neither WAYLAND_DISPLAY ...
+  agent-harbor-background.service: Main process exited, code=exited, status=1/FAILURE
+  agent-harbor-background.service: Scheduled restart job, restart counter is at 1.
+  #+end_example
+
+  =Restart=on-failure= starts it again 5 s later. By then the compositor has
+  imported =WAYLAND_DISPLAY= into the user manager, so the second start
+  shows the tray. The time from the session opening to the tray was 6.3 s to
+  7.3 s, most of it =RestartSec=.
+
+  The cause is ordering. pam_systemd starts =user@.service= when the session
+  opens, and the manager reaches =default.target=, which wants the unit, at
+  once. The compositor starts after that, and only then runs
+  =systemctl --user import-environment WAYLAND_DISPLAY ...=. The unit's
+  =After=graphical-session.target= orders nothing, because nothing starts
+  that target here: it orders only units in the same transaction
+  ([[https://www.freedesktop.org/software/systemd/man/latest/systemd.special.html#graphical-session.target][systemd.special(7)]]).
+
+* Expected
+
+  Auto-Daemonization.md §_Tier 1_ and specs/Agent-Harbor-GUI.md § "Background
+  Process Login Start From an AppImage", rule 4, expect the login start to
+  start Tier 1, not to fail first. A3 sets the start limit at five starts in
+  300 s. A compositor that takes longer than about 20 s to export its display
+  therefore leaves the unit failed with =start-limit-hit= and no tray for the
+  session. Every login also logs a failure.
+
+* Notes
+
+  This is the unit's ordering, which BPP-M2i did not change; the AppImage
+  registration only made it observable on a real login. Possible directions,
+  each needing a spec decision: =WantedBy=graphical-session.target= (started
+  only by sessions that start that target, which sway's stock config does
+  not), Tier 1 waiting for a display instead of exiting, or a
+  =ConditionEnvironment=WAYLAND_DISPLAY= plus a path or socket trigger.
+  Evidence: .result/test-logs/appimage-runtime-incus-uab3031p/evidence/04-fuse-relogin/journal.txt
+  and 11-extract-relogin/journal.txt, copied to the BPP-M2i scratchpad
+  (bpp-m2i-incus/run3).
+
+* Resolution (2026-11-13, BPP-M2i)
+
+  The operator decided "Bind to graphical-session" (approved in principle
+  2026-11-13; final text approved 2026-11-14 by Zahary Karadjov, as
+  written), and
+  specs/Agent-Harbor-GUI.md rule 4 now says so. The Background Process unit
+  has =After== and =PartOf=graphical-session.target=. =install= puts it in
+  =graphical-session.target= when the user manager reports that target
+  active, and keeps =default.target= in sessions that never start it (on
+  Ubuntu 24.04: Xfce, MATE, Cinnamon, Budgie, LXQt, LXDE, i3, sway). The
+  unit an earlier build wrote is stale and is rewritten, and its
+  =default.target.wants= link is removed. Code:
+  =crates/ah-core/src/resident/autostart.rs= (=LinuxStartTarget=,
+  =AutostartSpec::graphical_session=, =linux_start_target=) and
+  =crates/ah-background/src/autostart.rs= (both background specs). Tests:
+  =test_graphical_session_registration_binds_to_the_session_or_falls_back=
+  (ah-core; it did not compile before the change),
+  =install_binds_the_unit_to_the_graphical_session_when_the_session_has_one=
+  (ah-background) and the Incus test's =check_first_start= and
+  =check_clean_logout=. The fallback keeps this issue's behaviour where no
+  graphical-session target exists; it is documented as A18.
