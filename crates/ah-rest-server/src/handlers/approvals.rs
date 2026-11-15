@@ -49,7 +49,7 @@ use ah_rest_api_contract::{
     ApprovalDecisionRecord, ApprovalDecisionRequest, ApprovalDocument, ApprovalListQuery,
     ApprovalOutcome, ApprovalRequest, ApprovalRequestLinks, ApprovalRequestList, ApprovalStep,
     ApprovalStepKind, ApprovalSurface, ApprovalVerdict, CreateApprovalRequest, LoginStatus,
-    PendingGrant, SessionEvent, WithdrawApprovalRequest,
+    PendingGrant, PreparedOrder, SessionEvent, WithdrawApprovalRequest,
 };
 use axum::{
     Extension, Json,
@@ -554,14 +554,50 @@ pub(crate) async fn raise_approval(
     sdk: Option<&SdkAuthContext>,
     body: CreateApprovalRequest,
 ) -> ServerResult<LoginRequestRecord> {
+    // Boxed, as the raising below is: inlined, the request body it carries
+    // grows every caller's future past a test thread's stack
+    // (`granted_step_waits_cancel_window`).
+    Box::pin(raise_approval_with(
+        state,
+        tenant,
+        caller,
+        sdk,
+        body,
+        ApprovalExtras::default(),
+    ))
+    .await
+}
+
+/// What a server path that prepares a request itself adds to the document of
+/// the request it raises: never anything the requester's body supplies.
+#[derive(Debug, Default)]
+pub(crate) struct ApprovalExtras {
+    /// Categories a decider must hold besides the request's own.
+    pub also_requires: Vec<RequestCategory>,
+    /// The prepared compute order the request carries (FBAL-AREQ9).
+    pub order: Option<PreparedOrder>,
+}
+
+/// [`raise_approval`] with the document extras of a request the server
+/// prepared. A request that also requires another category is never covered by
+/// a capability grant: a grant is for one category, so the person who holds
+/// every required one decides it.
+pub(crate) async fn raise_approval_with(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    sdk: Option<&SdkAuthContext>,
+    body: CreateApprovalRequest,
+    extras: ApprovalExtras,
+) -> ServerResult<LoginRequestRecord> {
     // An agent's request belongs to the task and session its token is scoped
     // to; it cannot name another session and spend that session's grants.
     let session_id = request_session(state, tenant, caller, sdk, body.session_id.as_ref()).await?;
     let task_id = request_task(caller, body.task_id.as_ref())?;
     // Boxed: this future is awaited from long handler chains, and the check
     // above must not add its state to the stack of every caller's future.
-    Box::pin(raise_approval_for_session(
-        state, tenant, caller, session_id, task_id, body,
+    Box::pin(raise_approval_for_session_with(
+        state, tenant, caller, session_id, task_id, body, extras,
     ))
     .await
 }
@@ -577,6 +613,29 @@ pub(crate) async fn raise_approval_for_session(
     session_id: Option<String>,
     task_id: Option<String>,
     body: CreateApprovalRequest,
+) -> ServerResult<LoginRequestRecord> {
+    Box::pin(raise_approval_for_session_with(
+        state,
+        tenant,
+        caller,
+        session_id,
+        task_id,
+        body,
+        ApprovalExtras::default(),
+    ))
+    .await
+}
+
+/// [`raise_approval_for_session`] with the document extras of a request the
+/// server prepared ([`raise_approval_with`]).
+async fn raise_approval_for_session_with(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    session_id: Option<String>,
+    task_id: Option<String>,
+    body: CreateApprovalRequest,
+    extras: ApprovalExtras,
 ) -> ServerResult<LoginRequestRecord> {
     let category = parse_category(&body.category)?;
     let expires_at = parse_expiry(&body.expires_at)?;
@@ -621,6 +680,12 @@ pub(crate) async fn raise_approval_for_session(
         decision: None,
         covered_by: None,
         pending_grant: None,
+        also_requires: extras
+            .also_requires
+            .iter()
+            .map(|category| category.as_str().to_string())
+            .collect(),
+        order: extras.order.clone().map(Box::new),
         audit: vec![audit_entry(
             ApprovalAuditEvent::Raised,
             Some(caller),
@@ -644,7 +709,8 @@ pub(crate) async fn raise_approval_for_session(
     // A session's capability may cover the step; a step without a session has
     // no grants.
     let mut record = record;
-    if let Some(session_id) = record.session_id.clone() {
+    let coverable = extras.also_requires.is_empty();
+    if let Some(session_id) = record.session_id.clone().filter(|_| coverable) {
         let request_id = record.id.0.to_string();
         if let Some(covered) = reserve_cover(
             state,
@@ -1169,18 +1235,28 @@ pub async fn decide_approval_request(
         )
         .await);
     }
-    // Only a person holding the named grant may approve it.
-    if !caller_holds(&state, &tenant, &principal, category).await {
+    // Only a person holding the named grant, and every further one the request
+    // also requires (a lease needs legal.approve besides spend.approve), may
+    // approve it.
+    let mut required = vec![category];
+    for extra in &document.also_requires {
+        required.push(parse_category(extra)?);
+    }
+    let mut missing = None;
+    for needed in &required {
+        if !caller_holds(&state, &tenant, &principal, *needed).await {
+            missing = Some(*needed);
+            break;
+        }
+    }
+    if let Some(missing) = missing {
         return Err(refuse(
             &state,
             &tenant,
             &record,
             &caller,
             &document.category,
-            &format!(
-                "deciding this request needs the {} grant",
-                document.category
-            ),
+            &format!("deciding this request needs the {} grant", missing.as_str()),
         )
         .await);
     }

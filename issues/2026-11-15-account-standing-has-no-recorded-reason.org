@@ -50,7 +50,7 @@
   =credential_revoked=, =unknown=), a =reason= code, a human-readable =detail= (secret-free), =since=
   and =source= (the provider's usage body, a 403 fault, the second channel, the operator).
 
-  - Set automatically from those sources and by the operator (=ah credentials standing set=),
+  - Set automatically from those sources and by the operator (=ah accounts disable|enable=, specs/Account-Onboarding.md),
     cleared when the provider says active again (a verification after =since=), never cleared by
     a successful call to another endpoint.
   - Shown in =ah credentials status= and =list= (state, reason, since), in the REST picker

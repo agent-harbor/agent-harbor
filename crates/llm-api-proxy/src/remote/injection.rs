@@ -3927,6 +3927,15 @@ impl UpstreamRequestHooks for ConnectionInjection {
         strip_query_credentials(url);
     }
 
+    /// The capture session's Manager feed stage: in fleet mode this proxy's
+    /// interception answers a baseline's feed turns (`specs/Active-Proxy.md`
+    /// § "Journal-feed turns (Manager proxy-fed baseline)"). The stage runs
+    /// after [`Self::observe_agent_request`], so an answered turn still
+    /// records its conversation's account (decision Q119).
+    fn manager_feed(&self) -> Option<Arc<crate::manager_feed::FeedStage>> {
+        self.session.manager_feed()
+    }
+
     /// Step 4 of the shim's sequence, once per request the agent sent (never
     /// for a replay, a detour or an overload retry, which carry the headers
     /// the agent sent before the switch): whether a switched session adopted
