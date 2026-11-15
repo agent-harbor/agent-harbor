@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `google-analytics-search-console` Department
+# SaaS Connector (specs/Department-SaaS-Connectors.md, "Marketing, Growth &
+# CRM Connectors"; milestone M5).
+#
+# Pure telemetry: `forbidden_tools = ["*"]` forbids every tool outside the
+# read tier at the protocol floor, there is no write tier, and the
+# `google-analytics` handler of `ah-mcp-connector` offers no write tool.
+#
+# Not declared yet: `broker_only` (decision G), the scheduled `0 7 * * *`
+# CTR anomaly poll that would start `marketing-ops-cycle` (decision N), a
+# `service` key on [[credentials]] (decision H).
+name = "google-analytics-search-console"
+version = "1.0.0"
+title = "Google Analytics 4 & Search Console Connector (read-only)"
+description = "Strictly read-only GA4 acquisition and conversion reports, landing pages, Search Console queries, URL inspection and CTR regression detection."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/search-and-analytics-telemetry.md"
+
+[[mcp_servers]]
+name = "google-analytics"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["google-analytics", "--mode", "read-only"]
+
+[[credentials]]
+name = "google-analytics-oauth"
+kind = "oauth_subscription"
+scopes = [
+  "https://www.googleapis.com/auth/analytics.readonly",
+  "https://www.googleapis.com/auth/webmasters.readonly",
+]
+inject_as = { env = "GOOGLE_ANALYTICS_ACCESS_TOKEN" }
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/marketing/inbox/analytics"
+label = "Workspace directory for ingested GA4 and Search Console reports"
+
+[connector_policy]
+department = "marketing"
+allowed_egress_hosts = [
+  "analyticsdata.googleapis.com",
+  "searchconsole.googleapis.com",
+]
+shield_patterns = ["crm_contact_pii"]
+read_only_tools = [
+  "ga4.reports.run",
+  "ga4.reports.landing_pages",
+  "gsc.sites.list",
+  "gsc.search_analytics.query",
+  "gsc.url_inspection.inspect",
+  "gsc.ctr_anomalies.detect",
+]
+forbidden_tools = ["*"]
+
+[requires]
+mcp = true
+skills = true
+credentials = true

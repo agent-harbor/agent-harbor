@@ -1,0 +1,84 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/deals",
+    "method": "PATCH",
+    "path": "/crm/v3/objects/deals/4451",
+    "request_body": {
+      "properties": {
+        "dealstage": "closedwon"
+      }
+    },
+    "body": {
+      "id": "4451",
+      "properties": {
+        "dealname": "Biglytics renewal",
+        "amount": "48000.00",
+        "deal_currency_code": "USD",
+        "dealstage": "closedwon",
+        "pipeline": "default",
+        "closedate": "2026-12-15T17:00:00Z",
+        "createdate": "2026-09-01T09:30:00Z"
+      },
+      "createdAt": "2026-09-01T09:30:00Z",
+      "updatedAt": "2026-11-15T09:00:00Z",
+      "archived": false
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/notes",
+    "method": "POST",
+    "path": "/crm/v3/objects/notes",
+    "body": {
+      "id": "91230001",
+      "properties": {
+        "hs_note_body": "Call prep: renewal risk is pricing.",
+        "hs_timestamp": "2026-11-15T09:30:00Z"
+      },
+      "createdAt": "2026-11-15T09:30:01Z",
+      "archived": false
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/tasks",
+    "method": "POST",
+    "path": "/crm/v3/objects/tasks",
+    "body": {
+      "id": "91230002",
+      "properties": {
+        "hs_task_subject": "Send revised quote",
+        "hs_task_status": "NOT_STARTED",
+        "hs_timestamp": "2026-11-20T17:00:00Z"
+      },
+      "createdAt": "2026-11-15T09:30:02Z",
+      "archived": false
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/automation/sequences",
+    "method": "POST",
+    "path": "/automation/v4/sequences/enrollments?userId=77",
+    "body": {
+      "id": "3301",
+      "toObjectId": 512,
+      "sequenceId": "88001",
+      "enrolledAt": "2026-11-15T09:31:00Z",
+      "enrolledBy": 77
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.hubspot.com/docs/api/crm/deals",
+    "method": "PATCH",
+    "path": "/crm/v3/objects/deals/4452",
+    "status": 404,
+    "body": {
+      "status": "error",
+      "message": "Object not found.  objectId are usually numeric.",
+      "category": "OBJECT_NOT_FOUND"
+    }
+  }
+]

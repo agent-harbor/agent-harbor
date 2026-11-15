@@ -328,14 +328,15 @@ async fn the_binary_refuses_bad_command_lines_and_unknown_connectors_without_wri
             2,
             "unexpected argument",
         ),
-        // A connector this build does not serve (a marketing connector is
-        // M5's); the error lists what the test build serves: the finance
-        // connectors and the fixture.
+        // A connector this build does not serve (a legal connector is
+        // M6's); the error lists what the test build serves: the finance and
+        // marketing connectors and the fixture.
         (
-            &["hubspot", "--mode", "write-gated"],
+            &["notion", "--mode", "write-gated"],
             &[],
             2,
-            "unknown connector `hubspot`; this build serves: stripe, quickbooks, xero, mercury-brex, fixture",
+            "unknown connector `notion`; this build serves: stripe, quickbooks, xero, mercury-brex, \
+             hubspot, salesforce, google-analytics, cms-social, fixture",
         ),
         (
             &["fixture", "--mode", "read-only"],

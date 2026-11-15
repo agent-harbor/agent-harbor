@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks. The M4 connector server framework (`crates/ah-mcp-connector`) is implemented; its spec section awaits approval.
-  :last_updated: 2026-11-14
+  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks. The M4 connector server framework (`crates/ah-mcp-connector`) is implemented; its spec section awaits approval. The decision-independent parts of M4 (finance) and M5 (marketing and CRM: hubspot-crm, salesforce-crm, google-analytics-search-console, cms-social-publisher) are implemented with pending spec amendments; M5 adds the open items of the per-tenant host template (Salesforce, Ghost), Bluesky and providers without idempotency keys to its Outstanding Tasks, and M7e records the write scopes approved writes need.
+  :last_updated: 2026-11-15
   :current_milestone: M7
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
@@ -1257,6 +1257,20 @@
     decision I: an Extension's command run by the daemon outside any sandbox
     is new third-party code execution with the operator's authority.
 
+    Credential scopes for execution (recorded 2026-11-15 with M5): the M4
+    and M5 connector manifests request read scopes only, as the spec's
+    `stripe-finance` example does, so an approved write executed with the
+    session's credential would be refused by the provider. Executing
+    approved Stripe writes needs the restricted key's `refunds:write`,
+    `credit_notes:write` and `disputes:write` (refunds, credit notes, dispute
+    evidence); HubSpot needs `crm.objects.deals.write`,
+    `crm.objects.contacts.write` and `automation.sequences.enrollments.write`;
+    Webflow `cms:write`, X `tweet.write` and LinkedIn
+    `w_organization_social` (WordPress.com's `posts` scope covers both).
+
+*** Outstanding Tasks
+    - [ ] Decide where the write scopes come from before an approved write is executed (Implementation Details above): (a) add them to the connectors' `[[credentials]] scopes`, so the session's key can write and only the gateway stands between the agent and a write (today's design, the gateway being the consent boundary); (b) a second, write-scoped credential per connector that only the executor's process receives, never the session (it needs a manifest field, like decision L's server-only credential); (c) keep read-only session credentials and have the executor use the operator's own vault entry. Recommended: (b), so a sandbox escape past the gateway still holds only read scopes; it changes § Extension Manifest Schema and needs approval.
+
 ** M7f: Live Shielding of Connector Data
    :PROPERTIES:
    :status: planned
@@ -1651,19 +1665,114 @@
    :END:
 
 *** Deliverables
-    - [ ] Package `hubspot-crm`, `salesforce-crm`, `google-analytics-search-console`, `cms-social-publisher`, and the `marketing-suite` preset under `ah-lib/extensions/`. (The `marketing-suite` preset is blocked on decision K, the tiering of `cms-social-publisher`'s and `hubspot-crm`'s draft tools on decision P.)
-    - [ ] Implement the Marketing & CRM MCP connector handlers supporting HubSpot/Salesforce pipeline queries, GA4/Search Console CTR and funnel anomaly detection into `specs/Marketing/`, and Ghost/WordPress/Webflow/X/LinkedIn/Bluesky staging drafts vs `publication.approve`-gated live publishing. (The staging-draft half is blocked on decision P.)
+    - [x] Package `hubspot-crm`, `salesforce-crm`, `google-analytics-search-console` and `cms-social-publisher` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions, without the staging-draft tools (next item).
+    - [ ] (Blocked on decision P.) The staging-draft tools `wordpress.posts.create_draft`, `webflow.items.create_draft` (`cms-social-publisher`) and `hubspot.marketing_emails.create_draft` (`hubspot-crm`): their tier, and therefore whether they are listed, executed directly or held, and how their request is sent. Until P is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`), and no function sends a draft. `cms.preview.render`, which sends nothing, is the local preview.
+    - [ ] (Blocked on decision K.) Package the `marketing-suite` preset under `ah-lib/extensions/`.
+    - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) The `salesforce-crm` tenant egress host (`${options.<key>}` with a `.my.salesforce.com` suffix) and a Salesforce API base the `salesforce` handler can reach; until then it declares only `login.salesforce.com` and sends nothing. The same template would serve Ghost and self-hosted WordPress in `cms-social-publisher`.
+    - [x] Implement the Marketing & CRM MCP connector handlers (`hubspot`, `salesforce`, `google-analytics`, `cms-social`): HubSpot contacts, companies, deals, pipelines, deal search and a pipeline summary (stage funnel, amounts, win cycle); bounded structured SOQL with a 2000-row hard cap and a pipeline hygiene audit (Salesforce, in process only, above); GA4 reports and landing pages, Search Console sites, search analytics, URL inspection and CTR regression detection as a pure function; WordPress.com, Webflow, X and LinkedIn reads and a local preview renderer; and the write tools as transport-independent functions with the proposal id as idempotency key (deal stage, notes, tasks, sequence enrolment, opportunity stage, call-prep notes, live publication; staging drafts are decision P, above). The skills direct the agent to file records under `departments/marketing/inbox/` and findings into `specs/Marketing/`.
+    - [ ] (Unspecified; Outstanding Tasks.) Ghost and Bluesky publishing, sitemap inventory and broken-link verification, renewal risk summaries.
+    - [ ] (Blocked on decision I, M7e.) Execute an approved write-gated call through the write functions.
     - [ ] (Blocked on decisions L and N.) Wire `X-HubSpot-Signature-v3` webhook verification, Salesforce CDC polling, and Search Console CTR regression triggers.
 
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Marketing and CRM connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
+      summary: New section specifying the four marketing and CRM handlers. Modes, arguments and provider errors as for finance; each credential is a bearer value sent only to its own compile-time base, with one independent credential per CMS/social provider. `cms-social` serves WordPress.com, Webflow, X and LinkedIn only (Ghost and self-hosted WordPress wait for the tenant host template; Bluesky's credentials are not bearer values). The `salesforce` handler has no API base until the tenant host template lands, so it checks arguments and sends nothing. SOQL is built from a structured query (four objects, field-name grammar, AND-ed typed filters, escaped literals) with a `LIMIT` always present and at most 2000; GA4 reports are capped at 10000 rows, Search Console at 25000, HubSpot pipeline summaries at 1000 deals. It specifies the normalized record kinds, the pipeline summary funnel, the CTR regression rule, the local preview, that the staging-draft tools are in no tier, listed by no handler and sent by no function until decision P, and that every write routes to `publication.approve` as a function taking the proposal id, which no provider deduplicates, so results carry `provider_deduplicates: false` and only naturally idempotent writes are listed as such (how an executor learns that is part of decision I).
+      commits: 8ad7ebfd2a
+      approval: pending
+
 *** Verification
+    - test_name: each_marketing_connector_lists_exactly_its_manifest_tiers_in_each_mode
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: The built binary for hubspot, salesforce, google-analytics and cms-social lists exactly the packaged Extension's read tier in read-only mode and its read and write tiers in write-gated mode, in manifest order and never a forbidden tool; a write tool is -32602 in read-only mode and an unexecuted tool error in write-gated mode; nothing reaches the network
+      status: passing 2026-11-15
+    - test_name: hubspot_reads_replay_the_documented_endpoints_and_summarise_the_pipeline
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: Through the binary and a TLS-intercepting proxy replaying hand-authored fixtures from HubSpot's API reference, contacts, companies and deals are read with their property lists and after-cursor paging, pipelines in display order, a stage-filtered deal search, a pipeline summary (counts, exact amounts, funnel reached and conversion, win cycle) and email statistics; a 429 is a tool error with HubSpot's status; malformed arguments are -32602 with nothing sent
+      status: passing 2026-11-15
+      allowed_mocks: The intercepting proxy stands in for the M7c broker and replays the HubSpot API; the binary, TLS and certificate checks are real
+    - test_name: ga4_and_search_console_reads_reach_each_api_and_detect_ctr_regressions
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: GA4 runReport requests reach analyticsdata.googleapis.com with the exact body and are normalized to named columns and rows with offset paging; Search Console sites, a two-dimension query, URL inspection and a two-period CTR regression check reach searchconsole.googleapis.com with the site URL percent-encoded as one segment; only the page whose CTR fell 60 % on enough impressions is reported; bad property ids, inverted ranges, non-identifier metric names, oversized limits and malformed sites are -32602
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the GA4 Data and Search Console APIs
+    - test_name: cms_and_social_reads_reach_each_provider_with_its_own_token_and_previews_stay_local
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: WordPress.com scheduled posts, Webflow items, X posts with engagement and LinkedIn posts (with the LinkedIn-Version header) each reach only their own host with their own token; the X and WordPress previews send nothing and escape HTML; malformed sites, ids, URNs and channels are -32602
+      status: passing 2026-11-15
+      allowed_mocks: As above, replaying the WordPress.com, Webflow, X and LinkedIn APIs
+    - test_name: the_salesforce_connector_checks_queries_but_sends_nothing_without_a_tenant_host
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: With the credential present, valid Salesforce reads are tool errors saying nothing was sent and no tunnel is opened, while an object outside the four, a limit over 2000 and a raw soql argument are -32602
+      status: passing 2026-11-15
+    - test_name: a_missing_marketing_credential_is_a_tool_error_and_sends_nothing
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: Without HUBSPOT_ACCESS_TOKEN the connector lists its tools, a call is a tool error naming the variable and no tunnel opens; with only the X token, WordPress.com tools fail the same way and the X read works
+      status: passing 2026-11-15
+    - test_name: hubspot_writes_send_exactly_the_approved_crm_change
+      file: crates/ah-mcp-connector/tests/marketing_write_functions.rs
+      description: In process against the fixture-replay server, update_deal_stage PATCHes only dealstage, create_note and create_task POST their properties with UTC timestamps and HubSpot-defined association types, the sequence enrolment sends exactly its body, each result carries the idempotency key with provider_deduplicates false, a 404 is a tool error, and bad keys, ids, unknown arguments, missing associations, bad instants, priorities, blank subjects and sender addresses send nothing
+      status: passing 2026-11-15
+      allowed_mocks: The fixture-replay server stands in for the HubSpot API (hand-authored answers); the functions, client and sockets are real
+    - test_name: salesforce_queries_are_bounded_and_writes_send_exactly_the_approved_change
+      file: crates/ah-mcp-connector/tests/marketing_write_functions.rs
+      description: A structured query is sent as one escaped SOQL statement with its LIMIT and normalized without attributes; the handler given a client runs the hygiene audit and flags the overdue and the stale, incomplete opportunity; the stage update PATCHes StageName and NextStep and the note POSTs ParentId, Title and Body; a raw soql argument, a limit over 2000, malformed ids, an oversized title and a bad key send nothing
+      status: passing 2026-11-15
+      allowed_mocks: As above, for the Salesforce REST API
+    - test_name: cms_and_social_publications_send_exactly_the_approved_content
+      file: crates/ah-mcp-connector/tests/marketing_write_functions.rs
+      description: The publication of an existing WordPress.com draft by id and a scheduled new post (status future, date_gmt in UTC); a Webflow item publication; an X post; and a public LinkedIn post send exactly their bodies; both a draft id and content, bad sites, slugs, schedules, duplicate item ids, a 281-character post, a bad reply id or author and a bad key send nothing (no function creates a staging draft: decision P)
+      status: passing 2026-11-15
+      allowed_mocks: As above, for the WordPress.com, Webflow, X and LinkedIn APIs
+    - test_name: the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publication
+      file: crates/ah-mcp-connector/tests/marketing_gateway_policy.rs
+      description: The production gateway proxy (run_proxy) with the policy load_connector_policy resolves from the built-in cms-social-publisher, in front of the built binary: tools/list is the read and write tiers; a scheduled-queue read reaches WordPress.com with the placeholder credential; a post deletion is refused by the gateway; a publication is held by a real REST server as a pending publication.approve proposal with no amount, its artifact under departments/marketing/outbox/posts in the session's workspace; a staging draft (wordpress.posts.create_draft, in no tier while decision P is open) is refused as unclassified with no proposal; and WordPress.com saw only the read
+      status: passing 2026-11-15
+      allowed_mocks: The intercepting proxy replays the WordPress.com API; the REST server is the RestHarness with a stand-in task controller, as in connector_gateway_cli.rs
+    - test_name: test_marketing_connector_packages_load_and_validate
+      file: crates/ah-extensions/src/builtin.rs
+      description: The four packages resolve from the embedded tier and validate as marketing saas-connectors that are not enabled by default, start ah-mcp-connector <handler> --mode with exactly that grammar, list exact egress hosts, inject every credential as an environment variable, and ship a README and skills whose option references resolve
+      status: passing 2026-11-15
+    - test_name: test_marketing_connector_tiers_and_read_only_floor
+      file: crates/ah-extensions/src/builtin.rs
+      description: Each package's read and write tiers are exactly the M5 lists and every read tool is read-only to the gateway; google-analytics-search-console forbids "*" with no write tier, runs read-only with no mode option, refuses unlisted tools by the catch-all, and a write tier added to it fails validation
+      status: passing 2026-11-15
+    - test_name: test_marketing_write_tools_route_to_publication_approve
+      file: crates/ah-extensions/src/builtin.rs
+      description: Every write tool of hubspot-crm, salesforce-crm and cms-social-publisher, sequence enrolment included, routes to publication.approve with no amount field under the marketing outbox and is held under that rule; every forbidden tool (bulk contact archive, deletions) is refused by name
+      status: passing 2026-11-15
+    - test_name: test_marketing_egress_hosts_are_the_fixed_documented_hosts
+      file: crates/ah-extensions/src/builtin.rs
+      description: The egress hosts are exactly the fixed hosts of each handler's compile-time bases, salesforce-crm declares only login.salesforce.com, and a ${options.…} tenant host template still fails validation
+      status: passing 2026-11-15
+    - test_name: test_marketing_shield_patterns_resolve_in_the_department_registry
+      file: crates/ah-extensions/src/builtin.rs
+      description: Every shield_patterns name of the four connectors resolves in the ah-active-proxy department registry, and the two CRM connectors shield crm_contact_pii
+      status: passing 2026-11-15
+    - test_name: test_with_expands_each_marketing_connector
+      file: crates/ah-extensions/src/builtin.rs
+      description: --with through the layered store resolves each marketing connector to itself, all four in request order with a duplicate folded and a version pin kept, and still refuses the unpackaged marketing-suite listing the four as known
+      status: passing 2026-11-15
+    - test_name: test_decision_c_refuses_each_credentialed_write_gated_marketing_connector
+      file: crates/ah-extensions/src/builtin.rs
+      description: The launch refusal of decision C refuses hubspot-crm, salesforce-crm and cms-social-publisher naming each first credential, lets google-analytics-search-console launch, and refuses a launch combining it with hubspot-crm
+      status: passing 2026-11-15
     - test_name: test_marketing_connectors_allow_staging_drafts_and_gate_live_publication
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that cms-social-publisher and hubspot-crm allow reading pipelines and creating local/staging previews while intercepting live publish and sequence-enrollment calls into publication.approve proposals (whether a staging draft on the external system is allowed or held is decision P; the test moves with it)
+      description: Verifies that cms-social-publisher and hubspot-crm allow reading pipelines and creating local/staging previews while intercepting live publish and sequence-enrollment calls into publication.approve proposals (blocked on decision P: whether a staging draft on the external system is allowed or held; until then the two tests below assert that the drafts are in no tier and never run)
       status: pending
+    - test_name: staging_draft_tools_are_in_no_tier_and_never_run
+      file: crates/ah-mcp-connector/tests/marketing_connectors.rs
+      description: The built binary for hubspot and cms-social, in both modes and with the credential present, lists none of wordpress.posts.create_draft, webflow.items.create_draft and hubspot.marketing_emails.create_draft, answers a valid call of each -32602 and sends nothing; no manifest tier names them (decision P)
+      status: passing 2026-11-15
+    - test_name: test_marketing_staging_drafts_are_unclassified_until_decision_p
+      file: crates/ah-extensions/src/builtin.rs
+      description: No tier of hubspot-crm or cms-social-publisher names a staging-draft tool, so the gateway decision for each is Forbidden(Unlisted); cms.preview.render stays read-only
+      status: passing 2026-11-15
 
     - test_name: test_search_console_anomaly_poll_and_hubspot_webhook_trigger_workflows
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that X-HubSpot-Signature-v3 webhooks and GA4/GSC CTR anomaly polls emit typed trigger events for the marketing-ops-cycle workflow
+      description: Verifies that X-HubSpot-Signature-v3 webhooks and GA4/GSC CTR anomaly polls emit typed trigger events for the marketing-ops-cycle workflow (blocked on decisions L and N)
       status: pending
 
 *** Implementation Details
@@ -1677,27 +1786,106 @@
     `validate_egress_host` and end in a manifest-declared suffix
     (`.my.salesforce.com`). Extend `ConnectorPolicy::validate` and the broker's
     resolution accordingly, with a test that a workspace-scope value and an
-    off-suffix value are refused.
+    off-suffix value are refused. Not implemented yet (2026-11-15): the rule
+    is pending approval, so `salesforce-crm` declares only
+    `login.salesforce.com` (Outstanding Tasks).
 
     Integrate the Marketing connectors with `ah-lib/skills/Marketing-Operations.md`
     and `ah-lib/workflows/marketing-ops-cycle.md` so every outward claim cites
     the workspace's evidence-tagged knowledge base.
+
+    Built (2026-11-15, the decision-independent part, modelled on M4):
+    - The four packages are built-in Extensions in `ah-lib/extensions/`
+      (manifest, one skill, README), department `marketing`. Tool tiers,
+      `publication.approve` rules (no `amount_field`, artifact directories
+      under `departments/marketing/outbox/`), egress hosts and
+      `shield_patterns` (`crm_contact_pii`, resolving in the department
+      registry) are as the M5 tests list. `google-analytics-search-console`
+      is `forbidden_tools = ["*"]` with no write tier and a fixed `--mode
+      read-only`; the other three have the `access_mode` option. Deliberately
+      not declared, as in M4: `broker_only` (G), `[[trigger_adapters]]` (L,
+      N), a `service` key on `[[credentials]]` (H), the `marketing-suite`
+      preset (K). The manifests request read scopes; the write scopes M7e
+      needs are named in each manifest's header comment.
+    - Handlers: `crates/ah-mcp-connector/src/connectors/{hubspot,salesforce,
+      google_analytics,cms_social}.rs`, registered in `registry.rs`, over a
+      shared bearer-JSON client `JsonApi` (`support.rs`). Each API base is a
+      `const`; `google-analytics` has two clients and `cms-social` four, each
+      with its own credential. The pure functions `summarize_pipeline`,
+      `build_soql`, `hygiene_findings`, `detect_ctr_anomalies` and
+      `render_preview` carry the logic and have unit tests in their modules.
+      The Salesforce handler is built with no client (`api: None`), so its
+      calls are tool errors that send nothing; the read and write functions
+      take a `JsonApi` and are exercised in process.
+    - Staging drafts (decision P): `wordpress.posts.create_draft`,
+      `webflow.items.create_draft` and `hubspot.marketing_emails.create_draft`
+      are in no manifest tier, so the gateway refuses them as unclassified;
+      the handlers list them in no mode (`STAGING_DRAFT_TOOLS` names them),
+      so the server answers `-32602`; and no write function creates a draft,
+      because how one is sent (directly, or as an approved proposal's
+      execution with an idempotency key) depends on P's option. An earlier
+      draft of this work classified them write-gated (P's recommended
+      option); that was reverted, since an open decision is not picked
+      ahead of the operator.
+    - Write functions return `{record, raw, idempotency: {key,
+      provider_deduplicates: false}}`: none of these providers takes an
+      idempotency key. Each module lists `IDEMPOTENT_WRITE_TOOLS` (HubSpot and
+      Salesforce stage updates, Webflow item publication) as information
+      about the providers; nothing consumes the lists, and how an executor
+      learns that a write is idempotent is part of decision I (M7e).
+    - Test support: a fixture may name the `request_body` it answers (two
+      calls of one endpoint that differ only in their body, such as a search
+      or two report periods), a `204` is written without a body, and the
+      fixture loader and the proxied connector `Session` moved into
+      `tests/common` for both the finance and marketing suites.
+    - Verified 2026-11-15 (uncommitted tree): `just test-rust-package-focused`
+      ah-mcp-connector 56/56, ah-extensions 245/245, and the ah-cli
+      selection (`connector_gateway_cli`, `extras::gateway`,
+      `workspace_cmd::tests`, `with_expansion`) 43/43; clippy `-D warnings`
+      on the three packages clean; the pre-commit hooks pass on every
+      changed file; `cargo fmt --all --check` fails only on the upstream
+      `crates/ah-cli/tests/daemon_installed_version_activation.rs`.
+    - The `ah-cli` `workspace init --with` test named `cms-social-publisher`
+      as a connector no store holds; it is built in now, so the test names
+      `docusign-pandadoc-legal` (M6), also recommended by
+      `solo-full-company`. The `stdio_server` usage test names `notion` as
+      the unserved connector.
 
 *** Key Source Files
     - ah-lib/extensions/hubspot-crm/extension.toml - HubSpot CRM connector manifest and skill
     - ah-lib/extensions/salesforce-crm/extension.toml - Salesforce CRM connector manifest and skill
     - ah-lib/extensions/google-analytics-search-console/extension.toml - GA4 & GSC telemetry connector
     - ah-lib/extensions/cms-social-publisher/extension.toml - CMS & social publishing connector
-    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle
+    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle (not yet: decision K)
     - ah-lib/skills/Marketing-Operations.md - Marketing operating loop skill
+    - crates/ah-mcp-connector/src/connectors/hubspot.rs - `hubspot` handler, `summarize_pipeline`, write functions
+    - crates/ah-mcp-connector/src/connectors/salesforce.rs - `salesforce` handler, `build_soql`, `hygiene_findings`, write functions
+    - crates/ah-mcp-connector/src/connectors/google_analytics.rs - `google-analytics` read-only handler, `detect_ctr_anomalies`
+    - crates/ah-mcp-connector/src/connectors/cms_social.rs - `cms-social` handler, `render_preview`, write functions
+    - crates/ah-mcp-connector/src/connectors/support.rs - `JsonApi`, `write_output` and the shared argument checks
+    - crates/ah-mcp-connector/src/test_support.rs - Fixture `request_body` matching
+    - crates/ah-mcp-connector/tests/common/mod.rs - Fixture loader and the proxied connector `Session`
+    - crates/ah-mcp-connector/tests/marketing_connectors.rs - The four connectors through the binary
+    - crates/ah-mcp-connector/tests/marketing_write_functions.rs - The write functions and Salesforce reads in process
+    - crates/ah-mcp-connector/tests/marketing_gateway_policy.rs - The packaged cms-social-publisher policy through the production gateway
+    - crates/ah-mcp-connector/tests/fixtures/marketing/ - Hand-authored provider fixtures
+    - crates/ah-extensions/src/builtin.rs - `marketing_connector_tests`
 
 *** Outstanding Tasks
     Open operator decisions, relayed to the operator by fm-mgr on 2026-11-14
     with the recommendations given; the answers are pending.
     - [ ] Decision K (blocks the `marketing-suite` preset): the preset `depends_on` the `marketing-operations` practice, which no Extension provides, so `--with marketing-suite` is refused by § `--with` Selection item 2. Options and recommendation under M4's Outstanding Tasks (recommended: package the practice as an Extension wrapping `ah-lib/skills/Marketing-Operations.md`).
     - [ ] Decision L (blocks the `X-HubSpot-Signature-v3` webhook): where webhook deliveries are received and which process holds the signing secret; `[[trigger_adapters]]` names no secret credential. Options and recommendation under M4's Outstanding Tasks (recommended: GW8's webhook intake with a server-only `credential` reference).
-    - [ ] Decision N (blocks the Salesforce CDC poll on `OpportunityChangeEvent` and the Search Console `0 7 * * *` CTR anomaly poll): the polling adapter schema (schedule, cursor, the read tool it calls), which § Manifest Validation Rules leaves to M4. Options and recommendation under M4's Outstanding Tasks.
-    - [ ] Decision P (blocks the staging-draft tools of `cms-social-publisher` and HubSpot's marketing email draft creation, and the first Verification entry): is a staging draft read-only or write-gated? § Read-Only Default vs. Write-Gated Tool Policies defines `read_only_tools` as tools "that only query or export state" and `write_gated_tools` as tools "that mutate external state or send outward communications"; a draft uploaded to Ghost, WordPress, Webflow or HubSpot mutates the external system (it creates a record there, outside the workspace and outside any later approval). Yet the catalog lists "Staging draft upload (unrestricted preview)" in the write-gated column, and this milestone's first Verification entry has the connectors "allow ... creating local/staging previews". Options: (a) write-gated: drafts on the external system go through `publication.approve` like live publishing (the test changes: only a local preview rendered into the workspace runs without approval, and it needs no SaaS tool); (b) read-only: amend the tier definition to admit tools that create unpublished drafts on a staging or preview target, and require the connector to refuse a draft call aimed at a production target; (c) a fourth tier for reversible external writes, with its own audit but no approval. Recommended: (a), which follows the tier definition as written and needs no schema change; (b) or (c) would widen what runs without consent and needs a spec change.
+    - [ ] Decision N (blocks the Salesforce CDC poll on `OpportunityChangeEvent` and the Search Console `0 7 * * *` CTR anomaly poll): the polling adapter schema (schedule, cursor, the read tool it calls), which § Manifest Validation Rules leaves to M4. Options and recommendation under M4's Outstanding Tasks. The poll would call `gsc.ctr_anomalies.detect`, which exists.
+    - [ ] Decision P (blocks the staging-draft tools of `cms-social-publisher` and HubSpot's marketing email draft creation, and the first Verification entry): is a staging draft read-only or write-gated? § Read-Only Default vs. Write-Gated Tool Policies defines `read_only_tools` as tools "that only query or export state" and `write_gated_tools` as tools "that mutate external state or send outward communications"; a draft uploaded to Ghost, WordPress, Webflow or HubSpot mutates the external system (it creates a record there, outside the workspace and outside any later approval). Yet the catalog lists "Staging draft upload (unrestricted preview)" in the write-gated column, and this milestone's first Verification entry has the connectors "allow ... creating local/staging previews". Options: (a) write-gated: drafts on the external system go through `publication.approve` like live publishing (the test changes: only a local preview rendered into the workspace runs without approval, and it needs no SaaS tool); (b) read-only: amend the tier definition to admit tools that create unpublished drafts on a staging or preview target, and require the connector to refuse a draft call aimed at a production target; (c) a fourth tier for reversible external writes, with its own audit but no approval. Recommended: (a), which follows the tier definition as written and needs no schema change; (b) or (c) would widen what runs without consent and needs a spec change. Not built (2026-11-15): the three draft tools are in no tier, listed by no handler and sent by no function (Implementation Details); `cms.preview.render` is the local preview, a read tool that sends nothing. Once P is decided the tools are added to the chosen tier, the handlers' lists and, with the request shape that option implies, a send function.
+    Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:
+    - [ ] Approve and implement the per-tenant egress host template (§ Manifest Validation Rules, agent-proposed): until then `salesforce-crm` declares only `login.salesforce.com` and its handler sends nothing. Implementing it also needs a spec rule for the handler side, which § The connector server does not have: how a connector's API base may be the resolved tenant host (today a base is a compile-time constant that nothing at run time changes). Options: (a) the gateway passes the resolved, suffix-checked host to the connector as part of its fixed command line (widening the closed `<connector> --mode` grammar by one validated argument); (b) the connector sends to a fixed placeholder origin and the broker (M7c) maps it to the tenant host it resolved; (c) per-tenant connectors are not built in. The same answer covers Ghost and self-hosted WordPress in `cms-social-publisher`.
+    - [ ] Unspecified: Bluesky. Its app-password sessions are access JWTs that expire within hours and are refreshed at the user's PDS (`com.atproto.server.refreshSession`), and its OAuth tokens are DPoP-bound; neither is a long-lived bearer value the broker substitutes in a header. Options: a broker-side session refresher for atproto, or leaving Bluesky out of the catalog's deliverable.
+    - [ ] Unspecified: sitemap inventory and broken-link verification (catalog "Read-Only Capabilities" of `cms-social-publisher`). Both fetch arbitrary URLs of the site and of the pages it links to, which `allowed_egress_hosts` cannot express and a connector must not reach. Options: an agent-side fetch tool outside the connector, or a site-host option under the tenant host template.
+    - [ ] Unspecified: "renewal risk summaries" (catalog, `salesforce-crm`) has no definition of risk or of the fields it reads (renewal date fields are org-specific custom fields). The structured SOQL query and the hygiene audit cover the reads; a risk rule needs a spec.
+    - [ ] A launch needs every declared credential, so `cms-social-publisher` (four providers) cannot launch for an operator who uses only some of them; the same item as `mercury-brex-treasury` in M4. Options there (optional `[[credentials]]`, or one connector per provider).
+    - [ ] None of the marketing providers deduplicates by idempotency key, so the proposal id cannot make a retried publication or note safe. M7e's mapping (a lost answer is `ambiguous` unless the connector is declared idempotent) applies per tool here: each module's `IDEMPOTENT_WRITE_TOOLS` names the naturally idempotent ones. Whether the registration that declares idempotency is per tool is part of decision I.
+    - [ ] The HubSpot association type ids, the LinkedIn API version (`LINKEDIN_VERSION = "202610"`, which LinkedIn serves for about a year) and the Salesforce API version (`v61.0`) are constants in the handlers taken from the providers' documentation; a live check needs registered applications (the human step M7 already records for OAuth providers).
 
 ** M6: Built-In Legal & Knowledge Connectors (Google Workspace, Notion, DocuSign/PandaDoc) and WebUI Connector Hub
    :PROPERTIES:
