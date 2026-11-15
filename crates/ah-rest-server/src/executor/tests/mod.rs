@@ -15830,6 +15830,125 @@ async fn test_ni_m7_1_a_recorders_interrupted_keeps_a_stop_in_progress() -> anyh
     Ok(())
 }
 
+/// NI-M7 (1): an operator's stop or cancel of a CLI-launched session whose
+/// recorder control connection has not attached yet still reaches that
+/// recorder, as the first frame after its verdict when it attaches.
+///
+/// A recorder that starts the daemon itself connects its control link with
+/// backoff, so its agent can be running (and its row `running`) before the
+/// link attaches. The stop used to look for a connected recorder once, find
+/// none, settle the row `stopped` and leave the agent running: on macOS the
+/// daemon has no other way to stop a launch it did not start (measured by
+/// `launcher_session_priority`'s `…_sigterm_keeps_an_operators_stop`, two
+/// runs of three). The stop is delivered once, and not to a connection that
+/// attaches after the session was resumed. The stop and the attach race in
+/// production; here each order is driven deterministically.
+///
+/// The recorder's sender is the channel the daemon's recording aggregator
+/// hands the executor (`attach_recorder_control`), as in the
+/// recorder-control tests above; no process is involved because the
+/// executor owns none for a CLI-launched session.
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
+-> anyhow::Result<()> {
+    let accepted = TaskManagerMessage::RecorderControlVerdict(
+        ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+    );
+    let stop = TaskManagerMessage::Signal(libc::SIGTERM as u32);
+    // (cancel instead of stop, resumed before the recorder attaches, stopped
+    // at all)
+    for (cancel, resumed, stopped) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let case = format!("cancel: {cancel}, resumed: {resumed}, stopped: {stopped}");
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        if stopped {
+            if cancel {
+                executor.cancel_task(&session_id).await?;
+            } else {
+                executor.stop_task(&session_id).await?;
+            }
+        }
+        if resumed {
+            let mut session = store.get_session(&session_id).await?.expect("session");
+            session.session.status = SessionStatus::Running;
+            store.update_session(&session_id, &session).await?;
+        }
+
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+            .await?;
+        assert_eq!(recorder.recv().await, Some(accepted.clone()), "{case}");
+        let expect_stop = stopped && !resumed;
+        assert_eq!(
+            recorder.try_recv().ok(),
+            expect_stop.then(|| stop.clone()),
+            "the recorder is asked to stop exactly when a stop it missed still holds ({case})"
+        );
+
+        // The same recorder reconnecting is not asked again.
+        let (again, mut reconnected) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), again, None)
+            .await?;
+        assert_eq!(reconnected.recv().await, Some(accepted.clone()), "{case}");
+        assert!(
+            reconnected.try_recv().is_err(),
+            "the kept stop is delivered once ({case})"
+        );
+    }
+
+    // A kept stop is bounded: one older than `UNDELIVERED_RECORDER_STOP_TTL`
+    // (its recorder never attached in time) is not delivered, and is dropped
+    // from the map when the next stop is kept.
+    let (executor, _store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    executor.stop_task(&session_id).await?;
+    let expired = tokio::time::Instant::now()
+        .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
+        .expect("the host has been up longer than the bound");
+    executor
+        .undelivered_recorder_stops
+        .lock()
+        .await
+        .insert(session_id.clone(), expired);
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted.clone()));
+    assert!(
+        recorder.try_recv().is_err(),
+        "a stop kept longer than its bound is not delivered"
+    );
+    executor
+        .undelivered_recorder_stops
+        .lock()
+        .await
+        .insert("an-expired-session".to_string(), expired);
+    executor.keep_undelivered_stop(&session_id).await;
+    let kept = executor.undelivered_recorder_stops.lock().await;
+    assert!(
+        !kept.contains_key("an-expired-session") && kept.contains_key(&session_id),
+        "keeping a stop prunes the expired ones: {:?}",
+        kept.keys().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
 /// NI-M7 (1): the daemon's stop and its rate-limit park of a session it runs
 /// ask the session's recorder to stop over its task-manager connection
 /// before they retire its process. The recorder reads that frame as a stop
