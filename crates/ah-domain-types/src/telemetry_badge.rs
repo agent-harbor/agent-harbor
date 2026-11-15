@@ -39,6 +39,27 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 /// "Commits without a patch id"): 14 days, inclusive.
 pub const BADGE_MESSAGE_MATCH_WINDOW_SECS: u64 = 14 * SECONDS_PER_DAY;
 
+/// The longest badge handle, in characters (a GitHub login's limit, so a
+/// user can keep their forge handle).
+pub const BADGE_HANDLE_MAX_CHARS: usize = 39;
+
+/// `handle` in the one form a badge handle is stored and looked up in
+/// (§ "Configuration Schema", `handle`), or `None` when it is not a handle:
+/// 1 to [`BADGE_HANDLE_MAX_CHARS`] ASCII letters, digits, `-` and `_`,
+/// starting with a letter or digit, lowercased. Lowercasing makes `Zah` and
+/// `zah` one handle, so no user can take a look-alike of another's badge
+/// address; the narrow alphabet keeps the handle a single URL path segment
+/// that needs no encoding.
+pub fn normalize_badge_handle(handle: &str) -> Option<String> {
+    let valid = !handle.is_empty()
+        && handle.len() <= BADGE_HANDLE_MAX_CHARS
+        && handle.bytes().next().is_some_and(|first| first.is_ascii_alphanumeric())
+        && handle
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    valid.then(|| handle.to_ascii_lowercase())
+}
+
 /// One of the badge's rolling windows (§ "Rolling Windows").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BadgeWindow {
@@ -565,6 +586,31 @@ impl BadgeOrgInclusion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badge_handles_normalize_to_one_lowercase_url_segment() {
+        assert_eq!(normalize_badge_handle("zah").as_deref(), Some("zah"));
+        assert_eq!(
+            normalize_badge_handle("Zah_1-x").as_deref(),
+            Some("zah_1-x")
+        );
+        let longest = "a".repeat(BADGE_HANDLE_MAX_CHARS);
+        assert_eq!(normalize_badge_handle(&longest), Some(longest.clone()));
+        for refused in [
+            "",
+            "-zah",
+            "_zah",
+            "za h",
+            "zah/x",
+            "zah.svg",
+            "z\u{e9}",
+            "<zah>",
+            "zah\n",
+            &"a".repeat(BADGE_HANDLE_MAX_CHARS + 1),
+        ] {
+            assert_eq!(normalize_badge_handle(refused), None, "{refused:?}");
+        }
+    }
 
     #[test]
     fn forge_verified_requirement_narrows_the_counted_requests() {
