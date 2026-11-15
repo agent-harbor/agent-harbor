@@ -1,0 +1,89 @@
+{
+  "description": "Shared vectors of the weekly expiry (specs/Credentials-Management.md § Expiry-weighted ordering, MAS-AREQ7 \"Observation\"; milestone EWS5). Read by crates/ah-account-limits/src/expiry.rs and by webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts, so the server's rule and the view model's cannot drift apart. Each window is as served at now_ms. expected is null when the account has no account-wide weekly window with a reset time; days_to_reset is null for a reset that is not ahead. Invented data only.",
+  "now_ms": 1792584000000,
+  "vectors": [
+    {
+      "name": "three and a half days, 30 percent used",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": 30, "status": "ok", "reset_at_ms": 1792886400000, "window_seconds": 604800 }
+      ],
+      "expected": { "reset_at_ms": 1792886400000, "unspent_share": 0.7, "days_to_reset": 3.5, "bucket": "2-4" }
+    },
+    {
+      "name": "six hours left, 55 percent used",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": 55, "status": "ok", "reset_at_ms": 1792605600000, "window_seconds": 604800 }
+      ],
+      "expected": { "reset_at_ms": 1792605600000, "unspent_share": 0.45, "days_to_reset": 0.25, "bucket": "0-1" }
+    },
+    {
+      "name": "a day and a half",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": 10, "status": "ok", "reset_at_ms": 1792713600000, "window_seconds": 604800 }
+      ],
+      "expected": { "reset_at_ms": 1792713600000, "unspent_share": 0.9, "days_to_reset": 1.5, "bucket": "1-2" }
+    },
+    {
+      "name": "five days, nothing used",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": 0, "status": "ok", "reset_at_ms": 1793016000000, "window_seconds": 604800 }
+      ],
+      "expected": { "reset_at_ms": 1793016000000, "unspent_share": 1, "days_to_reset": 5, "bucket": "4-7" }
+    },
+    {
+      "name": "the weekly window is read, not the 5-hour one",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 80, "status": "ok", "reset_at_ms": 1792594800000, "window_seconds": 18000 },
+        { "window_kind": "weekly", "scope": "", "used_percent": 40, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800 }
+      ],
+      "expected": { "reset_at_ms": 1792843200000, "unspent_share": 0.6, "days_to_reset": 3, "bucket": "2-4" }
+    },
+    {
+      "name": "fully spent",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792670400000, "window_seconds": 604800 }
+      ],
+      "expected": { "reset_at_ms": 1792670400000, "unspent_share": 0, "days_to_reset": 1, "bucket": "1-2" }
+    },
+    {
+      "name": "no usage reading",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": null, "status": "unknown", "reset_at_ms": 1792670400000, "window_seconds": 604800 }
+      ],
+      "expected": { "reset_at_ms": 1792670400000, "unspent_share": null, "days_to_reset": 1, "bucket": "1-2" }
+    },
+    {
+      "name": "a rolled-over window has no days to its reset",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": 0, "status": "unknown", "reset_at_ms": 1792580400000, "window_seconds": 604800 }
+      ],
+      "expected": { "reset_at_ms": 1792580400000, "unspent_share": 1, "days_to_reset": null, "bucket": "unknown" }
+    },
+    {
+      "name": "only a 5-hour window",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 20, "status": "ok", "reset_at_ms": 1792594800000, "window_seconds": 18000 }
+      ],
+      "expected": null
+    },
+    {
+      "name": "only a scoped weekly window",
+      "windows": [
+        { "window_kind": "weekly", "scope": "opus", "used_percent": 20, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800 }
+      ],
+      "expected": null
+    },
+    {
+      "name": "a weekly window with no reset time",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": 20, "status": "ok", "reset_at_ms": null, "window_seconds": 604800 }
+      ],
+      "expected": null
+    },
+    {
+      "name": "no windows",
+      "windows": [],
+      "expected": null
+    }
+  ]
+}

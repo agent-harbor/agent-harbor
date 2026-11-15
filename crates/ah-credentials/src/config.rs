@@ -85,6 +85,12 @@ pub struct CredentialsConfig {
     #[serde(default)]
     pub proxy_auto_switch: bool,
 
+    /// `[credentials.selection]`: the scored selection's operator settings, of
+    /// which the local launcher reads the overdue boost's depletion target,
+    /// time constant and scale ([`Self::overdue_boost_settings`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<CredentialSelectionConfig>,
+
     /// `[credentials.minting]`: which accounts this device's daemon may mint
     /// a credential in unattended (`on-demand-accounts`,
     /// `specs/Vault-Account-Credentials-Operations.md` § Minting a credential
@@ -329,6 +335,17 @@ impl CredentialsConfig {
     /// enabling round-robin credential selection to continue from where it left off.
     pub fn rotation_state_file(&self) -> Result<PathBuf, crate::Error> {
         Ok(self.storage_dir()?.join("rotation-state.toml"))
+    }
+
+    /// The overdue boost's operator settings of `[credentials.selection.overdue-boost]`
+    /// (`MAS-AREQ7`): the defaults when unset, an error naming the key when the
+    /// table cannot be used.
+    pub fn overdue_boost_settings(
+        &self,
+    ) -> Result<crate::OverdueBoostSettings, crate::OverdueSettingsError> {
+        crate::OverdueBoostSettings::from_config(
+            self.selection.as_ref().and_then(|selection| selection.overdue_boost.as_ref()),
+        )
     }
 
     /// Get the default account for a given agent type
@@ -1112,6 +1129,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             ah_home_override: Some(ah_home.path().to_path_buf()),
@@ -1321,6 +1339,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
