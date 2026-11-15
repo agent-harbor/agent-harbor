@@ -17,7 +17,9 @@ convention that the team agrees to search.
    the archive). A defect that was fixed and came back is a **regression** and
    should say so; one closed as invalid or wont-fix already has an answer. Add to
    an existing record rather than opening a rival — a duplicate splits the record
-   and usually loses the newer evidence when one of the two is closed.
+   and usually loses the newer evidence when one of the two is closed. Adding is
+   appending: a dated entry that leaves what is already there as written,
+   whoever filed it.
 3. **Check it is not already planned.** If the work has a home in a milestone,
    plan, or roadmap entry, link to that instead of filing. **Issues are for what
    has no home yet.** This step rejects more candidate issues than any other, and
@@ -184,6 +186,15 @@ one is a body section wearing a property.
 
 Resolved issues are deleted, so the archive is git history. Run these against the
 repo you are filing in.
+
+A shallow clone has no archive: every command below comes back empty there, and
+an empty result looks like a clean one. Check first, and fetch the history if the
+answer is `true`.
+
+```sh
+# Is the history here at all? "true" means it is not: git fetch --unshallow
+git rev-parse --is-shallow-repository
+```
 
 ```sh
 # The ledger: every issue ever resolved, when, and the path history knows it by.

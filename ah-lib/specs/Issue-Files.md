@@ -1,7 +1,7 @@
 ---
 title: Issue Files Specification
 status: Draft, Needs-Implementation
-last_updated: 2026-11-14
+last_updated: 2026-11-15
 ---
 
 <!-- cspell:words beads uninvestigated misreadable unpushed checkability parentheticals unconfirmable -->
@@ -505,14 +505,21 @@ defect from a suspected one with a property read.
 
 A `provisional` record differs from an `open` one in three places:
 
-- **`:status:`** is `provisional`. While someone is writing the test that would
-  demonstrate the finding, the qualifier carries the claim —
-  `provisional (confirming: <pointer>)` — and `in_progress` stays reserved for
-  the fix.
+- **`:status:`** is `provisional`. The qualifier says what the record waits on,
+  in one of two conventional forms:
+  - `provisional (confirming: <pointer>, <date>)` while someone is writing the
+    test that would demonstrate the finding. The date is when the claim was
+    made, so that a claim nobody is working on can be seen and released.
+    `in_progress` stays reserved for the fix.
+  - `provisional (awaiting decision)` when no test can be written until the
+    owner chooses between the answers the record lists.
 - **`* Confirmation`** is required, after `* Related`, and non-empty. Before a
   test exists it says what would demonstrate the finding. Once a test fails for
   the stated reason it records the test's location, the commit it ran at, the
-  command, the platform and the failing output, and the record moves to `open`.
+  command, the platform, the failing output and what the test does not cover,
+  and the record moves to `open`. Where the test could not be committed to the
+  owning repository, the section carries it as a patch, in a source block, with
+  the commit the patch applies to.
 - **Three optional properties** are conventional after the required four:
   `:kind:`, `:severity:` and `:source:`. Their values are the guide's
   ([`Provisional-Issues.md`](../guides/Provisional-Issues.md) § "Writing a
@@ -550,7 +557,9 @@ newline. That is a second, structural reason for the bound.
   the specification clarification.
 - `provisional` → `open`: a test built to make the claimed failure happen fails
   for the stated reason, and `* Confirmation` records it. **This transition
-  makes the finding confirmable too.**
+  makes the finding confirmable too.** A session that confirms a finding and
+  goes on to fix it may write `in_progress` in the same commit: the record has
+  passed through `open`, and `* Confirmation` shows that it did.
 - `provisional` → _deleted_: the finding could not be demonstrated, duplicates
   another record, or is declined. The closure obligations apply in full.
 - `open` ↔ `in_progress`: work started or stopped.
