@@ -1292,10 +1292,9 @@ chip of item 3.
    checkbox changes the chips at once and writes the field; the field is read
    when the page loads. Unset, it is `true`, the TUI's default (SVSB-AREQ6).
    The TUI's `tui.status-bar.cost` setting is the TUI's own and is not shared
-   with it. Per-user storage is the requirement; in multi-tenant mode the store
-   is keyed by organization until it lands (milestone M12e), so the users of one
-   organization share the choice
-   ([issue](../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)).
+   with it. In multi-tenant mode the store keeps one document per organization
+   and authenticated user, so each user of an organization has a Show real cost
+   choice of their own.
 3. **Two places show cost.** The task details page's info row shows the chips
    and the popup
    ([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9),

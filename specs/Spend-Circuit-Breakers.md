@@ -303,6 +303,12 @@ product-owner = { monthly_usd = 500 }
    **Unpinned values.** Where no pin applies, the most local explicit value wins,
    so a developer's unpinned override may raise a default.
 
+   **Role and department caps.** A `[spend.departments.<slug>]` cap or an
+   `[[org.roles]]` budget cap is the smallest value that any layer declaring it
+   sets (`min`). The same holds for its `soft_warn_percent` and
+   `hard_limit_percent`; when no layer sets them, the organization's effective
+   thresholds apply. No layer can raise these caps, and pins do not change them.
+
    **Built-in defaults.** The least-trusted layer carries `soft_warn_percent = 80`,
    `hard_limit_percent = 100`, `subscription_accounting = "api_equivalent"` and
    `unpriced_model_policy = "refuse"`. A pin that overrides a built-in default is
@@ -496,6 +502,59 @@ The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
      evaluates `SpendEnforcer::check_dispatch_admission(scope, role_reservation)`.
    - Combines **committed spend** across all scopes with **active reservations** for
      in-flight sibling sub-sessions (`remaining - reserved >= required`).
+
+   **The check, exactly** (`crates/ah-llm-cost/src/spend.rs`). The signature is
+   `fn check_dispatch_admission(&self, scope, role_reservation)`, where `scope`
+   is a `&DispatchScope`, `role_reservation` a `&RoleReservation`, and the result
+   a `DispatchAdmission`. `DispatchScope` carries two slices of
+   `ScopeSpend` rows: `committed` (the ledger's window rollups) and `reserved`
+   (the in-flight reservations, in the same shape). `RoleReservation` is the work's
+   `role`, `model`, `usd_microdollars` (`None` when the model is unpriced) and
+   `tokens`. For every limit and unit, the work fits when
+   `committed + reserved + required <= cap × hard_limit_percent / 100`, in exact
+   integers. When several limits refuse, the most used one is reported
+   (`Refused { refusal, reserved, required }`). An unpriced reservation under a usd
+   cap is refused under `unpriced_model_policy`, as at the turn gate.
+
+   **The scopes a dispatch is weighed against.** The organization's calendar
+   windows, the campaign's `per_campaign` window, and the calendar and
+   `per_campaign` windows of the campaign's department and of the work's role.
+   The campaign's department is the owning team of its task, keyed by the team's
+   slug in `[spend.departments.<slug>]` and in the ledger. A dispatch also starts
+   a branch, so its reservation must fit the `per_branch` caps of its role, its
+   department and the organization's `[spend]` default. Nothing is reserved or
+   committed on a new branch, so those caps refuse work whose reservation alone
+   exceeds them.
+
+   **Which reservations count.** A reservation is held by a sub-session that a
+   dispatch admitted (one carrying an `sdk.role`) and that has not finished,
+   anywhere in the organization. It holds `estimate - spent`, floored at zero,
+   against the organization's calendar windows and the calendar windows of its
+   role and department. Its `per_campaign` reservation counts only against its
+   own campaign's caps. A campaign's root session and interactive sessions
+   reserve nothing; their spend counts once the ledger commits it. An `ask` and a
+   Manager turn are weighed with their estimate when they are admitted, but hold
+   no reservation while they run: an ask is recorded as a finished session once
+   it is answered, and a Manager turn is not a sub-session. Their spend, too,
+   counts once the ledger commits it. Hierarchical
+   admission is serialized per organization by an in-process lock. Like the
+   task-level lock, two daemons serving one organization can each over-admit by
+   one reservation.
+
+   **A Manager turn.** The server's evaluation scheduler admits every Manager turn
+   before the Manager is asked. The turn is a dispatch of the `manager` role into
+   the campaign of the session it evaluates. It needs the `manager` role's token
+   estimate and no USD. The turn runs on the Manager agent's model, which the
+   server does not price at dispatch, and the turn gate (Boundary 1) prices each of
+   its requests. So a usd cap refuses a Manager turn only once committed spend and
+   reservations have already filled it. A refused turn ends the evaluation as
+   deferred, with `budget_exhausted`: the Manager is not asked and nothing is
+   delivered. The gate is the `DispatchAdmitter` trait of `ah-manager-agent`. A
+   `ManagerAgentToolRegistry` given one (`set_dispatch_admitter`) admits every tool
+   call through it before the tool runs, so a refused call has no side effect. The
+   Manager's own SDK calls (`spawnSession`, `ask`, graph nodes) are dispatches in
+   their own right and pass the checks above.
+
 2. **Soft warning injection into Manager context**:
    - When any scope serving the campaign is between `soft_warn_percent` (80%) and
      `hard_limit_percent` (100%), the Manager's context reconstruction and
@@ -504,6 +563,29 @@ remainingUsd, remainingTokens }`.
    - The Manager receives a structured system notice instructing it to avoid
      speculative parallel forks, prefer targeted verification, or ask the human for
      a budget top-up early.
+
+   The warning is the most used scope-window at or above its `soft_warn_percent`
+   and below its hard threshold. In the Manager's decision prompt the notice comes
+   **last**, under a `# Spend notice` heading. The prompt's start is the cache key
+   of its prefix and the part a spawned Manager session's seed strips, so a notice
+   placed first would change both whenever a warning came or went.
+
+   `sdk.budget()` returns the task-level snapshot of
+   [Task-Orchestration-SDK.md](Task-Orchestration-SDK.md) §"Spend budget" with
+   three more fields:
+   - `scopes`: one row per configured cap and unit of the organization, the
+     campaign, the department and each role the campaign's sessions run as, and a
+     `per_branch` row for each in-flight sub-session of the campaign. Each row has
+     the fields `scope`, `window`, `sessionId?`, `unit`, `limit`, `spent`,
+     `reserved`, `usedPercent` and `status` (`"ok"`, `"warning"` or `"tripped"`).
+     `sessionId` appears on `per_branch` rows only. `spent` is committed spend and `reserved` counts the
+     organization's in-flight reservations against that cap.
+   - `warning`: the warning above, or `null`.
+   - `cache`: the fields `cacheReadTokens`, `cacheWriteTokens`,
+     `uncachedInputTokens` and `hitRatio`, over the campaign's captured requests. `hitRatio` is
+     `cacheRead / (cacheRead + cacheWrite + uncachedInput)`, and `null` before
+     any input.
+
 3. **Campaign-wide coordination on hard trip**:
    - When a campaign, role, department, or org hard cap trips while multiple sibling
      sub-sessions are running:
@@ -514,6 +596,17 @@ remainingUsd, remainingTokens }`.
      - One consolidated Smart Inbox approval item is created for the campaign (or
        higher scope) so the operator approves once to resume the campaign rather
        than playing whack-a-mole across ten sub-sessions.
+
+   **What pauses the graph.** A campaign, role, department or org cap that refuses
+   a graph node pauses the campaign's graph. The refused node and every node still
+   `pending` become `deferred`, each with the graph contract's typed error beside
+   its `reason`: an `error` object whose `error` is `"budget_exhausted"`, with its
+   `detail` and `budget`.
+   Running nodes are not stopped. A node refused only by the task-level ceiling, by
+   a new branch's `per_branch` cap or by an unpriced model is deferred alone,
+   because another node may still fit. The `PausedByBudget` transition of the
+   running sub-sessions and the consolidated approval item are specified below
+   (§"Graceful Pause, Smart Inbox Escalation, and Resumption Flow").
 
 ---
 

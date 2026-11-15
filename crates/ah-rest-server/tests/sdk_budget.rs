@@ -2168,3 +2168,856 @@ fn created_task_id(body: &Value) -> String {
         .unwrap_or_else(|| panic!("a created task carries its id: {body}"))
         .to_string()
 }
+
+// ---------------------------------------------------------------------------
+// M4: hierarchical dispatch admission (`specs/Spend-Circuit-Breakers.md`
+// §"Boundary 2"). Department caps come from the org layer's
+// `[spend.departments.<slug>]`, role caps from its `[[org.roles]]` budgets, and
+// committed spend from the ledger the proxies write, all opened here on the
+// same SQLite file the server uses.
+//
+// Mocks: none. Two fixtures are written straight to that database, each the
+// same row its production writer makes: the org configuration layer (what
+// `PUT /api/v1/config` stores) and the spend ledger (what the proxies' turn
+// settlement stores; the proxies are not running here). A task is put in a team
+// with SQL because the unauthenticated local server has no team context: a team
+// is selected by a signed-in user's `x-ah-team` header, which this harness does
+// not have, and the dispatch reads the team from the task row either way.
+// ---------------------------------------------------------------------------
+
+/// The model the implementation sessions run; priced, so no usd rule applies.
+const M4_MODEL: &str = "claude-sonnet-5-5";
+
+/// The department the M4 tasks belong to, by its team slug.
+const M4_DEPARTMENT: &str = "platform-engineering";
+
+/// The server's own database file, opened beside it.
+async fn open_server_db(db_path: &Path) -> anyhow::Result<ah_local_db::Database> {
+    use ah_local_db::{Database, PoolConfig};
+    Ok(Database::open_sqlite_path(db_path, &PoolConfig::default()).await?)
+}
+
+/// Replace the organization database layer's spend caps with `document`. The
+/// server reads the layer at each admission, so no restart is needed.
+async fn install_org_caps(db_path: &Path, document: Value) -> anyhow::Result<()> {
+    use ah_local_db::{ConfigFragmentsStore, FragmentScope, NewConfigFragment};
+    let db = open_server_db(db_path).await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    ConfigFragmentsStore::for_database(&db)
+        .upsert_fragment(
+            &org,
+            &NewConfigFragment {
+                scope: FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: "m4-caps".to_string(),
+                document,
+                enforced: Vec::new(),
+                updated_by: None,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// An `[[org.roles]]` entry of `role` whose budget is `budget`.
+fn role_budget(role: &str, budget: Value) -> Value {
+    json!({ "org": { "roles": [{ "id": role, "budget": budget }] } })
+}
+
+/// Make a new team with `slug` and move `task_id` into it.
+async fn assign_task_to_team(db_path: &Path, task_id: &str, slug: &str) -> anyhow::Result<()> {
+    let db = open_server_db(db_path).await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let team = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, ?, ?, 'active')")
+        .bind(&team)
+        .bind(&org)
+        .bind(slug)
+        .bind(slug)
+        .execute(db.pool())
+        .await?;
+    let moved = sqlx::query("UPDATE tasks SET team_id = ? WHERE id = ?")
+        .bind(&team)
+        .bind(task_id)
+        .execute(db.pool())
+        .await?;
+    anyhow::ensure!(
+        moved.rows_affected() == 1,
+        "task {task_id} is in the database"
+    );
+    Ok(())
+}
+
+/// Record one settled turn of `session_id` in the spend ledger, as the proxy
+/// does after a response completes, on the server's own database file.
+async fn record_ledger_turn(
+    db_path: &Path,
+    task_id: &str,
+    department: Option<&str>,
+    session_id: &str,
+    role: &str,
+    tokens: u64,
+) -> anyhow::Result<()> {
+    use ah_domain_types::spend::SpendTurnUsage;
+    use ah_local_db::{SpendLedgerStore, SpendRecordOutcome, SpendTurn, SpendTurnScopes};
+    let db = open_server_db(db_path).await?;
+    let outcome = SpendLedgerStore::new(db.pool())
+        .record_turn(&SpendTurn {
+            scopes: SpendTurnScopes {
+                org_id: ah_local_db::TenantContext::default().org_id().as_str().to_string(),
+                team_id: department.map(str::to_string),
+                campaign_id: Some(task_id.to_string()),
+                session_id: session_id.to_string(),
+                role: role.to_string(),
+            },
+            request_id: format!("{session_id}-{}", uuid::Uuid::new_v4()),
+            provider: "anthropic".to_string(),
+            model: M4_MODEL.to_string(),
+            credential_account: None,
+            usage: SpendTurnUsage {
+                uncached_input: tokens,
+                ..SpendTurnUsage::default()
+            },
+            cost_microdollars: None,
+            recorded_at_ms: chrono::Utc::now().timestamp_millis(),
+        })
+        .await?;
+    anyhow::ensure!(
+        matches!(outcome, SpendRecordOutcome::Recorded { .. }),
+        "the turn was recorded"
+    );
+    Ok(())
+}
+
+/// Two concurrent `spawnSession` calls of `role` into `task_id`. Returns how
+/// many were admitted and the loser's refusal body, if one was refused.
+async fn race_two_spawns(
+    server: &RunningServer,
+    token: &str,
+    task_id: &str,
+    role: &str,
+) -> anyhow::Result<(usize, Option<Value>)> {
+    let racers = (0..2).map(|index| {
+        let base_url = server.base_url.clone();
+        let token = token.to_string();
+        let task_id = task_id.to_string();
+        let role = role.to_string();
+        tokio::spawn(async move {
+            let response = Client::new()
+                .post(format!("{base_url}/api/v1/tasks/{task_id}/sub-sessions"))
+                .header("Authorization", format!("AhSdkToken {token}"))
+                .json(
+                    &json!({ "role": role, "prompt": format!("Implement the change ({index}).") }),
+                )
+                .send()
+                .await
+                .expect("the spawn request reaches the server");
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            (status, body)
+        })
+    });
+    let mut admitted = 0usize;
+    let mut refusal: Option<Value> = None;
+    for racer in futures::future::join_all(racers).await {
+        match racer? {
+            (StatusCode::CREATED, _) => admitted += 1,
+            (StatusCode::TOO_MANY_REQUESTS, body) => refusal = Some(body),
+            (other, body) => anyhow::bail!("a racing spawn answered {other}: {body}"),
+        }
+    }
+    Ok((admitted, refusal))
+}
+
+/// The ids of `task_id`'s sessions of `role`.
+async fn sessions_of_role(
+    server: &RunningServer,
+    task_id: &str,
+    role: &str,
+) -> anyhow::Result<Vec<String>> {
+    let sessions: Value = Client::new()
+        .get(server.api_url(&format!("/tasks/{task_id}/sessions")))
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(sessions["sessions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|session| session["role"] == role)
+        .filter_map(|session| session["id"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// `POST /api/v1/ask` with a one-provider prompt under `token`. Returns the
+/// status and the JSON body (`null` when the body is not JSON).
+async fn post_ask(server: &RunningServer, token: &str) -> anyhow::Result<(StatusCode, Value)> {
+    let response = Client::new()
+        .post(server.api_url("/ask"))
+        .header("Authorization", format!("AhSdkToken {token}"))
+        .json(&json!({ "prompt": "Is the refresh-token rotation safe?" }))
+        .send()
+        .await?;
+    let status = response.status();
+    Ok((status, response.json().await.unwrap_or(Value::Null)))
+}
+
+/// Assert `session_id` was not stopped to make room for anything.
+async fn assert_alive(server: &RunningServer, session_id: &str) {
+    let live = server.session_status(session_id).await;
+    assert!(
+        !matches!(live.as_str(), "failed" | "cancelled" | "stopped"),
+        "an admitted session must not be killed to make room: {live}"
+    );
+}
+
+/// Two concurrent `spawnSession` calls against a department's daily cap, and
+/// then a role's, each with room for one reservation, admit exactly one; the
+/// loser is refused with 429 `budget_exhausted` naming the department or the
+/// role, and the admitted sibling's reservation is what it counts. An `ask`
+/// into the department is refused while the sibling's reservation leaves no
+/// room for it, and admitted once the sibling finishes. Once the
+/// admitted session finishes with actual spend well below its reservation, the
+/// next spawn fits; once committed spend fills the cap, nothing does.
+#[tokio::test]
+async fn test_manager_dispatch_enforces_department_and_role_caps_with_reservations()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let db_path = temp.path().join("rest.sqlite");
+
+    // Room for one implementation reservation (120,000 tokens) and not two,
+    // and not for that reservation and one ask (25,000 tokens) together.
+    let estimate = budget::role_estimate_tokens("implementation") as u64;
+    let ask_estimate = budget::ask_estimate_tokens(1) as u64;
+    let cap = estimate + ask_estimate - 1;
+    // The task itself is uncapped, so only the hierarchy can refuse.
+    let task_id = create_task_with_budget(&server, &temp.path().join("workspace"), None).await?;
+    assign_task_to_team(&db_path, &task_id, M4_DEPARTMENT).await?;
+    let token = server.manager_token(&task_id);
+
+    // The department's cap, with the role uncapped.
+    install_org_caps(
+        &db_path,
+        json!({ "spend": { "departments": { M4_DEPARTMENT: { "daily_tokens": cap } } } }),
+    )
+    .await?;
+    let (admitted, refusal) = race_two_spawns(&server, &token, &task_id, "implementation").await?;
+    assert_eq!(
+        admitted, 1,
+        "room for one department reservation admits exactly one"
+    );
+    let refusal = refusal.expect("the loser is refused, not dropped");
+    assert_eq!(refusal["error"], "budget_exhausted", "{refusal}");
+    assert_eq!(
+        refusal["scope"],
+        format!("department:{M4_DEPARTMENT}"),
+        "{refusal}"
+    );
+    assert_eq!(refusal["window"], "daily", "{refusal}");
+    assert_eq!(
+        refusal["reserved"].as_f64(),
+        Some(estimate as f64),
+        "the admitted sibling's reservation is counted against the department: {refusal}"
+    );
+    assert_eq!(
+        refusal["required"].as_f64(),
+        Some(estimate as f64),
+        "{refusal}"
+    );
+    let first = sessions_of_role(&server, &task_id, "implementation").await?;
+    assert_eq!(
+        first.len(),
+        1,
+        "exactly one implementation session: {first:?}"
+    );
+    assert_alive(&server, &first[0]).await;
+
+    // An ask is a dispatch into the same department: the in-flight sibling's
+    // reservation leaves no room for it, so it is refused before any provider
+    // is reached.
+    let (status, refusal) = post_ask(&server, &token).await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refusal}");
+    assert_eq!(refusal["error"], "budget_exhausted", "{refusal}");
+    assert_eq!(
+        refusal["scope"],
+        format!("department:{M4_DEPARTMENT}"),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal["reserved"].as_f64(),
+        Some(estimate as f64),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal["required"].as_f64(),
+        Some(ask_estimate as f64),
+        "{refusal}"
+    );
+    assert_alive(&server, &first[0]).await;
+    server.end_session(&first[0], SessionStatus::Completed).await;
+    // Once the sibling finishes it holds nothing, and the same ask passes the
+    // spend checks and reaches the fan-out, which this server does not have.
+    let (status, body) = post_ask(&server, &token).await?;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an ask that fits reaches the fan-out: {body}"
+    );
+
+    // The role's cap, with the department uncapped.
+    install_org_caps(
+        &db_path,
+        role_budget("implementation", json!({ "daily_tokens": cap })),
+    )
+    .await?;
+    let (admitted, refusal) = race_two_spawns(&server, &token, &task_id, "implementation").await?;
+    assert_eq!(
+        admitted, 1,
+        "room for one role reservation admits exactly one"
+    );
+    let refusal = refusal.expect("the loser is refused, not dropped");
+    assert_eq!(refusal["error"], "budget_exhausted", "{refusal}");
+    assert_eq!(refusal["scope"], "role:implementation", "{refusal}");
+    assert_eq!(refusal["window"], "daily", "{refusal}");
+    assert_eq!(
+        refusal["reserved"].as_f64(),
+        Some(estimate as f64),
+        "the admitted sibling's reservation is counted against the role, and the finished \
+         session's is not: {refusal}"
+    );
+    let admitted_session = sessions_of_role(&server, &task_id, "implementation")
+        .await?
+        .into_iter()
+        .find(|id| *id != first[0])
+        .expect("the role phase admitted a second implementation session");
+    assert_alive(&server, &admitted_session).await;
+
+    // Negative control: the admitted session finishes having spent 10,000
+    // tokens, far below its 120,000 reservation. Its reservation is released
+    // and its ledger spend is committed, so a spawn that fits the cap now
+    // (10,000 + 120,000 <= 144,999) is admitted.
+    record_ledger_turn(
+        &db_path,
+        &task_id,
+        Some(M4_DEPARTMENT),
+        &admitted_session,
+        "implementation",
+        10_000,
+    )
+    .await?;
+    server.end_session(&admitted_session, SessionStatus::Completed).await;
+    let (status, body) = spawn_session(
+        &Client::new(),
+        &server,
+        &token,
+        &task_id,
+        json!({ "role": "implementation", "prompt": "Implement the follow-up." }),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a spawn that fits actual spend is admitted: {body}"
+    );
+
+    // Committed spend now stands at 140,000 of the 144,999 cap, so the next
+    // 120,000 reservation does not fit, although nothing is in flight.
+    let second = body["id"].as_str().unwrap_or_default().to_string();
+    record_ledger_turn(
+        &db_path,
+        &task_id,
+        Some(M4_DEPARTMENT),
+        &second,
+        "implementation",
+        130_000,
+    )
+    .await?;
+    server.end_session(&second, SessionStatus::Completed).await;
+    let (status, body) = spawn_session(
+        &Client::new(),
+        &server,
+        &token,
+        &task_id,
+        json!({ "role": "implementation", "prompt": "Implement the third change." }),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "committed spend counts: {body}"
+    );
+    assert_eq!(body["scope"], "role:implementation", "{body}");
+
+    stop(server).await;
+    Ok(())
+}
+
+/// A role's daily cap is shared by every campaign of the organization, so the
+/// in-flight work of ANOTHER campaign holds part of it: with room for one
+/// reservation, a spawn in a second task is refused while the first task's
+/// session runs, and admitted once it finishes. A department's daily cap is
+/// shared the same way by the campaigns of its team.
+#[tokio::test]
+async fn dispatch_counts_the_in_flight_reservations_of_other_campaigns() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let estimate = budget::role_estimate_tokens("implementation") as u64;
+    install_org_caps(
+        &db_path,
+        role_budget(
+            "implementation",
+            json!({ "daily_tokens": estimate + estimate / 4 }),
+        ),
+    )
+    .await?;
+    let task_a = create_task_with_budget(&server, &temp.path().join("a"), None).await?;
+    let task_b = create_task_with_budget(&server, &temp.path().join("b"), None).await?;
+    let (token_a, token_b) = (server.manager_token(&task_a), server.manager_token(&task_b));
+    let http = Client::new();
+
+    let (status, body) = spawn_session(
+        &http,
+        &server,
+        &token_a,
+        &task_a,
+        json!({ "role": "implementation", "prompt": "Implement A." }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let running = body["id"].as_str().unwrap_or_default().to_string();
+
+    let (status, refusal) = spawn_session(
+        &http,
+        &server,
+        &token_b,
+        &task_b,
+        json!({ "role": "implementation", "prompt": "Implement B." }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refusal}");
+    assert_eq!(refusal["scope"], "role:implementation", "{refusal}");
+    assert_eq!(
+        refusal["reserved"].as_f64(),
+        Some(estimate as f64),
+        "task A's in-flight session holds its reservation against task B's dispatch: {refusal}"
+    );
+    assert_alive(&server, &running).await;
+
+    server.end_session(&running, SessionStatus::Completed).await;
+    let (status, body) = spawn_session(
+        &http,
+        &server,
+        &token_b,
+        &task_b,
+        json!({ "role": "implementation", "prompt": "Implement B again." }),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the finished session holds nothing: {body}"
+    );
+
+    // The same across a department: both tasks belong to it, and task A's
+    // in-flight session holds its reservation against task B's dispatch,
+    // which a department lookup of task B alone would not see.
+    let admitted_b = body["id"].as_str().unwrap_or_default().to_string();
+    server.end_session(&admitted_b, SessionStatus::Completed).await;
+    assign_task_to_team(&db_path, &task_a, M4_DEPARTMENT).await?;
+    // Task B joins task A's team, so both carry the one department.
+    let db = open_server_db(&db_path).await?;
+    sqlx::query("UPDATE tasks SET team_id = (SELECT team_id FROM tasks WHERE id = ?) WHERE id = ?")
+        .bind(&task_a)
+        .bind(&task_b)
+        .execute(db.pool())
+        .await?;
+    install_org_caps(
+        &db_path,
+        json!({ "spend": { "departments": { M4_DEPARTMENT: { "daily_tokens": estimate + estimate / 4 } } } }),
+    )
+    .await?;
+    let (status, body) = spawn_session(
+        &http,
+        &server,
+        &token_a,
+        &task_a,
+        json!({ "role": "implementation", "prompt": "Implement A in the department." }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let running = body["id"].as_str().unwrap_or_default().to_string();
+    let (status, refusal) = spawn_session(
+        &http,
+        &server,
+        &token_b,
+        &task_b,
+        json!({ "role": "implementation", "prompt": "Implement B in the department." }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refusal}");
+    assert_eq!(
+        refusal["scope"],
+        format!("department:{M4_DEPARTMENT}"),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal["reserved"].as_f64(),
+        Some(estimate as f64),
+        "task A's in-flight session holds its reservation against the department: {refusal}"
+    );
+    assert_alive(&server, &running).await;
+
+    stop(server).await;
+    Ok(())
+}
+
+/// A dispatch starts a branch, so its reservation must fit the `per_branch`
+/// caps of its role and of the organization's `[spend]` default: one token
+/// short of the estimate refuses it, naming the window; exactly the estimate
+/// admits it.
+#[tokio::test]
+async fn dispatch_refuses_work_whose_reservation_exceeds_a_per_branch_cap() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let estimate = budget::role_estimate_tokens("implementation") as u64;
+    let task_id = create_task_with_budget(&server, &temp.path().join("workspace"), None).await?;
+    let token = server.manager_token(&task_id);
+    let http = Client::new();
+    let spawn = || {
+        spawn_session(
+            &http,
+            &server,
+            &token,
+            &task_id,
+            json!({ "role": "implementation", "prompt": "Implement the change." }),
+        )
+    };
+
+    install_org_caps(
+        &db_path,
+        role_budget(
+            "implementation",
+            json!({ "per_branch_tokens": estimate - 1 }),
+        ),
+    )
+    .await?;
+    let (status, refusal) = spawn().await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refusal}");
+    assert_eq!(refusal["scope"], "role:implementation", "{refusal}");
+    assert_eq!(refusal["window"], "per_branch", "{refusal}");
+    assert_eq!(
+        refusal["limit"].as_f64(),
+        Some((estimate - 1) as f64),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal["required"].as_f64(),
+        Some(estimate as f64),
+        "{refusal}"
+    );
+
+    install_org_caps(
+        &db_path,
+        json!({ "spend": { "per_branch_tokens": estimate - 1 } }),
+    )
+    .await?;
+    let (status, refusal) = spawn().await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refusal}");
+    assert_eq!(
+        refusal["scope"], "branch",
+        "the organization's per_branch default: {refusal}"
+    );
+    assert_eq!(refusal["window"], "per_branch", "{refusal}");
+
+    install_org_caps(
+        &db_path,
+        role_budget("implementation", json!({ "per_branch_tokens": estimate })),
+    )
+    .await?;
+    let (status, body) = spawn().await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a reservation exactly at the cap fits: {body}"
+    );
+
+    stop(server).await;
+    Ok(())
+}
+
+/// `sdk.budget()` (`GET /api/v1/tasks/{taskId}/budget`) reports, beside the
+/// task-level snapshot, the status of every hierarchical scope (committed,
+/// reserved, percentage, state), each in-flight branch's `per_branch` row,
+/// the active soft warning and the campaign's prompt-cache efficiency. The
+/// warning is absent at 79% of the role's daily cap and present, with the
+/// figures, at 80%.
+#[tokio::test]
+async fn sdk_budget_reports_scope_status_soft_warning_and_cache_efficiency() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let estimate = budget::role_estimate_tokens("implementation") as u64;
+    install_org_caps(
+        &db_path,
+        role_budget(
+            "implementation",
+            json!({ "daily_tokens": 1_000_000, "per_branch_tokens": 2_000_000 }),
+        ),
+    )
+    .await?;
+    let task_id = create_task_with_budget(&server, &temp.path().join("workspace"), None).await?;
+    let token = server.manager_token(&task_id);
+    let http = Client::new();
+    let (status, body) = spawn_session(
+        &http,
+        &server,
+        &token,
+        &task_id,
+        json!({ "role": "implementation", "prompt": "Implement the change." }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let session = body["id"].as_str().unwrap_or_default().to_string();
+
+    let row = |budget: &Value, window: &str| -> Value {
+        budget["scopes"]
+            .as_array()
+            .expect("scopes array")
+            .iter()
+            .find(|row| {
+                row["scope"] == "role:implementation"
+                    && row["window"] == window
+                    && row["unit"] == "tokens"
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no role:implementation {window} row in {budget}"))
+    };
+
+    // 79%: the scope reads `ok` and there is no warning.
+    record_ledger_turn(
+        &db_path,
+        &task_id,
+        None,
+        &session,
+        "implementation",
+        790_000,
+    )
+    .await?;
+    let budget = read_budget(&http, &server, &token, &task_id).await?;
+    assert!(budget["warning"].is_null(), "no warning at 79%: {budget}");
+    let daily = row(&budget, "daily");
+    assert_eq!(daily["limit"].as_f64(), Some(1_000_000.0), "{daily}");
+    assert_eq!(daily["spent"].as_f64(), Some(790_000.0), "{daily}");
+    assert_eq!(
+        daily["reserved"].as_f64(),
+        Some(estimate as f64),
+        "the running session's reservation: {daily}"
+    );
+    assert_eq!(daily["usedPercent"].as_f64(), Some(79.0), "{daily}");
+    assert_eq!(daily["status"], "ok", "{daily}");
+    let branch = row(&budget, "per_branch");
+    assert_eq!(
+        branch["sessionId"],
+        session.as_str(),
+        "the in-flight branch's own row: {branch}"
+    );
+    assert_eq!(branch["spent"].as_f64(), Some(790_000.0), "{branch}");
+    assert_eq!(branch["limit"].as_f64(), Some(2_000_000.0), "{branch}");
+
+    // 80%: the warning names the scope, the window and what is left.
+    record_ledger_turn(&db_path, &task_id, None, &session, "implementation", 10_000).await?;
+    let budget = read_budget(&http, &server, &token, &task_id).await?;
+    let warning = &budget["warning"];
+    assert_eq!(warning["scope"], "role:implementation", "{budget}");
+    assert_eq!(warning["window"], "daily", "{budget}");
+    assert_eq!(warning["usedPercent"].as_f64(), Some(80.0), "{budget}");
+    assert_eq!(
+        warning["remainingTokens"].as_u64(),
+        Some(200_000),
+        "{budget}"
+    );
+    assert!(
+        warning["remainingUsd"].is_null(),
+        "the role has no usd cap: {budget}"
+    );
+    assert_eq!(row(&budget, "daily")["status"], "warning", "{budget}");
+    // The task-level snapshot is still there, flattened beside the enrichment.
+    assert_eq!(budget["unit"], "tokens", "{budget}");
+    assert!(budget["total"].is_null(), "{budget}");
+
+    // Cache efficiency over the campaign's captured requests.
+    assert!(
+        budget["cache"]["hitRatio"].is_null(),
+        "no input yet: {budget}"
+    );
+    server
+        .report_llm_request(
+            &session,
+            M4_MODEL,
+            TokenUsage {
+                source: TokenUsageSource::ProxyResponse,
+                input_tokens: Some(40_000),
+                output_tokens: Some(1_500),
+                cache_read_input_tokens: Some(100_000),
+                cache_creation_input_tokens: Some(15_000),
+                cache_creation_ephemeral_5m_input_tokens: Some(10_000),
+                cache_creation_ephemeral_1h_input_tokens: Some(5_000),
+                ..TokenUsage::default()
+            },
+        )
+        .await;
+    let budget = read_budget(&http, &server, &token, &task_id).await?;
+    let cache = &budget["cache"];
+    assert_eq!(cache["cacheReadTokens"].as_u64(), Some(100_000), "{budget}");
+    assert_eq!(cache["cacheWriteTokens"].as_u64(), Some(15_000), "{budget}");
+    assert_eq!(
+        cache["uncachedInputTokens"].as_u64(),
+        Some(40_000),
+        "{budget}"
+    );
+    let ratio = cache["hitRatio"].as_f64().expect("a hit ratio once there is input");
+    assert!((ratio - 100_000.0 / 155_000.0).abs() < 1e-9, "{budget}");
+
+    stop(server).await;
+    Ok(())
+}
+
+/// Three independent implementation nodes under a shared cap with room for
+/// one: the first starts, the second is refused, and the campaign pauses, so
+/// the third is deferred too although it was never tried. Both deferred nodes
+/// carry `error: { error: "budget_exhausted" }` and no session; the running
+/// sibling is not stopped and finishes its work. The same holds whichever
+/// shared scope trips: the organization's daily cap, the campaign's
+/// `per_campaign` cap, the department's daily cap and the role's daily cap.
+#[tokio::test]
+async fn a_hierarchical_trip_defers_pending_graph_nodes_while_running_siblings_finish()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let http = Client::new();
+    let graph = json!({
+        "nodes": [
+            { "id": "a", "role": "implementation", "prompt": "Implement part A." },
+            { "id": "b", "role": "implementation", "prompt": "Implement part B." },
+            { "id": "c", "role": "implementation", "prompt": "Implement part C." }
+        ]
+    });
+
+    // Negative control: with no cap, all three start.
+    let control = create_task_with_budget(&server, &temp.path().join("control"), None).await?;
+    let control_token = server.manager_token(&control);
+    let (status, body) = put_graph(&http, &server, &control_token, &control, graph.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let started = read_graph(&http, &server, &control_token, &control).await?;
+    for id in ["a", "b", "c"] {
+        assert_eq!(status_of(&started, id), "running", "{started}");
+        server.end_session(&session_of(&started, id), SessionStatus::Completed).await;
+    }
+
+    // Room for one implementation reservation and not two, in each shared
+    // scope in turn. Each case replaces the previous case's caps, and the
+    // previous case's running node has finished, so it holds no reservation.
+    let estimate = budget::role_estimate_tokens("implementation") as u64;
+    let cap = estimate + estimate / 4;
+    let cases = [
+        ("org", json!({ "spend": { "daily_tokens": cap } })),
+        (
+            "campaign",
+            json!({ "spend": { "per_campaign_tokens": cap } }),
+        ),
+        (
+            "department",
+            json!({ "spend": { "departments": { M4_DEPARTMENT: { "daily_tokens": cap } } } }),
+        ),
+        (
+            "role",
+            role_budget("implementation", json!({ "daily_tokens": cap })),
+        ),
+    ];
+    for (index, (kind, caps)) in cases.into_iter().enumerate() {
+        install_org_caps(&db_path, caps).await?;
+        let task_id =
+            create_task_with_budget(&server, &temp.path().join(format!("w{index}")), None).await?;
+        // Only the department case puts the task in a team: SDK session
+        // routes do not address a team-owned session (the SDK token's team
+        // refinement is org-level, `middleware/tenant.rs`), so the other
+        // cases also show the running sibling submitting its result.
+        let in_team = kind == "department";
+        if in_team {
+            assign_task_to_team(&db_path, &task_id, M4_DEPARTMENT).await?;
+        }
+        let expected_cap = match kind {
+            "department" => format!("department:{M4_DEPARTMENT} daily cap"),
+            "role" => "role:implementation daily cap".to_string(),
+            "campaign" => "campaign per_campaign cap".to_string(),
+            _ => "org daily cap".to_string(),
+        };
+        let token = server.manager_token(&task_id);
+        let (status, body) = put_graph(&http, &server, &token, &task_id, graph.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        let graph = read_graph(&http, &server, &token, &task_id).await?;
+        assert_eq!(
+            status_of(&graph, "a"),
+            "running",
+            "{kind}: the node that fits starts: {graph}"
+        );
+        for id in ["b", "c"] {
+            assert_eq!(status_of(&graph, id), "deferred", "{kind}: {graph}");
+            let node = node(&graph, id);
+            assert_eq!(
+                node["error"]["error"], "budget_exhausted",
+                "{kind}: {graph}"
+            );
+            assert!(
+                !node.as_object().expect("object").contains_key("sessionId"),
+                "{kind}: a deferred node was never started: {graph}"
+            );
+        }
+        assert!(
+            node(&graph, "b")["reason"].as_str().unwrap_or_default().contains(&expected_cap),
+            "{kind}: the refused node names the {expected_cap}: {graph}"
+        );
+        assert!(
+            node(&graph, "c")["error"]["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("the campaign is paused for budget"),
+            "{kind}: the untried node is deferred by the pause: {graph}"
+        );
+
+        // The running sibling is not stopped, and finishes its turn and its work.
+        let running = session_of(&graph, "a");
+        assert_alive(&server, &running).await;
+        if !in_team {
+            assert_eq!(
+                submit_result(
+                    &http,
+                    &server,
+                    &token,
+                    &running,
+                    json!({ "summary": "part A" })
+                )
+                .await?,
+                StatusCode::OK,
+                "{kind}: the running sibling submits its result"
+            );
+        }
+        server.end_session(&running, SessionStatus::Completed).await;
+        let graph = read_graph(&http, &server, &token, &task_id).await?;
+        assert_eq!(status_of(&graph, "a"), "succeeded", "{kind}: {graph}");
+        assert_eq!(
+            status_of(&graph, "c"),
+            "deferred",
+            "{kind}: nothing new started after the pause: {graph}"
+        );
+    }
+
+    stop(server).await;
+    Ok(())
+}

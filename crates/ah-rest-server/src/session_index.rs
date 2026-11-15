@@ -48,8 +48,8 @@ use ah_local_db::chat_history::session_index::{
 use ah_local_db::{
     ChatHistoryError, DatabaseBackend, EncryptedChatHistoryStore, ImportedSessionRecord,
     ImportedSessions, IndexedTurnKind, RecordingGenerations, RecordingsIndexStore,
-    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexDocument, SessionIndexEntry,
-    SessionIndexMetadata,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogScope, SessionIndexDocument,
+    SessionIndexEntry, SessionIndexMetadata,
 };
 use ah_recorder::reader::AhrReader;
 use ah_rest_api_contract::SessionEvent;
@@ -116,7 +116,7 @@ impl SessionIndexService {
     /// rendered entry is held in memory at a time. A finalize waits for its
     /// turn before it answers, which is the server's admission limit on
     /// imports. `None` only if the semaphore was closed, which nothing does.
-    async fn rebuild_turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    pub(crate) async fn rebuild_turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         self.rebuilds.acquire().await.ok()
     }
 }
@@ -764,7 +764,13 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
     if !tenant_transactions_available(state) {
         return Ok(());
     }
-    let backlog = backlog(state, org_id, budget + 1).await?;
+    let backlog = backlog(
+        state,
+        org_id,
+        SessionIndexBacklogScope::MissingOrStale,
+        budget + 1,
+    )
+    .await?;
     let more = backlog.len() > budget;
     for item in backlog.into_iter().take(budget) {
         if let Err(error) = index_session_full(
@@ -786,7 +792,47 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
     Ok(())
 }
 
-/// Up to `limit` sessions of `org_id`'s backlog, without the recordings of
+/// The catch-up of a listing (the chat-history routes,
+/// Fleet-Session-Archive.md §4 "When"): index up to `budget` sessions of
+/// `org_id` that have no entry, most recently started first, and hand the
+/// rest of the backlog, stale entries included, to the background task.
+///
+/// A listing shows entries, so only a session without one is missing from
+/// it. An entry that is only older than its recording is listed as it is:
+/// rebuilding it first made the list cost the backlog rather than its page,
+/// and every live session's entry is stale between its appends (issue
+/// `2026-11-14-the-chat-history-list-rebuilds-stale-index-entries-before-it-answers`).
+///
+/// # Errors
+///
+/// As [`catch_up`].
+pub async fn catch_up_unlisted(state: &AppState, org_id: &str, budget: usize) -> IndexResult<()> {
+    let store = index_store(state).await?;
+    if !tenant_transactions_available(state) {
+        return Ok(());
+    }
+    let unlisted = backlog(state, org_id, SessionIndexBacklogScope::Missing, budget).await?;
+    for item in unlisted {
+        if let Err(error) = index_session_full(
+            state,
+            &store,
+            org_id,
+            &item.session_id,
+            item.has_session_row,
+            EventsLock::Take,
+        )
+        .await
+        {
+            warn!(session_id = %item.session_id, error = %error, "session index: catch-up failed");
+        }
+    }
+    // The background task reads the whole backlog itself and ends at once
+    // when it is empty; one runs per tenant at a time.
+    spawn_background_catch_up(state, store, org_id);
+    Ok(())
+}
+
+/// Up to `limit` sessions of `org_id`'s backlog in `scope`, without the recordings of
 /// deleted sessions (`crate::session_deletion`): a deleted session is in no
 /// channel, so its recording, which stays on disk, is not indexed again. Each
 /// recording skipped widens the query by one, so skipped recordings never
@@ -794,15 +840,17 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
 async fn backlog(
     state: &AppState,
     org_id: &str,
+    scope: SessionIndexBacklogScope,
     limit: usize,
 ) -> IndexResult<Vec<ah_local_db::SessionIndexBacklogItem>> {
     let mut fetch = limit;
     loop {
         let mut tx = state.db.begin_tenant_tx(org_id).await?;
-        let items = EncryptedChatHistoryStore::session_index_backlog(
+        let items = EncryptedChatHistoryStore::session_index_backlog_scoped(
             tx.as_mut(),
             org_id,
             indexes_rowless_recordings(state),
+            scope,
             fetch,
         )
         .await?;
@@ -845,7 +893,14 @@ fn spawn_background_catch_up(
     tokio::spawn(async move {
         let mut tried: HashSet<String> = HashSet::new();
         loop {
-            let batch = match backlog(&state, &org_id, BACKGROUND_BATCH + tried.len()).await {
+            let batch = match backlog(
+                &state,
+                &org_id,
+                SessionIndexBacklogScope::MissingOrStale,
+                BACKGROUND_BATCH + tried.len(),
+            )
+            .await
+            {
                 Ok(batch) => batch,
                 Err(error) => {
                     warn!(error = %error, "session index: background catch-up stopped");

@@ -110,6 +110,12 @@ fn start_ec2(describe_instances: &'static str) -> MockServer {
       <architecture>arm64</architecture>
       <rootDeviceType>ebs</rootDeviceType>
       <rootDeviceName>/dev/xvda</rootDeviceName>
+      <tagSet>
+        <item><key>ah-name</key><value>agent-harbor-base-aarch64</value></item>
+        <item><key>ah-arch</key><value>aarch64</value></item>
+        <item><key>ah-channel</key><value>stable</value></item>
+        <item><key>ah-version</key><value>2026.11.01</value></item>
+      </tagSet>
     </item>
   </imagesSet>
 </DescribeImagesResponse>"#

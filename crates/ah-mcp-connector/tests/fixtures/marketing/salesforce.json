@@ -1,0 +1,114 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/dome_query.htm",
+    "method": "GET",
+    "path": "/services/data/v61.0/query?q=SELECT%20Id%2C%20Name%2C%20Amount%2C%20Account.Name%20FROM%20Opportunity%20WHERE%20StageName%20%3D%20%27Negotiation%2FReview%27%20LIMIT%202",
+    "body": {
+      "totalSize": 2,
+      "done": true,
+      "records": [
+        {
+          "attributes": {
+            "type": "Opportunity",
+            "url": "/services/data/v61.0/sobjects/Opportunity/0065g00000XyZaBAAV"
+          },
+          "Id": "0065g00000XyZaBAAV",
+          "Name": "Biglytics renewal",
+          "Amount": 48000.0,
+          "Account": {
+            "attributes": {
+              "type": "Account",
+              "url": "/services/data/v61.0/sobjects/Account/0015g00000AbCdEAAV"
+            },
+            "Name": "Biglytics"
+          }
+        },
+        {
+          "attributes": {
+            "type": "Opportunity",
+            "url": "/services/data/v61.0/sobjects/Opportunity/0065g00000XyZaCAAV"
+          },
+          "Id": "0065g00000XyZaCAAV",
+          "Name": "Ridgeway expansion",
+          "Amount": null,
+          "Account": null
+        }
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/dome_query.htm",
+    "method": "GET",
+    "path": "/services/data/v61.0/query?q=SELECT%20Id%2C%20Name%2C%20StageName%2C%20Amount%2C%20CloseDate%2C%20LastActivityDate%2C%20NextStep%2C%20OwnerId%20FROM%20Opportunity%20WHERE%20IsClosed%20%3D%20FALSE%20ORDER%20BY%20CloseDate%20ASC%20LIMIT%20500",
+    "body": {
+      "totalSize": 3,
+      "done": true,
+      "records": [
+        {
+          "attributes": {
+            "type": "Opportunity"
+          },
+          "Id": "0065g00000XyZaBAAV",
+          "Name": "Biglytics renewal",
+          "StageName": "Negotiation/Review",
+          "Amount": 48000.0,
+          "CloseDate": "2026-11-01",
+          "LastActivityDate": "2026-11-10",
+          "NextStep": "Send redlines",
+          "OwnerId": "0055g00000OwNeRAAV"
+        },
+        {
+          "attributes": {
+            "type": "Opportunity"
+          },
+          "Id": "0065g00000XyZaCAAV",
+          "Name": "Ridgeway expansion",
+          "StageName": "Prospecting",
+          "Amount": null,
+          "CloseDate": "2027-01-31",
+          "LastActivityDate": "2026-08-02",
+          "NextStep": null,
+          "OwnerId": "0055g00000OwNeRAAV"
+        },
+        {
+          "attributes": {
+            "type": "Opportunity"
+          },
+          "Id": "0065g00000XyZaDAAV",
+          "Name": "Maple pilot",
+          "StageName": "Qualification",
+          "Amount": 9000.0,
+          "CloseDate": "2026-12-20",
+          "LastActivityDate": "2026-11-14",
+          "NextStep": "Demo on 11/18",
+          "OwnerId": "0055g00000OwNeRAAV"
+        }
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/dome_update_fields.htm",
+    "method": "PATCH",
+    "path": "/services/data/v61.0/sobjects/Opportunity/0065g00000XyZaBAAV",
+    "request_body": {
+      "StageName": "Closed Won",
+      "NextStep": "Kick-off call"
+    },
+    "status": 204,
+    "body": null
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/dome_sobject_create.htm",
+    "method": "POST",
+    "path": "/services/data/v61.0/sobjects/Note",
+    "body": {
+      "id": "0025g00000NoTeAAAV",
+      "success": true,
+      "errors": []
+    }
+  }
+]

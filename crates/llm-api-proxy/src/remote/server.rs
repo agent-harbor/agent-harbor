@@ -786,6 +786,7 @@ impl RemoteProxyServer {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
+            bindings: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
         });
@@ -1609,6 +1610,7 @@ where
         }
     };
     let credential = selected.credential;
+    let decision = selected.decision;
     let placeholder = credential.placeholder().cloned();
     if let Some(missing) = placeholder.as_ref().and_then(|placeholder| {
         placeholder
@@ -1628,7 +1630,7 @@ where
         return ca_rotation_required(missing).send(&mut stream).await;
     }
     let account = credential.account_name().to_string();
-    let session = match shared.capture_sessions.issue(device, &body, &account, selected.reason) {
+    let session = match shared.capture_sessions.issue(device, &body, &account, decision.reason) {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(
@@ -1647,12 +1649,15 @@ where
         .capture_sessions
         .record_affinity(selection.agent, &body.ah_session_id, &account);
     drop(selection_turn);
+    // `MAS-AREQ7`: count the binding by decision reason and the days to its
+    // account's weekly reset, and record it as the account's latest binding.
+    shared.accounts.record_binding(&credential, &decision).await;
     session.record_event(&AccountEventLine {
         at: chrono::Utc::now(),
         event: "account_selected".to_string(),
         account: account.clone(),
         from_account: None,
-        reason: selected.reason.as_str().to_string(),
+        reason: decision.reason.as_str().to_string(),
         reset_at_ms: None,
         wait_seconds: None,
     });
@@ -1663,7 +1668,7 @@ where
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
         account = %account,
-        selection_reason = %selected.reason.as_str(),
+        selection_reason = %decision.reason.as_str(),
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
@@ -1677,7 +1682,7 @@ where
         ah_session_id: record.ah_session_id.clone(),
         agent: record.agent.clone(),
         account: record.account.clone(),
-        selection_reason: Some(selected.reason.as_str().to_string()),
+        selection_reason: Some(decision.reason.as_str().to_string()),
         created_at: record.created_at,
         placeholder,
     };

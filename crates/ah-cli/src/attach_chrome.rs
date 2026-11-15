@@ -9,8 +9,9 @@
 //! over the agent's rows, and closing it repaints the agent's screen from the
 //! screen model (`crate::attach_screen`).
 
-/// The text the status row shows; the same caption as the in-process viewer's.
-pub const STATUS_CAPTION: &str = "Ctrl+^ to execute AH commands";
+/// The text the status row shows; the same caption as the in-process viewer's
+/// in its plain form (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
+pub const STATUS_CAPTION: &str = "Ctrl+6 to execute AH commands";
 
 /// One palette row: a command's name and its full key sequence, as the
 /// in-process palette shows them.
@@ -33,7 +34,7 @@ pub fn palette_rows(snapshots: ah_tui::view_model::FsSnapshotMode) -> Vec<Row> {
         inbox: false,
         recorded_changes: snapshots.records_changes(),
     };
-    ah_tui::live_keys::palette_entries(&keymap, available)
+    ah_tui::live_keys::palette_entries(&keymap, available, ah_tui::live_keys::LeaderForm::Plain)
         .into_iter()
         .filter(|entry| !entry.keys.is_empty())
         .map(|entry| Row {
@@ -345,16 +346,16 @@ mod tests {
         let rows = vec![
             Row {
                 name: "Close session".into(),
-                keys: "Ctrl+^ F10".into(),
+                keys: "Ctrl+6 F10".into(),
             },
             Row {
                 name: "Switch to AH TUI".into(),
-                keys: "Ctrl+^ F4".into(),
+                keys: "Ctrl+6 t".into(),
             },
         ];
         assert_eq!(filtered_rows(&rows, "").len(), 2);
         assert_eq!(filtered_rows(&rows, "clos")[0].name, "Close session");
-        assert_eq!(filtered_rows(&rows, "F4")[0].name, "Switch to AH TUI");
+        assert_eq!(filtered_rows(&rows, "F10")[0].name, "Close session");
         assert!(filtered_rows(&rows, "zzz").is_empty());
     }
 

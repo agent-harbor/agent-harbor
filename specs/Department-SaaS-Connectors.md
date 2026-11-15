@@ -222,8 +222,11 @@ credentials = true
 
 > **Status (M4, agent-proposed, pending human approval):** ✓ the framework;
 > ✓ the four finance connectors (`stripe`, `quickbooks`, `xero`,
-> `mercury-brex`, § Finance connector handlers); ☐ the marketing and legal
-> connectors (M5-M6).
+> `mercury-brex`, § Finance connector handlers); ✓ the four marketing and
+> CRM connectors (`hubspot`, `salesforce`, `google-analytics`, `cms-social`,
+> M5, § Marketing and CRM connector handlers); ✓ the three legal and
+> knowledge connectors (`google-workspace`, `notion`, `docusign-pandadoc`,
+> M6, § Legal and knowledge connector handlers).
 
 Every built-in connector declares the same stdio MCP server,
 `ah-mcp-connector <connector> --mode <access_mode>`, as in the manifest above.
@@ -350,6 +353,242 @@ manifests are the reference for the lists. What every finance handler does:
   created in Xero's `DRAFT` status; a QuickBooks bill is categorized by a
   full update carrying the `SyncToken` read. Which process calls these
   functions on approval is M7e.
+
+### Marketing and CRM connector handlers
+
+> **Status (M5, agent-proposed, pending human approval):** ✓ the read tools
+> of the four marketing and CRM connectors and their write functions; ☐ the
+> Salesforce connector reaching Salesforce (the per-tenant host template, §
+> Manifest Validation Rules); ☐ executing an approved write (M7e, decision
+> I); ☐ webhook and polling triggers (decisions L, N); ☐ the
+> `marketing-suite` preset (decision K); ☐ staging drafts on a provider
+> (decision P: they are in no tier and not offered until it is decided).
+
+`ah-mcp-connector` serves the Extensions `hubspot-crm` (`hubspot`),
+`salesforce-crm` (`salesforce`), `google-analytics-search-console`
+(`google-analytics`) and `cms-social-publisher` (`cms-social`), packaged
+under `ah-lib/extensions/`. Each handler's tools are exactly the tools its
+manifest's tiers name; the manifests are the reference for the lists. They
+follow § Finance connector handlers for modes, arguments, provider errors
+and the server writing no file, with these differences and additions:
+
+- **Modes.** As for finance: `read-only` lists the read tier only;
+  `write-gated` also lists the write tools and never executes one received
+  over stdio. `google-analytics-search-console` forbids `"*"`, has no write
+  tier and its manifest fixes `--mode read-only`.
+- **Credentials and hosts.** Each credential is read from its `inject_as`
+  variable (`HUBSPOT_ACCESS_TOKEN`, `SALESFORCE_ACCESS_TOKEN`,
+  `GOOGLE_ANALYTICS_ACCESS_TOKEN`, and for `cms-social` one per provider:
+  `WORDPRESS_COM_ACCESS_TOKEN`, `WEBFLOW_API_TOKEN`, `X_ACCESS_TOKEN`,
+  `LINKEDIN_ACCESS_TOKEN`) and sent only as a bearer header value to its own
+  compile-time base: `api.hubapi.com`; `analyticsdata.googleapis.com` and
+  `searchconsole.googleapis.com` (one token for both); and
+  `public-api.wordpress.com`, `api.webflow.com`, `api.x.com` and
+  `api.linkedin.com`, one credential each, independent of the others. A
+  missing credential is a tool error naming the variable, with nothing sent.
+- **Providers served.** `cms-social` serves only providers whose API host is
+  the same for every customer: WordPress.com, Webflow, X and LinkedIn. Ghost
+  and self-hosted WordPress (a host per site) wait for the per-tenant host
+  template. Bluesky is not served: its app-password sessions are short-lived
+  JWTs refreshed at the user's PDS and its OAuth tokens are DPoP-bound, and
+  neither is a bearer value the broker can substitute (§ Destination lock
+  rule 3).
+- **Salesforce.** Salesforce serves an org's REST API only from its My
+  Domain host, and a connector's API base is a compile-time constant (§ The
+  connector server). Until the per-tenant host template of § Manifest
+  Validation Rules is approved and implemented, `salesforce-crm` declares
+  only `login.salesforce.com`, and the `salesforce` handler has no client:
+  it lists its tools and checks their arguments (`-32602` as usual), and
+  every other call is a tool error stating that nothing was sent. Its read
+  and write functions exist and are tested in process.
+- **Bounded SOQL.** The agent never sends SOQL text. `salesforce.soql.query`
+  takes `object` (`Account`, `Opportunity`, `Contact` or `Task`), `fields`
+  (1 to 50 field names or one relationship hop: letters, digits and `_`,
+  starting with a letter), `where` (at most 20 AND-ed filters `{field, op}`
+  with exactly one of `value`, `values` (for `IN` and `NOT IN`, at most 100),
+  `date` or `datetime`; `op` one of `=`, `!=`, `<`, `<=`, `>`, `>=`, `LIKE`,
+  `IN`, `NOT IN`), `order_by`, `descending` and `limit`. The query is built
+  with `Id` always selected, every string a quoted literal with SOQL's
+  escapes, numbers plain decimals, booleans and `NULL` as keywords, dates as
+  unquoted literals, and a `LIMIT` that is always present and from 1 to
+  **2000**, the hard row cap; an answer is also cut at 2000 rows and says
+  `truncated` when Salesforce reports more. Anything else (another object, a
+  function, a subquery, a raw `soql` argument, an operator outside the list)
+  is `-32602`. The pipeline hygiene audit reads open opportunities (same cap)
+  and flags a passed close date, stale or missing activity (`stale_days`,
+  default 30, against an `as_of` date the call gives), an empty next step
+  and a missing amount.
+- **Row caps.** A GA4 report returns at most 10000 rows and a Search Console
+  query at most 25000 (the API's maximum); a HubSpot pipeline summary covers
+  at most 1000 deals (five search pages) and says `truncated` beyond.
+- **Normalised records.** As for finance (`source`, `source_id`, a field the
+  provider did not send as `null`, dates `YYYY-MM-DD`, instants RFC 3339
+  UTC, decimal amounts as decimal strings with an upper-case ISO 4217
+  `currency`, or `null` when the provider does not state it), with these
+  kinds: CRM `contact`, `company`, `deal`, `pipeline`, `marketing_email`,
+  Salesforce records by object (their fields without `attributes`), and
+  `pipeline_finding`; analytics `report` (`columns`, and `rows` of
+  `dimensions` and `metrics` by name, metric values as GA4 sends them),
+  `site`, `search_analytics_row` (`keys` by dimension, clicks, impressions,
+  CTR, position), `url_inspection` and `ctr_anomaly`; content `post`,
+  `cms_item`, `social_post` (with engagement counts) and `preview`. Metrics
+  are measurements, not money, and are returned as numbers.
+- **Pipeline summary.** `hubspot.pipelines.summary` reports per stage, in
+  display order, the deal count, the amount summed exactly per currency, the
+  funnel (`reached`: deals in this or a later open stage, or won; lost
+  stages are outside the funnel), the conversion from the previous funnel
+  stage, and for won stages the mean days from creation to close.
+- **CTR regressions.** `gsc.ctr_anomalies.detect` queries one dimension
+  (`query` or `page`) for a baseline and a current period and reports a key
+  present in both with at least `min_impressions` (default 100) in each, a
+  baseline CTR above zero, and a CTR that fell by at least
+  `min_relative_drop` (default 0.3) of the baseline. CTR is recomputed from
+  clicks and impressions. Anomalies come largest drop first, with both
+  periods and the position change. The detector is a pure function; the
+  scheduled poll that would run it daily is decision N.
+- **Local preview.** `cms.preview.render` is a read tool that sends nothing:
+  it renders a draft as escaped HTML (title as `<h1>`, blank-line paragraphs
+  as `<p>`) for `wordpress` and `webflow`, or returns the text and its
+  character count against the channel limit (X 280, LinkedIn 3000) for a
+  social channel. The skill has the agent save it in the workspace.
+- **Staging drafts.** A draft created on a provider
+  (`wordpress.posts.create_draft`, `webflow.items.create_draft`,
+  `hubspot.marketing_emails.create_draft`) creates a record on the external
+  system, and the catalog places "Staging draft upload (unrestricted preview)"
+  and "marketing email draft creation" among the write-gated capabilities
+  while calling the preview unrestricted; whether such a tool is read-only,
+  write-gated or a tier of its own is an open operator decision (P). Until it
+  is decided no manifest tier names these tools, so the gateway refuses them
+  as unclassified; no handler lists them in any mode, so a call is an unknown
+  tool (`-32602`); and no function sends a draft. A local preview
+  (`cms.preview.render`, above) and a draft kept in the workspace need no SaaS
+  write.
+- **Write functions.** Every write tool routes to `publication.approve` with
+  no `amount_field` and an `artifact_dir` under
+  `departments/marketing/outbox/`. Each is a transport-independent function
+  (`update_deal_stage`, `create_note`, `create_task`, `enroll_in_sequence`,
+  `update_opportunity_stage`, Salesforce `create_note`, `wordpress_publish`,
+  `webflow_publish`, `x_create_post`, `linkedin_create_post`) taking the
+  call's arguments and an idempotency key, the proposal id, checked as for
+  finance. **None of these providers takes an idempotency key**, so the key is
+  not sent: each result carries
+  `idempotency: {key, provider_deduplicates: false}` for the receipt, and each connector lists its naturally idempotent
+  writes (a `PATCH` setting a stage, publishing Webflow items). For every
+  other write a lost answer is ambiguous to its executor and must not be
+  re-sent (§ Approval Proposals "Execution"); how an executor learns which
+  writes are idempotent is part of decision I (M7e). Notes and tasks name at
+  least one record to attach to; a WordPress publication is either an existing
+  draft on the site (`post_id`, one a person saved there) or new content,
+  never both; a schedule (`publish_at`) makes a WordPress post `future`.
+  Executing an approved write needs each provider's write scope, which the
+  manifests (read scopes) do not request yet (M7e).
+
+### Legal and knowledge connector handlers
+
+> **Status (M6, agent-proposed, pending human approval):** ✓ the read tools
+> of the three legal and knowledge connectors and the clause diff; ✓ the
+> `legal-suite` preset; ☐ DocuSign reached (the per-tenant host template,
+> § Manifest Validation Rules); ☐ every write tool, each of whose approval
+> category is conditional, two-category or unstated (operator decision O:
+> in no tier until it is decided); ☐ webhook and polling triggers
+> (decisions L, N).
+
+`ah-mcp-connector` serves the Extensions `google-workspace-docs`
+(`google-workspace`), `notion-knowledge` (`notion`) and
+`docusign-pandadoc-legal` (`docusign-pandadoc`), packaged under
+`ah-lib/extensions/`, departments `legal`, `ops` and `legal`. Each
+handler's tools are exactly the tools its manifest's tiers name. They follow
+§ Finance connector handlers for modes, arguments, provider errors and the
+server writing no file, with these differences and additions:
+
+- **Modes.** None of the three has a write tier (below), so their
+  manifests fix `--mode read-only` and both modes list the same read tools.
+  They do **not** declare `forbidden_tools = ["*"]`: the catch-all would
+  classify the tools that wait on decision O as forbidden rather than leave
+  them unclassified. Having no write tier, none is refused at launch by
+  operator decision C.
+- **Credentials and hosts.** `GOOGLE_WORKSPACE_ACCESS_TOKEN` (one Google
+  token) goes to `www.googleapis.com` (Drive v3 under `/drive/v3`),
+  `docs.googleapis.com` and `sheets.googleapis.com`; `NOTION_ACCESS_TOKEN`
+  to `api.notion.com`, with `Notion-Version: 2022-06-28` on every request;
+  `PANDADOC_ACCESS_TOKEN` (a PandaDoc OAuth access token; PandaDoc's
+  `API-Key` scheme is not a bearer value) to `api.pandadoc.com`. Each is sent
+  only as a bearer header value; a missing one is a tool error naming the
+  variable, with nothing sent. The `google-workspace` OAuth profile's
+  defaults include the Sheets read scope and host.
+- **DocuSign.** An account's eSignature API is served from its own base URI
+  host, which the per-tenant host template would name, so (as for
+  Salesforce) `docusign-pandadoc-legal` declares only `account.docusign.com`
+  and the handler has no DocuSign client: the DocuSign tools are listed and
+  check their arguments (`-32602` as usual), and every other call is a tool
+  error stating that nothing was sent. Its listing function exists and is
+  tested in process. `DOCUSIGN_ACCESS_TOKEN` is independent of the
+  PandaDoc token.
+- **Google Docs as Markdown.** `gdocs.documents.markdown` reads a document
+  with `suggestionsViewMode=SUGGESTIONS_INLINE` and renders CommonMark: the
+  `TITLE` style is a level-1 heading and `HEADING_1` to `HEADING_5` levels 2
+  to 6 (`HEADING_6` is 6 too); `SUBTITLE` an italic paragraph; bulleted
+  paragraphs list items (ordered when the nesting level has a glyph type),
+  three spaces per nesting level; bold, italic, strikethrough and links whose
+  target is `http`, `https` or `mailto`; tables as pipe tables; people chips
+  as their names; formatting characters in the text backslash-escaped. A
+  suggested insertion is `{++…++}` and a deletion `{--…--}` (CriticMarkup),
+  with the suggestion ids returned. Comment threads (at most five pages of
+  100, `comments_truncated` beyond) are returned as records (author as
+  `{full_name, email}`, quoted text, resolution, replies; deleted comments
+  and replies dropped) and as `comments_markdown`. Drive folder listings
+  include shared drives; a Sheets range returns its first row as `columns`
+  and at most 10000 further rows (`truncated` beyond).
+- **Notion mirror.** `notion.pages.markdown` reads a page and its block
+  tree (all child pages of 100, nested blocks to depth 4, at most 1000 blocks
+  in all, `blocks_truncated` beyond; child pages and databases are not
+  descended into) and renders it: `heading_1` to `heading_3` are levels 2 to
+  4 under the page title; lists, to-dos and toggles as list items; code and
+  equations as fences; tables from their rows; files and images as their
+  caption only (Notion's file URLs are signed and expire). Property values
+  are flattened by type (text as plain text, select and status as the
+  name, dates as `{start, end}`, people as `{full_name, email}`, relations
+  as ids, formulas and rollups as their value). `notion.databases.query`
+  takes `edited_after`, a `last_edited_time` filter, and returns rows oldest
+  edit first, which is the cursor a later poll would keep. The mirror is one
+  way.
+- **Contract intake.** PandaDoc listings return `contract` records (status
+  without its `document.` prefix); details add signers as
+  `{signer_name, email, role, completed}`, template variables, the total as
+  a decimal string with an upper-case currency, and the template. Downloading
+  a document's PDF is not offered (Outstanding Tasks of M6).
+- **Clause diff.** `legal.clauses.diff` is a read tool that sends nothing.
+  It compares a contract's Markdown with a playbook, by default
+  `ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` (compiled in), or the
+  `playbook_markdown` given (each at most 512 KiB; CRLF accepted). A text is
+  cut at its clause headings: ATX headings outside fenced code; a first
+  heading that is the only one at the shallowest level, with other headings
+  after it, is the title; the clause level is the shallowest level of the
+  rest; deeper headings stay in the clause; text before the first clause is
+  the preamble, which is not compared. A heading's significant words are the
+  lowercase alphanumeric words of its part before `—`, `–`, `-` or `:`
+  (the whole heading when that part has none), without numbering, numbers
+  and stop words. Clauses are paired greedily by descending score, the
+  shared words over the smaller heading's word count, at a score of at least
+  0.5. Each playbook clause is `matched` (with the document clause, the
+  score, unchanged, removed and added line counts and a CriticMarkup
+  redline from a line diff over whitespace-normalised lines, or
+  `diffed: false` past 1500 lines) or `missing`; each unpaired document
+  clause is `extra`. The diff reports structure and wording; judging a
+  deviation is the agent's and the approver's work.
+- **Unclassified write tools (decision O).** A `write_gated_tools` rule
+  names one approval category, but the catalog routes Google Docs comment
+  replies and suggestions to "`legal.approve` for legal folders", gives
+  every DocuSign and PandaDoc write (a draft envelope or document from an
+  approved template, a redlined response, a signature request) the column
+  "`legal.approve` / `publication.approve`", and states none for the Notion
+  writes. Until decision O settles this, `gdocs.comments.reply`,
+  `gdocs.suggestions.create`, `pandadoc.documents.create_from_template`,
+  `docusign.envelopes.create_draft`, `pandadoc.documents.send`,
+  `docusign.envelopes.send`, `notion.pages.update` and
+  `notion.databases.create_row` are in no manifest tier (the gateway
+  refuses them as unclassified), listed by no handler in any mode (a call
+  is `-32602`), and sent by no function.
 
 ### Manifest Validation Rules
 
@@ -1144,6 +1383,11 @@ entire department's connector stack at once:
 - `--with legal-suite` → enables `docusign-pandadoc-legal`,
   `google-workspace-docs`, and `notion-knowledge`.
 
+✓ `legal-suite` is packaged (M6, agent-proposed, pending human approval):
+its `depends_on` is exactly those three connectors. `finance-suite` and
+`marketing-suite` wait on operator decision K (their practices exist as no
+Extension).
+
 ## CLI, REST, and WebUI Surface
 
 ### CLI (`--with <connector>` and `ah proposals`)
@@ -1210,10 +1454,13 @@ the built-ins) and the same expansion
    as libraries and are not yet active in a running session (see "Delivered by M2,
    and what is not").
 
-The four finance connectors are packaged as built-in Extensions (M4); the
-marketing and legal connectors are packaged by M5 and M6, and the three
-presets with them (the `finance-suite` preset waits on decision K). Until then `--with` works
-for any installed Extension of those categories.
+The four finance connectors (M4), the four marketing and CRM connectors
+(M5) and the three legal and knowledge connectors (M6) are packaged as
+built-in Extensions, and so is the `legal-suite` preset, whose dependencies
+are exactly the three legal connectors (the `finance-suite` and
+`marketing-suite` presets wait on decision K, because their practices exist
+as no Extension). Until then `--with` works for any installed Extension of
+those categories.
 
 ### WebUI Surface
 
@@ -1246,8 +1493,8 @@ for any installed Extension of those categories.
 
 ## Implementation
 
-Delivered so far (M0 to M3; the triggers and the
-packaged connectors are later milestones):
+Delivered so far (M0 to M3, and the decision-independent parts of M4, M5
+and M6; the triggers and the finance and marketing presets are later):
 
 - Manifest schema, validation and `--with` selection: [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs), [`crates/ah-extensions/src/with_selection.rs`](../crates/ah-extensions/src/with_selection.rs)
 - The exact-host rule shared by the manifest and the broker: [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs)
@@ -1260,6 +1507,8 @@ packaged connectors are later milestones):
 - Gateway endpoint, proposal reads and approve/reject with execution: [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs); the shared effect executor: [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs)
 - The connector server framework (M4): [`crates/ah-mcp-connector/`](../crates/ah-mcp-connector/) (`server.rs` the stdio MCP server, `handler.rs` the handler trait, `http.rs` the proxy-aware client, `cli.rs` the command line; `test_support.rs`, built only with `test-hooks`, holds the fixture-replay server and the intercepting proxy fixture)
 - The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
+- The marketing and CRM connectors (M5): `hubspot.rs`, `salesforce.rs` (bounded SOQL), `google_analytics.rs` (CTR anomaly detection) and `cms_social.rs` (local preview) in the same directory, with the shared JSON client `JsonApi` in `support.rs`; the packages: [`ah-lib/extensions/hubspot-crm/`](../ah-lib/extensions/hubspot-crm/), [`salesforce-crm/`](../ah-lib/extensions/salesforce-crm/), [`google-analytics-search-console/`](../ah-lib/extensions/google-analytics-search-console/), [`cms-social-publisher/`](../ah-lib/extensions/cms-social-publisher/)
+- The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
 ## Key Integration Tests
@@ -1282,3 +1531,11 @@ packaged connectors are later milestones):
 - [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs): each write function sends exactly the approved request with the idempotency key, and refuses (sending nothing) a non-USD charge, an unbalanced entry or a draft whose lines do not sum to the approved total
 - [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs): the production gateway proxy with the packaged `stripe-finance` policy in front of the binary passes a read, refuses a payout and holds a refund as a `spend.approve` proposal on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `finance_connector_tests`: the four packages validate, the treasury connector has no write tier, write tools route to `spend.approve` with their amount fields, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C)
+- [`marketing_connectors.rs`](../crates/ah-mcp-connector/tests/marketing_connectors.rs): each marketing and CRM connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode, reaches each read endpoint with its own bearer credential and normalises the answer (pipeline summary, CTR regressions, local preview sending nothing); the Salesforce connector sends nothing; a write tool is never executed, a staging-draft tool is listed in no mode and never run (decision P), and a missing credential sends nothing
+- [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs): each write function sends exactly the approved request and returns its idempotency key, refusals send nothing, and the bounded Salesforce reads run in process
+- [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes a read, refuses a deletion and an unclassified staging draft, and holds a publication as a `publication.approve` proposal on a real server
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C)
+- [`legal_connectors.rs`](../crates/ah-mcp-connector/tests/legal_connectors.rs): each legal and knowledge connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode; Google Docs come back as Markdown with suggestions and comment threads, Notion pages as a Markdown mirror, PandaDoc documents as contract records; the clause diff and DocuSign send nothing; the decision-O tools are listed in no mode and never run; a missing credential sends nothing
+- [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
+- [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch

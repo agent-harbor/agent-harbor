@@ -8,7 +8,9 @@ pub mod account_picker;
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;
+pub mod badges;
 pub mod bindings;
+pub mod bootstrap_token;
 pub mod branches;
 pub mod breakage_reports;
 pub mod capabilities;
@@ -32,6 +34,7 @@ pub mod screen_activity;
 // never plaintext; Refresh-now via M2+M5).
 pub mod approval_surfaces;
 pub mod approvals;
+pub mod compute_orders;
 pub mod credentials;
 pub mod delegated_agent_drafts;
 pub mod delegated_agent_inbound;

@@ -597,6 +597,9 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // a refresh token in the body), so they bypass the tenant resolver the
         // same way the hosted auth-start routes do.
         || path == "/api/v1/auth/api-key/session"
+        // One-Click-Cloud-Launchers.md: the bootstrap-token redemption
+        // authenticates its own caller by the single-use token in the body.
+        || path == crate::handlers::bootstrap_token::REDEEM_PATH
         // SDS5: the WebUI's one-time login exchange authenticates the caller
         // by the single-use code it redeems (`crate::data_auth::ui_login`).
         || path == crate::data_auth::UI_LOGIN_PATH
@@ -636,6 +639,10 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // Microsoft, GitLab) are pre-session like the github + SSO routes.
         || is_public_social_path(path)
         || is_public_sso_path(path)
+        // Public Telemetry Badges M4: the SVG and JSON badges are public by
+        // design (an image in a README); the handler serves only what the
+        // badge's owner opted into and answers every unavailable handle alike.
+        || crate::handlers::badges::is_public_badge_path(path)
         // Mock control for E2E tests
         || path.starts_with("/__mock__")
 }

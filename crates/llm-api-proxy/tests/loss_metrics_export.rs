@@ -229,6 +229,7 @@ fn exposition(loss: LossStatus, accounts: Vec<AccountStatus>, now_ms: i64) -> St
             attached_shims: 0,
         },
         accounts,
+        bindings: Vec::new(),
         switching: SwitchingStatus {
             attached_shims: 0,
             not_adopted: Vec::new(),
