@@ -277,21 +277,24 @@ A project overrides them as it overrides any other workflow template.
 >   four of four at the first attempt, in about a tenth of the time. For the
 >   three whose totals were read from the transcripts, it processed between a
 >   fifth and a fourteenth of the input tokens. Its tests had fewer variants
->   and controls. On two records that no confirmer had touched, its first test
->   needed one round of review: one had no control and would have been skipped
->   under a proposed fix, and the other failed under one of the two fixes its
->   record named. A cheaper confirmer's answer is therefore reviewed before it
->   is accepted.
+>   and controls. It then confirmed six records that no confirmer had touched,
+>   in one to six minutes each. Two of its first tests needed one round of
+>   review: one had no control and would have been skipped under a proposed
+>   fix, and the other failed under one of the two fixes its record named.
+>   Three of four in one repository failed that repository's format check. A
+>   cheaper confirmer's answer is therefore reviewed before it is accepted.
 > - **The check is where findings were dropped and corrected,** so it keeps
 >   the stronger agent. It dropped 2 of the first 19 findings it was given and
 >   corrected most of the others.
 > - **An unbounded check costs as much as a large part of the campaign.** Each
->   check by the strongest model at its highest effort made 54 to 91 tool
->   calls, re-read 8 to 15 million tokens of its own context and took 8 to 22
+>   check by the strongest model at its highest effort made 54 to 105 tool
+>   calls, re-read 8 to 17 million tokens of its own context and took 8 to 23
 >   minutes. In one campaign six checks read 67 million cached tokens, against
 >   77 million for everything the campaign session did itself, including a
->   first reading of all six scope units that took 12 million. The check
->   template therefore bounds a check to one claim.
+>   first reading of all six scope units that took 12 million. In another,
+>   four checks read 62 million cached tokens and four confirmations by the
+>   cheaper agent read 4 million. The check template therefore bounds a check
+>   to one claim.
 > - **A cheaper checker reached the same verdicts and lost corrections.** The
 >   same six prompts were replayed on a cheaper model. The filing decision,
 >   the severity and the status came out the same for all six, at 3% of the

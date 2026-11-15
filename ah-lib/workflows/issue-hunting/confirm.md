@@ -62,7 +62,7 @@ it. Where the record is not enough to work from, what it lacks is part of your a
      regression test.
    - It runs the real code path. Justify every mock.
    - It follows the owning repository's own rules for tests: where they go, how they are named
-     and registered, what they log.
+     and registered, what they log. It passes the repository's own format and lint checks.
    - It is named for the property it protects, not for the issue, and it sits where the owning
      repository keeps tests of that kind.
    - Run that one test. Do not run the whole suite.
@@ -127,6 +127,7 @@ Answer with a single JSON object and nothing else:
   "record_corrections": ["<what the test showed the record to have wrong>"],
   "side_findings": ["<anything else you measured that bears on the fix>"],
   "record_lacked": ["<what you had to work out that the record should have said>"],
+  "passes_when": "<what the software would have to do for every assertion to hold>",
   "expectation_proposed": false,
   "tracker_updated": false,
   "blocked_by": "",
