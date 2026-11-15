@@ -64,14 +64,15 @@ Answer these once, and write the answers at the top of the ledger.
    deferred for that repository whatever the parameter says. Find out also whether you may
    push a branch there. If you may not, ask the owner once. Without an answer, tests are kept
    as patches in their issues.
-6. **Which repositories can the public read?** Check each one yourself.
+6. **Which repositories can the public read?** Check each one yourself. A clone made with no
+   credentials that succeeds is the test.
 7. **What is already waiting?** Count the tracker's provisional issues that wait for a test,
    and those that await a decision. They count against your bounds.
 
 ## 2. The ledger
 
 The ledger is what lets this campaign be stopped and resumed. Write to it after every step,
-not at the end. It holds:
+not at the end, with times read from the clock and not estimated. It holds:
 
 - the answers of section 1;
 - for each scope unit: what was read, at which commit, and when, including units where
@@ -89,8 +90,9 @@ says was read.
 1. **Hunt.** Read the unit as `workflows/issue-hunting/hunt.md` describes, or dispatch that
    template to a session of its own when units can be read side by side.
 2. **For each candidate, most severe first:**
-   1. Re-read its quotes at the current head. Search the tracker, open and resolved, and the
-      project's plans, for a record or a plan that already covers it. For a contradiction,
+   1. Re-read its quotes at the current head. Search the tracker, open and resolved, any
+      issue directory that a repository in scope keeps for itself, and the project's plans,
+      for a record or a plan that already covers it. For a contradiction,
       search also for text that reconciles the two statements. A candidate that a plan lists
       as work still to do is not filed: hold it, with its evidence, for whoever owns the plan.
       A plan that is itself out of date goes on the corrections list like any stale text. When
@@ -193,7 +195,9 @@ Your final answer has these sections, in this order:
 1. **Coverage.** A table of scope units: what was read, at which commits, candidates raised,
    issues filed. Then what was in scope and not read.
 2. **Findings.** A table: the claim, kind and severity, the checker's verdict, the issue and
-   its commit, the test and where it is kept, the status now.
+   its commit, the test and where it is kept, the status now. Then the candidates that were
+   held because a plan covers them, each with the plan's entry and its evidence: this report
+   is how that evidence reaches the plan's owner.
 3. **Numbers.** Candidates raised; already recorded or planned; measured and filed open
    without a check; not upheld by the check; below the bar; filed as provisional; held;
    confirmed; behaviour correct; could not run; awaiting a decision. Precision is confirmed
