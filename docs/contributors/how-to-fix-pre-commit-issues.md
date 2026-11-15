@@ -261,10 +261,29 @@ path dependency blocks the commit, a lint in an unrelated crate does not, a
 selection of half the members lints them all, and the pre-push hook runs on a
 vendored change.
 
+### Pre-push: a registered branch is not linted
+
+A push of a branch registered with the landing queue lints nothing:
+
+```
+clippy-push-gate: refs/heads/<branch> is registered with the landing queue, which lints the merged batch in its own push to agents -> nothing to lint, not recorded
+```
+
+The queue merges the branch into `agents` and lints the merged tree with this
+same hook, as its own push to `agents`, so the whole-workspace lint runs once,
+where the work lands. A session pushing its registered branch runs only the
+pre-commit stage's changed-file checks and the other pre-push hooks. The hook
+reads the registration from the workspace's record-store checkout
+(`.repro/records/landing/agent-harbor/branches/`). Every other push is linted
+as described below, both a direct push to `agents` and a push of an
+unregistered branch, and so is any push when the store cannot be read. See
+"Landing on `agents`" in `AGENTS.md` and `scripts/land_queue.py`.
+
 ### Pre-push: what the push changes
 
-The pre-push hook runs on every push (`always_run`, no `files` pattern) and
-`scripts/hooks/clippy-push-gate.py` first reads what the push changes: the
+The pre-push hook runs on every push (`always_run`, no `files` pattern). For a
+push to `agents`, `scripts/hooks/clippy-push-gate.py` first reads what the
+push changes: the
 difference between the remote tip prek reports for the ref (prek's
 `PRE_COMMIT_FROM_REF`, the fork point for a new branch) and the pushed commit,
 read as rule 2 below reads an incoming change.

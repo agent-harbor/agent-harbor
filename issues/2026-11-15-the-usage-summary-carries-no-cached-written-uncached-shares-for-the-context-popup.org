@@ -1,0 +1,50 @@
+#+TITLE: The usage summary carries no cached, written and uncached shares, so the WebUI context popup cannot show them without a percentage rule of its own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 7be9ab055ab
+  :area: crates/ah-rest-api-contract/src/usage_summary.rs, specs/REST-Service/API.md, specs/Session-Viewer-Status-Bar.md, webui/shared/src/viewmodel/status-chips-vm.ts
+  :END:
+
+* Observed
+
+  The TUI's context breakdown writes each token kind of the last main request
+  with its share of the occupancy (=Cached 30,000 (91%)=,
+  =crates/ah-tui/src/view_model/context_breakdown.rs=, =share= over
+  =ah_llm_cost::occupancy::occupancy_percent=). =SessionUsageContext= carries the
+  token counts (=cacheReadTokens=, =cacheWrite5mTokens=, =cacheWrite1hTokens=,
+  =cacheWriteDefaultTokens=, =uncachedInputTokens=, =outputTokens=) and =tokens=
+  but no share. The WebUI popup therefore shows the counts and no percentage.
+
+* Expected
+
+  =specs/Session-Viewer-Status-Bar.md= § Context breakdown lists "the cached,
+  written and uncached shares and the output" among the rows drawn from the usage
+  records, and =specs/WebUI-PRD.md= § Where the figures come from item 1 says the
+  WebUI "holds none" of the occupancy rules. Not specified: whether a share is a
+  field of the summary or a figure the client derives. Proposed: add the shares
+  to =SessionUsageContext= (computed by =occupancy_percent=, so the browser and
+  the TUI agree), then show them in the popup.
+
+* Evidence
+
+  =webui/shared/src/viewmodel/status-chips-vm.ts= (=contextUsagePopup=) and the
+  fixture literals in =webui/shared/src/viewmodel/__fixtures__/usage-summary.ts=;
+  =specs/REST-Service/API.md= § Session Usage Summary (the example =context=
+  object has no share).
+
+* Suggested direction
+
+  Add =cachedPercent=, =writtenPercent=, =uncachedPercent= and =outputPercent=
+  (whole percent, from =occupancy_percent=) to =SessionUsageContext=, to the
+  openapi schema and to the rest-client type and its drift test. The other option,
+  dividing in the WebUI, puts a percentage rule in the client that the spec
+  forbids.
+
+* Related
+
+  Milestone M12a deliverable 7 of
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=; M12b adds the
+  files and parts below these rows.

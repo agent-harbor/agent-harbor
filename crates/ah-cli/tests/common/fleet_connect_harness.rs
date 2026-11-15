@@ -307,7 +307,28 @@ pub async fn start_platform(root: &Path, log: &mut TestLog) -> Result<Platform> 
 /// `api_key` / `jwt_secret` populated so the test can seed a `[servers.<name>]`
 /// catalog entry and read the authenticated fleet view.
 pub async fn start_platform_authenticated(root: &Path, log: &mut TestLog) -> Result<Platform> {
-    start_platform_bound_forced(root, log, &PlatformBind::default(), true).await
+    start_platform_bound_forced(root, log, &PlatformBind::default(), true, None).await
+}
+
+/// The state a bootstrap-token hub (One-Click-Cloud-Launchers.md) is started
+/// over: the directories standing in for `/var/lib/ah` and
+/// `/run/ah-bootstrap`, which the test has already initialised with the real
+/// `ah server bootstrap-token --init`.
+pub struct BootstrapHub<'a> {
+    pub state_dir: &'a Path,
+    pub runtime_dir: &'a Path,
+}
+
+/// Start the platform as the appliance's `ah-fleet-hub` unit does: no API key
+/// and no session secret in the environment, the identity under
+/// `<state>/identity` that `--init` created, and `AH_HUB_STATE_DIR` naming the
+/// state, so the hub is claimable only through its bootstrap token.
+pub async fn start_platform_bootstrap_hub(
+    root: &Path,
+    log: &mut TestLog,
+    hub: &BootstrapHub<'_>,
+) -> Result<Platform> {
+    start_platform_bound_forced(root, log, &PlatformBind::default(), false, Some(hub)).await
 }
 
 pub async fn start_platform_bound(
@@ -315,7 +336,7 @@ pub async fn start_platform_bound(
     log: &mut TestLog,
     bind: &PlatformBind,
 ) -> Result<Platform> {
-    start_platform_bound_forced(root, log, bind, false).await
+    start_platform_bound_forced(root, log, bind, false, None).await
 }
 
 async fn start_platform_bound_forced(
@@ -323,6 +344,7 @@ async fn start_platform_bound_forced(
     log: &mut TestLog,
     bind: &PlatformBind,
     force_rest_auth: bool,
+    bootstrap_hub: Option<&BootstrapHub<'_>>,
 ) -> Result<Platform> {
     let home = root.join("server-home");
     let state = root.join("server-state");
@@ -461,6 +483,24 @@ async fn start_platform_bound_forced(
             server_log.try_clone().context("clone server log")?,
         ))
         .stderr(Stdio::from(server_log));
+    if let Some(hub) = bootstrap_hub {
+        // The hub's own credentials come from its state directory, never from
+        // the environment: a stray AH_API_KEY would make the hub claimable
+        // without the token and defeat what the test is about.
+        let identity = hub.state_dir.join("identity");
+        cmd.env_remove("AH_API_KEY")
+            .env_remove("AH_API_KEY_FILE")
+            .env_remove("AH_API_KEYS_DIR")
+            .env_remove("AH_JWT_SECRET")
+            .env("AH_HUB_STATE_DIR", hub.state_dir)
+            .env("AH_BOOTSTRAP_RUNTIME_DIR", hub.runtime_dir)
+            .arg("--server-ca-cert")
+            .arg(identity.join("ca.crt"))
+            .arg("--server-ca-key")
+            .arg(identity.join("ca.key"))
+            .arg("--server-token-key")
+            .arg(identity.join("token.key"));
+    }
     if let Some(key) = &api_key {
         cmd.env("AH_API_KEY", key);
     }
@@ -987,6 +1027,23 @@ const LOGIN_SUBCOMMANDS: &[&str] = &[
 /// Only `status`, which is all the walks have ever been allowed.
 const READ_ONLY_LOGIN_SUBCOMMANDS: &[&str] = &["status"];
 
+/// Whether the word at `index` is the `--bootstrap-token` of a hub claim
+/// (`ah login --server <url> --bootstrap-token bootstrap_v1_...`,
+/// One-Click-Cloud-Launchers.md), which is a sign-in that claims the hub for
+/// its owner and not an enrollment by hand. The two forms share the flag and
+/// differ by the token's prefix (CLI/login.md § Claiming a new hub).
+fn is_hub_claim_token(words: &[&str], index: usize) -> bool {
+    const HUB_TOKEN_PREFIX: &str = "bootstrap_v1_";
+    match words[index].split_once('=') {
+        Some(("--bootstrap-token", value)) => value.starts_with(HUB_TOKEN_PREFIX),
+        Some(_) => false,
+        None => {
+            words[index] == "--bootstrap-token"
+                && words.get(index + 1).is_some_and(|value| value.starts_with(HUB_TOKEN_PREFIX))
+        }
+    }
+}
+
 /// Whether one recorded invocation (its argv joined by spaces, subcommand
 /// first) enrolls or manages an enrollment by hand rather than by signing in:
 /// the retired `ah enroll`, the unattended form of `ah login`
@@ -999,9 +1056,9 @@ pub fn is_enrollment_by_hand(invocation: &str, allow_read_only: bool) -> bool {
     match words.first().copied() {
         Some("enroll") => true,
         Some("login") => {
-            let unattended = words.iter().any(|word| {
+            let unattended = words.iter().enumerate().any(|(index, word)| {
                 let flag = word.split('=').next().unwrap_or(word);
-                UNATTENDED_LOGIN_OPTIONS.contains(&flag)
+                UNATTENDED_LOGIN_OPTIONS.contains(&flag) && !is_hub_claim_token(&words, index)
             });
             let subcommand =
                 words.iter().skip(1).copied().find(|word| LOGIN_SUBCOMMANDS.contains(word));

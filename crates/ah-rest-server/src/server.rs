@@ -3046,6 +3046,9 @@ impl Server {
             // User preferences
             .route("/user/preferences", get(handlers::user::get_preferences))
             .route("/user/preferences", put(handlers::user::update_preferences))
+            // Public Telemetry Badges M4: the JSON badge (public) and the
+            // settings endpoints (`telemetry_badge_routes`).
+            .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
 
@@ -3114,6 +3117,14 @@ impl Server {
                     post(handlers::api_key_session::api_key_session),
                 )
                 .route("/auth/token", post(handlers::api_key_session::token_grant))
+                // One-Click-Cloud-Launchers.md: the first-boot owner claim. It
+                // authenticates by the single-use bootstrap token in its body
+                // (tenant-exempt) and answers 404 when the hub has no
+                // bootstrap state configured.
+                .route(
+                    "/auth/bootstrap-token/redeem",
+                    post(handlers::bootstrap_token::redeem),
+                )
                 // SDS5: the WebUI's one-time login exchange. Only redeems a
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
@@ -3286,6 +3297,12 @@ impl Server {
 
         // Combine all routes
         let mut router = Router::new()
+            // Public Telemetry Badges M4: the SVG badge sits outside `/api`
+            // (`handlers::badges`; tenant-exempt, it needs no credential).
+            .route(
+                "/badges/users/:handle/telemetry.svg",
+                get(handlers::badges::get_badge_svg),
+            )
             .nest("/api/v1", api_routes)
             .nest("/api", onboard_routes)
             .merge(matrix_appservice_routes)
@@ -4634,6 +4651,31 @@ fn llm_proxy_routes() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(
                     ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
                 )),
+        )
+}
+
+/// The telemetry badge routes, relative to `/api/v1`
+/// (`specs/Public-Telemetry-Badges.md` § "HTTP Endpoints & Caching
+/// Contract", badge milestone M4): the public JSON badge, the signed-in
+/// user's settings and the organization opt-out (`handlers::badges`). Served
+/// on every plane; on the real-hosted one the badge stores run on the badge
+/// service pool. Built in a function of its own, like [`llm_proxy_routes`],
+/// to keep its router temporaries out of `build_app`'s frame.
+#[inline(never)]
+fn telemetry_badge_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/users/:handle/telemetry-badge.json",
+            get(handlers::badges::get_badge_json),
+        )
+        .route(
+            "/user/telemetry-badge-config",
+            get(handlers::badges::get_badge_config).put(handlers::badges::put_badge_config),
+        )
+        .route(
+            "/org/telemetry-badge-settings",
+            get(handlers::badges::get_org_badge_settings)
+                .put(handlers::badges::put_org_badge_settings),
         )
 }
 

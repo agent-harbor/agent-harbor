@@ -15,6 +15,7 @@
 #   ingestion service module (units, logins, front proxy, refusals)
 # - checks.ah-observability-test: NixOS VM test for observability services
 # - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
+# - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
 
 { inputs, ... }:
 {
@@ -107,6 +108,15 @@
           # address-free ingest log and route set, the internal operator
           # origin, and the evaluation-time refusals (BI7).
           ah-breakage-ingest-eval-test = import ./nixos-modules/tests/ah-breakage-ingest-eval-test.nix {
+            inherit pkgs system;
+          };
+
+          # Evaluation test (no VM, a stub binary) of the fleet hub's appliance
+          # mode: the /var/lib/ah hierarchy, RequiresMountsFor on every unit
+          # that touches the volume, the sqlite/postgresql profiles, the
+          # first-boot bootstrap token and the classic layout left untouched
+          # (One-Click-Cloud-Launchers M1).
+          ah-fleet-hub-volume-eval-test = import ./nixos-modules/tests/ah-fleet-hub-volume-eval-test.nix {
             inherit pkgs system;
           };
 
