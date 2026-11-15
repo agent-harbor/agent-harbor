@@ -3207,6 +3207,24 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
   forges the operator intends every tenant to be able to name.
 - A single-tenant server does not vet its operator's repositories and ignores the key.
 
+### `[usage-summary]` Section (server)
+
+Tunes the usage-summary stream
+([REST-Service/API.md § The usage-summary stream](REST-Service/API.md#session-usage-summary-stream)).
+The server reads the section from its own TOML file (`ah-rest-server --config`;
+`TomlUsageSummaryConfig`, `crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) once, at
+start, and refuses to start when the value is not positive. The 2-second coalescing interval of
+the stream is part of its contract and is not a setting.
+
+| Key                               | Type    | Purpose                                                                                                                                                          | Default |
+| --------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `usage-summary.keep-alive-millis` | integer | How often the stream sends a `: keep-alive` comment while it has nothing else to send, so a quiet stream is told from a dead one (positive; the default is 15 s) | `15000` |
+
+```toml
+[usage-summary]
+keep-alive-millis = 15000
+```
+
 ### `[general]` / TUI keys and `[keymap]`
 
 The TUI root exposes many keys beyond those in [Keys](#keys) above
