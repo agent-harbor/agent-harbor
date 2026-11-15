@@ -3831,9 +3831,10 @@ the host's agent default and the history of the AH session id. A later request f
 bound account denies is a model-not-available fault and re-binds through the runtime switch
 (RAR-AREQ4). This is an addition to the G1 protocol and is listed under the data-contract questions.
 
-**Who computes.** The component that owns the account limits store for the account set: the server
-when the org uses it (multi-device sync, AL17), otherwise the daemon of the device or proxy host
-that holds the accounts. Without a server, an account used from two sites (a device and a proxy
+**Who computes.** The fleet hub is the planner owner (OD-18): it owns the account limits store for
+the fleet, plans, and serializes admission (OD-13). Where the org uses the server (multi-device
+sync, AL17) the server owns the store for its account set, and a deployment without a hub names a
+`planner-owner` (never elected); only then is it the daemon of the device or proxy host that holds the accounts. Without a server, an account used from two sites (a device and a proxy
 host that both hold its credential) has two owners that cannot see each other's demand; each plans
 with its own demand and the outcome is claimed per site only. The operator can name the owner
 (`planner-owner`), and the plan then excludes the other site's accounts from its holds. It runs on a timer (every 10 minutes) and on events (a window reset, a
@@ -4023,8 +4024,10 @@ checkpoint; `--hold ACCOUNT:UNITS --until TIME` sets a manual hold. Because the 
 spend pattern, `mode` rides the same autonomy dial as the reset planner
 ([Credential-Automation.md](Credential-Automation.md)): `enforce` by default (operator, 2026-11-14, OD-16); `advise` shows the recommendation ("hold 210 on `agy:a1` for `orion-max`") and changes nothing. _Decided 2026-11-14 (OD-32):_ banked-reset reads and claims have their own switches in [Banked reset credits](#mas-reset-credits) (`[credentials.reset-credits]`): reads `off` by default, claims `advise` until the supervised first claim has been recorded, then `enforce`.
 
-The new mechanisms have their own switches, each defaulting to `off` until the operator approves
-enforcement, and each with `advise` (compute, show, change nothing):
+The new mechanisms have their own switches, each defaulting to `enforce` (operator, 2026-11-14,
+OD-16) and each with `advise` (compute, show, change nothing) and `off`. The two exceptions are Codex
+entitlement, which stays `advise` until its plan structure is probed (OD-4, OD-22), and reset
+claims, which stay `advise` until the first supervised claim is recorded (OD-32):
 
 ```toml
 [credentials.admission]
@@ -4032,7 +4035,7 @@ five-hour-gate = "enforce" # off | advise | enforce; default enforce (OD-16)
 safety-margin = 0.15          # mu
 burn-quantile = 0.9
 telemetry-max-age = "15m"
-hard-cap = 2 # very conservative fail-safe only: the admission stage determines the dynamic cap (OD-10); also the no-telemetry fallback
+hard-cap = 2 # the no-telemetry fallback only (OD-10): with telemetry the admission stage determines the dynamic cap and no fixed ceiling applies. A fixed cap of 2 starves the expiry ordering (EWS6), so the fleet configures 25 (`[credentials.selection] max-concurrent-per-account`, operator, 2026-11-15) until admission ships
 reopen-band = 0.05            # h
 queue-max-wait = "30m"
 max-total-deferral = "5h30m"
@@ -4314,9 +4317,10 @@ days))`, and `O` the time from the target to the reset. While the account still 
   stays available. The operator holds no default accounts (2026-11-14), so a fleet that follows
   `MAS-AREQ7` configures none.
 
-| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                              | Serves                  |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------- |
-| `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor. | AREQ7, CON3, INV2, INV4 |
+| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Serves                                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor.                                                                                                                                                                                                                                                                                                                                                                                                  | AREQ7, CON3, INV2, INV4                 |
+| `MAS-INV29` | **The hub holds no state that cannot be derived from its database.** Everything the hub decides or remembers for planning, admission and claims (the planner owner and its `(owner, term, epoch)` lineage, the limit book, the admission owner and the opened-session ledger it serializes, the persisted claim idempotency ids, queue reservations) is a row of the database or a pure function of rows. A hub that is stopped, killed or replaced and restarted on the same database reaches the same decisions, so hub availability is database availability; a hub that shares its database with another learns of the other hub's changes through the database's change channel, holds each singleton job (the planner owner, the claim executor) under a database lease, and writes idempotently. | AREQ1, AREQ4, INV14, CON3, OD-13, OD-18 |
 
 - **E28 — Exponential overdue boost** ([design](#mas-expiry)). _Serves_ AREQ7. _Hypothesis_: an
   overdue boost that grows exponentially with the time past the depletion target, on a scale that

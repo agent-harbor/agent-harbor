@@ -152,7 +152,7 @@ In order; the first that applies wins:
      load, and step 5 keeps its reason.
 5. **Load fallback.** When every permitted candidate is at the cap, backed
    off or limited, the least-loaded permitted active account is bound
-   (ties: preference tier, then name), reason `load_fallback`. Load never
+   (ties: preference tier, then earliest weekly reset, then name; the decision reason says when the reset decided, not on the wire), reason `load_fallback`. Load never
    refuses a session, as locally (`PolicyFallbackMostRecentlyUsed`).
 
 🚧 Proposed, pending operator: banked reset credits (Codex) add no step to this order. A reset-backed
