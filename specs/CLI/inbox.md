@@ -43,7 +43,8 @@ DESCRIPTION
 
 OPTIONS
   --status <STATUS>          Only items of sessions in that lifecycle status
-  --kind <KIND>              Only items of this kind (repeatable)
+  --kind <KIND>              Only items of this kind (repeatable; `browser_handoff`
+                             for the browser handoffs below)
   --json                     A JSON array of the item objects (shape below)
   --hub <NAME>                Target hub
 
@@ -56,6 +57,21 @@ OPTIONS
 
 A filtered list keeps each item's `position` in the whole inbox. With nothing
 waiting the list is empty and stderr says so.
+
+**Browser handoffs.** The person's inbox also holds the browser handoffs
+waiting for them ([Browser-Command.md § Handing the page to a person](../Browser-Automation/Browser-Command.md#handing-the-page-to-a-person)):
+Notification Routing requests to the `operator` role, not session items, so
+the selector does not order them. `ah inbox list` reads the open ones as the
+WebUI's inbox does (`GET /api/v1/notifications?recipient_role=operator&open=true&kind=…`)
+and lists them after the selector's items, newest first, one row each:
+`h<n>. handoff  <title> · <site> (<profile>)  <notification id>  waiting <wait>[, taken over after <time>] · answer in the WebUI`.
+With `--json` each is an object of kind `browser_handoff`
+(`{ "kind", "id", "title", "notificationKind", "site", "profile", "session": { "id" }, "enteredAt", "takenOverAt", "expiresAt" }`)
+after the item objects. `--kind browser_handoff` keeps only them; another
+`--kind`, or `--status` (a handoff has no session status), leaves them out.
+Neither form ever prints the remote view's URL: the person opens the page
+and answers in the signed-in WebUI. A hub without a notification store has
+no handoffs to list.
 
 ## ah inbox watch
 

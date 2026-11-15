@@ -131,6 +131,10 @@ impl UsageSource {
 /// `x-claude-code-request-class` constant and the function that derives it
 /// from the request's `querySource`).
 pub const CLAUDE_REQUEST_CLASS_HEADER: &str = "x-claude-code-request-class";
+
+/// Anthropic's beta header, whose `context-1m-*` value asks for the 1M window
+/// ([`crate::occupancy::effective_context_window`]).
+pub const ANTHROPIC_BETA_HEADER: &str = "anthropic-beta";
 /// The sub-agent id Claude Code 2.1.312 sends on every request of a
 /// sub-agent context (never on the main thread's), whether or not the hint
 /// headers are on.
@@ -152,8 +156,12 @@ pub const CODEX_SUMMARY_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT 
 /// (`packages/core/src/prompts/snippets.ts`, `getCompressionPrompt`).
 pub const GEMINI_COMPRESSION_PROMPT: &str =
     "responsible for distilling chat history into a structured XML <state_snapshot>";
+/// OpenCode's compaction system prompt (`opencode` 1.19.5, its `compaction`
+/// call: `/compact`, or the context overflowing). Its user message is the
+/// conversation to summarise, so the system prompt carries the signature.
+pub const OPENCODE_SUMMARY_PROMPT: &str = "You are a context summarization agent.";
 
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(header, _)| header.eq_ignore_ascii_case(name))
@@ -251,28 +259,18 @@ pub fn is_compaction_body(path: &str, body: &Value) -> bool {
         || last_user_texts(body).iter().any(|text| {
             text.contains(CLAUDE_SUMMARY_PROMPT) || text.trim().starts_with(CODEX_SUMMARY_PROMPT)
         })
-        || system_texts(body).iter().any(|text| text.contains(GEMINI_COMPRESSION_PROMPT))
+        || system_texts(body).iter().any(|text| {
+            text.contains(GEMINI_COMPRESSION_PROMPT)
+                || text.trim_start().starts_with(OPENCODE_SUMMARY_PROMPT)
+        })
 }
 
-/// Claude Code's `User-Agent` prefix (`claude-cli/<version> (external, cli)`)
-/// and its `x-app: cli` header, which every request it makes carries.
-pub const CLAUDE_CODE_USER_AGENT_PREFIX: &str = "claude-cli/";
-/// See [`CLAUDE_CODE_USER_AGENT_PREFIX`].
+/// The `x-app` header Claude Code sends on every request (`x-app: cli`).
 pub const CLAUDE_CODE_APP_HEADER: &str = "x-app";
 
-/// Whether the request is Claude Code's, by its own client headers.
-fn is_claude_code_request(request_headers: &[(String, String)]) -> bool {
-    header(request_headers, "user-agent")
-        .is_some_and(|agent| agent.starts_with(CLAUDE_CODE_USER_AGENT_PREFIX))
-        || header(request_headers, CLAUDE_CODE_APP_HEADER)
-            .is_some_and(|app| app.eq_ignore_ascii_case("cli"))
-}
-
 /// Whether the request offers the model tools (Anthropic, OpenAI Chat and
-/// Responses `tools`, Gemini `tools`). Claude Code offers them on every
-/// request of its main conversation and its sub-agents, and on none of its
-/// side calls (titles, summaries, quota probes).
-fn offers_tools(body: &Value) -> bool {
+/// Responses `tools`, Gemini `tools`).
+pub(crate) fn offers_tools(body: &Value) -> bool {
     body.get("tools")
         .and_then(Value::as_array)
         .is_some_and(|tools| !tools.is_empty())
@@ -292,13 +290,17 @@ fn offers_tools(body: &Value) -> bool {
 ///    sub-agent);
 /// 2. a compaction body ([`is_compaction_body`]);
 /// 3. Claude Code's sub-agent id header: a sub-agent;
-/// 4. a Claude Code request (by its own client headers) that offers no
-///    tools: one of its side calls (titles, summaries, quota probes), the
-///    auxiliary calls of LRC-AREQ1;
-/// 5. otherwise the main conversation. An agent that offers no tools on its
-///    main turns (aider) keeps them `main`: LRC-AREQ1 defines an auxiliary
-///    call by its purpose and gives no way to recognise one an agent does not
-///    label (issues/2026-11-08-lrc-areq1-gives-no-way-to-tell-an-unlabelled-auxiliary-call-from-a-tool-less-main-turn.org).
+/// 4. the side-call catalogue (LRC-AREQ1, "The side-call catalogue"): a request
+///    that matches an entry of [`crate::side_calls`] for its agent and version
+///    is an auxiliary call (a title, a suggestion, a routing probe). The
+///    entries are signatures of the fixed text, the output limit and the tools
+///    of each agent's own prompts, so the tools a request offers do not decide
+///    the role on their own;
+/// 5. otherwise the main conversation. A request that matches no entry stays
+///    `main`, whatever its agent and whether or not it offers tools, so an
+///    unrecognised side call is counted as a main turn until its signature is
+///    catalogued, and an agent whose main turns offer no tools (aider) is not
+///    misread.
 ///
 /// `body` is the parsed request body (`None` when it is not JSON).
 pub fn classify_request_role(
@@ -329,7 +331,7 @@ pub fn classify_request_role(
     if header(request_headers, CLAUDE_AGENT_ID_HEADER).is_some() {
         return RequestRole::Subagent;
     }
-    if is_claude_code_request(request_headers) && !body.is_some_and(offers_tools) {
+    if body.is_some_and(|body| crate::side_calls::matching_entry(request_headers, body).is_some()) {
         return RequestRole::Auxiliary;
     }
     RequestRole::Main
@@ -481,6 +483,11 @@ pub struct UsageRecord {
     /// When the response's first usage event arrived, Unix milliseconds; 0
     /// when unknown (`SessionLlmUsageEvent::first_usage_at_ms`).
     pub first_usage_at_ms: u64,
+    /// The context window the request ran with, which the holder of the
+    /// request decided (LRC-AREQ1, "The effective context window"); `None`
+    /// for a record that carries none, which a reader measures against the
+    /// price table instead.
+    pub context_window_tokens: Option<u64>,
 }
 
 /// The typed record of an in-process usage record (the form session events
@@ -503,6 +510,7 @@ impl From<&ah_domain_types::LlmUsageRecord> for UsageRecord {
             started_at_ms: record.started_at_ms,
             completed_at_ms: record.completed_at_ms,
             first_usage_at_ms: record.first_usage_at_ms,
+            context_window_tokens: record.context_window_tokens,
         }
     }
 }

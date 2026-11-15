@@ -2011,7 +2011,8 @@ fn session_id_slots(
         | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
         | SessionCommands::ResumeAhr(_)
-        // `cost` reads an AHR recording named by path, not a session id.
+        // `cost` resolves a bare session id to a local recording itself
+        // (`session_cost::resolve_recording`), so it needs no server.
         | SessionCommands::Cost(_) => {}
         SessionCommands::Show(a) | SessionCommands::Get(a) => {
             slots.push(same(&a.rest, &mut a.session_id));

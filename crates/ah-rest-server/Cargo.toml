@@ -81,6 +81,10 @@ ah-breakage-report = { workspace = true, features = ["client"] }
 ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
+# EP14: `usd` budgets are priced from the versioned price table.
+# LRC-AREQ4: the client of a local capture's context-breakdown channel, for the
+# sessions this host's own capture serves.
+ah-context-channel = { workspace = true }
 ah-core = { workspace = true }
 # Credential-Automation M12: the local credentials REST API reuses the M1
 # taxonomy (CredentialKind), the M5 refresh orchestrator/urgency, and the M2
@@ -122,8 +126,10 @@ ah-ipc = { workspace = true }
 # Base and role prompts resolve through the ah-lib chain; prompt programs run
 # under the workflow-command contract (EP2).
 ah-lib-loader = { workspace = true }
-# EP14: `usd` budgets are priced from the versioned price table.
 ah-llm-cost = { workspace = true }
+# The wire usage record's ledger feed: the usage summary counts each request
+# once through the same conversion every other ledger reader uses.
+ah-llm-usage = { workspace = true }
 # Project materializers: the closure a profile preview plans (WA2/WA4).
 ah-project-materializer = { workspace = true }
 # Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
@@ -453,6 +459,9 @@ ah-followerd = { workspace = true }
 # Manager-Decision-Making M1 delivery tests drive the real M0 decision
 # framework, whose prompt assembler loads templates through ah-lib-loader.
 ah-lib-loader = { workspace = true }
+# LRC-AREQ4: the daemon-path test builds the usage record of a captured request
+# as the proxy does.
+ah-llm-usage = { workspace = true }
 ah-migrate = { path = "../ah-migrate" }
 # Notification-Routing A.1 integration test reaches into the store
 # directly to exercise tenant scoping at the same code path the REST

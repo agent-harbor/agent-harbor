@@ -5269,6 +5269,17 @@ pub struct SessionLlmUsageEvent {
     #[serde(default, skip_serializing_if = "is_zero_ms")]
     #[ssz(skip_serializing, skip_deserializing)]
     pub first_usage_at_ms: u64,
+    /// The context window the request ran with, in tokens, as the component
+    /// that held the request decided (`specs/LLM-Request-Capture.md`
+    /// LRC-AREQ1, "The effective context window"); `None` when it did not say.
+    ///
+    /// **JSON only.** This variant's SSZ layout is frozen (`specs/Session-Events.md`
+    /// § Wire compatibility of the SSZ union, rule 2), so the field is left
+    /// out of the SSZ encoding and decodes as `None` there. Its JSON form is an
+    /// optional key, which a reader of an older build ignores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ssz(skip_serializing, skip_deserializing)]
+    pub context_window_tokens: Option<u64>,
 }
 
 /// Whether a millisecond time is unknown (0), for `skip_serializing_if`.
@@ -5303,6 +5314,7 @@ impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
             completed_at_ms: record.completed_at_ms,
             timestamp: record.completed_at_ms / 1000,
             first_usage_at_ms: record.first_usage_at_ms,
+            context_window_tokens: record.context_window_tokens,
         }
     }
 }
@@ -5327,6 +5339,7 @@ impl From<&SessionLlmUsageEvent> for ah_domain_types::LlmUsageRecord {
             started_at_ms: event.started_at_ms,
             completed_at_ms: event.completed_at_ms,
             first_usage_at_ms: event.first_usage_at_ms,
+            context_window_tokens: event.context_window_tokens,
         }
     }
 }
@@ -16310,6 +16323,12 @@ pub struct UserPreferences {
     /// Persisted WebUI voice settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_preferences: Option<UserVoicePreferences>,
+    /// The WebUI's **Show real cost** choice: the cost and spending-rate chips
+    /// show the real figure when `true` and the API-equivalent one when
+    /// `false`. Absent until set; a client reads absent as `true`
+    /// (`specs/REST-Service/API.md` § User Preferences, WPAR-AREQ1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_real_cost: Option<bool>,
 }
 
 /// Request body for `PUT /api/v1/user/preferences`.

@@ -1,0 +1,193 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no approval flag is stated for goose",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no approval flag is stated for goose",
+        "setting": "approval"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for goose",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "session",
+          "--resume",
+          "--session-id",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "goose"
+      }
+    },
+    "id_leading_dash": {
+      "launch": {
+        "argv": [
+          "session",
+          "--resume",
+          "--session-id=--help"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "goose"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "session",
+          "--resume",
+          "--session-id",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "goose"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "session",
+          "--resume",
+          "--session-id",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "goose"
+      }
+    },
+    "model": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the goose launcher passes --provider/--model only to `goose run`, not to `goose session`",
+        "setting": "model"
+      }
+    },
+    "model_option_like": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the goose launcher passes --provider/--model only to `goose run`, not to `goose session`",
+        "setting": "model"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "session",
+          "--resume",
+          "--session-id",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "goose"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for goose",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for goose",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "session",
+          "--resume",
+          "--session-id",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "goose"
+      }
+    }
+  },
+  "key": "goose/native_cli@1.50.1..=1.50.1",
+  "program": "goose",
+  "revision_id": "goose/native_cli@1.50.1..=1.50.1#r1+sha256:90b19db846b53a29438e8745112479fe8680478c6d6fcebb88cc6530a6c39ba4",
+  "version_boundaries": {
+    "above_max": {
+      "refused": {
+        "key": "goose/native_cli@1.50.1..=1.50.1",
+        "refusal": "version_outside_range",
+        "version": "1.50.2"
+      },
+      "version": "1.50.2"
+    },
+    "at_max": {
+      "selected": "goose/native_cli@1.50.1..=1.50.1#r1+sha256:90b19db846b53a29438e8745112479fe8680478c6d6fcebb88cc6530a6c39ba4",
+      "version": "1.50.1"
+    },
+    "at_min": {
+      "selected": "goose/native_cli@1.50.1..=1.50.1#r1+sha256:90b19db846b53a29438e8745112479fe8680478c6d6fcebb88cc6530a6c39ba4",
+      "version": "1.50.1"
+    },
+    "below_min": {
+      "refused": {
+        "key": "goose/native_cli@1.50.1..=1.50.1",
+        "refusal": "version_outside_range",
+        "version": "1.50.0"
+      },
+      "version": "1.50.0"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "goose/native_cli@1.50.1..=1.50.1",
+        "refusal": "version_outside_range",
+        "version": "1.50.1-rc.1"
+      },
+      "version": "1.50.1-rc.1"
+    }
+  }
+}

@@ -2,21 +2,23 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Measure Manager option D for agy (Antigravity) against the REAL provider
-(milestone M12; specs/Manager-Agent.md, How a Manager Session Is Made, options D
-and G).
+"""Measure agy's (Antigravity's) Manager mechanisms against the REAL provider
+(milestone M12; specs/Manager-Agent.md, How a Manager Session Is Made: agy in-process
+fork, agy rewind, fresh spawn and prefix normalization).
 
 One `agy acp` instance holds a baseline conversation fed the Manager journal (the
 same journal and events as scripts/measure_manager_fork_live.py), and every event
 is answered in one of two modes:
 
-- `D-fork`: the language server's `ForkConversation` copies the baseline, the copy
+- `agy-fork` (agy in-process fork): the language server's `ForkConversation` copies the baseline, the copy
   is opened with ACP `session/load` and asked the event's question, and is then
   deleted (`DeleteCascadeTrajectory`).
-- `D-rewind`: the baseline itself is asked, then rolled back to the step before
+- `continue-forward`: the reference; the baseline answers each event as its own next
+  turn and keeps it (specs/Manager-Agent.md § Continue forward).
+- `agy-rewind`: the baseline itself is asked, then rolled back to the step before
   the question (`RevertToCascadeStep`, `conversationOnly`).
 
-`--normalize` adds technique G: the locally run proxy, built with the TEST-ONLY
+`--normalize` adds prefix normalization: the locally run proxy, built with the TEST-ONLY
 `manager-feed-poc` feature, rewrites a fork's `Conversation ID` back to the
 baseline's (crates/llm-api-proxy/src/manager_prefix_norm_poc.rs).
 
@@ -28,7 +30,7 @@ it prepared. The script then starts the local proxy, whose upstream is the
 Cloud Code endpoint reached through `ah`'s relay, and agy with
 `--cloud_code_endpoint` pointing at the local proxy:
 
-    agy acp -> local llm-api-proxy (G) -> ah relay -> fleet proxy -> Cloud Code
+    agy acp -> local llm-api-proxy (prefix normalization) -> ah relay -> fleet proxy -> Cloud Code
 
 Usage figures are agy's own: every model step of a conversation's trajectory
 (`GetCascadeTrajectory`) carries the provider's `ModelUsageStats` (input, cache
@@ -39,7 +41,8 @@ Nothing here reads, stores or prints a credential. The account name is read from
 a file and passed to `ah` only.
 
 Usage:
-  measure_manager_fork_agy.py run --option D-fork [--normalize] --account-file F --out DIR
+  measure_manager_fork_agy.py run --mechanism agy-fork [--normalize] --account-file F --out DIR
+  measure_manager_fork_agy.py run --mechanism fresh-spawn --account-file F --proxy-bin BIN --out DIR
   measure_manager_fork_agy.py report DIR...
 """
 
@@ -76,16 +79,93 @@ PORT_LINE = "Language server listening on random port at "
 # --------------------------------------------------------------------------- outer
 
 
+def find_usage(value: Any) -> dict[str, Any] | None:
+    """The first object in agy's print-mode JSON that carries token counts."""
+    if isinstance(value, dict):
+        if any(k in value for k in ("cache_read_tokens", "cacheReadTokens", "input_tokens", "inputTokens")):
+            return value
+        for child in value.values():
+            found = find_usage(child)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for child in value:
+            found = find_usage(child)
+            if found is not None:
+                return found
+    return None
+
+
+def usage_field(usage: dict[str, Any], *names: str) -> int:
+    return next((int(usage[n] or 0) for n in names if n in usage), 0)
+
+
+def cmd_run_spawn(args: argparse.Namespace) -> int:
+    """Fresh spawn: one `agy -p` process per event, launched through `ah` with the
+    account pinned. The prompt is the preamble, the whole journal so far and the
+    event, as in measure_manager_fork_live.py's fresh spawn. agy's JSON result
+    reports the provider's usage; no local proxy is needed."""
+    out = Path(args.out).resolve()
+    (out / "work").mkdir(parents=True, exist_ok=True)
+    account = Path(args.account_file).read_text().strip()
+    journal = [journal_entry(i) for i in range(1, args.journal_entries + 1)]
+    next_entry = args.journal_entries + 1
+    meta = {"agent": "agy", "mechanism": "fresh-spawn", "path": "fleet", "seed_entries": args.journal_entries,
+            "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS, "model": args.model,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
+    print(f"run A agy -> {out}", flush=True)
+    for event in range(EVENTS):
+        if event:
+            for _ in range(FEEDS_BETWEEN_EVENTS):
+                journal.append(journal_entry(next_entry))
+                next_entry += 1
+        prompt = "\n\n".join([PREAMBLE, "Journal:", *journal, event_question(event)])
+        extra = ["--model", args.model] if args.model else []
+        name = f"mfp-a-agy-{int(time.time())}-{event}"
+        started = time.time()
+        with open(out / f"event{event}.stdout.json", "wb") as stdout, \
+                open(out / f"event{event}.stderr.log", "wb") as stderr:
+            proc = subprocess.run(["ah", "agy", "--name", name, "--account", account,
+                                   "--home-isolation", "host", "--no-sandbox", "--",
+                                   "-p", prompt, "--output-format", "json", *extra],
+                                  cwd=out / "work", stdout=stdout, stderr=stderr,
+                                  stdin=subprocess.DEVNULL, timeout=TURN_TIMEOUT, check=False)
+        wall_ms = int((time.time() - started) * 1000)
+        text = (out / f"event{event}.stdout.json").read_text(errors="replace")
+        start = text.find("{")
+        data = json.loads(text[start:]) if start >= 0 else {}
+        usage = find_usage(data) or {}
+        read = usage_field(usage, "cache_read_tokens", "cacheReadTokens", "cache_read_input_tokens")
+        write = usage_field(usage, "cache_write_tokens", "cacheWriteTokens", "cache_creation_input_tokens")
+        inp = usage_field(usage, "input_tokens", "inputTokens")
+        record = {"index": event, "role": f"event{event}", "exit": proc.returncode, "wall_ms": wall_ms,
+                  "reply": str(data.get("result") or data.get("response") or "")[:200],
+                  # As in ACP's usage, agy's input count is taken as the uncached
+                  # part; the raw usage object is kept to check that reading.
+                  "input": inp, "cache_read": read, "cache_write": write,
+                  "prompt_tokens": inp + read + write, "models": [str(args.model)], "usage": usage}
+        with open(out / "calls.jsonl", "a") as ledger:
+            ledger.write(json.dumps(record) + "\n")
+        print(f"  event{event} exit={proc.returncode} wall={wall_ms}ms read={read} write={write} "
+              f"input={inp}", flush=True)
+        if proc.returncode != 0:
+            return 1
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.mechanism == "fresh-spawn":
+        return cmd_run_spawn(args)
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "work").mkdir(exist_ok=True)
     real_agy = shutil.which("agy")
     if not real_agy:
         raise SystemExit("agy is not on PATH")
-    config = {"option": args.option, "normalize": args.normalize, "out": str(out),
+    config = {"mechanism": args.mechanism, "normalize": args.normalize, "out": str(out),
               "proxy_bin": str(Path(args.proxy_bin).resolve()), "agy": real_agy,
-              "model": args.model}
+              "model": args.model, "journal_entries": args.journal_entries}
     (out / "config.json").write_text(json.dumps(config, indent=2))
     shim = out / "agy-shim.sh"
     shim.write_text(f"#!/bin/sh\nexec {sys.executable} {Path(__file__).resolve()} inner \"$@\"\n")
@@ -94,8 +174,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     env = dict(os.environ)
     env["AH_ANTIGRAVITY_BINARY"] = str(shim)
     env[CONFIG_ENV] = str(out / "config.json")
-    name = f"mfp-{args.option}{'-g' if args.normalize else ''}-agy-{int(time.time())}".lower()
-    print(f"run {args.option}{' +G' if args.normalize else ''} agy -> {out}", flush=True)
+    name = f"mfp-{args.mechanism}{'-pn' if args.normalize else ''}-agy-{int(time.time())}".lower()
+    print(f"run {args.mechanism}{' +prefix-normalization' if args.normalize else ''} agy -> {out}", flush=True)
     with open(out / "ah.stdout.log", "wb") as stdout, open(out / "ah.stderr.log", "wb") as stderr:
         proc = subprocess.run(["ah", "agy", "--name", name, "--account", account,
                                "--home-isolation", "host", "--no-sandbox", "--", "acp"],
@@ -312,9 +392,10 @@ class Inner:
         return reply
 
     def run(self) -> None:
-        option = self.config["option"]
-        journal = [journal_entry(i) for i in range(1, SEED_ENTRIES + 1)]
-        next_entry = SEED_ENTRIES + 1
+        mechanism = self.config["mechanism"]
+        seed_entries = self.config.get("journal_entries") or SEED_ENTRIES
+        journal = [journal_entry(i) for i in range(1, seed_entries + 1)]
+        next_entry = seed_entries + 1
         baseline = self.new_session()
         self.turn("baseline", baseline, "\n\n".join([PREAMBLE, "Journal:", *journal]))
         for event in range(EVENTS):
@@ -323,7 +404,7 @@ class Inner:
                     self.turn("feed", baseline, journal_entry(next_entry))
                     next_entry += 1
             question = event_question(event)
-            if option == "D-fork":
+            if mechanism == "agy-fork":
                 started = time.time()
                 steps = len(self.server.steps(baseline))
                 forked = self.server.call("ForkConversation", {
@@ -336,9 +417,17 @@ class Inner:
                 self.seen.update(r["responseId"] for r in usage_records(self.server.steps(fork)))
                 self.acp.call("session/load", {"sessionId": fork, "cwd": str(self.work), "mcpServers": []},
                               timeout=120)
+                if self.config.get("model"):
+                    # A loaded conversation starts on agy's default model, not the
+                    # one its source was set to (measured on agy 1.5.5).
+                    self.acp.call("session/set_model", {"sessionId": fork, "modelId": self.config["model"]})
                 reply = self.acp.prompt(fork, question)
                 self.record(f"fork{event}", fork, started, reply)
                 self.server.call("DeleteCascadeTrajectory", {"cascadeId": fork})
+            elif mechanism == "continue-forward":
+                # The reference (specs/Manager-Agent.md § Continue forward): the
+                # baseline answers the event as its own next turn and keeps it.
+                self.turn(f"event{event}", baseline, question)
             else:
                 steps = len(self.server.steps(baseline))
                 started = time.time()
@@ -377,8 +466,8 @@ def cmd_inner(argv: list[str]) -> int:
         status = {"ok": False, "error": f"{type(error).__name__}: {error}"[:2000], "calls": len(inner.calls)}
     finally:
         inner.stop()
-        meta = {"agent": "agy", "option": config["option"] + ("+G" if config["normalize"] else ""),
-                "path": "fleet+local-proxy", "seed_entries": SEED_ENTRIES, "events": EVENTS,
+        meta = {"agent": "agy", "mechanism": config["mechanism"] + ("+prefix-normalization" if config["normalize"] else ""),
+                "path": "fleet+local-proxy", "seed_entries": config.get("journal_entries") or SEED_ENTRIES, "events": EVENTS,
                 "feeds_between": FEEDS_BETWEEN_EVENTS, "model": config.get("model"),
                 "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         (out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -401,12 +490,12 @@ def summarize(run: Path) -> dict[str, Any]:
             call["cache_read"] = sum(int(r.get("cacheReadTokens") or 0) for r in requests)
             call["cache_write"] = sum(int(r.get("cacheWriteTokens") or 0) for r in requests)
             call["prompt_tokens"] = call["input"] + call["cache_read"] + call["cache_write"]
-    events = [c for c in calls if c["role"].startswith(("fork", "rewind"))]
+    events = [c for c in calls if c["role"].startswith(("fork", "rewind", "event"))]
     upkeep = [c for c in calls if c not in events]
     def total(rows: list[dict[str, Any]], key: str) -> int:
         return sum(row.get(key) or 0 for row in rows)
     prompt = total(events, "prompt_tokens")
-    return {"option": meta["option"], "agent": "agy", "models": sorted({m for c in calls for m in c["models"]}),
+    return {"mechanism": meta.get("mechanism") or meta["option"], "agent": "agy", "models": sorted({m for c in calls for m in c["models"]}),
             "events": len(events), "event_read": total(events, "cache_read"),
             "event_write": total(events, "cache_write"), "event_uncached": total(events, "input"),
             "event_prompt": prompt, "event_read_share": round(total(events, "cache_read") / max(prompt, 1), 3),
@@ -431,7 +520,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--option", choices=["D-fork", "D-rewind"], required=True)
+    run.add_argument("--mechanism", choices=["continue-forward", "fresh-spawn", "agy-fork", "agy-rewind"],
+                     required=True)
+    run.add_argument("--journal-entries", type=int, default=SEED_ENTRIES,
+                     help="journal entries in the seed (12; about 200 is production-sized)")
     run.add_argument("--normalize", action="store_true")
     run.add_argument("--account-file", required=True, help="a file naming the agy account (never printed)")
     run.add_argument("--out", required=True)

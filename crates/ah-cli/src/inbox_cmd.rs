@@ -8,6 +8,14 @@
 //! Implemented: `ah inbox list`. `watch`, `next` and `prev` need the inbox
 //! stream and the server cursors (Fleet-and-Campaign-Manager FM9,
 //! Front-End-Surfaces FES-M13).
+//!
+//! The person's inbox also holds the browser handoffs waiting for them
+//! (`specs/Browser-Automation/Browser-Command.md` § "Handing the page to a
+//! person"). Those are Notification Routing requests addressed to the
+//! `operator` role, not session items, so the selector does not order them:
+//! `ah inbox list` reads them as the WebUI's inbox does (`GET
+//! /api/v1/notifications?recipient_role=operator&open=true&kind=…`) and lists
+//! them after the selector's items.
 
 use ah_rest_api_contract::{InboxItem, InboxItemKind, InboxResponse};
 use anyhow::Result;
@@ -21,6 +29,14 @@ pub enum InboxCommands {
     /// The inbox in selector order: one row per item with its position,
     /// kind, session, priority, boost and its one-line explanation
     List(InboxListArgs),
+    /// The email threads agents conduct (EML-AREQ3): whose turn, new replies,
+    /// follow-ups; record a reply, set a follow-up or close a thread
+    Threads {
+        #[command(flatten)]
+        rest: RestTargetArgs,
+        #[command(subcommand)]
+        command: crate::email_threads_cmd::ThreadsCommand,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -31,18 +47,47 @@ pub struct InboxListArgs {
     #[arg(long, value_name = "STATUS")]
     pub status: Option<String>,
     /// Only items of this kind (repeatable): blocked_question, ended_turn,
-    /// permission_gate, login_request, approval_request, async_feedback
+    /// permission_gate, login_request, approval_request, async_feedback,
+    /// browser_handoff
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
-    pub kind: Vec<InboxItemKind>,
+    pub kind: Vec<ListKind>,
 }
 
-fn parse_kind(value: &str) -> Result<InboxItemKind, String> {
-    serde_json::from_value(serde_json::Value::String(value.to_string())).map_err(|_| {
-        format!(
-            "unknown inbox item kind {value:?}: expected blocked_question, ended_turn, \
-             permission_gate, login_request, approval_request or async_feedback"
-        )
-    })
+/// The kind name of a browser handoff in `ah inbox list` (`--kind`, and the
+/// `kind` of its JSON object).
+pub const BROWSER_HANDOFF_KIND: &str = "browser_handoff";
+
+/// A `--kind` of `ah inbox list`: one of the selector's item kinds, or a
+/// browser handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKind {
+    Item(InboxItemKind),
+    BrowserHandoff,
+}
+
+fn parse_kind(value: &str) -> Result<ListKind, String> {
+    if value == BROWSER_HANDOFF_KIND {
+        return Ok(ListKind::BrowserHandoff);
+    }
+    serde_json::from_value(serde_json::Value::String(value.to_string()))
+        .map(ListKind::Item)
+        .map_err(|_| {
+            format!(
+                "unknown inbox item kind {value:?}: expected blocked_question, ended_turn, \
+                 permission_gate, login_request, approval_request, async_feedback or \
+                 browser_handoff"
+            )
+        })
+}
+
+impl InboxListArgs {
+    /// Whether the selection keeps browser handoffs: no `--kind`, or one
+    /// naming them, and no `--status` (a handoff is not a session item, so a
+    /// session status selects none).
+    fn wants_handoffs(&self) -> bool {
+        self.status.is_none()
+            && (self.kind.is_empty() || self.kind.contains(&ListKind::BrowserHandoff))
+    }
 }
 
 /// Run `ah inbox <subcommand>`.
@@ -52,19 +97,40 @@ pub async fn handle_inbox_command(
     json: bool,
 ) -> Result<()> {
     match command {
+        InboxCommands::Threads { rest, command } => {
+            let target = rest.client_or_observe_local_daemon(config).await?;
+            crate::email_threads_cmd::run(
+                command,
+                crate::email_threads_cmd::Transport::Rest(&target),
+                json,
+            )
+            .await
+        }
         InboxCommands::List(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let inbox = target.rest_client().get_inbox().await?;
             let inbox = filter(inbox, &args)?;
+            let handoffs = if args.wants_handoffs() {
+                open_handoffs(target.rest_client()).await?
+            } else {
+                Vec::new()
+            };
             if json {
                 // A JSON array of the items, each the object `ah inbox watch`
-                // events carry.
-                print_json(&inbox.items)
+                // events carry, then one `browser_handoff` object per open
+                // handoff.
+                let mut rows: Vec<serde_json::Value> =
+                    inbox.items.iter().map(serde_json::to_value).collect::<Result<_, _>>()?;
+                rows.extend(handoffs.iter().map(HandoffItem::to_json));
+                print_json(&rows)
             } else {
                 for line in list_lines(&inbox.items) {
                     write_stdout_line(line)?;
                 }
-                if inbox.items.is_empty() {
+                for line in handoff_lines(&handoffs, chrono::Utc::now()) {
+                    write_stdout_line(line)?;
+                }
+                if inbox.items.is_empty() && handoffs.is_empty() {
                     crate::rest_cli::write_stderr_line("Nothing waits for you.")?;
                 }
                 Ok(())
@@ -83,9 +149,175 @@ fn filter(mut inbox: InboxResponse, args: &InboxListArgs) -> Result<InboxRespons
         inbox.items.retain(|item| item.session.status == wanted);
     }
     if !args.kind.is_empty() {
-        inbox.items.retain(|item| args.kind.contains(&item.kind));
+        inbox.items.retain(|item| args.kind.contains(&ListKind::Item(item.kind)));
     }
     Ok(inbox)
+}
+
+/// The page of open handoffs one listing reads. The server selects the open
+/// handoff kinds before its row limit, so only that many open handoffs at
+/// once could hide one (each session raises at most
+/// `ah_notification_routing::session_handoff::MAX_OPEN_HANDOFFS_PER_SESSION`).
+const HANDOFF_LIST_LIMIT: u32 = 500;
+
+/// One browser handoff waiting for the person, as `ah inbox list` shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandoffItem {
+    /// The notification's id: what the person answers in the WebUI.
+    pub id: String,
+    pub title: String,
+    /// `AutomationCaptcha`, `AutomationTwoFactor`, … (the notification kind).
+    pub notification_kind: String,
+    pub site: Option<String>,
+    pub profile: Option<String>,
+    /// The agent session the handoff was raised for, if any.
+    pub session_id: Option<String>,
+    pub raised_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub taken_over_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl HandoffItem {
+    /// The handoff `row` (a `GET /api/v1/notifications` row) is, when it is
+    /// one the person still has to answer: person-answered, of a handoff
+    /// kind, and open. The same test as the WebUI's `isBrowserHandoff`.
+    pub fn from_notification(row: &serde_json::Value) -> Option<Self> {
+        let extras = &row["payload"]["extras"];
+        let kind = row["kind"].as_str()?;
+        let is_handoff_kind = handoff_kind_names().iter().any(|handoff| handoff == kind);
+        let open = row["state"]
+            .as_str()
+            .and_then(ah_notification_routing::NotificationState::from_str_db)
+            .is_some_and(|state| !state.is_terminal());
+        if extras["answer_by"].as_str() != Some("person") || !is_handoff_kind || !open {
+            return None;
+        }
+        let handoff = &extras[ah_notification_routing::session_handoff::HANDOFF_EXTRAS_KEY];
+        let text = |value: &serde_json::Value| value.as_str().map(str::to_string);
+        let time = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|at| at.with_timezone(&chrono::Utc))
+        };
+        Some(Self {
+            id: text(&row["id"])?,
+            title: text(&row["payload"]["title"]).unwrap_or_default(),
+            notification_kind: kind.to_string(),
+            site: text(&handoff["site"]).filter(|site| !site.is_empty()),
+            profile: text(&handoff["profile"]).filter(|profile| !profile.is_empty()),
+            session_id: text(
+                &extras[ah_notification_routing::session_handoff::RAISED_BY_SESSION_EXTRAS_KEY],
+            )
+            .or_else(|| text(&handoff["agent_session_id"])),
+            raised_at: time(&handoff["challenge_raised_at"]).or_else(|| time(&row["created_at"])),
+            taken_over_at: time(&handoff["taken_over_at"]),
+            expires_at: time(&row["expires_at"]),
+        })
+    }
+
+    /// The `browser_handoff` object of `ah inbox list --json`. It never
+    /// carries the remote view's URL (the handoff's secret): the person opens
+    /// the page through the signed-in WebUI.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": BROWSER_HANDOFF_KIND,
+            "id": self.id,
+            "title": self.title,
+            "notificationKind": self.notification_kind,
+            "site": self.site,
+            "profile": self.profile,
+            "session": self.session_id.as_ref().map(|id| serde_json::json!({ "id": id })),
+            "enteredAt": self.raised_at,
+            "takenOverAt": self.taken_over_at,
+            "expiresAt": self.expires_at,
+        })
+    }
+}
+
+/// The wire names of the notification kinds a browser handoff is published
+/// as (`AutomationCaptcha`, …), as `GET /api/v1/notifications` writes them.
+fn handoff_kind_names() -> Vec<String> {
+    ah_notification_routing::session_handoff::HANDOFF_KINDS
+        .iter()
+        .filter_map(|kind| serde_json::to_value(kind).ok()?.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The open browser handoffs of the target's Notification Routing store,
+/// newest first. A server without the store (`404`/`503`) has none; any other
+/// failure is said on stderr and lists none, so the selector's items still
+/// print.
+async fn open_handoffs(client: &ah_rest_client::RestClient) -> Result<Vec<HandoffItem>> {
+    let kinds = handoff_kind_names();
+    let path = format!(
+        "/api/v1/notifications?recipient_role={}&open=true&kind={}&limit={HANDOFF_LIST_LIMIT}",
+        ah_notification_routing::session_handoff::HANDOFF_RECIPIENT_ROLE,
+        kinds.join(","),
+    );
+    match client.get_json::<Vec<serde_json::Value>>(&path).await {
+        Ok(rows) => Ok(rows.iter().filter_map(HandoffItem::from_notification).collect()),
+        Err(ah_rest_client::RestClientError::ServerError { status, .. })
+            if matches!(status.as_u16(), 404 | 503) =>
+        {
+            tracing::debug!(%status, "the server has no notification store; no handoffs to list");
+            Ok(Vec::new())
+        }
+        // The selector's items are still worth listing: say what is missing
+        // rather than fail the whole listing.
+        Err(error) => {
+            crate::rest_cli::write_stderr_line(format!(
+                "Could not list the browser handoffs waiting for you: {error}"
+            ))?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// The human-readable rows of the open handoffs, after the selector's items:
+/// `h<n>. handoff  title · site (profile)  id  waiting …, taken over …`.
+pub fn handoff_lines(handoffs: &[HandoffItem], now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+    handoffs
+        .iter()
+        .enumerate()
+        .map(|(index, handoff)| {
+            let mut label = handoff.title.clone();
+            match (&handoff.site, &handoff.profile) {
+                (Some(site), Some(profile)) => label.push_str(&format!(" · {site} ({profile})")),
+                (Some(site), None) => label.push_str(&format!(" · {site}")),
+                (None, Some(profile)) => label.push_str(&format!(" · ({profile})")),
+                (None, None) => {}
+            }
+            let mut explanation = match handoff.raised_at {
+                Some(raised) => format!("waiting {}", span(now - raised)),
+                None => "waiting".to_string(),
+            };
+            if let (Some(raised), Some(taken)) = (handoff.raised_at, handoff.taken_over_at) {
+                explanation.push_str(&format!(", taken over after {}", span(taken - raised)));
+            }
+            explanation.push_str(" · answer in the WebUI");
+            format!(
+                "h{}. {:<16} {}  {}  {}",
+                index + 1,
+                "handoff",
+                label,
+                handoff.id,
+                explanation
+            )
+        })
+        .collect()
+}
+
+/// `delta` as the inbox's explanations write a wait ("3 minutes").
+fn span(delta: chrono::TimeDelta) -> String {
+    let secs = delta.num_seconds().max(0);
+    let (value, unit) = match secs {
+        0..60 => (secs, "second"),
+        60..3_600 => (secs / 60, "minute"),
+        3_600..86_400 => (secs / 3_600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    format!("{value} {unit}{}", if value == 1 { "" } else { "s" })
 }
 
 /// The human-readable rows: `position. [kind] label · priority · explanation`,
@@ -122,5 +354,95 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::LoginRequest => "login",
         InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(state: &str, answer_by: Option<&str>, kind: &str) -> serde_json::Value {
+        let mut extras = serde_json::json!({
+            "raised_by_session": "session-1",
+            "visual_handoff_url": "<redacted>",
+            "handoff": {
+                "site": "shop.localhost",
+                "profile": "fixture",
+                "challenge_raised_at": "2026-11-14T10:00:00Z",
+                "taken_over_at": "2026-11-14T10:01:30Z",
+            },
+        });
+        if let Some(answer_by) = answer_by {
+            extras["answer_by"] = serde_json::json!(answer_by);
+        }
+        serde_json::json!({
+            "id": "0190-handoff",
+            "kind": kind,
+            "state": state,
+            "created_at": "2026-11-14T10:00:00Z",
+            "expires_at": null,
+            "payload": { "title": "Solve the challenge", "extras": extras },
+        })
+    }
+
+    /// Only an open, person-answered request of a handoff kind is a handoff
+    /// of the inbox (the WebUI's `isBrowserHandoff`).
+    #[test]
+    fn only_open_person_answered_handoffs_are_listed() {
+        let item = HandoffItem::from_notification(&row(
+            "awaiting_response",
+            Some("person"),
+            "AutomationCaptcha",
+        ))
+        .expect("an open handoff");
+        assert_eq!(item.session_id.as_deref(), Some("session-1"));
+        assert_eq!(item.site.as_deref(), Some("shop.localhost"));
+        for (state, answer_by, kind) in [
+            ("completed", Some("person"), "AutomationCaptcha"),
+            ("retracted", Some("person"), "AutomationCaptcha"),
+            ("awaiting_response", None, "AutomationCaptcha"),
+            ("awaiting_response", Some("person"), "TaskCompletion"),
+        ] {
+            assert!(
+                HandoffItem::from_notification(&row(state, answer_by, kind)).is_none(),
+                "{state} {answer_by:?} {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_handoff_row_names_its_site_wait_and_takeover_but_never_its_view() {
+        let item = HandoffItem::from_notification(&row(
+            "awaiting_response",
+            Some("person"),
+            "AutomationTwoFactor",
+        ))
+        .unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-14T10:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let lines = handoff_lines(std::slice::from_ref(&item), now);
+        assert_eq!(
+            lines,
+            vec![
+                "h1. handoff          Solve the challenge · shop.localhost (fixture)  0190-handoff  \
+                 waiting 5 minutes, taken over after 1 minute · answer in the WebUI"
+                    .to_string()
+            ]
+        );
+        let json = item.to_json();
+        assert_eq!(json["kind"], BROWSER_HANDOFF_KIND);
+        assert_eq!(json["session"]["id"], "session-1");
+        assert!(!json.to_string().contains("visual_handoff_url"), "{json}");
+    }
+
+    #[test]
+    fn browser_handoff_is_a_kind_of_the_listing() {
+        assert_eq!(parse_kind("browser_handoff"), Ok(ListKind::BrowserHandoff));
+        assert_eq!(
+            parse_kind("login_request"),
+            Ok(ListKind::Item(InboxItemKind::LoginRequest))
+        );
+        assert!(parse_kind("critical").unwrap_err().contains("browser_handoff"));
     }
 }

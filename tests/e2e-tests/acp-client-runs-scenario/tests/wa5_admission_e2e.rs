@@ -2712,7 +2712,9 @@ fn withdraw_during_launch(name: &str, stage: LaunchStage, how: Withdraw, expecte
         ));
         let pre_running = match stage {
             LaunchStage::Queued => durable_before == "queued",
-            LaunchStage::Claimed | LaunchStage::Provisioned => durable_before == "provisioning",
+            LaunchStage::Claimed
+            | LaunchStage::WorkspaceIntentCommitted
+            | LaunchStage::Provisioned => durable_before == "provisioning",
             LaunchStage::Starting => before == "running",
         };
         assert!(

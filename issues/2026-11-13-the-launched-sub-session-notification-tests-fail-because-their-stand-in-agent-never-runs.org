@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-14 (no longer reproduces; cause not identified)
   :recorded: 2026-11-13
   :observed_in: agent-harbor =agents= @ b8a689548 (eb7c391f1 plus a scheduled-tasks change that touches none of this), and @ d85f98a97 (seen by the NI-M7 session ni-endings), nixos-ci-bare-002
   :area: crates/ah-cli/tests/launched_sub_session_notifications.rs; the review loop's reviewer launch (=ah review changes= → daemon → =ah claude --non-interactive=)
@@ -69,3 +70,22 @@
   - To see the launch's own error, keep the fixture's directory
     (=tempfile::tempdir()= in =Supervised::new=, :217) and read the
     reviewer session's log under its =ah-home=.
+
+* Resolution (2026-11-14)
+
+  Re-run on =agents= @ 36b78dc126 on the same host (nixos-ci-bare-002),
+  =just test-rust-package-focused ah-cli reaches_its_supervisor=: 3 of 3 pass.
+
+  #+begin_example
+  test a_sandboxed_sub_session_reaches_its_supervisor_through_the_append_only_endpoint ... ok
+  test a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_endpoint ... ok
+  test a_reviewer_the_runs_daemon_launched_reaches_its_supervisor ... ok
+  Summary [  19.242s] 3 tests run: 3 passed
+  #+end_example
+
+  The test file is unchanged since this issue was filed, and the host's DNS
+  resolves again (it did not when the failures were seen), which fits the
+  network hypothesis above without proving it: the cause was not
+  identified. If the tests fail again, start from the notes above (keep the
+  fixture's directory and read the reviewer session's log), and check DNS
+  first.

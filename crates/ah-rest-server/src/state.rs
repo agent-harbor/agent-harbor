@@ -2250,6 +2250,14 @@ pub struct AppState {
     /// it exclusively to the validated `ah_worker` credential.
     pub background_db: Arc<Database>,
 
+    /// The public telemetry badge service's own pool on the real-hosted plane
+    /// (`specs/Hosted-Tenant-Isolation.md`, class B): request-login
+    /// connections that assume the badge service role as they open
+    /// (`ah_local_db::connect_badge_service_pool`), the only principal that
+    /// reaches the badge relations. `None` elsewhere, where the badge stores
+    /// run on [`Self::db`]. Read it through [`Self::badge_store_pool`].
+    pub badge_service_pool: Option<sqlx::AnyPool>,
+
     /// Server configuration
     pub config: ServerConfig,
 
@@ -2409,6 +2417,25 @@ pub struct AppState {
     /// `pdfExport: false`.
     pub pdf_renderer: Option<Arc<dyn ConversationPdfRenderer>>,
 
+    /// The browser hosts the daemon runs for agent sessions, outside their
+    /// sandboxes (`crate::browser_hosts`;
+    /// `specs/Browser-Automation/Browser-Command.md` § "From inside a
+    /// sandbox"). `ah-rest-server` cannot start an `ah browser` host itself:
+    /// the embedding daemon (`ah daemon`) installs its implementation. When
+    /// absent, the session browser routes answer 503.
+    pub browser_hosts: Option<Arc<dyn crate::browser_hosts::SessionBrowserHosts>>,
+
+    /// The live browser sessions of directly launched sandboxed agents
+    /// (`crate::direct_sessions`): admitted by the session-token checks as a
+    /// live session is, for as long as their launcher's control connection
+    /// lasts.
+    pub direct_sessions: Arc<crate::direct_sessions::DirectSessions>,
+
+    /// The browser helpers this daemon is running and the person's one-time
+    /// view tickets (`crate::handoff_hosts`): the handoff-view proxy forwards
+    /// only for a handoff one of them raised.
+    pub handoff_hosts: Arc<crate::handoff_hosts::HandoffHosts>,
+
     /// The shared onboarding backend (Fleet-Connect M6).
     ///
     /// `ah-rest-server` cannot reach the autostart engine, the enrollment
@@ -2452,6 +2479,9 @@ pub struct AppState {
     /// The remote proxy's usage records, per session, for the sessions'
     /// event streams (`crate::proxy_usage`, LRC-AREQ1).
     pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
+    /// The queue of context-breakdown asks for the remote proxies that hold the
+    /// sessions' request bodies (`crate::context_asks`, LRC-AREQ4).
+    pub context_asks: Arc<crate::context_asks::ContextAskBroker>,
     /// What each session waits on, for `GET /api/v1/inbox`
     /// ([`crate::inbox::InboxTracker`]), with the selector's settings. The
     /// production dependencies wire it to the session store's events; the
@@ -3336,6 +3366,15 @@ pub struct AppState {
     /// `GET /api/v1/sessions/{id}/participants` (`specs/Session-Sharing.md`
     /// § Roster, presence, and authority).
     pub session_presence: Arc<crate::session_presence::SessionPresence>,
+}
+
+impl AppState {
+    /// The pool the badge stores run on: the badge service's own pool on the
+    /// real-hosted plane ([`Self::badge_service_pool`]), else the
+    /// deployment's database.
+    pub fn badge_store_pool(&self) -> &sqlx::AnyPool {
+        self.badge_service_pool.as_ref().unwrap_or_else(|| self.db.pool())
+    }
 }
 
 /// Default branch-maintenance service used when no database is available.

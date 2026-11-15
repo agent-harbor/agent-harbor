@@ -62,8 +62,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use ah_agents::ahr_import::{
-    AhrImportCapability, AhrImportFidelity, ahr_import_capability, ahr_import_unsupported_reason,
-    continuation_target,
+    AhrImportCapability, AhrImportFidelity, ahr_import_capability,
+    ahr_import_capability_for_version, ahr_import_unsupported_reason, continuation_target,
 };
 use ah_agents::claude_code::session_store::{ClaudeSessionStore, claude_resume_command};
 use ah_agents::codex_session::session_store::{
@@ -375,7 +375,14 @@ pub async fn write_resumable_session(
     }
     let identity = resolve_target_identity(&source_identity, &overrides, agent)?;
     let target_version = resolve_target_version(agent, target_version).await?;
-    let writer = writer_for_agent(agent, target_version.as_ref())?;
+    // The import runs under the registry entry of the version it writes for
+    // (§7.3: the capability is versioned), when one holds that version.
+    let capability = ahr_import_capability_for_version(
+        &agent_type,
+        target_version.as_ref().map(|version| version.version.as_str()),
+    )
+    .unwrap_or(capability);
+    let writer = resumable_session_writer(agent, target_version.as_ref())?;
     timeline.session.session_id = identity.session_id.clone();
     timeline.session.cwd = identity.cwd_or_empty();
     let content = writer
@@ -454,6 +461,50 @@ pub async fn write_resumable_session(
         identity,
         agent_argv,
     })
+}
+
+/// The production writer of a session `agent` resumes. It is
+/// [`writer_for_agent`]'s, except for OpenCode: its store's schema differs
+/// between releases, so the session is written into the empty store the
+/// installed `opencode` (the binary an `ah opencode` launch runs) migrates
+/// itself (`ah_agents::opencode_session::schema_template_from_binary`).
+/// Without an installed binary the writer's minimal schema is used, which
+/// the release that resumes it may not read; that is reported.
+///
+/// # Errors
+///
+/// The installed binary does not produce a template, or the agent has no
+/// writer.
+fn resumable_session_writer(
+    agent: SessionFileAgent,
+    target_version: Option<&TargetVersion>,
+) -> Result<Box<dyn ah_core::AgentSessionWriter>> {
+    if agent != SessionFileAgent::Opencode {
+        return writer_for_agent(agent, target_version);
+    }
+    let binary = PathBuf::from(ah_agents::opencode::OpenCode::new().binary_path());
+    let installed = binary.is_absolute() || which::which(&binary).is_ok();
+    if !installed {
+        tracing::warn!(
+            binary = %binary.display(),
+            "no installed opencode: the session is written with the minimal schema, which an \
+             opencode release may not resume"
+        );
+        return writer_for_agent(agent, target_version);
+    }
+    let template = ah_agents::opencode_session::schema_template_from_binary(
+        &binary,
+        ah_agents::opencode_session::SCHEMA_TEMPLATE_TIMEOUT,
+    )
+    .with_context(|| {
+        format!(
+            "reading the store schema of the installed opencode ({})",
+            binary.display()
+        )
+    })?;
+    Ok(Box::new(
+        ah_agents::OpenCodeSessionWriter::with_schema_template(template),
+    ))
 }
 
 /// `sha256:<hex>` of the file at `path`: the digest of an import's written

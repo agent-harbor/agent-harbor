@@ -197,6 +197,8 @@ interface AutomationRpcTestState {
   // When set, a source matching the pattern is answered with this value
   // instead of being evaluated (tampered-channel tests).
   sandboxOverride?: { pattern: RegExp; value: unknown; once?: boolean };
+  // The events the host subscribed to on the Electron `app` mock.
+  appEvents: string[];
 }
 
 declare global {
@@ -253,6 +255,7 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     launchPersistentContextCalls: [],
     consoleMessages: [],
     sandboxWindows: [],
+    appEvents: [],
   };
 }
 
@@ -312,6 +315,9 @@ const state = () => {
 export const app = {
   getPath: name => '/tmp/automation-rpc-test-user-data',
   quit: () => undefined,
+  on: event => {
+    state().appEvents.push(event);
+  },
 };
 
 const workAreas = () =>
@@ -332,6 +338,13 @@ export const session = {
   fromPath: path => {
     const profileSession = {
       path,
+      proxyConfigs: [],
+      setProxy: async config => {
+        profileSession.proxyConfigs.push({
+          config,
+          windowsBefore: state().browserWindows.length,
+        });
+      },
       cookieSetCalls: [],
       cookieFlushCount: 0,
       cookies: {
@@ -2323,6 +2336,69 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  // A run of the daemon's browser host for an agent session runs outside the
+  // session's sandbox: a file path its script named would be read with the
+  // daemon's rights, so the host refuses file inputs for it
+  // (`specs/Browser-Automation/Browser-Command.md` § "From inside a sandbox").
+  test('sessionEvalScript refuses setInputFiles when fileInputs is refused', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('file-inputs-refused-profile');
+      const file = join(tmpdir(), `ah-file-input-${process.pid}.txt`);
+      fs.writeFileSync(file, 'outside the session sandbox');
+      try {
+        const openResponse = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            { profile: profilePath, options: { startUrl: 'about:blank', headless: true } },
+            201,
+          ),
+          201,
+        );
+        const script = `
+          try { await browser.setInputFiles('#upload', ${JSON.stringify(file)}); return 'attached'; }
+          catch (e) { return { code: e.code, message: String(e.message) }; }`;
+        const refused = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: openResponse.result,
+              profile: { name: 'file-inputs-refused-profile', root: profilePath },
+              script,
+              options: { timeoutMs: 5000, fileInputs: 'refused' },
+            },
+            202,
+          ),
+          202,
+        );
+        expect(refused.result).toMatchObject({
+          result: { code: 'FILE_INPUT_REFUSED' },
+        });
+        expect((refused.result as Record<string, unknown>).error ?? null).toBeNull();
+        const invalid = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: openResponse.result,
+              profile: { name: 'file-inputs-refused-profile', root: profilePath },
+              script: 'return 1;',
+              options: { timeoutMs: 5000, fileInputs: 'sometimes' },
+            },
+            203,
+          ),
+          203,
+        );
+        expect(invalid.error).toMatchObject({ code: -32602 });
+      } finally {
+        fs.rmSync(file, { force: true });
+        await shutdownServer(server);
+      }
+    });
+  });
+
   test('sessionEvalScript captures offscreen screenshots from paint frames', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();
@@ -3032,6 +3108,66 @@ test.describe('modern browser automation path', () => {
       events?: unknown[];
     };
   }
+
+  // A browser the daemon hosts for an agent session
+  // (`browser-automation/egress-proxy.ts`): its profile session goes through
+  // the egress proxy before any window exists, WebRTC is held to the proxy,
+  // and `browser.goto` to a local address the profile does not name rejects
+  // with NETWORK_REFUSED, recorded as a `network_refused` event, while a
+  // site the profile names explicitly loads.
+  test('a daemon-hosted host routes its profile sessions through the egress proxy', async () => {
+    const previous = {
+      hosted: process.env.AH_BROWSER_DAEMON_HOSTED,
+      network: process.env.AH_BROWSER_SESSION_NETWORK,
+    };
+    process.env.AH_BROWSER_DAEMON_HOSTED = '1';
+    process.env.AH_BROWSER_SESSION_NETWORK = 'public';
+    try {
+      await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+        const allowedProfile = testProfilePath('egress-allowed-profile');
+        await mkdir(allowedProfile, { recursive: true });
+        await writeFile(
+          join(allowedProfile, 'metadata.json'),
+          JSON.stringify({ siteModes: { sites: [{ site: '127.0.0.1', mode: 'agent' }] } }),
+        );
+        const server = new AutomationRpcServer();
+        try {
+          expect(state.appEvents).toContain('web-contents-created');
+          const goto = `try { await browser.goto('http://127.0.0.1:9/x'); return 'loaded'; } catch (e) { return e.code; }`;
+          const refused = await runSandboxedScript(server, 'egress-profile', goto, 1500);
+          expect(refused.result).toBe('NETWORK_REFUSED');
+          expect(refused.events).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ type: 'network_refused', url: 'http://127.0.0.1:9/x' }),
+            ]),
+          );
+          const proxied = state.sessions.at(-1) as {
+            proxyConfigs: Array<{ config: Record<string, unknown>; windowsBefore: number }>;
+          };
+          expect(proxied.proxyConfigs).toHaveLength(1);
+          expect(proxied.proxyConfigs[0]!.config).toMatchObject({
+            mode: 'fixed_servers',
+            proxyBypassRules: '<-loopback>',
+          });
+          expect(String(proxied.proxyConfigs[0]!.config.proxyRules)).toMatch(
+            /^http:\/\/127\.0\.0\.1:\d+$/,
+          );
+          // Installed before the session's first page window.
+          expect(proxied.proxyConfigs[0]!.windowsBefore).toBe(0);
+
+          const allowed = await runSandboxedScript(server, 'egress-allowed-profile', goto, 1600);
+          expect(allowed.result).toBe('loaded');
+        } finally {
+          await shutdownServer(server);
+        }
+      });
+    } finally {
+      if (previous.hosted === undefined) delete process.env.AH_BROWSER_DAEMON_HOSTED;
+      else process.env.AH_BROWSER_DAEMON_HOSTED = previous.hosted;
+      if (previous.network === undefined) delete process.env.AH_BROWSER_SESSION_NETWORK;
+      else process.env.AH_BROWSER_SESSION_NETWORK = previous.network;
+    }
+  });
 
   test('sessionEvalScript runs the script outside the host realm, in a destroyed-after-use sandbox window', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {

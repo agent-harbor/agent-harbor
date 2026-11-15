@@ -32,6 +32,7 @@ pub mod direct_sessions;
 pub mod email_agent_messages;
 pub mod email_outbound;
 pub mod email_suppressions;
+pub mod email_threads;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -333,14 +334,18 @@ pub use connector_proposals::{
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
-pub use direct_sessions::{DirectSessionRecord, DirectSessions};
+pub use direct_sessions::{DirectSessionDeletions, DirectSessionRecord, DirectSessions};
 pub use email_agent_messages::{
     EmailAgentMessages, EmailThreadOwner, EmailThreadOwnerKind, NewAgentMessage,
     StoredAgentMessage, normalize_message_id,
 };
-pub use email_outbound::{EmailOutbound, NewOutbound, OutboundState, StoredOutbound};
+pub use email_outbound::{EmailOutbound, NewOutbound, OutboundState, ReplyTarget, StoredOutbound};
 pub use email_suppressions::{
     EmailSuppressions, MAX_ADDRESS_LEN, Suppression, SuppressionReason, normalize_address,
+};
+pub use email_threads::{
+    EmailThreads, MAX_REPLIES_PER_THREAD, NewReply, ReplyReceipt, ReplyRecordOutcome, ReplyState,
+    SentOnThread, StoredReply, StoredThread, ThreadOutcome, ThreadTurn,
 };
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
@@ -460,10 +465,10 @@ pub use session_workspace_cleanups::{
 /// materialized per-user rollup.
 pub use telemetry_badges::{
     BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
-    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
-    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, connect_badge_service_pool,
-    hosted_badge_service_role,
+    BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS,
+    HOSTED_BADGE_SERVICE_POLICY, HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup,
+    PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
+    connect_badge_service_pool, hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-

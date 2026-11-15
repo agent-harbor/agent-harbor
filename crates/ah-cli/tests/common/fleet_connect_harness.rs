@@ -447,6 +447,11 @@ async fn start_platform_bound_forced(
         // wildcard binds, so the harness uses it rather than inventing one.
         .env("AH_FLEET_SERVER_EXTRA_SANS", &bind.advertise_host)
         .env("AH_PREWARM_ENABLED", "false")
+        // `RUST_LOG` overrides `--log-level` (`ah_logging`'s `EnvFilter`), so
+        // an ambient `RUST_LOG=error` in the developer's shell would empty the
+        // tracing log above and turn every assertion that reads it into a
+        // silent miss.
+        .env_remove("RUST_LOG")
         .env_remove("AH_PLATFORM_BOT_TOKEN")
         .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
         .env_remove("AH_REMOTE_SERVER")
@@ -758,39 +763,17 @@ pub struct UserHost {
     /// Working directory for `ah` invocations, when the command must not run in
     /// the developer's own checkout.
     workspace: Option<PathBuf>,
+    /// Further environment every `ah` this host runs gets ([`Self::with_env`]).
+    extra_env: Vec<(String, std::ffi::OsString)>,
 }
 
 impl UserHost {
-    /// Where the daemon this host spawns writes `daemon.log`.
-    ///
-    /// Mirrors `ah_logging::get_standard_log_path_for_component("daemon")` for
-    /// the isolated HOME this host exports: macOS nests logs under
-    /// `~/Library/Logs`, Linux under `~/.local/share/agent-harbor`, Windows
-    /// under `%APPDATA%/agent-harbor`. A single hardcoded layout is wrong on
-    /// every other platform — the previous `Library/Logs` spelling could never
-    /// observe a Linux daemon.
-    ///
-    /// In dev mode (the dev shell exports `AH_DEV_MODE=1`, and the host does
-    /// not scrub it) the log moves into the worktree's namespace below that
-    /// directory (`ah_logging::log_dir_for`), as the daemon's state does. The
-    /// namespace is the one this test process resolves, which is the `ah`
-    /// child's only for a host without [`Self::with_workspace`] (the child
-    /// then runs in this process's working directory).
+    /// Where the daemon this host spawns writes `daemon.log`: inside the
+    /// host's `AH_HOME`, the state root it isolates the daemon in
+    /// (`ah_logging::daemon_log_path`), on every platform and in dev mode
+    /// alike.
     pub fn daemon_log_path(&self) -> PathBuf {
-        assert!(
-            self.workspace.is_none(),
-            "daemon_log_path resolves the dev-mode namespace of this process's working directory"
-        );
-        #[cfg(target_os = "macos")]
-        let primary = self.home.join("Library").join("Logs");
-        #[cfg(target_os = "linux")]
-        let primary = self.home.join(".local").join("share").join("agent-harbor");
-        #[cfg(target_os = "windows")]
-        let primary = self.appdata.join("agent-harbor");
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        let primary = self.home.clone();
-        ah_logging::log_dir_for(&primary, ah_domain_types::get_worktree_suffix().as_deref())
-            .join("daemon.log")
+        self.ah_home.join("daemon.log")
     }
 }
 
@@ -831,6 +814,7 @@ impl UserHost {
             invocations,
             api_key: None,
             workspace: None,
+            extra_env: Vec::new(),
         })
     }
 
@@ -854,6 +838,14 @@ impl UserHost {
         self
     }
 
+    /// Give every `ah` this host runs — the daemon included — `key=value`, as a
+    /// service manager's `Environment=` would (the managed configuration file,
+    /// `AH_MANAGED_CONFIG`, say).
+    pub fn with_env(mut self, key: &str, value: impl Into<std::ffi::OsString>) -> Self {
+        self.extra_env.push((key.to_string(), value.into()));
+        self
+    }
+
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.shim);
         if let Some(dir) = &self.workspace {
@@ -867,18 +859,21 @@ impl UserHost {
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("XDG_CONFIG_HOME", &self.config_home)
-            // The daemon resolves its log under XDG_DATA_HOME when set and
-            // under $HOME/.local/share otherwise (Linux), and under %APPDATA%
+            // `ah`'s own logs resolve under XDG_DATA_HOME when set and under
+            // $HOME/.local/share otherwise (Linux), and under %APPDATA%
             // (Windows). Strip the ambient XDG override so the Linux path is
             // a pure function of the isolated HOME, and isolate APPDATA so a
-            // Windows daemon can neither pollute the real roaming profile nor
-            // hide its log from `daemon_log_path`.
+            // Windows `ah` cannot pollute the real roaming profile.
             .env_remove("XDG_DATA_HOME")
             .env("APPDATA", &self.appdata)
-            // This host's logs live at the standard path under its own
-            // HOME/APPDATA (`daemon_log_path`); a suite-level `AH_LOG_FILE`
-            // would move them to the run's shared log instead.
+            // The daemon's log lives in this host's AH_HOME
+            // (`daemon_log_path`); a suite-level `AH_LOG_FILE` would move it
+            // to the run's shared log instead.
             .env_remove("AH_LOG_FILE")
+            // Nor may an ambient `RUST_LOG` filter it: it overrides the
+            // daemon's default level, and an assertion that reads the daemon
+            // log would then pass or fail on the developer's shell.
+            .env_remove("RUST_LOG")
             .env("AH_DAEMON_PID_FILE", &self.pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
             .env("AH_DAEMON_DB_PATH", &self.db_path)
@@ -896,7 +891,16 @@ impl UserHost {
             .env("AH_INSECURE_TLS", "1")
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
+            // The developer's own managed file (`/etc/agent-harbor/users/…`)
+            // must not reach the test; a test that wants one names it.
+            .env(
+                "AH_MANAGED_CONFIG",
+                self.ah_home.join("no-managed-config.toml"),
+            )
             .stdin(Stdio::null());
+        for (key, value) in &self.extra_env {
+            cmd.env(key, value);
+        }
         cmd
     }
 

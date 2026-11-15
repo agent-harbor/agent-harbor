@@ -146,6 +146,13 @@ pub enum ServerError {
     #[error("Internal server error: {0}")]
     Internal(String),
 
+    /// A context-breakdown request that failed with one of the codes of
+    /// `specs/REST-Service/API.md` § Context Breakdown. Rendered as a
+    /// Problem+JSON body with the extra `code` (and `reason`,
+    /// `latestRequestId`, `retryAfterSeconds` where the code has them).
+    #[error("Context breakdown: {}", .0.detail)]
+    ContextBreakdown(Box<ContextBreakdownError>),
+
     /// Fixed inspection diagnostics and workspace-relative repository names;
     /// never pass Git stderr, credentials or arbitrary internal errors here.
     #[error("Session inspection incomplete: {0}")]
@@ -292,6 +299,45 @@ pub enum ServerError {
         /// The server's problem document.
         problem: Box<ah_rest_api_contract::ProblemDetails>,
     },
+}
+
+/// A failed context-breakdown request (`specs/REST-Service/API.md` § Context
+/// Breakdown): the code, the code's own fields and a sentence for the problem
+/// document's `detail`. Never text of a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextBreakdownError {
+    /// The error code (its status is the response's).
+    pub code: ah_rest_api_contract::ContextBreakdownErrorCode,
+    /// Why the body is unavailable (`410`).
+    pub reason: Option<ah_rest_api_contract::ContextBodyUnavailableReason>,
+    /// The request the holder keeps (`409`).
+    pub latest_request_id: Option<String>,
+    /// Seconds until the caller may ask again (`429`).
+    pub retry_after_secs: Option<u64>,
+    /// One sentence for the problem document.
+    pub detail: String,
+}
+
+impl ContextBreakdownError {
+    /// An error of `code` with `detail` and no extra fields.
+    pub fn new(
+        code: ah_rest_api_contract::ContextBreakdownErrorCode,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            reason: None,
+            latest_request_id: None,
+            retry_after_secs: None,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl From<ContextBreakdownError> for ServerError {
+    fn from(error: ContextBreakdownError) -> Self {
+        ServerError::ContextBreakdown(Box::new(error))
+    }
 }
 
 /// The `detail` of [`ServerError::InspectionInProgress`]: what `ah session
@@ -688,6 +734,18 @@ impl ServerError {
                     errors: Default::default(),
                 }
             }
+            // The real body (with the code's own fields) is rendered by
+            // `IntoResponse` below.
+            ServerError::ContextBreakdown(error) => ProblemDetails {
+                problem_type: format!(
+                    "https://docs.example.com/errors/context-breakdown-{}",
+                    error.code.as_str().replace('_', "-")
+                ),
+                title: "Context Breakdown Unavailable".to_string(),
+                status: Some(error.code.status()),
+                detail: error.detail.clone(),
+                errors: Default::default(),
+            },
             // The real body is rendered by `IntoResponse` below.
             ServerError::ExecutorUnavailable { detail, .. } => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/executor-unavailable".to_string(),
@@ -834,6 +892,35 @@ impl IntoResponse for ServerError {
                 }),
             )
                 .into_response();
+        }
+        // A context-breakdown error: the problem document plus the code and the
+        // code's own fields (RFC 9457 extension members), and `Retry-After` for
+        // a `429`.
+        if let ServerError::ContextBreakdown(error) = &self {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("code".to_string(), error.code.as_str().into());
+                if let Some(reason) = error.reason {
+                    fields.insert("reason".to_string(), reason.as_str().into());
+                }
+                if let Some(latest) = &error.latest_request_id {
+                    fields.insert("latestRequestId".to_string(), latest.clone().into());
+                }
+                if let Some(secs) = error.retry_after_secs {
+                    fields.insert("retryAfterSeconds".to_string(), secs.into());
+                }
+            }
+            let status = StatusCode::from_u16(error.code.status())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut response = (status, Json(body)).into_response();
+            if let Some(secs) = error.retry_after_secs {
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(secs),
+                );
+            }
+            return response;
         }
         // A capture still running is retryable, and says so twice: in the
         // standard `Retry-After` header for HTTP clients, and in the body

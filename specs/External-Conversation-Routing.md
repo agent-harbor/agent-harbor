@@ -1339,6 +1339,57 @@ A person lifts a suppression with `DELETE /api/v1/email/suppressions/{address}`
 the capability grant's named counterparties; an approved first message does not
 add its recipient to any list.
 
+✓ (Acquisition Gaps AQ5) Every thread an agent starts is tracked
+([Communication-Channels.md EML-AREQ3](Communication-Channels.md#eml-areq3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved);
+`ah_rest_server::email_correspondence`, `ah_local_db::EmailThreads`, migration
+`20261114000100_email_correspondence`). Sending the first message of a thread
+makes its record in `email_threads`: counterparty (the first recipient), subject
+and what was asked (the subject until someone sets better), owner, whose turn it
+is (`them` after we send, `us` after a reply, `closed` with an outcome of
+`quote`, `order`, `refusal`, `no_answer` or `other`), the time and `Message-ID`
+of the newest message we sent, and the pending follow-up. A message an agent
+sends in a recorded thread puts it back on `them` and reopens a closed one; a
+reply to a bound user's chat message is not correspondence and is not tracked.
+A reply that passed the mailbox's authentication gate (the gate of EML-AREQ1) is
+recorded before it is dispatched: one row of `email_thread_replies` per
+`Message-ID` (a redelivery is the same row and changes nothing; a thread keeps at
+most 1000), `new` until `POST /api/v1/email/threads/{id}/replies/{messageId}/record`
+stores a summary (at most 4000 characters), which moves it to `recorded`. The
+state is the row's, so it survives a restart. The reply also puts the thread on
+`us`, deletes the thread's pending follow-up task and withdraws a reminder still
+waiting on its approval (a reminder approved before the reply is refused at send
+time). The routes are `GET /api/v1/email/threads` (`turn`, `needsAttention`,
+`limit`), `GET|PATCH /api/v1/email/threads/{id}`, `PUT|DELETE
+/api/v1/email/threads/{id}/follow-up` and `POST /api/v1/email/threads/{id}/close`;
+the CLI is `ah inbox threads ...` for a person and `ah agent email-thread ...`
+for an agent. A person sees every thread of the organization; an agent only the
+threads whose owner is its task, one of its task's sessions, or itself, and
+another's thread is "not found".
+
+The follow-up of a thread waiting on its counterparty is a one-shot Scheduled
+Task ([Scheduled-Tasks.md](Scheduled-Tasks.md), the `at` trigger), set with an
+RFC 3339 instant with an explicit offset, in the future and at most 365 days
+ahead, and optionally the reminder text the agent prepared (at most 32 KiB; the
+server writes a short default from what was asked otherwise). When it fires, the
+thread must still name that task and still wait on its counterparty (so a task
+that outlived its deletion prepares nothing); the server then raises an approval
+request (`publication.approve`) for a message in the thread, to its counterparty,
+from its mailbox, under the thread owner's session, so a standing capability
+grant of that session covers it exactly as for any other message, and it waits
+on a person otherwise. The reminder is the server's own message: when the request
+is approved (or a grant with no cancel window covers it) the server sends it once
+through `AgentThreads::send`, with `In-Reply-To` and `References` naming the
+thread, and tells the owning session not to send it again. A grant's cancel
+window ends when the thread (or the approval) is next read. A suppressed
+counterparty refuses the reminder and the follow-up's run fails (its owner is
+notified). The record the person reads "in the inbox" is `ah inbox threads` and
+`GET /api/v1/email/threads?needsAttention=true` (threads on our turn, with a new
+reply, first). A thread is not an item of the session-ranked `GET /inbox`: that
+order ranks what a stopped or working session waits on, by its prompt cache
+([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)),
+and a thread has no session waiting; the reminder it prepares is an approval
+request, which is such an item.
+
 ## Planned Changes: Shared Processing Execution Profile
 
 ✓ Chat conversations reference [Execution Profiles](Execution-Profiles.md)

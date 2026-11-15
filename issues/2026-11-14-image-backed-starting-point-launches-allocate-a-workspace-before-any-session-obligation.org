@@ -1,0 +1,59 @@
+#+TITLE: Image-backed starting-point launches allocate a workspace before any session obligation exists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 25324b3f2e5
+  :area: crates/ah-rest-server/src/executor.rs, specs/Agent-Session-Supervision.md
+  :END:
+
+* Observed
+
+  =TaskExecutor::provision_workspace= has more than one way to allocate the
+  workspace of a REST launch. The branch-creating path (=ah branch create=)
+  now commits the session's obligation, naming the branch, before it runs
+  (=commit_workspace_intent=, specification section 3.1 rule 7). The other
+  paths do not:
+
+  - the provider-native image launcher
+    (=ResolvedStartingPointLaunch::ImageArtifact=,
+    =provider_native_image_launcher.launch_image_starting_point=) creates the
+    workspace, or hands the session to a remote REST access point, from an
+    image-backed starting point;
+  - the dirty source-only delta path launches the clean starting point with the
+    same launcher and then applies a delta to the resulting workspace
+    (=apply_source_only_delta=).
+
+  For these launches the obligation is first committed by
+  =spawn_managed_agent=, after the workspace or remote target already exists.
+  A crash or a stop between the allocation and that commit leaves a workspace
+  that no obligation names.
+
+* Expected
+
+  Specification SS-1 (=specs/Agent-Session-Supervision.md=, "Persist before
+  launch"): before AH "makes another externally visible allocation for a
+  supervised session, it commits a =SessionObligation= and a redacted
+  =LaunchCapsule="; "AH must never create an untracked execution and attempt to
+  record it afterward". Section 3.1 rule 7 states the mechanism for a branch
+  that is created as an =ah= ownership root. Nothing says what names an
+  image-backed workspace, which has no =ah= branch id: the identity the
+  obligation would record before allocation is not specified. Proposed: decide
+  it with the owner of the provider-native launcher, then extend rule 7 (or add
+  a rule) so these paths commit the obligation first.
+
+* Evidence
+
+  - =crates/ah-rest-server/src/executor.rs=, =provision_workspace=: the
+    =ImageArtifact= and =DirtySourceOnlyDelta= arms, compared with the
+    =commit_workspace_intent= call that precedes =ah branch create=.
+  - Found while reviewing Agent Session Supervision M1 (the create-before-admit
+    deliverable), 2026-11-14. Inferred from reading the code, not reproduced
+    with a crash.
+
+* Related
+
+  - milestones/Agent-Session-Supervision.milestones.org, M1 (the create-before-admit
+    deliverable covers =ah branch create= only) and M4 (launch admission of every
+    other surface).

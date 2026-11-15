@@ -91,8 +91,8 @@
     (the macOS sibling: a privileged helper that is expected installed, not
     produced on demand). This Windows case is the same shape — a helper the
     provider needs is not shipped with the installed CLI.
-  - =issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org=
-    (the Linux sibling precondition).
+  - =1b11388a9a5= (the Linux sibling precondition, fixed: Linux now mounts
+    the host on demand).
   - dotfiles =docs/agentharborfs-dogfood-notes.md= (the shared trial channel; M3
     Windows leg). Note =eli-gpu-laptop= (the originally designated Windows dogfood
     host) is currently unreachable even from =m4=; this was measured on =eli-pc=,

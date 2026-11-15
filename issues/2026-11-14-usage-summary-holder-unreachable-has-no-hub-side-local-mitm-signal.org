@@ -1,0 +1,56 @@
+#+TITLE: The usage summary's 503 holder_unreachable cannot be decided: the hub has no record of which sessions are local-MITM
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 92b767f0abb (=agents=)
+  :area: specs/REST-Service/API.md § Session Usage Summary, crates/ah-rest-server/src/handlers/usage_summary.rs
+  :END:
+
+* Observed
+
+  =specs/REST-Service/API.md= § Session Usage Summary lists =503=
+  =holder_unreachable= "for a local-MITM session whose records only its own
+  device's daemon holds when the caller reached the hub", and § The
+  usage-summary stream says the stream answers it too. The summary is computed
+  from the records the session's event stream serves to the caller (history and
+  the proxy's records the hub holds), so the hub always has something to answer
+  from, and nothing in the hub's session rows, the proxy usage bus or the
+  recording index says that a session's capture is local-MITM. Searching the
+  server for the notion finds none: =git grep -n holder_unreachable --
+  crates= has no match (the context breakdown's =503=, which shares the code,
+  is not implemented either, milestone M4), and the only local-MITM code is
+  device-side (=crates/ah-cli=, =crates/ah-tui=).
+
+  One signal exists but cannot decide it: a local-MITM launch's session
+  events carry a =sources= declaration (=sessionEvents.capture= of
+  =local-mitm=, =ah_rest_api_contract::llm_traffic_sources=), which the hub
+  holds only once the device's recorder has uploaded it. The case =503= is for
+  is the one where nothing has been uploaded, so there is no declaration to
+  read.
+
+  The M12a server implementation therefore serves the records the hub holds and
+  never answers =503=.
+
+* Expected
+
+  The hub decides =503= from something it knows. Not specified which: the
+  spec does not say what tells the hub that a session is local-MITM (a column
+  of the session row, a field of the session's start event, or the absence of
+  any proxy announcement for a session whose launcher's device runs local
+  capture). Proposed: the session's launch record names its capture mode, and
+  the hub answers =503= for a local-MITM session when the caller reached the
+  hub and the hub holds no usage record of it; a hub that holds records (the
+  device's recorder uploaded them) answers from them.
+
+* Evidence
+
+  Source read: =git grep -n "holder_unreachable\|local.mitm" -- crates/ah-rest-server=
+  has no match; =git grep -n holder_unreachable -- specs= finds the two
+  API.md passages above. Not run.
+
+* Related
+
+  - =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= M12a (this
+    route) and M4 (the context breakdown's same =503=).

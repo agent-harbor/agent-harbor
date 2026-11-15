@@ -43,6 +43,81 @@ const FOCUS_REPORTING_ON: &[u8] = b"\x1b[?1004h";
 /// The DEC private mode number of focus reporting.
 const FOCUS_REPORTING_MODE: u16 = 1004;
 
+/// The text of a modelled screen read at one look: as
+/// [`vt100::Screen::contents`] gives it, and the same text with every dim
+/// (faint, SGR 2) cell blank. The draft reader
+/// (`ah_agent_activity::read_draft_undimmed`, `specs/Live-Upgrades.md` § Safe
+/// checkpoint, "Capture") finds the input row in `plain` and, for an agent that
+/// draws a dim suggestion in its empty composer (Claude Code), reads the row's
+/// text from `undimmed`, so the suggestion is not taken for a draft. Both come
+/// from the same frame, so a row of one is the row of the other at its index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenText {
+    /// The text, without formatting.
+    pub plain: String,
+    /// The text with every dim cell written as a blank.
+    pub undimmed: String,
+}
+
+impl ScreenText {
+    /// Both texts of `screen`.
+    pub fn of(screen: &vt100::Screen) -> Self {
+        Self {
+            plain: screen.contents(),
+            undimmed: undimmed_contents(screen),
+        }
+    }
+}
+
+/// [`vt100::Screen::contents`] with every dim cell written as a blank. It walks
+/// the visible rows the way `vt100`'s own `Grid::write_contents` and
+/// `Row::write_contents` do, so a cell keeps its column and the blanks at the
+/// end of a row are dropped (a dim suggestion at the end of the input row
+/// leaves nothing). A row break is decided from the cells' text whatever their
+/// attributes (a wrapped row continues its line, an empty continuation row is a
+/// line of its own), so every line of the result is the line of `contents` at
+/// the same index; only blank lines at the very end may be missing.
+fn undimmed_contents(screen: &vt100::Screen) -> String {
+    let (rows, cols) = screen.size();
+    let mut text = String::new();
+    let mut wrapping = false;
+    for row in 0..rows {
+        // The column the text written so far reaches, and whether the row has
+        // any text at all, dim or not (what `vt100` breaks the line on).
+        let mut written = 0u16;
+        let mut has_text = false;
+        let mut col = 0u16;
+        while col < cols {
+            let Some(cell) = screen.cell(row, col) else {
+                break;
+            };
+            let width = if cell.is_wide() { 2 } else { 1 };
+            if cell.has_contents() {
+                has_text = true;
+                if !cell.dim() {
+                    (written..col).for_each(|_| text.push(' '));
+                    text.push_str(cell.contents());
+                    written = col.saturating_add(width);
+                }
+            }
+            // A wide cell covers the next column, which holds no text of its own.
+            col = col.saturating_add(width);
+        }
+        if wrapping && !has_text {
+            text.push('\n');
+        }
+        let wrapped = screen.row_wrapped(row);
+        if !wrapped {
+            text.push('\n');
+        }
+        wrapping = wrapped;
+    }
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
 /// The terminal state of one PTY stream.
 pub struct ScreenModel {
     parser: vt100::Parser,

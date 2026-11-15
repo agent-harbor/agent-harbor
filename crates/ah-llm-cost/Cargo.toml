@@ -10,6 +10,14 @@ authors.workspace = true
 repository.workspace = true
 description = "LLM cost and prompt-cache accounting: provider usage normalisation, request cache directives, prefix fingerprints, hit/miss classification and the versioned price table (EP14)"
 
+[features]
+# Embeds the vendored legacy Claude BPE vocabulary
+# (`data/tokenizers/claude-legacy-bpe/claude.json`, 700 KB) in the build, for the
+# proxy that counts Claude requests offline (LRC-AREQ4). Off by default so the
+# crates that only read prices and usage (the platform workspace among them) do
+# not carry it.
+tokenizer-data = []
+
 [dependencies]
 # `TokenUsage` is the typed usage superset every capture path stores; the
 # normaliser in this crate is the one place that fills it from provider JSON.

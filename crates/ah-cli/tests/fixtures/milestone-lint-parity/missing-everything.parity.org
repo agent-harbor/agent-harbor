@@ -1,0 +1,7 @@
+Free-standing preamble text without a title keyword.
+
+* Notes
+  Nothing required is here.
+
+* Dependencies
+  Prohibited section.

@@ -35,6 +35,9 @@ use std::path::{Path, PathBuf};
 #[path = "src/install_version.rs"]
 mod install_version;
 
+// The cells' launch helpers are for the tests; build.rs reads only the cell
+// list and the generator.
+#[allow(dead_code)]
 #[path = "src/resume_cells.rs"]
 mod resume_cells;
 
@@ -241,6 +244,17 @@ fn main() {
             },
         );
     }
+
+    // Agent Session Supervision M2: the native resume history matrix, one
+    // test per registry cell (`test_session_supervision_native_resume_history_matrix`
+    // in `tests/resume_from_ahr_matrix.rs`). Each probes the dev shell's binary
+    // and selects the cell's registry entry before anything runs, so a version
+    // outside the entry's tested range is refused, reported and failed.
+    fs::write(
+        out_dir.join("native_resume_history_matrix.rs"),
+        resume_cells::native_history_matrix_source(&cells),
+    )
+    .unwrap_or_else(|err| panic!("write native_resume_history_matrix.rs: {err}"));
 
     // Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST
     // installed version only. Unlike the record/resume arms (one sub-test per

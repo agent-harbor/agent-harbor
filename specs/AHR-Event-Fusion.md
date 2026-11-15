@@ -321,9 +321,21 @@ For a local launch, native discovery is fail-closed and requires all of:
    host cannot check). Off Unix only the agent's own pid is known, not the
    processes it started, so a process that is not the agent itself names
    nothing there. To place a session between nested recordings, each
-   recording writes its agent's pid into the lease file it holds once it has
-   started the agent; while another live recording of the tuple names no
-   agent yet, no session is taken as the child's. The recorder
+   recording writes its own pid into the lease file it holds when it takes
+   the lease, and its agent's pid once it has started the agent. While
+   another live recording of the tuple names no agent yet, no session is
+   taken as the child's if that recording's recorder is this recording's
+   agent or a process it started (a nested recording, whose agent will be
+   this agent's descendant), for as long as it lives. A recording whose
+   recorder is any other process (an outer recording, a sibling) cannot own a
+   session between this recording and its agent, so it is passed over at
+   once. A lease that names neither a recorder nor an agent (an older
+   recorder, or the instant of a rewrite) is read as a recording still
+   starting for at most 30 s after this recording first sees that lease
+   unnamed; past that, the lease is taken to belong to a recording that will
+   never name its agent, and is passed over. The first-seen time is dropped
+   whenever the lease reads unheld or named, so a recording that later holds
+   the same lease gets a fresh grace. The recorder
    reads the map on every discovery pass from launch on, and keeps what it
    learnt: a session once named for a process of its child stays its
    child's after that process exits, and one once named for another process

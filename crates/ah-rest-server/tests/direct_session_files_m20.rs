@@ -90,6 +90,7 @@ async fn state_with_direct_session(dir: &std::path::Path) -> AppState {
     );
     let registered = direct_sessions::register_direct_session(
         Extension(TenantContext::default()),
+        None,
         State(state.clone()),
         Path(SESSION.to_string()),
         headers,

@@ -649,6 +649,9 @@ keyring-core = "1.0"
 llm-api-proxy = { workspace = true }
 nucleo-matcher = "0.3"
 once_cell = "1.19"
+# `ah lint` evaluates the declarative milestone-file and Manager Journal
+# schemas (ah-lib/specs/*.schema.toml) with the oq engine.
+oq-core = { workspace = true }
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
 # Pinned EXACTLY, not caret. OQ0 measured this crate as the campaign's org
 # implementation and its go/no-go rests on a property of this build: `to_org()`
@@ -689,7 +692,9 @@ sandbox-seccomp = { workspace = true }
 schemars = "0.8"
 scopeguard = "1.2.0"
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value` lets the connector gateway relay each tool object of a filtered
+# `tools/list` answer exactly as the connector wrote it (extras/gateway.rs).
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml = { workspace = true }
 # `security delete-certificate -Z` names a certificate by its SHA-1
 # (`health::proxy_trust::system_trust`).

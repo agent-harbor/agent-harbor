@@ -245,10 +245,35 @@ impl Harness {
     /// A task-backed session parked on a request: `Paused`, as
     /// `Session::await_approval` leaves it.
     async fn parked_session(&self) -> String {
-        let store = &self.state.session_store;
-        let ids = store.create_session(&make_task_request()).await.expect("create session");
-        let session_id = ids.first().cloned().expect("session id");
+        let session_id = self.session().await;
         self.set_status(&session_id, SessionStatus::Paused).await;
+        session_id
+    }
+
+    /// A session persisted under [`AGENT_TASK`], the way a launched task's
+    /// session is: the agent's SDK token owns it, and a request an agent
+    /// raises for a session of another task is refused.
+    async fn session(&self) -> String {
+        let store = &self.state.session_store;
+        // The task row exists once; creating it again is a harmless refusal,
+        // and a real failure shows when the session is inserted below.
+        let _ = ah_local_db::TaskStore::new(self.state.db.pool(), &self.tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(ah_local_db::TaskId(AGENT_TASK.to_string())),
+                prompt: "acquire servers".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await;
+        let seed = store.create_session(&make_task_request()).await.expect("create session");
+        let mut internal =
+            store.get_session(&seed[0]).await.unwrap().expect("the seed session exists");
+        internal.session.id = format!("ses-{}", uuid::Uuid::new_v4().simple());
+        let session_id = internal.session.id.clone();
+        store
+            .insert_session(internal, Some(AGENT_TASK.to_string()), None)
+            .await
+            .expect("insert the task's session");
         session_id
     }
 
@@ -807,11 +832,6 @@ impl Harness {
         )
         .await
         .expect("grant the payment capability");
-    }
-
-    async fn session(&self) -> String {
-        let ids = self.state.session_store.create_session(&make_task_request()).await.unwrap();
-        ids[0].clone()
     }
 }
 

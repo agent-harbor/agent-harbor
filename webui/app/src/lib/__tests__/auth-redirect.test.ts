@@ -13,8 +13,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  LIVE_SESSION_ANSWER_TTL_MS,
   LOGIN_ROUTE,
+  PASSWORD_SIGN_IN_ROUTE,
+  checkWebSession,
   createAuthAwareFetch,
+  handleUnauthorized,
+  enableSingleUserLoginRedirect,
   getLoginRedirectPolicy,
   isSafeRedirectPath,
   isTopLevelBrowsingContext,
@@ -26,6 +31,7 @@ import {
   setHostedLoginRedirectEnabled,
   shouldRedirectToLogin,
 } from '../auth-redirect';
+import type { WebSessionStatus } from '../webui-session';
 
 const originalLocation = window.location;
 
@@ -37,6 +43,11 @@ function stubLocation(pathname: string, search = ''): ReturnType<typeof vi.fn> {
     value: { pathname, search, replace },
   });
   return replace;
+}
+
+/** Lets every queued promise reaction run, so a navigation that would follow has happened. */
+async function settle(): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, 0));
 }
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -353,6 +364,181 @@ describe('login redirect policy', () => {
     // must not survive it) navigates only on a fresh 401.
     setHostedLoginRedirectEnabled(true);
     expect(replace).not.toHaveBeenCalled();
+  });
+});
+
+describe('single-user hub: a 401 sends to sign-in only when the session is gone', () => {
+  // The hub's WebUI is served over plain HTTP on the LAN. A browser sends
+  // `Sec-Fetch-Site` only to a potentially trustworthy origin (HTTPS or
+  // localhost), and the hub admits the sign-in cookie on a request that is not
+  // GET or HEAD only with `Sec-Fetch-Site: same-origin` (specs/Self-Hosted-Fleet.md
+  // § 3.9). So there every cookie mutation, such as the task page's viewing
+  // heartbeat (`PUT /api/v1/sessions/{id}/viewing`), answers 401 while the
+  // session is live. Sending the operator to the password page then is wrong
+  // twice: they are signed in, and signing in again cannot help, so every task
+  // page asked for the password (2026-11-14, macbook-2012 hub, pin 21).
+
+  const signedIn = {
+    kind: 'signed-in',
+    session: { method: 'password', keepSignedIn: true, expiresAt: 0 },
+  } as const;
+
+  it('keeps a signed-in operator on the task page when the viewing heartbeat is refused', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/tasks/01JHUBTASK');
+    const checkSession = vi.fn(async () => signedIn);
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, checkSession);
+    const authAwareFetch = createAuthAwareFetch(async () =>
+      jsonResponse(401, { error: 'unauthorized' }),
+    );
+
+    const response = await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+    await vi.waitFor(() => expect(checkSession).toHaveBeenCalledTimes(1));
+    await settle();
+
+    expect(replace).not.toHaveBeenCalled();
+    // The refusal still reaches the caller unchanged.
+    expect(response.status).toBe(401);
+  });
+
+  it('does not ask again for each refused heartbeat while a live answer is fresh', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/tasks/01JHUBTASK');
+    const checkSession = vi.fn(async () => signedIn);
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, checkSession);
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+
+    await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+    await settle();
+    await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+    await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+    await settle();
+
+    expect(checkSession).toHaveBeenCalledTimes(1);
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it('asks again once the live answer is older than its lifetime, and follows a signed-out one', async () => {
+    resetLoginRedirectLatch();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const replace = stubLocation('/tasks/01JHUBTASK');
+      const answers: WebSessionStatus[] = [signedIn, { kind: 'signed-out' }];
+      const checkSession = vi.fn(async () => answers.shift()!);
+      enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, checkSession);
+      const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+
+      await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+      await settle();
+      expect(replace).not.toHaveBeenCalled();
+
+      vi.setSystemTime(Date.now() + LIVE_SESSION_ANSWER_TTL_MS + 1);
+      await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+      expect(checkSession).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('still sends a signed-out viewer to the password page', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/tasks/01JHUBTASK');
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, async () => ({ kind: 'signed-out' }));
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+
+    await authAwareFetch('/api/v1/sessions');
+
+    await vi.waitFor(() =>
+      expect(replace).toHaveBeenCalledWith(
+        `${PASSWORD_SIGN_IN_ROUTE}?next=${encodeURIComponent('/tasks/01JHUBTASK')}`,
+      ),
+    );
+  });
+
+  it('fails closed to sign-in when the hub cannot say whether the session is live', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/');
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, async () => ({ kind: 'unknown' }));
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+
+    await authAwareFetch('/api/v1/sessions');
+
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledWith(PASSWORD_SIGN_IN_ROUTE));
+  });
+
+  it('asks the hub once for a burst of parallel 401s', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/');
+    const checkSession = vi.fn(async () => ({ kind: 'signed-out' }) as const);
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, checkSession);
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+
+    await Promise.all([
+      authAwareFetch('/api/v1/sessions'),
+      authAwareFetch('/api/v1/drafts'),
+      authAwareFetch('/api/v1/tasks'),
+    ]);
+
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    expect(checkSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks a 401 deferred before capabilities resolved, and keeps a live session in place', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/tasks/01JHUBTASK');
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+    await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+
+    const checkSession = vi.fn(async () => signedIn);
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, checkSession);
+    await vi.waitFor(() => expect(checkSession).toHaveBeenCalledTimes(1));
+    await settle();
+
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it('shares one session request between a replayed 401 and the start-up check', async () => {
+    // PlatformContext enables the hub redirect and then asks for the session
+    // itself; a 401 seen before that replays through the same check. They must
+    // ask the hub once, not twice.
+    resetLoginRedirectLatch();
+    stubLocation('/tasks/01JHUBTASK');
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+    await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+
+    let release: (status: WebSessionStatus) => void = () => undefined;
+    const checkSession = vi.fn(() => new Promise<WebSessionStatus>(resolve => (release = resolve)));
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, checkSession);
+    const startUp = checkWebSession();
+    release(signedIn);
+
+    await expect(startUp).resolves.toEqual(signedIn);
+    expect(checkSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells its caller whether the session was found live', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/tasks/01JHUBTASK');
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, async () => signedIn);
+    await expect(handleUnauthorized()).resolves.toBe(true);
+    expect(replace).not.toHaveBeenCalled();
+
+    resetLoginRedirectLatch();
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, async () => ({ kind: 'signed-out' }));
+    await expect(handleUnauthorized()).resolves.toBe(false);
+    expect(replace).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves hosted sign-in as it was: a 401 navigates without a session check', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/');
+    setHostedLoginRedirectEnabled(true);
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+
+    await authAwareFetch('/api/v1/sessions');
+
+    expect(replace).toHaveBeenCalledWith(LOGIN_ROUTE);
   });
 });
 

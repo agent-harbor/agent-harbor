@@ -52,7 +52,7 @@ use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use launcher_commands_e2e::resolve_ah_bin;
+use launcher_commands_e2e::{private_daemon, resolve_ah_bin};
 
 /// The log the shared detached launch creates for its child's output, before it
 /// spawns anything.
@@ -790,7 +790,7 @@ fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
     if let Some(pid) = child {
         reap(pid);
     }
-    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+    fixture.stop_daemon();
 
     assert!(
         prompt.status.success(),
@@ -860,6 +860,16 @@ fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
 /// recorded exited non-zero. The first failure recorded wins, so the report
 /// carries the inner cause.
 ///
+/// The verdict is `interrupted`, not `failed`: the ACP bridge started and then
+/// exited non-zero, which the operator decisions of 2026-11-12 read as a crash
+/// (`specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 2). An `interrupted` session keeps its
+/// failure reason, so the report and `ah session show` still carry it; the
+/// concise report's next line says "it failed" only of a `failed` outcome
+/// (`SessionReport::next_action`), so here it names the log instead of an
+/// empty `--detail`, and does not state the reason
+/// (`issues/2026-11-14-the-concise-report-of-an-interrupted-run-hides-its-recorded-failure.org`).
+///
 /// @tag ah-cli
 /// @tag cli
 /// @tag e2e
@@ -908,13 +918,18 @@ fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
     if let Some(pid) = detached_pid(&printed) {
         reap(pid);
     }
-    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+    fixture.stop_daemon();
 
     assert_eq!(report["state"], "finished", "the run finished: {report}");
-    assert_eq!(report["outcome"], "failed", "…and failed: {report}");
+    // Decision 2 of 2026-11-12 (see the doc comment): a non-zero exit with no
+    // signal and no stop is `interrupted`.
+    assert_eq!(
+        report["outcome"], "interrupted",
+        "…and was interrupted by its agent's non-zero exit: {report}"
+    );
     let failure = report["failure"]
         .as_str()
-        .unwrap_or_else(|| panic!("the report records why the run failed: {report}"));
+        .unwrap_or_else(|| panic!("the report records why the run ended: {report}"));
     assert!(
         !failure.trim().is_empty() && !failure.starts_with("Process exited with non-zero status"),
         "the reason is the launch's own error, not its recorder's \"the process exited\": \
@@ -922,9 +937,11 @@ fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
     );
     let text = combined(&text);
     assert!(
-        text.contains(&format!("next: it failed: {failure}")),
-        "the concise report states the reason instead of sending the reader to a --detail \
-         with nothing in it:\n{}",
+        text.contains(&format!("claude {session_id} interrupted"))
+            && text.contains("--artifacts has the run's log")
+            && !text.contains("--detail"),
+        "the concise report leads with the verdict and sends the reader to the run's log \
+         instead of a --detail with nothing in it:\n{}",
         indent(&text)
     );
     let artifacts = report["artifacts"].as_array().cloned().unwrap_or_default();
@@ -1003,7 +1020,7 @@ fn test_session_stop_ends_a_cli_launched_sessions_process_tree() {
             libc::kill(-(leader as libc::pid_t), libc::SIGKILL);
         }
     }
-    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+    fixture.stop_daemon();
 
     assert!(
         stopped.status.success(),
@@ -1098,6 +1115,16 @@ impl Fixture {
             .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("control.sock"))
             .env("AH_SOCKET_DIR", &self.socket_dir)
             .env("AH_DETACHED_RUNS_DIR", &detached_runs)
+            // The Git worktree `ah branch create --working-copy worktree`
+            // materializes goes under `<AH_CACHE_HOME>/ah/git-worktrees`
+            // (`crates/ah-fs-snapshots/src/git.rs`), so it lies in this
+            // fixture's directory and goes with it, on every exit path, together
+            // with the repository that registers it. Without it the worktree
+            // landed in the run's shared `XDG_CACHE_HOME`, which
+            // `scripts/check-real-git-worktrees.sh` fails the run for.
+            .env("AH_CACHE_HOME", self.root.path().join("ah-cache"))
+            // The daemon logs inside AH_HOME, never in a caller's log override.
+            .env_remove("AH_LOG_FILE")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("IN_AGENT_SHELL")
             // A REST target would make every launch here a remote task
@@ -1345,6 +1372,20 @@ impl Fixture {
             return false;
         };
         entries.flatten().any(|entry| entry.path().join(DETACHED_LOG_NAME).is_file())
+    }
+
+    /// Stop the local daemon this fixture's launches started, by the pid it
+    /// published in the fixture's own pid file. (`ah` has no `daemon stop`;
+    /// the command these cells used to run was refused, and the daemon leaked.)
+    fn stop_daemon(&self) {
+        private_daemon::stop_private_daemon(&self.ah_home);
+    }
+}
+
+impl Drop for Fixture {
+    /// A failing cell leaves no daemon behind either.
+    fn drop(&mut self) {
+        self.stop_daemon();
     }
 }
 

@@ -12,6 +12,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+/// The private-daemon guard these tests share with other test crates
+/// (`crates/ah-test-private-daemon`), under the name the tests use.
+pub use ah_test_private_daemon as private_daemon;
+pub use private_daemon::{PrivateDaemonStop, apply_env, private_daemon_env, process_is_alive};
+
 /// Timeout for waiting for the LLM API Proxy port announcement.
 const PORT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
