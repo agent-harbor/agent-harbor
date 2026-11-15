@@ -67,7 +67,8 @@ it. Where the record is not enough to work from, what it lacks is part of your a
      repository keeps tests of that kind.
    - Run that one test. Do not run the whole suite.
 6. **Keep the test, at once.** As soon as it has failed once for the stated reason, commit it,
-   and tidy it afterwards. Where the commit goes, in order of preference:
+   and tidy it afterwards. The commit follows the owning repository's rules for commit
+   messages. Where the commit goes, in order of preference:
    1. in the suite, as an expected failure, when the test framework has a marker that keeps
       the assertion and reports an unexpected pass. Never a skip, and never a marker that
       inverts the assertion;
