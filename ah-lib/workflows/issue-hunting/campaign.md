@@ -134,8 +134,10 @@ template with its placeholders filled in. In Agent Harbor,
 your reasoning. Run one confirmer per working copy. Carry on hunting while it works. When it
 answers:
 
-- read the failing output yourself, and accept `CONFIRMED` only if it shows the stated reason
-  and not a failure in setup;
+- read the failing output and the test yourself, and accept `CONFIRMED` only if the output
+  shows the stated reason and not a failure in setup, the test has a control that passes, and
+  the test could pass once the defect is fixed. If one of those is missing, send the confirmer
+  back once, with that named;
 - when `expectation_proposed` is set, the test shows what the software does and the owner has
   still to agree that it is wrong: say so in the record's status, and list the proposal under
   the decisions needed;

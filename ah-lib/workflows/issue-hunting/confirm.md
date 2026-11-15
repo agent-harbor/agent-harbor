@@ -55,6 +55,9 @@ it. Where the record is not enough to work from, what it lacks is part of your a
      in setup or in an unrelated assertion demonstrates nothing.
    - It carries a control: the same setup driven in a way that works today, which passes. The
      control is what shows that the failure is the defect and not the fixture.
+   - It can pass. Say what the software would have to do for every assertion to hold. A test
+     that would be skipped once the defect is fixed, or that no fix could satisfy, is not a
+     regression test.
    - It runs the real code path. Justify every mock.
    - It follows the owning repository's own rules for tests: where they go, how they are named
      and registered, what they log.

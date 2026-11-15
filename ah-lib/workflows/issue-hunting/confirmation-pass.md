@@ -67,7 +67,9 @@ Group what you take by owning repository, so that one build serves several confi
    opinion of the issue. Run one confirmer per working copy. If you are the confirmer, follow
    that template yourself.
 4. **Read the answer against the evidence.** Accept `CONFIRMED` only if the failing output
-   shows the stated reason and not a failure in setup.
+   shows the stated reason and not a failure in setup, the test has a control that passes, and
+   the test could pass once the defect is fixed. If one of those is missing, send the confirmer
+   back once, with that named.
 5. **Make the record true,** if the confirmer could not write to the tracker:
    - `CONFIRMED`: fill in the confirmation section, apply the record corrections, and move the
      status from provisional to open;

@@ -227,6 +227,8 @@ rule 6.
      setup or in an unrelated assertion demonstrates nothing.
    - It carries a control: the same setup driven in a way that works today, which passes. The
      control shows that the failure is the defect and not the fixture.
+   - It can pass. A test that would be skipped once the defect is fixed, or that no fix could
+     satisfy, is not a regression test.
    - It runs the real code path. Every mock is justified, as
      [Testing-Architecture.md](Testing-Architecture.md) requires.
    - It lives in the repository that owns the behaviour, and is named for the property it
