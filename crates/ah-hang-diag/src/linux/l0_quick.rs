@@ -141,12 +141,14 @@ impl L0Classifier {
         pid: u32,
         budget: &DiagnosticBudget,
     ) -> Result<L0Evidence, DiagError> {
-        let mut evidence = L0Evidence::default();
-
         // 1. Read process state. This is cheap, cannot block, and provides a
         // useful fallback when syscall/wchan sampling races a short sleep or
-        // poll interval -- so it is never skipped.
-        evidence.process_state = self.read_process_state_safe(pid);
+        // poll interval -- so it is never skipped, and so it is taken here, in
+        // the initializer, rather than assigned after it.
+        let mut evidence = L0Evidence {
+            process_state: self.read_process_state_safe(pid),
+            ..Default::default()
+        };
 
         // 2. Read syscall info (most important for classification)
         if !budget.is_expired() {
