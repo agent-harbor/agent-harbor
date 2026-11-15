@@ -26,11 +26,11 @@ const REQUESTED_SCOPES: &[&str] = &["executor.self_enroll", "sessions", "vault"]
 
 /// The session the OSS exchange returns.
 #[derive(Debug, Deserialize)]
-struct SessionResponse {
-    access_token: String,
-    refresh_token: String,
+pub(crate) struct SessionResponse {
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: String,
     #[serde(default)]
-    expires_in: Option<i64>,
+    pub(crate) expires_in: Option<i64>,
 }
 
 /// Sign in to an OSS single-user `server` by exchanging `api_key` for a session,
@@ -47,7 +47,22 @@ pub async fn sign_in_with_api_key(
     credentials_dir: &std::path::Path,
 ) -> Result<SignInOutcome> {
     let session = exchange_api_key_for_session(server, api_key, &device_name).await?;
+    complete_sign_in(server, session, device_name, credentials_dir).await
+}
 
+/// Store an exchanged OSS `session` for `server` and let the daemon join the
+/// fleet: everything after the credential has been turned into a session.
+///
+/// Shared by the API-key exchange above and the bootstrap-token redemption
+/// ([`crate::login::bootstrap_token`]), whose response carries the same
+/// session, so the two cannot disagree about where the session lives, what it
+/// is tagged as, or whether signing in is what makes a machine reachable.
+pub(crate) async fn complete_sign_in(
+    server: &str,
+    session: SessionResponse,
+    device_name: String,
+    credentials_dir: &std::path::Path,
+) -> Result<SignInOutcome> {
     let now = chrono::Utc::now().timestamp();
     let expires_at = session.expires_in.map(|ttl| now + ttl);
 
@@ -140,7 +155,7 @@ async fn exchange_api_key_for_session(
 /// here. Otherwise the operator sees only the error code, and cannot tell that
 /// the fix is a flag on the hub. Unknown codes and bodies return `None`, so the
 /// caller keeps the redacted [`crate::login::oauth_error_summary`] for them.
-fn known_exchange_failure(server: &str, body: &[u8]) -> Option<String> {
+pub(crate) fn known_exchange_failure(server: &str, body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     match value.get("error")?.as_str()? {
         "session_signing_unavailable" => Some(format!(

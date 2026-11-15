@@ -27,6 +27,7 @@ pub mod auth;
 pub mod auto_snapshot;
 pub mod binding_ledger;
 pub mod blocking_question_bridge;
+pub mod bootstrap_token;
 pub mod bot_supervisor;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;

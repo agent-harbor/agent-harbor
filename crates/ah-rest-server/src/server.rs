@@ -3090,6 +3090,14 @@ impl Server {
                     post(handlers::api_key_session::api_key_session),
                 )
                 .route("/auth/token", post(handlers::api_key_session::token_grant))
+                // One-Click-Cloud-Launchers.md: the first-boot owner claim. It
+                // authenticates by the single-use bootstrap token in its body
+                // (tenant-exempt) and answers 404 when the hub has no
+                // bootstrap state configured.
+                .route(
+                    "/auth/bootstrap-token/redeem",
+                    post(handlers::bootstrap_token::redeem),
+                )
                 // SDS5: the WebUI's one-time login exchange. Only redeems a
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.

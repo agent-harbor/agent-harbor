@@ -188,6 +188,10 @@ and listener binding, and an API key read from a file.
   `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
   which runs `ah login --server … --bootstrap-token-file … --unless-enrolled`
   before the daemon starts (§3.2).
+  The module's appliance mode (`dataVolume.*`, `database.backend`,
+  `bootstrap.enable`: all state on one volume at `/var/lib/ah`, the first-boot
+  bootstrap token a new owner claims the hub with, and the SQLite snapshots) is
+  specified in [One-Click-Cloud-Launchers.md](One-Click-Cloud-Launchers.md).
 
 ### 3.3.1 HTTPS for the hub
 
