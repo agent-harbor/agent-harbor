@@ -565,3 +565,34 @@ records for each version range.
 | `draft`            | assumption: read from the `›` composer on screen; no draft store known.                                                                                                        |
 | `quirks`           | none recorded.                                                                                                                                                                 |
 | `tested_versions`  | codex-cli 0.165.0 (resume_behavior measured in the lab).                                                                                                                       |
+
+_Amendment (LU-M6 other agents, proposed by the LU-M6 session; awaiting
+approval):_ read from the Codex source at the tags `rust-v0.165.0` and
+`rust-v0.154.0` (`third-party/codex`), the `resume` and `quit` rows become:
+
+- `resume`: the id is a UUID. Every thread id Codex writes is a UUIDv7
+  (`codex-rs/protocol/src/thread_id.rs`, `ThreadId`), and `codex resume`
+  takes a session id **or a session name**: a word that does not parse as a
+  UUID is looked up as a name (`codex-rs/cli/src/main.rs`,
+  `ResumeCommand::session_id`; `codex-rs/tui/src/lib.rs`,
+  `lookup_session_target_with_app_server`). The recovery capability's Codex
+  entries still accept any opaque id; narrowing them to a UUID is a change of
+  the identity format, which under the migration rule refuses the recovery of
+  every recorded Codex session, so it awaits a decision (recorded in
+  `issues/2026-11-14-live-upgrades-of-agents-other-than-claude-need-lab-measurements-and-a-sub-agent-signal.org`).
+- `quit`: `/exit` (or `/quit`, the same command,
+  `codex-rs/tui/src/slash_command.rs`) at the idle prompt, measured on 0.165.0
+  in the lab as typed keys (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`).
+  It is **not** declared to the runner yet: the runner types the quit and its
+  Enter as one write (Live-Upgrades.md § Per-agent declarations), and Codex's
+  composer reads plain characters that follow each other within 8 ms as a
+  paste burst, in which an Enter, and any Enter within 120 ms of the burst's
+  last character, inserts a newline instead of submitting
+  (`codex-rs/tui/src/bottom_pane/paste_burst.rs`, `PasteBurst::on_plain_char`,
+  `PASTE_BURST_CHAR_INTERVAL`, `PASTE_ENTER_SUPPRESS_WINDOW`; `chat_composer.rs`,
+  `handle_key_event_without_popup`). One write of `/exit\r` would leave
+  `/exit` and a newline in the composer and Codex running. Which delivery
+  works (the Enter as a later write, a bracketed paste then Enter, or the
+  launcher's `tui.disable_paste_burst`) and which keys empty the composer
+  (its bindings are a configurable keymap) need a lab measurement against
+  the real Codex.
