@@ -65,6 +65,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -275,9 +276,16 @@ def cmd_codex_inner(argv: list[str]) -> int:
                  "relay_env": sorted(k for k in ("HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE") if k in os.environ)}
     auth = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
     try:
-        transport["auth_json_keys"] = sorted(json.loads(auth.read_text()).keys())
-    except (OSError, ValueError):
+        login = json.loads(auth.read_text())
+        transport["auth_json_keys"] = sorted(login.keys())
+        # Which ChatGPT account served the call, as a short hash only: the fleet
+        # proxy keeps a conversation's continuations on the account that served
+        # it (decision Q119), and this shows that it did.
+        account = (login.get("tokens") or {}).get("account_id") or login.get("chatgpt_account_id") or ""
+        transport["account_hash"] = hashlib.sha256(account.encode()).hexdigest()[:10] if account else None
+    except (OSError, ValueError, AttributeError):
         transport["auth_json_keys"] = None
+        transport["account_hash"] = None
     (call_dir / "transport.json").write_text(json.dumps(transport, indent=2))
     # `ah` adds its HTTP-only provider only when it can read a ChatGPT access token
     # from the auth.json it reads; for a login the fleet holds it does not (measured

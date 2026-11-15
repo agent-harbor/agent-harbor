@@ -5,16 +5,21 @@
 #
 # The module is evaluated with nixpkgs' module system and stub declarations of
 # the Home Manager options it sets (`home.*`, `systemd.user.services`,
-# `assertions`, `xdg.stateHome`, `xdg.configFile`), plus `lib.hm.dag.entryAfter`. That is enough
-# to read what it generates: the activation step's script and whether it
-# declares a systemd user unit. A stub, not Home Manager itself, because the
+# `assertions`, `xdg.stateHome`, `xdg.configHome`, `xdg.configFile`), plus
+# `lib.hm.dag.entryAfter`. That is enough to read what it generates: the
+# activation step's script, whether it declares a systemd user unit, the
+# unit's and the session's environment, and the managed configuration file
+# (read back from the generated file, which builds the small
+# `pkgs.formats.toml` derivation). A stub, not Home Manager itself, because the
 # question asked of it is only "what does the module generate for this
 # platform", which the module system answers without building anything.
 #
 # Usage: nix eval --impure --json --expr \
-#   'import ./tests/nix-home-manager-module/eval.nix { lib = …; isLinux = false; package = …; nixStoreBin = …; }'
+#   'import ./tests/nix-home-manager-module/eval.nix { lib = …; formats = …; isLinux = false; package = …; nixStoreBin = …; }'
 {
   lib,
+  # nixpkgs' `pkgs.formats`, which the module generates the managed file with.
+  formats,
   isLinux,
   # The package root and nix-store the generated script runs: a test passes
   # stubs that record how they were called.
@@ -22,6 +27,8 @@
   nixStoreBin,
   # The user's home directory the generated script works under.
   home,
+  # Further `programs.agent-harbor` settings (the declaration under test).
+  agentHarbor ? { },
 }:
 let
   hmLib = lib.extend (
@@ -63,6 +70,10 @@ let
         type = lib.types.str;
         default = home + "/.local/state";
       };
+      xdg.configHome = lib.mkOption {
+        type = lib.types.str;
+        default = home + "/.config";
+      };
     };
   };
   # Only what the module reads from `pkgs`.
@@ -72,6 +83,7 @@ let
       isDarwin = !isLinux;
     };
     nix = builtins.dirOf (builtins.dirOf nixStoreBin);
+    inherit formats;
   };
   evaluated = hmLib.evalModules {
     specialArgs = { inherit pkgs; };
@@ -90,7 +102,8 @@ let
           };
           inherit nixStoreBin;
           enableDaemon = false;
-        };
+        }
+        // agentHarbor;
       }
     ];
   };
@@ -99,6 +112,21 @@ in
 {
   activation = config.home.activation.agentHarborActivateInstalledVersion.data;
   systemdUnits = builtins.attrNames config.systemd.user.services;
+  unitEnvironment = config.systemd.user.services.agent-harbor-daemon.Service.Environment or [ ];
+  sessionVariables = config.home.sessionVariables;
+  configFiles = builtins.attrNames config.xdg.configFile;
+  # Null when the module writes no managed file.
+  managedConfig =
+    let
+      file = config.xdg.configFile."agent-harbor/managed.toml" or null;
+    in
+    if file == null then
+      null
+    else
+      {
+        text = builtins.readFile file.source;
+        parsed = builtins.fromTOML (builtins.readFile file.source);
+      };
   failedAssertions = map (assertion: assertion.message) (
     builtins.filter (assertion: !assertion.assertion) config.assertions
   );

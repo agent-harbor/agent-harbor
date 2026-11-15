@@ -1499,6 +1499,140 @@ async fn e2e_held_login_launch_writes_the_placeholder_and_scrubs_credentials() {
     );
 }
 
+/// `AH_CODEX_DISABLE_WEBSOCKETS=1` on a held Codex login puts Codex on the
+/// HTTP-only ChatGPT provider, bound to the placeholder login
+/// (issues/2026-11-14-ah-codex-cannot-name-a-fleet-codex-account-and-ah-codex-disable-websockets-does-nothing-for-a-held-login.org).
+///
+/// The adapter prepares the launch before the placeholder exists, so it binds
+/// the provider to whatever login the prepared configuration directory holds:
+/// none (Codex stays on the built-in provider, whose Responses transport is a
+/// WebSocket whatever `--disable` says), or, as here, the device's own,
+/// whose token the provider would carry instead of the placeholder's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_codex_without_websockets_on_a_held_login_runs_the_http_provider_on_the_placeholder() {
+    let mut log = TestLog::new("e2e_codex_without_websockets_on_a_held_login");
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let probe_dir = device.dir.path().join("probe");
+    std::fs::create_dir_all(&probe_dir).expect("probe dir");
+    let (stand_in, report_path) = stand_in_agent(&probe_dir, "codex");
+    let read_report = || -> Value {
+        std::fs::read_to_string(&report_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null)
+    };
+    let no_websockets = [("AH_CODEX_DISABLE_WEBSOCKETS", "1")];
+
+    // A first launch, on an empty managed `~/.codex`: there is no login to
+    // bind at preparation.
+    let first = launch(
+        &device,
+        "codex",
+        HELD_CODEX,
+        &stand_in,
+        "codex-1",
+        &no_websockets,
+        &mut log,
+    )
+    .await;
+    log.check(
+        first.status.success(),
+        format!("the first launch succeeded: {}", first.stderr),
+    );
+    let first_report = read_report();
+    check_http_provider_on_placeholder(&mut log, &first_report, "no login of its own");
+    let session_home = PathBuf::from(first_report["env"]["HOME"].as_str().unwrap_or_default());
+
+    // A second launch, the managed `~/.codex` holding a ChatGPT login of the
+    // device's own.
+    let managed = session_home.join(".codex");
+    std::fs::create_dir_all(&managed).expect("managed configuration directory");
+    let own_login = json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": "device-own-access-token",
+            "id_token": "device-own-id-token",
+            "refresh_token": "device-own-refresh-token",
+            "account_id": "device-own-account",
+        },
+    });
+    std::fs::write(managed.join("auth.json"), own_login.to_string()).expect("own login");
+    let second = launch(
+        &device,
+        "codex",
+        HELD_CODEX,
+        &stand_in,
+        "codex-2",
+        &no_websockets,
+        &mut log,
+    )
+    .await;
+    log.check(
+        second.status.success(),
+        format!("the second launch succeeded: {}", second.stderr),
+    );
+    let second_report = read_report();
+    check_http_provider_on_placeholder(&mut log, &second_report, "a device-own login");
+    log.check(
+        !second_report.to_string().contains("device-own-"),
+        "the device's own login reaches neither the agent's arguments nor its environment",
+    );
+}
+
+/// The checks of [`e2e_codex_without_websockets_on_a_held_login_runs_the_http_provider_on_the_placeholder`]
+/// on one stand-in Codex `report`, whose managed home held `case`.
+#[cfg(target_os = "linux")]
+fn check_http_provider_on_placeholder(log: &mut TestLog, report: &Value, case: &str) {
+    let args: Vec<&str> = report["agent_args"]
+        .as_array()
+        .map(|args| args.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    log.line(format!("{case}: codex arguments {args:?}"));
+    log.check(
+        args.windows(2).any(|pair| pair == ["--disable", "responses_websockets"]),
+        format!("{case}: the WebSocket transport is disabled"),
+    );
+    log.check(
+        args.windows(2)
+            .any(|pair| pair == ["-c", "model_provider=\"agent_harbor_openai_http\""]),
+        format!("{case}: Codex runs on the HTTP-only provider"),
+    );
+    log.check(
+        args.iter()
+            .filter(|arg| arg.starts_with("model_providers.agent_harbor_openai_http="))
+            .count()
+            == 1,
+        format!("{case}: the provider is defined once"),
+    );
+    let env = &report["env"];
+    let config_dir = PathBuf::from(env["CODEX_HOME"].as_str().unwrap_or_default());
+    let login: Value = std::fs::read(config_dir.join("auth.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    log.check(
+        ah_credentials::held_placeholder::is_placeholder_login(
+            ah_credentials::AgentSoftware::Codex,
+            &login,
+        ),
+        format!("{case}: CODEX_HOME holds the placeholder login"),
+    );
+    log.check(
+        login["tokens"]["access_token"].is_string()
+            && env["AH_CODEX_OPENAI_ACCESS_TOKEN"] == login["tokens"]["access_token"],
+        format!("{case}: the provider's bearer token is the placeholder's access token"),
+    );
+    log.check(
+        env["AH_CODEX_CHATGPT_ACCOUNT_ID"] == login["tokens"]["account_id"],
+        format!("{case}: the provider's ChatGPT-Account-ID is the held login's"),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Verification 7: the real Codex and grok CLIs
 // ---------------------------------------------------------------------------

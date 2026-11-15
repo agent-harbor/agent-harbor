@@ -620,9 +620,18 @@ test-nix-home-manager-switch:
 
 # The Home Manager module's activation step hands the user's daemon over on
 # macOS as on Linux: it evaluates the module per platform and runs the
-# generated step with stub `ah` and `nix-store`. No VM, no Docker.
+# generated step with stub `ah` and `nix-store`. Its declared enrollment
+# (Self-Hosted-Fleet.md §3.2.1) writes the managed file and names it to the
+# daemon and the session. No VM, no Docker.
 test-nix-home-manager-module:
     {{root-dir}}/tests/nix-home-manager-module/activation-hands-over-on-every-platform.sh
+    {{root-dir}}/tests/nix-home-manager-module/managed-config-declares-enrollment.sh
+
+# Evaluation test of the NixOS user-daemon module's per-account declared
+# enrollment (Self-Hosted-Fleet.md §3.2.1): managed files, lingering, the
+# per-account environment file and the secret-path assertions. No VM.
+test-user-daemon-module-nix:
+    nix eval --impure --raw -f nix-shell-tests/user-daemon-accounts-module.nix
 
 # Run the NixOS VM-backed N -> N+1 system switch-flow integration test.
 test-nixos-system-switch:
