@@ -160,7 +160,7 @@ struct RefreshClaims {
 /// The named API key a session is bound to (Self-Hosted-Fleet M3): its client
 /// name and its binding to the key's value
 /// ([`crate::auth::NamedApiKeys::session_binding`]). Never the key itself.
-struct NamedKeySession {
+pub(crate) struct NamedKeySession {
     name: String,
     binding: String,
 }
@@ -175,7 +175,7 @@ pub(crate) fn error(status: StatusCode, code: &str, message: &str) -> Response {
 }
 
 /// The deployment signing key, or a 503 when none is configured.
-fn signing_secret(state: &AppState) -> Result<String, Box<Response>> {
+pub(crate) fn signing_secret(state: &AppState) -> Result<String, Box<Response>> {
     state
         .config
         .jwt_secret
@@ -206,7 +206,7 @@ fn refresh_signing_secret(jwt_secret: &str) -> String {
 /// it unchanged on `/executors/self-enroll` and every other Bearer-gated route.
 /// When the server pins an issuer / audience, the token carries the first
 /// configured value so it still validates.
-fn mint_session(
+pub(crate) fn mint_session(
     state: &AppState,
     jwt_secret: &str,
     subject: &str,

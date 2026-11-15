@@ -224,3 +224,91 @@ async fn an_unpriced_model_is_refused_under_a_usd_cap() {
         other => panic!("an unpriced model under a USD cap is refused, got {other:?}"),
     }
 }
+
+/// `active_warning` reports a scope only inside its soft band, from
+/// `soft_warn_percent` up to (not including) `hard_limit_percent`, and of
+/// several in the band the most used one, with what is left of each of its
+/// caps (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 2). Pure over
+/// the rows it is handed: no ledger is read.
+#[test]
+fn active_warning_reports_the_most_used_scope_in_its_soft_band_only() {
+    use ah_llm_cost::ScopeSpend;
+    use ah_spend_gate::active_warning;
+
+    let limit =
+        |kind: SpendScopeKind, id: &str, usd: Option<u64>, tokens: Option<u64>| SpendLimit {
+            scope_kind: kind,
+            scope_id: id.to_string(),
+            window: SpendWindowKind::Daily,
+            usd_microdollars: usd,
+            tokens,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+        };
+    let spent = |kind: SpendScopeKind, id: &str, usd: u64, tokens: u64| ScopeSpend {
+        scope_kind: kind,
+        scope_id: id.to_string(),
+        window: SpendWindowKind::Daily,
+        spent_microdollars: usd,
+        spent_tokens: tokens,
+    };
+    let role = limit(
+        SpendScopeKind::Role,
+        ROLE,
+        Some(10_000_000),
+        Some(1_000_000),
+    );
+    let org = limit(SpendScopeKind::Org, "org", None, Some(10_000_000));
+    let limits = [role.clone(), org.clone()];
+
+    // 79.99% of the role's tokens: below the band, no warning.
+    assert_eq!(
+        active_warning(&limits, &[spent(SpendScopeKind::Role, ROLE, 0, 799_999)]),
+        None
+    );
+
+    // Exactly 80%: the warning names the scope, the window and both caps'
+    // remainders.
+    let warning = active_warning(
+        &limits,
+        &[spent(SpendScopeKind::Role, ROLE, 2_500_000, 800_000)],
+    )
+    .expect("80% is in the band");
+    assert_eq!(warning.scope, format!("role:{ROLE}"));
+    assert_eq!(warning.window, "daily");
+    assert_eq!(warning.used_percent, 80.0);
+    assert_eq!(warning.remaining_tokens, Some(200_000));
+    assert_eq!(warning.remaining_usd, Some(7.5));
+
+    // At the hard threshold the scope is refused, not warned about; the org,
+    // at 85%, is then the warning.
+    let warning = active_warning(
+        &limits,
+        &[
+            spent(SpendScopeKind::Role, ROLE, 0, 1_000_000),
+            spent(SpendScopeKind::Org, "org", 0, 8_500_000),
+        ],
+    )
+    .expect("the org is in its band");
+    assert_eq!(warning.scope, "org");
+    assert_eq!(warning.remaining_usd, None, "the org has no usd cap");
+
+    // Both in the band: the more used one is reported.
+    let warning = active_warning(
+        &limits,
+        &[
+            spent(SpendScopeKind::Role, ROLE, 0, 950_000),
+            spent(SpendScopeKind::Org, "org", 0, 8_500_000),
+        ],
+    )
+    .expect("both are in their bands");
+    assert_eq!(warning.scope, format!("role:{ROLE}"));
+    assert_eq!(warning.used_percent, 95.0);
+
+    // A row of another window does not count against the daily caps.
+    let weekly = ScopeSpend {
+        window: SpendWindowKind::Weekly,
+        ..spent(SpendScopeKind::Role, ROLE, 0, 900_000)
+    };
+    assert_eq!(active_warning(&limits, &[weekly]), None);
+}

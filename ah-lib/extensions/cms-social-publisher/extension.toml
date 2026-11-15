@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `cms-social-publisher` Department SaaS
+# Connector (specs/Department-SaaS-Connectors.md, "Marketing, Growth & CRM
+# Connectors"; milestone M5).
+#
+# The connector's MCP server is the `cms-social` handler of
+# `ah-mcp-connector`: WordPress.com, Webflow, X and LinkedIn, the providers
+# whose API host is the same for every customer. Ghost and self-hosted
+# WordPress (a host per site) wait for the per-tenant host template; Bluesky
+# is not served (its sessions are not bearer credentials the broker can
+# substitute).
+#
+# Every write tool routes to `publication.approve`. The staging drafts
+# (`wordpress.posts.create_draft`, `webflow.items.create_draft`, a draft
+# created on the CMS) are in no tier: whether a staging draft is read-only,
+# write-gated or a tier of its own is open operator decision P. The gateway
+# refuses an unclassified tool and the `cms-social` handler neither lists
+# nor runs them. A local preview (`cms.preview.render`) is a read tool: it
+# renders in the connector and sends nothing.
+#
+# The scopes are the read scopes; executing an approved write (M7e) also
+# needs each provider's write scope (Webflow `cms:write`, X `tweet.write`,
+# LinkedIn `w_organization_social`; WordPress.com `posts` covers both).
+#
+# Each provider has its own credential; a launch needs all four today (an
+# open item of M4 and M5). Not declared yet: `broker_only` (decision G), the
+# post-publish engagement poll (decision N), a `service` key on
+# [[credentials]] (decision H).
+name = "cms-social-publisher"
+version = "1.0.0"
+title = "CMS & Social Publishing Connector"
+description = "Read-only WordPress.com posts and queue, Webflow CMS items, X and LinkedIn posts with engagement, local previews, and write-gated live publication proposals."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/cms-social-publishing.md"
+
+[[mcp_servers]]
+name = "cms-social"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["cms-social", "--mode", "${options.access_mode}"]
+
+[[credentials]]
+name = "wordpress-com-oauth"
+kind = "oauth_subscription"
+scopes = ["posts"]
+inject_as = { env = "WORDPRESS_COM_ACCESS_TOKEN" }
+
+[[credentials]]
+name = "webflow-site-token"
+kind = "bearer_token"
+scopes = ["cms:read"]
+inject_as = { env = "WEBFLOW_API_TOKEN" }
+
+[[credentials]]
+name = "x-oauth"
+kind = "oauth_subscription"
+scopes = ["tweet.read", "users.read"]
+inject_as = { env = "X_ACCESS_TOKEN" }
+
+[[credentials]]
+name = "linkedin-oauth"
+kind = "oauth_subscription"
+scopes = ["r_organization_social"]
+inject_as = { env = "LINKEDIN_ACCESS_TOKEN" }
+
+[[options]]
+key = "access_mode"
+type = "enum"
+enum = ["read-only", "write-gated"]
+default = "write-gated"
+label = "Connector access policy mode"
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/marketing/inbox/content"
+label = "Workspace directory for ingested posts, engagement and previews"
+
+[connector_policy]
+department = "marketing"
+allowed_egress_hosts = [
+  "public-api.wordpress.com",
+  "api.webflow.com",
+  "api.x.com",
+  "api.linkedin.com",
+]
+shield_patterns = ["crm_contact_pii"]
+read_only_tools = [
+  "wordpress.posts.list",
+  "webflow.items.list",
+  "x.posts.list",
+  "linkedin.posts.list",
+  "cms.preview.render",
+]
+write_gated_tools = [
+  { tool = "wordpress.posts.publish", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/posts" },
+  { tool = "webflow.items.publish", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/posts" },
+  { tool = "x.posts.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/social" },
+  { tool = "linkedin.posts.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/social" },
+]
+forbidden_tools = [
+  "wordpress.posts.delete",
+  "wordpress.sites.delete",
+  "webflow.items.delete",
+  "webflow.collections.delete",
+  "x.posts.delete",
+  "linkedin.posts.delete",
+]
+
+[requires]
+mcp = true
+skills = true
+credentials = true

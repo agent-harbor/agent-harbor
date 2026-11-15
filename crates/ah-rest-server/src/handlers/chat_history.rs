@@ -201,16 +201,19 @@ pub(crate) async fn open_store_for_state(
         })
 }
 
-/// Bring the coding sessions of the history up to date: index every
-/// recorded session whose entry is missing or older than its recording
-/// (`crate::session_index::catch_up`, `specs/Fleet-Session-Archive.md` §4).
+/// Bring the coding sessions of the history up to date: index the recorded
+/// sessions that have no entry before answering, and start the background
+/// task that indexes the rest of the backlog, stale entries included
+/// (`crate::session_index::catch_up_unlisted`,
+/// `specs/Fleet-Session-Archive.md` §4 "When"). A stale entry is listed as
+/// it is, so a history read costs its page, not the backlog.
 ///
 /// This replaced a sync that looked at the first 100 sessions the store
 /// listed, indexed only those never indexed, from the task prompt and at most
 /// 64 events of user input and thoughts, and never refreshed one. A
 /// single-user server's sessions are all of tenant zero.
 pub(crate) async fn index_recorded_sessions(state: &AppState) -> ServerResult<()> {
-    crate::session_index::catch_up(
+    crate::session_index::catch_up_unlisted(
         state,
         TenantContext::default().org_id().as_str(),
         crate::session_index::CATCH_UP_BUDGET,
@@ -1000,5 +1003,101 @@ mod tests {
             .expect("search unified coding");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "coding-ses-202");
+    }
+
+    /// The tenant's entry row of `session_id`: its `index_source_seq`, or
+    /// `None` without an entry.
+    async fn entry_source_seq(state: &AppState, session_id: &str) -> Option<Option<i64>> {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT index_source_seq FROM chat_sessions WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(state.db.pool())
+        .await
+        .expect("entry row")
+    }
+
+    /// The session list costs what its page costs, not what the index
+    /// backlog costs (issue
+    /// `2026-11-14-the-chat-history-list-rebuilds-stale-index-entries-before-it-answers`).
+    ///
+    /// A session with no entry is invisible to the list, so it is indexed
+    /// before the answer. A session whose entry is only older than its
+    /// recording (every live session, on a server whose appends fail to
+    /// index) is already listed; rebuilding it before the answer made the
+    /// fleet hub's list wait 79 s for nine rebuilds. The test holds the
+    /// server's one rebuild turn (`SessionIndexService::rebuild_turn`), as
+    /// a finalize or a background rebuild holds it, and requires the list to
+    /// answer meanwhile: a list that rebuilds the stale entry waits for the
+    /// turn and never answers. The timeout only detects that wait; it is
+    /// not a latency bound. Once the turn is released the background
+    /// catch-up the list started brings the entry up to date.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_session_list_does_not_wait_for_stale_entry_rebuilds() {
+        let state = state_with_keys(Arc::new(FixedKeys)).await;
+        let app = router(state.clone());
+        let session_id = "6f1c2b9e-0000-4000-8000-00000000c0de";
+        sqlx::query("INSERT INTO sessions (id, status, started_at) VALUES (?, 'running', ?)")
+            .bind(session_id)
+            .bind("2026-11-14T09:00:00Z")
+            .execute(state.db.pool())
+            .await
+            .expect("session row");
+
+        // Without an entry the session is not listed: the list indexes it
+        // before it answers.
+        let (status, body) = get(&app, "/api/v1/chat-history/sessions?kind=coding").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let listed = |body: &serde_json::Value| {
+            body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .any(|item| item["sessionId"] == session_id)
+        };
+        assert!(
+            listed(&body),
+            "an unindexed session is indexed first: {body}"
+        );
+        assert_eq!(entry_source_seq(&state, session_id).await, Some(Some(0)));
+
+        // The recording moves past the entry: the entry is stale.
+        sqlx::query(
+            "INSERT INTO recordings_index (session_id, events_ahr_path, acknowledged_seq) \
+             VALUES (?, 'events.ahr', 7)",
+        )
+        .bind(session_id)
+        .execute(state.db.pool())
+        .await
+        .expect("recording row");
+
+        let turn = state.session_index.rebuild_turn().await.expect("rebuild turn");
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            get(&app, "/api/v1/chat-history/sessions?kind=coding&limit=1"),
+        )
+        .await;
+        let (status, body) =
+            answered.expect("the list waited for a rebuild of an entry it already lists");
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(listed(&body), "the stale entry is listed as it is: {body}");
+        assert_eq!(
+            entry_source_seq(&state, session_id).await,
+            Some(Some(0)),
+            "nothing rebuilt the entry while the turn was held"
+        );
+
+        // The background catch-up the list started rebuilds it once it gets
+        // the turn.
+        drop(turn);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while entry_source_seq(&state, session_id).await != Some(Some(7)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the background catch-up never rebuilt the stale entry"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }

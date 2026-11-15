@@ -522,6 +522,13 @@ pub struct ServerConfig {
     /// [`crate::auth::NamedApiKeys`].
     pub named_api_keys: Option<crate::auth::NamedApiKeys>,
 
+    /// The hub's bootstrap-token and owner-key state
+    /// (`specs/One-Click-Cloud-Launchers.md`), opened from
+    /// `AH_HUB_STATE_DIR` by `ah server start`. `Some` mounts
+    /// `POST /api/v1/auth/bootstrap-token/redeem` and makes the owner key it
+    /// mints authenticate. `None` for every other deployment.
+    pub bootstrap_state: Option<std::sync::Arc<crate::bootstrap_token::BootstrapState>>,
+
     /// Additional configuration file to load
     pub config_file: Option<String>,
 
@@ -615,7 +622,7 @@ pub struct ServerConfig {
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
-    /// `AH_VAULT_PASSPHRASE` or the OS keystore
+    /// `AH_VAULT_PASSPHRASE` (or `AH_VAULT_PASSPHRASE_FILE`) or the OS keystore
     /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
@@ -1382,6 +1389,7 @@ impl Default for ServerConfig {
             api_key: None,
             api_keys: None,
             named_api_keys: None,
+            bootstrap_state: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),

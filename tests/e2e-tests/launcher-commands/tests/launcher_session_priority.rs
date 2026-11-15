@@ -873,12 +873,20 @@ fn e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_reaches_the_a
 /// (`TaskManagerMessage::Signal` over its task-manager connection), whose
 /// supervisor sends `SIGTERM` to every process of the recorded tree. The agent
 /// receives that `SIGTERM` once (the launch recognises the tree-wide stop and
-/// does not forward its own copy), the launch exits with the agent's code, and
-/// the row still reads `stopped` with the operator's `ended_at`: the launch's
-/// own settlement, which reads a `SIGTERM` as `interrupted`, wrote nothing
-/// over it (`specs/Session-Activity-States.md` § "How an execution ends
-/// (operator decisions, 2026-11-12)", decision 1: a row that reads `stopped`
-/// keeps the operator's stop).
+/// does not forward its own copy), and the row still reads `stopped` with the
+/// operator's `ended_at`: the launch's own settlement, which reads a `SIGTERM`
+/// as `interrupted`, wrote nothing over it (`specs/Session-Activity-States.md`
+/// § "How an execution ends (operator decisions, 2026-11-12)", decision 1: a
+/// row that reads `stopped` keeps the operator's stop).
+///
+/// The exit status is not asserted. `specs/CLI/server.md` § "Signals and exit
+/// status" has the launch exit with its agent's code (143 here), but the test
+/// sees only the recorder, which reads a stop it was asked for over its
+/// task-manager connection as a requested termination and exits 0 whatever the
+/// launch exited with (`validate_recorded_process_exit` in
+/// `crates/ah-tui/src/record.rs`). No spec says what a recorder exits with
+/// after a stop it was asked for; that gap is recorded in
+/// `issues/2026-11-14-eight-recorder-wrapped-signal-e2e-tests-of-launcher-session-priority-fail.org`.
 ///
 /// Before decision 1 the stop did not reach the recorder, so this test sent
 /// the `SIGTERM` to the launch itself after the stop and checked first that
@@ -922,12 +930,6 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop() {
         },
         "the recorder's tree-wide SIGTERM reaches the agent once: the launch does not \
          forward its own copy\n{}",
-        fixture.describe(&stopped)
-    );
-    assert_eq!(
-        recorded_exit_code(&stopped),
-        Some(143),
-        "the launch exits with the agent's own code:\n{}",
         fixture.describe(&stopped)
     );
     assert_eq!(
@@ -1026,11 +1028,16 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrup
 /// no session socket.)
 ///
 /// The launch stops its whole scope with the signal (then `SIGKILL` after a
-/// short grace), settles the row `stopped` and ends by `SIGTERM`, which the
-/// recorder reports as `128 + SIGTERM`. The row reads `stopped`, at its
-/// level, straight from the daemon database while the daemon that ran before
-/// the signal still runs (no restart, so no startup sweep settled it), and
-/// nothing the recorder recorded is left running.
+/// short grace), settles the row and ends by `SIGTERM`, which the recorder
+/// reports as `128 + SIGTERM`. The row reads `interrupted`, at its level,
+/// straight from the daemon database while the daemon that ran before the
+/// signal still runs (no restart, so no startup sweep settled it), and
+/// nothing the recorder recorded is left running. `interrupted`, not
+/// `stopped`: nobody recorded a stop, and a launch cannot tell this `SIGTERM`
+/// from a reboot's or a logout's (`specs/Session-Activity-States.md` § "How
+/// an execution ends (operator decisions, 2026-11-12)", decision 1). It
+/// expected `stopped` until 2026-11-15 (renamed from
+/// `…_sigterm_settles_stopped`).
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
@@ -1038,9 +1045,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrup
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[cfg(target_os = "linux")]
 #[test]
-fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped() {
+fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted() {
     let fixture =
-        Fixture::new("e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped");
+        Fixture::new("e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted");
     fixture.configure_default_priority("high");
     let agent = fixture.signal_counting_claude("exit:143");
     let session_id = fixture.fresh_session_id();
@@ -1141,8 +1148,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped() {
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "stopped".to_string()),
-        "the row of a sandboxed launch stopped by a signal is settled stopped, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a sandboxed launch ended by a SIGTERM nobody recorded a stop for is \
+         settled interrupted, at its level"
     );
     assert_eq!(
         fixture.daemon_pid(),
@@ -1152,7 +1160,7 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped() {
     );
 }
 
-/// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped`]
+/// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted`]
 /// with the **relaunched copy** dying by a signal of its own: `SIGKILL` to
 /// the `ah agent start` the launch relaunched into its delegated scope (the
 /// launch itself is not signalled). The launch reads that as a run that
@@ -2455,6 +2463,14 @@ impl Fixture {
             )
             .env("PATH", &self.path)
             .env_remove("AH_LOG_FILE")
+            // The daemon a launch starts inherits the launch's environment, and
+            // its log filter is `RUST_LOG` when that is set. An agent session
+            // that runs this suite exports `RUST_LOG=error`, which left the
+            // daemon's log holding nothing but the `ah daemon serve` banner it
+            // writes to stderr, so the cases that count daemon starts and
+            // shutdowns by their `info` lines (`Self::daemon_log_lines`) read
+            // none. Without it the daemon logs at its own default level.
+            .env_remove("RUST_LOG")
             .env_remove("AH_PRIORITY")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("IN_AGENT_SHELL")

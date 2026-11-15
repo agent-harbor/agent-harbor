@@ -127,6 +127,19 @@ Reopens the most recent Copilot CLI session, restoring its context so you can pi
 `--session`:
 Allows you to start or resume a specific named session. This helps organize different tasks or projects under separate session names, preserving context across multiple workflows.
 
+**Resume by id (measured, 1.0.40, 2026-11-15).** `copilot --help` lists
+`--resume[=value]` ("Resume from a previous session (optionally specify
+session ID, task ID, or name …)"). A one-turn `copilot -p <prompt>` run
+creates the directory `$COPILOT_HOME/session-state/<session-id>/`
+(`COPILOT_HOME` defaults to `$HOME/.copilot`), holding `events.jsonl`,
+`session.db` and `workspace.yaml`. `copilot --resume <session-id> -p
+<prompt>`, with the id as a separate word, resumes that session: against an
+OpenAI-compatible BYOK endpoint (`COPILOT_PROVIDER_BASE_URL`,
+`COPILOT_PROVIDER_TYPE=openai`), the first request of the resumed turn
+carries the session's earlier user and assistant messages. Source: the
+native-id cell of `test_session_supervision_native_resume_history_matrix`
+(`tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs`).
+
 ### Where are chat sessions stored?
 
 **Confirmed locations** (from environment help):

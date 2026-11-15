@@ -60,6 +60,12 @@ pub struct AccountCandidate {
     /// `0` when no daemon is reachable (a single launcher knows its own
     /// session is the only one).
     pub concurrent_sessions: u32,
+    /// `N` of the overdue boost for this account alone, in seconds: the
+    /// operator's per-account depletion target
+    /// (`[credentials.selection.overdue-boost.accounts."<agent>:<name>"]`,
+    /// [`crate::OverdueBoostSettings`]). `None` uses the agent's
+    /// [`PolicyWeights::overdue_target_seconds`].
+    pub overdue_target_seconds: Option<f64>,
 }
 
 /// Live per-account session counts, keyed by account name: how many
@@ -86,6 +92,7 @@ pub fn candidates_with_live_counts(
             account: account.clone(),
             limits: limits.account_limits(account),
             concurrent_sessions: live.get(&account.name).copied().unwrap_or(0),
+            overdue_target_seconds: None,
         })
         .collect()
 }
@@ -163,7 +170,9 @@ pub struct PolicyWeights {
     /// `N` of the overdue boost: how far into the weekly window an account
     /// should have been depleted, in seconds. Default 2 days of the 7-day
     /// window. This is the per-agent setting (these weights are the
-    /// per-agent weights); the target is not read per account.
+    /// per-agent weights); an account's own target
+    /// ([`AccountCandidate::overdue_target_seconds`]) replaces it for that
+    /// account.
     pub overdue_target_seconds: f64,
     /// `τ` of the overdue boost: its time constant, in seconds. Default 1
     /// day (a hypothesis of experiment `X14`).
@@ -365,7 +374,8 @@ pub fn overdue_boost(
     if unused < weights.overdue_floor_fraction {
         return 0.0;
     }
-    let (target, tau) = (weights.overdue_target_seconds, weights.overdue_tau_seconds);
+    let target = candidate.overdue_target_seconds.unwrap_or(weights.overdue_target_seconds);
+    let tau = weights.overdue_tau_seconds;
     if !target.is_finite() || !tau.is_finite() || target < 0.0 || tau <= 0.0 {
         return 0.0;
     }
@@ -632,8 +642,28 @@ fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
         }
         _ => rl
             .usage_percent
-            .map(|percent| (1.0 - f64::from(percent) / 100.0).clamp(0.0, 1.0)),
+            .map(|percent| ah_account_limits::unspent_share_from_used_percent(f64::from(percent))),
     }
+}
+
+/// The weekly expiry of `limits` at `now` (`MAS-AREQ7`): the reset of the
+/// account-wide weekly window, the share of it still unspent
+/// ([`remaining_fraction`], the very value the overdue boost's floor tests) and
+/// the days to the reset. The proxy's binding metric and every status surface
+/// read the account through this one derivation
+/// ([`ah_account_limits::weekly_expiry`] holds the served-window form). `None`
+/// with no weekly window or no reset time (`MAS-INV4`: neutral).
+pub fn weekly_expiry(
+    limits: &AccountLimits,
+    now: DateTime<Utc>,
+) -> Option<ah_account_limits::WeeklyExpiry> {
+    let rl = limits.weekly.as_ref()?;
+    let reset_at = rl.reset_at?;
+    Some(ah_account_limits::WeeklyExpiry::at(
+        reset_at.timestamp_millis(),
+        remaining_fraction(rl),
+        now.timestamp_millis(),
+    ))
 }
 
 fn failure_backoff_score(telemetry: &HealthTelemetry, weights: &PolicyWeights) -> f64 {
@@ -996,7 +1026,17 @@ pub fn reset_ordering_decided_with_tiers(
         overdue_target_seconds: f64::INFINITY,
         ..*weights
     };
-    select_assignments_with_tiers(candidates, 1, &without_boost, rotation, agent, now, tiers)
+    // An account's own target would keep its boost alive, so the neutral
+    // selection drops those too.
+    let neutral: Vec<AccountCandidate> = candidates
+        .iter()
+        .cloned()
+        .map(|candidate| AccountCandidate {
+            overdue_target_seconds: None,
+            ..candidate
+        })
+        .collect();
+    select_assignments_with_tiers(&neutral, 1, &without_boost, rotation, agent, now, tiers)
         .first()
         .is_some_and(|assignment| assignment.account_name != picked)
 }
@@ -1326,6 +1366,7 @@ mod tests {
             account: active_account(name),
             limits: AccountLimits::default(),
             concurrent_sessions: concurrent,
+            overdue_target_seconds: None,
         }
     }
 
@@ -1712,6 +1753,7 @@ mod tests {
             account: Account::new(name.to_string(), AgentSoftware::Codex),
             limits: AccountLimits::default(),
             concurrent_sessions: 0,
+            overdue_target_seconds: None,
         };
         seed_both_windows(
             &mut candidate,
@@ -2055,6 +2097,7 @@ mod tests {
             account: account.clone(),
             limits: source.account_limits(&account),
             concurrent_sessions: 0,
+            overdue_target_seconds: None,
         };
         let seeded = candidate_for(
             &InMemoryLimitSnapshots::new()
@@ -2270,6 +2313,7 @@ mod tests {
             limits: source.account_limits(&account),
             account,
             concurrent_sessions: 0,
+            overdue_target_seconds: None,
         }
     }
 
@@ -2556,6 +2600,7 @@ mod tests {
             limits: source.account_limits(&account),
             account,
             concurrent_sessions: concurrent,
+            overdue_target_seconds: None,
         }
     }
 
@@ -3020,6 +3065,7 @@ mod tests {
                 limits: source.account_limits(&account),
                 account,
                 concurrent_sessions: 0,
+                overdue_target_seconds: None,
             }
         };
         assert!(boost_at(&counts(2), Duration::zero()) > 0.0);
@@ -3225,6 +3271,7 @@ mod tests {
                 limits: source.account_limits(&account),
                 account,
                 concurrent_sessions: 0,
+                overdue_target_seconds: None,
             }
         };
         let no_reset = RateLimitInfo {

@@ -220,15 +220,117 @@ which loads above the system layer and below the user layer:
   (`environment.etc."agent-harbor/users/<account>.toml"`). Every `ah` that
   account runs reads it, its daemon and its shells alike, and no other
   account does. The shared `systemd.user.services.agent-harbor-daemon` unit
-  needs no per-user setting. Adding the file to the unit's restart triggers
-  applies a change without waiting for the next poke.
-- _Home Manager_: write the file into the store and set
-  `AH_MANAGED_CONFIG=<path>` both in the daemon unit's `Environment=` and in
-  `home.sessionVariables`, so the daemon and interactive `ah` agree. A unit
-  whose environment changed is restarted by Home Manager's switch.
+  needs no per-user setting for it.
+- _Home Manager_: write the file to a stable path,
+  `$XDG_CONFIG_HOME/agent-harbor/managed.toml` (beside `config.toml`, which it
+  never writes), and set `AH_MANAGED_CONFIG=<that path>` both in the daemon
+  unit's `Environment=` and in `home.sessionVariables`, so the daemon and
+  interactive `ah` (`ah logout` included) read the same declarations. A
+  stable path rather than the generated store path, because the unit is not
+  restarted by a switch (`X-RestartIfChanged = false`): a store path would
+  leave the running daemon and open shells naming the previous file.
+
+The vault passphrase file reaches the daemon's environment the same way: the
+Home Manager unit sets `AH_VAULT_PASSPHRASE_FILE` in its `Environment=`. The
+NixOS unit is shared by every account, so it loads
+`EnvironmentFile=-/etc/agent-harbor/users/%u.env`, a file that exists only for
+an account declared with a passphrase file and holds only
+`AH_VAULT_PASSPHRASE_FILE=<path>`. An environment file and not a
+configuration key, because both readers of the passphrase, the daemon's vault
+unlock and the REST server's credential stores, resolve it from the
+environment, before and apart from configuration.
+
+**When a changed declaration takes effect.** Neither module restarts a
+running daemon: the user unit is `restartIfChanged = false`, so a switch never
+interrupts sessions. The managed file is re-read on each retry and on every
+`ah` command that pokes the daemon, so a changed or added server applies at
+the next `ah` command or the next daemon start. `daemon.autostart` is read
+when the startup service runs, at boot (lingering) or login. A changed
+passphrase file _path_ applies when the account's daemon next starts
+(`systemctl --user restart agent-harbor-daemon`, or a reboot); a rotated key
+or passphrase in the same file needs no restart.
+
+**Both modules declaring for one account.** The managed layer is one file,
+not a merge of two: `AH_MANAGED_CONFIG`, when set, names it _instead of_
+`/etc/agent-harbor/users/<account>.toml`
+([Configuration.md § The managed layer](Configuration.md#the-managed-layer)).
+So when Home Manager declares for an account that the NixOS
+`accounts.<account>` also declares, Home Manager's `managed.toml` wins for
+every process that carries its `AH_MANAGED_CONFIG`: its daemon unit, and the
+shells that load `home.sessionVariables`. Those processes ignore the NixOS
+file entirely; none of its servers or settings apply. Home Manager's unit
+also takes the place of the shared one for that account
+(`~/.config/systemd/user` comes before `/etc/systemd/user`), so the NixOS
+account's `vaultPassphraseFile` environment file is not loaded either. Only
+its `linger` still applies. A process started without the variable, such as a
+shell that does not source the session variables, reads the NixOS file, so
+the two can disagree. Declare an account's enrollment in one module only.
 
 The key file and the passphrase file are the deployment's secrets: readable by
-the account and by nobody else, and never in the store.
+the account and by nobody else, and never in the store. Both modules assert
+that each is an absolute path outside the Nix store; the passphrase file's
+path must also carry no whitespace, quote or backslash, since it travels in a
+unit's environment.
+
+##### Module options
+
+NixOS (`nixosModules.ah-user-daemon`), per account:
+
+| Option                                                                    | Default | Writes                                                       |
+| ------------------------------------------------------------------------- | ------- | ------------------------------------------------------------ |
+| `services.agent-harbor.user-daemon.accounts.<account>.servers.<name>.url` | —       | `[servers.<name>] url`                                       |
+| `….servers.<name>.apiKeyFile`                                             | —       | `api_key_file` (and `auth_mode = "api_key"`)                 |
+| `….servers.<name>.enroll`                                                 | `true`  | `enroll`                                                     |
+| `….servers.<name>.settings`                                               | `{}`    | further keys of `[servers.<name>]`                           |
+| `….accounts.<account>.autostart`                                          | `true`  | `[daemon] autostart`                                         |
+| `….accounts.<account>.vaultPassphraseFile`                                | `null`  | `/etc/agent-harbor/users/<account>.env`                      |
+| `….accounts.<account>.linger`                                             | `true`  | `users.users.<account>.linger`, so the daemon starts at boot |
+| `….accounts.<account>.settings`                                           | `{}`    | further top-level keys of the managed file                   |
+
+The module requires `enableService` (the default) for any account. Lingering
+sets an option of `users.users.<account>`, so the account must be declared
+there; for an account created outside NixOS set `linger = false` and run
+`loginctl enable-linger <account>`.
+
+```nix
+{
+  services.agent-harbor.user-daemon = {
+    enable = true;
+    accounts.alice = {
+      servers.hub = {
+        url = "https://hub.example";
+        apiKeyFile = "/run/secrets/agent-harbor-hub.key"; # e.g. agenix/sops-nix, owned by alice
+      };
+      vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
+    };
+  };
+}
+```
+
+Home Manager (`homeManagerModules.agent-harbor`, `programs.agent-harbor`):
+`servers.<name>` (the same `url`, `apiKeyFile`, `enroll`, `settings`),
+`vaultPassphraseFile`, `settings`, and `autostart`, which defaults to `true`
+when a server is declared with `enroll` and to `null` (the user's own setting)
+otherwise. Linux only, with `enableDaemon` (the default there): on macOS the
+module installs no LaunchAgent that could hand the daemon the declaration, so
+it asserts instead.
+
+```nix
+{
+  programs.agent-harbor = {
+    enable = true;
+    servers.hub = {
+      url = "https://hub.example";
+      apiKeyFile = "/run/secrets/agent-harbor-hub.key";
+    };
+    vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
+  };
+}
+```
+
+The operator bootstrap-token path is unchanged: a host enrolled by its
+operator with a one-time token uses the enrollment-daemon module's
+`enrollments` option (§3.2), not these options.
 
 ### 3.3 Durable OSS hub identity
 
@@ -306,6 +408,10 @@ and listener binding, and an API key read from a file.
   `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
   which runs `ah login --server … --bootstrap-token-file … --unless-enrolled`
   before the daemon starts (§3.2).
+  The module's appliance mode (`dataVolume.*`, `database.backend`,
+  `bootstrap.enable`: all state on one volume at `/var/lib/ah`, the first-boot
+  bootstrap token a new owner claims the hub with, and the SQLite snapshots) is
+  specified in [One-Click-Cloud-Launchers.md](One-Click-Cloud-Launchers.md).
 
 ### 3.3.1 HTTPS for the hub
 

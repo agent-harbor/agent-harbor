@@ -497,6 +497,79 @@ pub fn pace_phrase(account: &AccountLimits, now_ms: i64) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// The weekly expiry and the latest binding (MAS-AREQ7)
+// ---------------------------------------------------------------------------
+
+/// `account`'s weekly expiry at `now_ms` (`ah_account_limits::weekly_expiry`):
+/// the reset of its account-wide weekly window and the share of the quota not
+/// yet spent, over the windows as shown at that time (a rolled-over window
+/// reads as unspent with no days to its reset). `None` without a weekly
+/// window or reset time. The WebUI view model implements the same rule; the
+/// shared vectors (`crates/ah-account-limits/tests/fixtures/expiry/vectors.json`)
+/// are asserted against both.
+pub fn weekly_expiry_at(
+    account: &AccountLimits,
+    now_ms: i64,
+) -> Option<ah_account_limits::WeeklyExpiry> {
+    let windows: Vec<PacingWindow<'_>> = account
+        .windows
+        .iter()
+        .filter_map(|window| pacing_window(window, now_ms))
+        .collect();
+    ah_account_limits::weekly_expiry(&windows, now_ms)
+}
+
+/// The lines of an account's detail that say what the expiry-weighted
+/// ordering (`MAS-AREQ7`) sees of it: `Weekly reset`, `Unspent`, and, when the
+/// proxy host recorded one (`binding`, from its store, never from an API
+/// payload), `Last binding` with whether the weekly reset ordering decided it.
+/// `clock` formats a clock time (`(at_ms, now_ms)`), so a test fixes the zone.
+/// Empty for an account with no weekly window and no reported binding.
+pub fn expiry_lines(
+    account: &AccountLimits,
+    binding: Option<&ah_account_limits::LatestBinding>,
+    now_ms: i64,
+    clock: &dyn Fn(i64, i64) -> String,
+) -> Vec<(&'static str, String)> {
+    let mut lines = Vec::new();
+    if let Some(expiry) = weekly_expiry_at(account, now_ms) {
+        let when = clock(expiry.reset_at_ms, now_ms);
+        lines.push((
+            "Weekly reset",
+            match expiry.days_to_reset {
+                Some(_) => format!(
+                    "{when} (in {})",
+                    short_duration(expiry.reset_at_ms.saturating_sub(now_ms))
+                ),
+                None => format!("{when} (passed)"),
+            },
+        ));
+        if let Some(share) = expiry.unspent_share {
+            lines.push((
+                "Unspent",
+                format!("{:.0}% of the weekly quota", share * 100.0),
+            ));
+        }
+    }
+    if let Some(binding) = binding {
+        lines.push((
+            "Last binding",
+            format!(
+                "{} {} ago, {} the weekly reset ordering",
+                binding.reason,
+                short_duration(now_ms.saturating_sub(binding.at_ms)),
+                if binding.reset_ordering_decided {
+                    "decided by"
+                } else {
+                    "not decided by"
+                }
+            ),
+        ));
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
 // The 5h and Weekly bars
 // ---------------------------------------------------------------------------
 
@@ -950,6 +1023,77 @@ mod tests {
             vault_credentials: Vec::new(),
             view: None,
         }
+    }
+
+    /// `MAS-AREQ7`: the detail says the weekly reset, the unspent share and
+    /// whether the weekly reset ordering decided the latest binding; the 5-hour
+    /// window never stands in for the weekly one; a rolled-over window says its
+    /// reset passed; an account with neither a weekly window nor a binding has
+    /// no such lines.
+    #[test]
+    fn the_expiry_lines_say_the_weekly_reset_the_unspent_share_and_the_binding() {
+        let clock = |at: i64, _now: i64| format!("@{at}");
+        let weekly_reset = NOW + 3 * DAY_MS + 12 * HOUR_MS;
+        let with_binding = account(
+            "claude:work",
+            vec![
+                // The 5-hour window resets in an hour; the weekly one in 3d12h.
+                window("rolling_5h", Some(90.0), "ok", Some(NOW + HOUR_MS)),
+                window("weekly", Some(30.0), "ok", Some(weekly_reset)),
+            ],
+        );
+        let mut binding = ah_account_limits::LatestBinding {
+            reason: "policy".into(),
+            reset_ordering_decided: true,
+            at_ms: NOW - 5 * MINUTE_MS,
+        };
+        assert_eq!(
+            expiry_lines(&with_binding, Some(&binding), NOW, &clock),
+            vec![
+                ("Weekly reset", format!("@{weekly_reset} (in 3d12h)")),
+                ("Unspent", "70% of the weekly quota".to_string()),
+                (
+                    "Last binding",
+                    "policy 5m ago, decided by the weekly reset ordering".to_string()
+                ),
+            ]
+        );
+        let expiry = weekly_expiry_at(&with_binding, NOW).expect("a weekly window");
+        assert_eq!(expiry.bucket(), "2-4");
+
+        // A binding the ordering did not decide says so.
+        binding.reset_ordering_decided = false;
+        binding.reason = "load_fallback".into();
+        let lines = expiry_lines(&with_binding, Some(&binding), NOW, &clock);
+        assert_eq!(
+            lines.last().map(|(_, value)| value.as_str()),
+            Some("load_fallback 5m ago, not decided by the weekly reset ordering")
+        );
+
+        // A rolled-over weekly window: the reset passed, the share reads unspent.
+        let mut rolled = window("weekly", Some(80.0), "ok", Some(NOW - HOUR_MS));
+        rolled.observed_at_ms = NOW - 2 * HOUR_MS;
+        let rolled = account("claude:rolled", vec![rolled]);
+        let lines = expiry_lines(&rolled, None, NOW, &clock);
+        assert_eq!(
+            lines[0],
+            ("Weekly reset", format!("@{} (passed)", NOW - HOUR_MS))
+        );
+        assert_eq!(
+            lines[1],
+            ("Unspent", "100% of the weekly quota".to_string())
+        );
+        assert_eq!(
+            weekly_expiry_at(&rolled, NOW).expect("rolled").bucket(),
+            "unknown"
+        );
+
+        // Nothing to say without a weekly window or a binding.
+        let five_hour_only = account(
+            "claude:fresh",
+            vec![window("rolling_5h", Some(10.0), "ok", Some(NOW + HOUR_MS))],
+        );
+        assert!(expiry_lines(&five_hour_only, None, NOW, &clock).is_empty());
     }
 
     /// The order key cycles through every order and reads back its spelling.

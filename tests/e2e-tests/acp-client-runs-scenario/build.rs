@@ -229,7 +229,11 @@ fn main() {
     // `-r <sessionId>`), and every agent the registry adds, each with one
     // sub-test per installed version.
     let cells = resume_cells::resume_cells().unwrap_or_else(|error| panic!("{error}"));
-    for cell in &cells {
+    // Only the AHR-import cells have a per-installed-version resume-from-AHR
+    // arm; a native-id cell (an agent Agent Harbor writes no session for)
+    // resumes a session the dev shell's own binary created, in the native
+    // resume history matrix below.
+    for cell in cells.iter().filter(|cell| cell.kind == resume_cells::CellKind::AhrImport) {
         let installs = parse_installs(cell.env_var, cell.install_slug);
         write_matrix(
             &out_dir,
@@ -249,7 +253,11 @@ fn main() {
     // test per registry cell (`test_session_supervision_native_resume_history_matrix`
     // in `tests/resume_from_ahr_matrix.rs`). Each probes the dev shell's binary
     // and selects the cell's registry entry before anything runs, so a version
-    // outside the entry's tested range is refused, reported and failed.
+    // outside the entry's tested range is refused, reported and failed. The
+    // cell's kind (`resume_cells::CellKind`) is explicit in the generated
+    // test: an AHR-import cell resumes a session the production import wrote,
+    // a native-id cell (Copilot, Cursor, ...) a session the agent itself
+    // created, resumed by the id it recorded.
     fs::write(
         out_dir.join("native_resume_history_matrix.rs"),
         resume_cells::native_history_matrix_source(&cells),

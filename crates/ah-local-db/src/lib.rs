@@ -448,7 +448,8 @@ pub use session_obligations::{
     RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
     RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation, redact_launch_arguments,
+    StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
+    redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so
@@ -814,9 +815,9 @@ pub use vm_lifecycle::{
 /// (`specs/Fleet-Session-Archive.md` §4, FSA5).
 pub use chat_history::session_index::{
     IndexedTurnKind, MatchTier, PreparedSessionIndex, SessionExcerptTurn, SessionExcerptWindow,
-    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument,
-    SessionIndexEntry, SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata,
-    SessionIndexQuery, SessionIndexSearch,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem,
+    SessionIndexBacklogScope, SessionIndexDocument, SessionIndexEntry, SessionIndexExcerpt,
+    SessionIndexHit, SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background

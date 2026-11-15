@@ -58,6 +58,7 @@
 
 pub mod aws;
 pub mod aws_credentials;
+pub mod aws_images;
 pub mod azure;
 pub mod carrier;
 pub mod cloud_images;

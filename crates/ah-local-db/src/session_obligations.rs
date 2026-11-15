@@ -1085,6 +1085,21 @@ struct ContinuationInsertOutcome {
     inserted: bool,
 }
 
+/// The environment variable through which a launch tells the allocator
+/// (`ah branch create --branch-id`) which SQLite ledger file holds the
+/// obligation that names the branch.
+///
+/// The obligation is committed to the ledger of the process that launches the
+/// session, and that ledger is the daemon's default database only when the
+/// launcher is the daemon's own server. The allocator is a separate process,
+/// so without this variable it could only look in the daemon's default
+/// database and would refuse every launch of a server that keeps its ledger
+/// elsewhere (`specs/Agent-Session-Supervision.md` section 3.1, rule 7). The
+/// value is a file path, never a credential, and only the `--branch-id` guard
+/// reads it, opening the file read-only. A launcher whose ledger is not a
+/// SQLite file does not set it.
+pub const WORKSPACE_RESERVATION_LEDGER_ENV: &str = "AH_WORKSPACE_RESERVATION_DB_PATH";
+
 /// Tenant-scoped SQLite/PostgreSQL obligation store.
 #[derive(Clone)]
 pub struct SessionObligationStore {
