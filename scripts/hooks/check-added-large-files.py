@@ -33,8 +33,8 @@ REVIEWED_LARGE_FILES = {
     # follows the API surface; when it is regenerated, update this record with
     # the new size (`wc -c`) and digest (`sha256sum`).
     "public-repo/api/openapi.json": (
-        1062139,
-        "6b77b8fe1541a134b14bfe4cf2cc2e99b289c868107849cd01f684e9dcdf5b0b",
+        1062160,
+        "e6eb418938fa5521d7432253bf39a15015a5391fbf4a21df42def33aa01ccc5e",
     ),
 }
 
