@@ -199,6 +199,46 @@
 
   Nothing has been filed upstream.
 
+* Next steps: design D (2026-11-15)
+
+  The operator (Zahary Karadjov) chose D on 2026-11-15: upgrade
+  electron-builder to the type2-runtime toolset, build type2-runtime with
+  the teardown fixed ourselves, ship it through electron-builder, and
+  submit the fix upstream as a pull request. He asked for the spec change
+  first. It is in specs/Agent-Harbor-GUI.md, "Our own AppImage runtime
+  (design D)", and specs/Packaging.md, "The AppImage runtime and the
+  electron-builder toolset". Status: approved 2026-11-16 by Zahary
+  Karadjov (operator answer in the bg-packaging driver session). He also
+  decided that BPP-M2i verifies the macOS and Windows packages built by
+  electron-builder 26.18.1 through a release dry run before it closes, and
+  that the fork is agent-harbor/type2-runtime.
+
+  What the research behind it found (facts D1 to D10 there):
+  - The toolset needs electron-builder 26.8.0 or later; 26.18.1 is the
+    newest stable release, and 27 is alpha. So D is a major upgrade from
+    25.1.8 for every platform, not only a Linux toolset switch.
+  - The supported way to supply our runtime is APPIMAGE_TOOLS_PATH, a
+    toolset directory. 25.1.8 has none.
+  - 26.x's AppRun adds --no-sandbox before the arguments on hosts that
+    restrict user namespaces, so the dispatcher must accept
+    "--no-sandbox --background-process".
+  - The fix is one change to runtime.c fusefs_main: ignore SIGHUP, SIGINT,
+    SIGTERM and SIGPIPE from the end of the session loop through the
+    unmount. It applies unchanged on upstream main and on PRs #154 and #138.
+
+  Next, in order:
+  1. Done: the operator approved the spec text on 2026-11-16.
+  2. Test-first: the runtime teardown test, toolset checks and dispatcher
+     cases, each seen to fail before the code; the runtime is built in Nix
+     from a pinned fork commit.
+  3. The electron-builder upgrade and the toolset, then the smoke and the
+     Incus run: zero dead mounts over at least 10 cycles, SIGTERM races
+     included, without libfuse2. A release dry run then builds the macOS
+     and Windows packages with 26.18.1 and passes their existing checks
+     (BPP-M2i deliverable 6).
+  4. The upstream pull request, after the operator has seen the fork, the
+     commit and the PR text (the spec's "The upstream pull request").
+
 * Notes
 
   The first note here, before the root cause was found, guessed that the
