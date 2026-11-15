@@ -658,8 +658,8 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   =a_session_cannot_upload_host_files_or_inspect_the_hosts_instances=
   (ah-cli browser_handoff), the timing cases of =useBrowserHandoffs.test.tsx=
   (WebUI).
-- Decided (2026-11-14, coordinator default, pending manager review;
-  resolves the two QUESTIONs follow-up 5 raised):
+- Decided (2026-11-14, coordinator default; confirmed by the manager
+  2026-11-15; resolves the two QUESTIONs follow-up 5 raised):
   - A session's handoff bound is four open at once and twelve in any
     rolling hour (=MAX_OPEN_HANDOFFS_PER_SESSION=,
     =MAX_HANDOFFS_PER_SESSION_PER_WINDOW=).
