@@ -762,6 +762,21 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   itself loses nothing but that sentence. Its footer, indented like a draft's rows, can still make a draft
   of more than three extra rows read as unknown and block (an open item,
   LU-M5).
+  _Amendment (LU-M6 dim suggestion, proposed by the LU-M6 session; awaiting
+  approval):_ text the terminal draws dim (faint, SGR 2) in the input row of
+  an agent whose declaration's `draft` says so (`ScreenDimSuggestion`: Claude
+  Code, which can draw a suggestion after the prompt of an empty input line)
+  is that suggestion, not typed text, and is not part of the draft. The
+  runner takes the input row's cell attributes from the terminal model it
+  already keeps: an empty composer showing a suggestion reads as empty, at
+  the checkpoint and when the line is read back after it is cleared for the
+  quit (§ Stop and resume), and text typed before a dim tail is the draft
+  alone. The prompt and the composer's edges are found from the text
+  whatever its attributes, and an input row whose prompt glyph is itself dim
+  is not readable. Every other agent's input row is read as text (codex's
+  placeholder stays matched by `EmptyOnly`). The suggestion's appearance in a
+  real Claude Code is not measured yet; the rule is modelled on dim-SGR
+  rendering.
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the

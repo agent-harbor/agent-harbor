@@ -170,6 +170,29 @@ WEBUI_READY = "[main] WebUI ready at:"
 WEBUI_FAILURES = ("[main] Failed to start ah webui", "Failed to load WebUI")
 
 
+def appimage_unit_environment_lines(extract_base: Path | None) -> list[str]:
+    """The `Environment=` lines of an AppImage's login unit, in order.
+
+    specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+    AppImage", Option 1 and rule 6: two variables from a mount, six with the
+    private extraction base, whose `%` systemd.unit(5) requires doubled and
+    whose `$` stays (systemd.exec(5) does not expand `Environment=`)."""
+    lines = ['Environment="APPIMAGELAUNCHER_DISABLE=1"', 'Environment="APPIMAGE_SILENT_INSTALL=1"']
+    if extract_base is not None:
+        lines += ['Environment="APPIMAGE_EXTRACT_AND_RUN=1"', 'Environment="NO_CLEANUP=1"',
+                  f'Environment="TMPDIR={str(extract_base).replace("%", "%%")}"',
+                  'Environment="AH_BACKGROUND_OUTER_TMPDIR="']
+    return lines
+
+
+def sway_windows(node: dict) -> list[dict]:
+    """Every client window in a `swaymsg -t get_tree` tree."""
+    found = [node] if node.get("pid") and node.get("type") == "con" else []
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        found.extend(sway_windows(child))
+    return found
+
+
 def unit_fingerprint(path: Path):
     try:
         return path.read_bytes()
@@ -248,11 +271,7 @@ def run_desktop(image: Path | None, scratch: Path, logs: Path, helper_package: P
         # docstring); the compositor, bar and bus are excluded by the callers.
         return set(marked_processes(marker)) | descendants({child.pid for child in children})
 
-    def windows(node):
-        found = [node] if node.get("pid") and node.get("type") == "con" else []
-        for child in node.get("nodes", []) + node.get("floating_nodes", []):
-            found.extend(windows(child))
-        return found
+    windows = sway_windows
 
     try:
         bus_pid = dbus("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
@@ -644,10 +663,7 @@ def extract_and_run_part(*, observed: dict, scratch: Path, logs: Path, environme
     if f"ConditionFileIsExecutable={runtime}" not in lines:
         raise RuntimeError(f"the unit has no ConditionFileIsExecutable= for the image: {registration}")
     environment_lines = [line for line in lines if line.startswith("Environment=")]
-    wanted_lines = ['Environment="APPIMAGELAUNCHER_DISABLE=1"', 'Environment="APPIMAGE_SILENT_INSTALL=1"',
-                    'Environment="APPIMAGE_EXTRACT_AND_RUN=1"', 'Environment="NO_CLEANUP=1"',
-                    f'Environment="TMPDIR={str(base).replace("%", "%%")}"',
-                    'Environment="AH_BACKGROUND_OUTER_TMPDIR="']
+    wanted_lines = appimage_unit_environment_lines(base)
     if environment_lines != wanted_lines:
         raise RuntimeError(f"the unit's environment is {environment_lines}, not {wanted_lines}")
 

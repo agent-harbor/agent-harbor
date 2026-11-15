@@ -108,6 +108,24 @@
   the same way.
 
 
+* Additional evidence, 2026-11-14 (92b767f0abb, then its merge with origin/agents)
+
+  Two tests sit on the edge of the 2 MiB test thread: =telemetry_otel_api
+  otel_health_routes_refuse_callers_who_do_not_administer_the_host= and
+  =gw_script_action_wait e2e_gw_operation_progress_without_polling=. They
+  overflowed at 92b767f0abb when =ServerConfig= grew by a =Duration= field and
+  when two routes were chained inline in =build_app=; the M12a work holds the
+  config field as a =u32= of milliseconds and builds its two routes in an
+  =#[inline(never)]= function (=usage_summary_routes=), as =llm_proxy_routes=
+  does, and both passed. After merging origin/agents (406 commits later, with
+  the context-breakdown and other routes added) both abort again with "has
+  overflowed its stack" (SIGABRT) in
+  =just test-rust-package-focused ah-rest-server=. The merged tree was not
+  compared with origin/agents alone; the M12a change adds one out-of-line call
+  to =build_app= and no stack-resident state, so the growth is the other
+  commits'. The budget is exhausted for any server-building test body until it
+  is fixed where this issue says.
+
 * Additional evidence, 2026-11-14 (2e3bf39f0)
 
   =wa1_task_workspace_scope test_task_workspace_identity_reaches_session_configuration=

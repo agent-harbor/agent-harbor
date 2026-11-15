@@ -1472,6 +1472,9 @@ impl Server {
                 "/browser-instances/:profile",
                 delete(crate::browser_hosts::kill_instance),
             )
+            // A launch narrows its session's browser network below the
+            // stored request (`crate::browser_network`); never widens it.
+            .route("/browser-network", post(crate::browser_network::narrow))
             // The person opens a handoff's live page through the daemon,
             // behind their UI credential, from wherever they reach it
             // (`crate::handoff_view_proxy`).
@@ -1993,6 +1996,9 @@ impl Server {
                 "/sessions/:id/events",
                 get(handlers::sessions::stream_session_events),
             )
+            // The session's usage summary and its own stream, never part of
+            // the event stream (`usage_summary_routes`).
+            .merge(usage_summary_routes())
             .route(
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
@@ -4552,6 +4558,26 @@ fn start_imap_inbound_source(
     )
     .map_err(|e| ServerError::Internal(format!("inbound email IMAP source: {e}")))?;
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
+}
+
+/// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
+/// Summary): the one-shot read and its own SSE stream, which is never part of
+/// the session event stream. Built in a function of its own, like
+/// [`llm_proxy_routes`], so its router temporaries do not enlarge
+/// `build_app`'s frame, which debug builds keep close to a test thread's
+/// stack size (two server tests that start a server from their body overflow
+/// a 2 MiB thread when these routes are chained inline).
+#[inline(never)]
+fn usage_summary_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/usage-summary",
+            get(handlers::usage_summary::get_usage_summary),
+        )
+        .route(
+            "/sessions/:id/usage-summary/stream",
+            get(handlers::usage_summary::stream_usage_summary),
+        )
 }
 
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,

@@ -460,10 +460,16 @@ pub struct ListNotificationsQuery {
     pub until: Option<DateTime<Utc>>,
     /// One of: `pending|routing|delivering|awaiting_response|completed|failed|expired`.
     pub state: Option<String>,
-    /// One of the NotificationKind variant names (PascalCase, matches
-    /// the JSON wire format) — single-kind filter.  For multi-kind
-    /// filtering use the API at the Rust layer.
+    /// NotificationKind variant names (PascalCase, matches the JSON wire
+    /// format), comma-separated: rows of any of them. Applied before
+    /// `limit`.
     pub kind: Option<String>,
+    /// `true`: only notifications still open (not completed, failed,
+    /// expired or retracted). Applied before `limit`, so a client listing
+    /// what waits (the WebUI's and `ah inbox list`'s handoffs) is not
+    /// crowded out by answered rows.
+    #[serde(default)]
+    pub open: bool,
     /// Override the default page size ([`crate::DEFAULT_LIST_LIMIT`]).
     pub limit: Option<u32>,
     /// Recipient user id override.  Defaults to the calling user.  In
@@ -582,8 +588,16 @@ async fn list_notifications(
     let kind_filter = match q.kind.as_deref() {
         None => None,
         Some(s) => {
-            let k = parse_kind(s)?;
-            Some(NotificationKindMatcher::AnyOf(vec![k]))
+            let kinds = s
+                .split(',')
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(parse_kind)
+                .collect::<Result<Vec<_>, _>>()?;
+            if kinds.is_empty() {
+                return Err(HandlerError::BadRequest("empty ?kind=".to_string()));
+            }
+            Some(NotificationKindMatcher::AnyOf(kinds))
         }
     };
 
@@ -591,6 +605,7 @@ async fn list_notifications(
         since: q.since,
         until: q.until,
         state: state_filter,
+        open_only: q.open,
         kind: kind_filter,
         limit: q.limit,
     };

@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `mercury-brex-treasury` Department SaaS
+# Connector (specs/Department-SaaS-Connectors.md, "Finance & Billing
+# Connectors"; milestone M4).
+#
+# Strictly read-only by design: `forbidden_tools = ["*"]` forbids every tool
+# outside the read tier at the protocol floor, so no wire, ACH, transfer or
+# card mutation can be called, held or approved, and the connector declares
+# no write tier (the schema refuses one next to the catch-all). The
+# `mercury-brex` handler of `ah-mcp-connector` offers no write tool either.
+#
+# Both banks' read tokens are declared; today a launch needs both in the vault
+# (an open item of M4). Not declared yet: `broker_only` (decision G), the
+# daily statement export and large-debit alert triggers (decision N), a
+# `service` key on [[credentials]] (decision H).
+name = "mercury-brex-treasury"
+version = "1.0.0"
+title = "Mercury & Brex Treasury Connector (read-only)"
+description = "Strictly read-only Mercury and Brex account balances, bank and card transactions, and card statement periods for burn-rate and runway telemetry."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/treasury-telemetry.md"
+
+[[mcp_servers]]
+name = "mercury-brex"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["mercury-brex", "--mode", "read-only"]
+
+[[credentials]]
+name = "mercury-read-token"
+kind = "bearer_token"
+inject_as = { env = "MERCURY_API_TOKEN" }
+
+[[credentials]]
+name = "brex-read-token"
+kind = "bearer_token"
+scopes = [
+  "accounts.cash.readonly",
+  "accounts.card.readonly",
+  "transactions.cash.readonly",
+  "transactions.card.readonly",
+]
+inject_as = { env = "BREX_API_TOKEN" }
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/finance/inbox/treasury"
+label = "Workspace directory for ingested Mercury and Brex statements"
+
+[connector_policy]
+department = "finance"
+allowed_egress_hosts = ["api.mercury.com", "platform.brexapis.com"]
+shield_patterns = ["routing_number", "iban", "tax_id_ein_ssn"]
+read_only_tools = [
+  "mercury.accounts.list",
+  "mercury.accounts.get",
+  "mercury.transactions.list",
+  "brex.cash_accounts.list",
+  "brex.cash_transactions.list",
+  "brex.card_accounts.list",
+  "brex.card_transactions.list",
+]
+forbidden_tools = ["*"]
+
+[requires]
+mcp = true
+skills = true
+credentials = true

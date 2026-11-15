@@ -1,0 +1,82 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://docs.mercury.com/reference/getaccounts",
+    "method": "GET",
+    "path": "/api/v1/accounts",
+    "body": {"accounts": [
+      {"id": "a5a4b4f3-1b5e-4c55-9d3e-2b7c1f6f6a01", "accountNumber": "202281234567", "routingNumber": "084106768", "name": "Mercury Checking ••4567",
+       "nickname": "Operating", "status": "active", "type": "mercury", "kind": "checking", "availableBalance": 125000.42, "currentBalance": 126500.42,
+       "createdAt": "2024-01-10T15:00:00Z", "canReceiveTransactions": true, "legalBusinessName": "Example Labs Inc"},
+      {"id": "b7c2d9e1-8f4a-4b6d-a1c3-9e5f2d7b8c02", "accountNumber": "202289876543", "routingNumber": "084106768", "name": "Mercury Treasury",
+       "nickname": null, "status": "active", "type": "mercury", "kind": "treasury", "availableBalance": 2000000, "currentBalance": 2000000,
+       "createdAt": "2024-02-01T15:00:00Z", "canReceiveTransactions": false, "legalBusinessName": "Example Labs Inc"}
+    ]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.mercury.com/reference/getaccount",
+    "method": "GET",
+    "path": "/api/v1/account/a5a4b4f3-1b5e-4c55-9d3e-2b7c1f6f6a01",
+    "body": {"id": "a5a4b4f3-1b5e-4c55-9d3e-2b7c1f6f6a01", "accountNumber": "202281234567", "routingNumber": "084106768", "name": "Mercury Checking ••4567",
+             "status": "active", "type": "mercury", "kind": "checking", "availableBalance": 125000.42, "currentBalance": 126500.42}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.mercury.com/reference/listaccounttransactions",
+    "method": "GET",
+    "path": "/api/v1/account/a5a4b4f3-1b5e-4c55-9d3e-2b7c1f6f6a01/transactions?limit=2&offset=0&start=2026-10-31&end=2026-10-31",
+    "body": {"total": 3, "transactions": [
+      {"id": "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a01", "amount": 14559.0, "bankDescription": "STRIPE TRANSFER ST-XXXX", "counterpartyId": "c-1",
+       "counterpartyName": "Stripe", "createdAt": "2026-10-31T08:01:00Z", "postedAt": "2026-10-31T13:20:00Z", "status": "sent", "kind": "externalTransfer",
+       "note": null, "dashboardLink": "https://app.mercury.com/transactions/f1e2d3c4"},
+      {"id": "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a02", "amount": -48250.0, "bankDescription": "GUSTO PAYROLL", "counterpartyId": "c-2",
+       "counterpartyName": "Gusto", "createdAt": "2026-10-31T09:00:00Z", "postedAt": null, "status": "pending", "kind": "outgoingPayment",
+       "note": "October payroll", "dashboardLink": "https://app.mercury.com/transactions/f1e2d3c4-2"}
+    ]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.brex.com/openapi/transactions_api/#operation/listCashAccounts",
+    "method": "GET",
+    "path": "/v2/accounts/cash",
+    "body": {"next_cursor": null, "items": [
+      {"id": "dpacc_cl1h3j5k7l9m1n3p5r7t9v1x3", "name": "Brex Business Account", "status": "ACTIVE", "primary": true,
+       "account_number": "123456789012", "routing_number": "121145349",
+       "current_balance": {"amount": 1234567, "currency": "USD"}, "available_balance": {"amount": 1200000, "currency": "USD"}}
+    ]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.brex.com/openapi/transactions_api/#operation/listCashTransactions",
+    "method": "GET",
+    "path": "/v2/transactions/cash/dpacc_cl1h3j5k7l9m1n3p5r7t9v1x3?limit=100&posted_at_start=2026-10-01T00%3A00%3A00Z",
+    "body": {"next_cursor": "Y3Vyc29yLTI", "items": [
+      {"id": "dptx_cl8a2b4c6d8e0f2g4h6j8k0m2", "description": "AWS invoice", "amount": {"amount": -381250, "currency": "USD"},
+       "initiated_at_date": "2026-10-03", "posted_at_date": "2026-10-04", "type": "PAYMENT", "transfer_id": "dptr_cl8a2b4c"}
+    ]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.brex.com/openapi/transactions_api/#operation/listCardAccounts",
+    "method": "GET",
+    "path": "/v2/accounts/card",
+    "body": [
+      {"id": "cuacc_cl2j4l6n8p0r2t4v6x8z0b2d4", "status": "ACTIVE",
+       "current_balance": {"amount": 523400, "currency": "USD"}, "available_balance": {"amount": 9476600, "currency": "USD"},
+       "account_limit": {"amount": 10000000, "currency": "USD"},
+       "current_statement_period": {"start_date": "2026-10-01", "end_date": "2026-10-31"}}
+    ]
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.brex.com/openapi/transactions_api/#operation/listPrimaryCardTransactions",
+    "method": "GET",
+    "path": "/v2/transactions/card/primary?cursor=Y3Vyc29yLTE&limit=50",
+    "body": {"next_cursor": null, "items": [
+      {"id": "cutx_cl3k5m7o9q1s3u5w7y9a1c3e5", "card_id": "card_cl3k5m7o", "description": "OPENAI *API", "amount": {"amount": 12000, "currency": "USD"},
+       "initiated_at_date": "2026-10-12", "posted_at_date": "2026-10-13", "type": "PURCHASE",
+       "merchant": {"raw_descriptor": "OPENAI *API", "mcc": "5734", "country": "USA"}}
+    ]}
+  }
+]

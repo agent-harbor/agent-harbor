@@ -51,8 +51,8 @@ use crate::email_agent_threads::{AgentSendError, AgentThreads};
 use crate::email_inbound::{install_to_org, resolve_email_client};
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::approvals::{
-    Caller, approval_document, audit_entry, load_request, push_audit, raise_approval,
-    request_response,
+    Caller, approval_document, audit_entry, load_request, push_audit, raise_approval_for_session,
+    request_response, request_session, request_task,
 };
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
@@ -324,40 +324,6 @@ async fn prepare(
     })
 }
 
-/// The session an SDK caller's request is made for: the token's own, or the one
-/// the body names when it is a session of the token's task. A session the
-/// caller does not own is refused, so an agent cannot ride another session's
-/// capability grants.
-async fn effective_session(
-    state: &AppState,
-    tenant: &TenantContext,
-    caller: &Caller,
-    sdk: Option<&SdkAuthContext>,
-    requested: Option<&String>,
-) -> ServerResult<Option<String>> {
-    let (Some(task), Some(sdk)) = (&caller.task_scope, sdk) else {
-        // An agent's credential that is not task-scoped has no task its
-        // session could be checked against, so it cannot name a session (and
-        // spend that session's grants). A person may: the decision is theirs.
-        if caller.kind == ah_rest_api_contract::ApprovalActorKind::Agent && requested.is_some() {
-            return Err(ServerError::Forbidden(
-                "an agent credential not scoped to a task cannot name a session".to_string(),
-            ));
-        }
-        return Ok(requested.cloned());
-    };
-    let Some(session) = sdk.session_id.as_ref().or(requested).filter(|id| !id.trim().is_empty())
-    else {
-        return Ok(None);
-    };
-    if !crate::sdk_auth::session_belongs_to_task(state, tenant, session, task).await? {
-        return Err(ServerError::Forbidden(
-            "the session is not a session of this task".to_string(),
-        ));
-    }
-    Ok(Some(session.clone()))
-}
-
 /// Start a first message: validate it, refuse a suppressed recipient, raise
 /// its approval request and record it. Returns where it is (sent at once when
 /// a grant with no cancel window covers it and the message is due).
@@ -405,7 +371,8 @@ pub async fn start(
 
     let prepared = prepare(state, tenant, &mailbox, &to, &request).await?;
     let session_id =
-        effective_session(state, tenant, caller, sdk, request.session_id.as_ref()).await?;
+        request_session(state, tenant, caller, sdk, request.session_id.as_ref()).await?;
+    let task_id = request_task(caller, request.task_id.as_ref())?;
     let expires_at = match &request.expires_at {
         Some(at) => at.clone(),
         None => (chrono::Utc::now() + DEFAULT_REQUEST_LIFETIME)
@@ -415,13 +382,12 @@ pub async fn start(
         state,
         tenant,
         caller,
-        sdk,
         &mailbox,
         &to,
         prepared,
         RaiseParams {
             evidence: request.evidence.clone(),
-            task_id: request.task_id.clone(),
+            task_id,
             session_id,
             expires_at,
             reply_to: None,
@@ -445,23 +411,24 @@ struct RaiseParams {
 /// Raise the approval request of a prepared message and record the message
 /// under it, so it can be sent once the request is decided. Returns the
 /// request's id. A message that cannot be recorded leaves no request behind.
-#[allow(clippy::too_many_arguments)]
 async fn raise_and_record(
     state: &AppState,
     tenant: &TenantContext,
     caller: &Caller,
-    sdk: Option<&SdkAuthContext>,
     mailbox: &Mailbox,
     to: &str,
     prepared: Prepared,
     params: RaiseParams,
 ) -> ServerResult<String> {
     let org_id = tenant.org_id().as_str().to_string();
-    let record = raise_approval(
+    // `params.session_id` is already the caller's own (`request_session`) or the
+    // session that owns a reminder's thread, so it is not checked again.
+    let record = raise_approval_for_session(
         state,
         tenant,
         caller,
-        sdk,
+        params.session_id.clone(),
+        params.task_id.clone(),
         CreateApprovalRequest {
             category: RequestCategory::PublicationApprove.as_str().to_string(),
             step: prepared.step,
@@ -659,7 +626,6 @@ pub(crate) async fn start_reminder(
         state,
         tenant,
         &caller,
-        None,
         &mailbox,
         &to,
         Prepared { subject, step },

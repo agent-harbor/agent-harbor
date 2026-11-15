@@ -1,0 +1,313 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/balance/balance_object",
+    "method": "GET",
+    "path": "/v1/balance",
+    "body": {
+      "object": "balance",
+      "available": [
+        {"amount": 666670, "currency": "usd", "source_types": {"card": 666670}},
+        {"amount": 1500, "currency": "jpy", "source_types": {"card": 1500}}
+      ],
+      "connect_reserved": [{"amount": 0, "currency": "usd"}],
+      "livemode": false,
+      "pending": [{"amount": 61414, "currency": "usd", "source_types": {"card": 61414}}]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/balance_transactions/list",
+    "method": "GET",
+    "path": "/v1/balance_transactions?limit=2&payout=po_1OaFDbEcg9tTZuTgNYmX0PKB",
+    "body": {
+      "object": "list",
+      "url": "/v1/balance_transactions",
+      "has_more": true,
+      "data": [
+        {
+          "id": "txn_1MiN3gLkdIwHu7ixxapQrznl",
+          "object": "balance_transaction",
+          "amount": -400,
+          "available_on": 1678043844,
+          "created": 1678043844,
+          "currency": "usd",
+          "description": null,
+          "exchange_rate": null,
+          "fee": 0,
+          "fee_details": [],
+          "net": -400,
+          "reporting_category": "transfer",
+          "source": "tr_1MiN3gLkdIwHu7ixNiSm0Gb1",
+          "status": "available",
+          "type": "transfer"
+        },
+        {
+          "id": "txn_3MmlLrLkdIwHu7ix0ROwVDLb",
+          "object": "balance_transaction",
+          "amount": 15025,
+          "available_on": 1680307200,
+          "created": 1679955155,
+          "currency": "usd",
+          "description": "Subscription update",
+          "exchange_rate": null,
+          "fee": 466,
+          "fee_details": [{"amount": 466, "currency": "usd", "description": "Stripe processing fees", "type": "stripe_fee"}],
+          "net": 14559,
+          "reporting_category": "charge",
+          "source": "ch_3MmlLrLkdIwHu7ix0snN0B15",
+          "status": "available",
+          "type": "charge"
+        }
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/customers/object",
+    "method": "GET",
+    "path": "/v1/customers/cus_NffrFeUfNV2Hib",
+    "body": {
+      "id": "cus_NffrFeUfNV2Hib",
+      "object": "customer",
+      "balance": -2500,
+      "created": 1680893993,
+      "currency": "usd",
+      "delinquent": false,
+      "email": "jennyrosen@example.com",
+      "livemode": false,
+      "metadata": {},
+      "name": "Jenny Rosen"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/errors",
+    "method": "GET",
+    "path": "/v1/customers/cus_Revoked",
+    "status": 401,
+    "body": {"error": {"type": "invalid_request_error", "message": "Invalid API Key provided: rk_test_****"}}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/invoices/list",
+    "method": "GET",
+    "path": "/v1/invoices?limit=25&status=open",
+    "body": {
+      "object": "list",
+      "url": "/v1/invoices",
+      "has_more": false,
+      "data": [
+        {
+          "id": "in_1MtHbELkdIwHu7ixl4OzzPMv",
+          "object": "invoice",
+          "amount_due": 15025,
+          "amount_paid": 0,
+          "amount_remaining": 15025,
+          "created": 1680644467,
+          "currency": "usd",
+          "customer": "cus_NffrFeUfNV2Hib",
+          "due_date": 1683236467,
+          "hosted_invoice_url": "https://invoice.stripe.com/i/acct_1M2JTkLkdIwHu7ix/test_YWNjdF8xTTJKVGtMa2RJd0h1N2l4",
+          "number": "6F3D4B0A-0001",
+          "period_end": 1680644467,
+          "period_start": 1680644467,
+          "status": "open",
+          "subscription": null,
+          "total": 15025
+        }
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/invoices/retrieve",
+    "method": "GET",
+    "path": "/v1/invoices/in_1MtHbELkdIwHu7ixl4OzzPMv",
+    "body": {
+      "id": "in_1MtHbELkdIwHu7ixl4OzzPMv",
+      "object": "invoice",
+      "amount_due": 15025,
+      "amount_paid": 0,
+      "amount_remaining": 15025,
+      "created": 1680644467,
+      "currency": "usd",
+      "customer": "cus_NffrFeUfNV2Hib",
+      "due_date": 1683236467,
+      "lines": {
+        "object": "list",
+        "has_more": false,
+        "data": [
+          {
+            "id": "il_1MtHbELkdIwHu7ixP8xS4h1x",
+            "object": "line_item",
+            "amount": 15025,
+            "currency": "usd",
+            "description": "Consulting, October",
+            "period": {"end": 1680644467, "start": 1680644467},
+            "quantity": 1
+          }
+        ]
+      },
+      "number": "6F3D4B0A-0001",
+      "status": "open",
+      "total": 15025
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/subscriptions/list",
+    "method": "GET",
+    "path": "/v1/subscriptions?limit=25",
+    "body": {
+      "object": "list",
+      "url": "/v1/subscriptions",
+      "has_more": false,
+      "data": [
+        {
+          "id": "sub_1MowQVLkdIwHu7ixeRlqHVzs",
+          "object": "subscription",
+          "cancel_at_period_end": false,
+          "canceled_at": null,
+          "cancellation_details": {"comment": null, "feedback": null, "reason": null},
+          "currency": "usd",
+          "customer": "cus_Na6dX7aXxi11N4",
+          "items": {"object": "list", "data": [
+            {"id": "si_Na6dzxczY5fwHx", "object": "subscription_item", "quantity": 3,
+             "price": {"id": "price_1MowQULkdIwHu7ixraBm864M", "object": "price", "currency": "usd", "unit_amount": 4900,
+                       "recurring": {"interval": "month", "interval_count": 1, "usage_type": "licensed"}}}
+          ]},
+          "start_date": 1679609767,
+          "status": "active"
+        },
+        {
+          "id": "sub_1NB2pPLkdIwHu7ixQ9KQqCvs",
+          "object": "subscription",
+          "cancel_at_period_end": false,
+          "canceled_at": null,
+          "cancellation_details": {"comment": null, "feedback": null, "reason": null},
+          "currency": "usd",
+          "customer": "cus_NwZ2NLvF4wN0bL",
+          "items": {"object": "list", "data": [
+            {"id": "si_NwZ2bkM5xl8PcV", "object": "subscription_item", "quantity": 1,
+             "price": {"id": "price_1NB2pOLkdIwHu7ixnbN0eAZT", "object": "price", "currency": "usd", "unit_amount": 120000,
+                       "recurring": {"interval": "year", "interval_count": 1, "usage_type": "licensed"}}}
+          ]},
+          "start_date": 1684934743,
+          "status": "past_due"
+        },
+        {
+          "id": "sub_1NB3xKLkdIwHu7ixTr1alT0S",
+          "object": "subscription",
+          "cancel_at_period_end": false,
+          "canceled_at": 1699999999,
+          "cancellation_details": {"comment": "Too expensive", "feedback": "too_expensive", "reason": "cancellation_requested"},
+          "currency": "usd",
+          "customer": "cus_NwZ3jVb4SxpV1o",
+          "items": {"object": "list", "data": [
+            {"id": "si_NwZ3Y6Jg4dO7Ps", "object": "subscription_item", "quantity": 1,
+             "price": {"id": "price_1MowQULkdIwHu7ixraBm864M", "object": "price", "currency": "usd", "unit_amount": 4900,
+                       "recurring": {"interval": "month", "interval_count": 1, "usage_type": "licensed"}}}
+          ]},
+          "start_date": 1684938000,
+          "status": "canceled"
+        }
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/disputes/object",
+    "method": "GET",
+    "path": "/v1/disputes?limit=25",
+    "body": {
+      "object": "list",
+      "url": "/v1/disputes",
+      "has_more": false,
+      "data": [
+        {
+          "id": "dp_1MtJUT2eZvKYlo2CNaw2HvEv",
+          "object": "dispute",
+          "amount": 1000,
+          "charge": "ch_1AZtxr2eZvKYlo2CJDX8whov",
+          "created": 1680651737,
+          "currency": "usd",
+          "evidence_details": {"due_by": 1682294399, "has_evidence": false, "past_due": false, "submission_count": 0},
+          "livemode": false,
+          "reason": "general",
+          "status": "warning_needs_response"
+        }
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/events/list",
+    "method": "GET",
+    "path": "/v1/events?limit=10&type=invoice.payment_failed",
+    "body": {
+      "object": "list",
+      "url": "/v1/events",
+      "has_more": true,
+      "data": [
+        {
+          "id": "evt_1NG8Du2eZvKYlo2CUI79vXWy",
+          "object": "event",
+          "api_version": "2022-11-15",
+          "created": 1686089970,
+          "data": {"object": {"id": "in_1NG8Dt2eZvKYlo2CwJlb7pVJ", "object": "invoice", "status": "open"}},
+          "livemode": false,
+          "pending_webhooks": 0,
+          "type": "invoice.payment_failed"
+        }
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/payouts/object",
+    "method": "GET",
+    "path": "/v1/payouts?limit=25&status=paid",
+    "body": {
+      "object": "list",
+      "url": "/v1/payouts",
+      "has_more": false,
+      "data": [
+        {
+          "id": "po_1OaFDbEcg9tTZuTgNYmX0PKB",
+          "object": "payout",
+          "amount": 1100,
+          "arrival_date": 1680652800,
+          "balance_transaction": "txn_1OaFDcEcg9tTZuTgYMR25tSe",
+          "created": 1680648691,
+          "currency": "usd",
+          "method": "standard",
+          "status": "paid",
+          "type": "bank_account"
+        }
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/radar/early_fraud_warnings/object",
+    "method": "GET",
+    "path": "/v1/radar/early_fraud_warnings?limit=25",
+    "body": {
+      "object": "list",
+      "url": "/v1/radar/early_fraud_warnings",
+      "has_more": false,
+      "data": [
+        {
+          "id": "issfr_1NnrwHBw2dPENLoi9lnhV3RQ",
+          "object": "radar.early_fraud_warning",
+          "actionable": true,
+          "charge": "ch_1234",
+          "created": 123456789,
+          "fraud_type": "misc",
+          "livemode": false
+        }
+      ]
+    }
+  }
+]

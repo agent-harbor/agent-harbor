@@ -21,24 +21,25 @@ use Mechanism::{
 };
 
 /// A way of making a Manager session that holds the seed (§ How a Manager
-/// Session Is Made, options A to E and technique G).
+/// Session Is Made: fresh spawn, native fork, session-file seeding, agy's
+/// in-process fork and rewind, proxy-fed baseline, prefix normalization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mechanism {
-    /// A: a fresh session per event, given the whole seed as its prompt.
+    /// Fresh spawn: a fresh session per event, given the whole seed as its prompt.
     SpawnPerEvent,
-    /// B: a native fork of a seed session, as a process or over the agent's
+    /// Native fork: a fork of a seed session, as a process or over the agent's
     /// control protocol.
     NativeFork,
-    /// C-seed: a session reconstructed in the agent's own session format
+    /// Session-file seeding: a session reconstructed in the agent's own session format
     /// from a preamble-only baseline, then resumed.
     ReconstructFromSeed,
-    /// D: an agent-RPC fork (agy's `ForkConversation`), with the proxy's
-    /// prefix normalization (G).
+    /// agy in-process fork: an agent-RPC fork (agy's `ForkConversation`),
+    /// with the proxy's prefix normalization.
     ForkConversationNormalized,
-    /// D: an agent-RPC rewind of the baseline (agy's
+    /// agy rewind: an agent-RPC rewind of the baseline (agy's
     /// `RevertToCascadeStep`), one event at a time.
     Rewind,
-    /// E: a baseline whose feed turns the LLM proxy answers, forked per
+    /// Proxy-fed baseline: a baseline whose feed turns the LLM proxy answers, forked per
     /// event.
     ProxyFed,
 }
@@ -47,12 +48,12 @@ impl Mechanism {
     /// The spec's name for it.
     pub fn name(self) -> &'static str {
         match self {
-            Self::SpawnPerEvent => "A (spawn per event)",
-            Self::NativeFork => "B (native fork)",
-            Self::ReconstructFromSeed => "C-seed (reconstruction)",
-            Self::ForkConversationNormalized => "D (ForkConversation) with G",
-            Self::Rewind => "D (rewind)",
-            Self::ProxyFed => "E (proxy-fed baseline)",
+            Self::SpawnPerEvent => "fresh spawn",
+            Self::NativeFork => "native fork",
+            Self::ReconstructFromSeed => "session-file seeding",
+            Self::ForkConversationNormalized => "agy in-process fork with prefix normalization",
+            Self::Rewind => "agy rewind",
+            Self::ProxyFed => "proxy-fed baseline",
         }
     }
 }
@@ -119,7 +120,8 @@ impl ManagerAgent {
     /// Its mechanisms, most preferred first.
     pub fn declared(self) -> &'static [Mechanism] {
         match self {
-            // C-seed and E are equal on tokens; the table names C-seed first.
+            // Session-file seeding and the proxy-fed baseline are equal on
+            // tokens; the table names session-file seeding first.
             Self::ClaudeCode => &[ReconstructFromSeed, ProxyFed, NativeFork, SpawnPerEvent],
             Self::ClaudeCodeAcp => &[ProxyFed, NativeFork, SpawnPerEvent],
             Self::Codex | Self::Goose | Self::Opencode => &[NativeFork, SpawnPerEvent],

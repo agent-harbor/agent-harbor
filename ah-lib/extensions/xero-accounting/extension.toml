@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `xero-accounting` Department SaaS Connector
+# (specs/Department-SaaS-Connectors.md, "Finance & Billing Connectors";
+# milestone M4).
+#
+# Served by the `xero` handler of `ah-mcp-connector`, behind the Connector
+# Tool Gateway. Every accounting tool names the organisation (`tenant_id`,
+# from `xero.connections.list`).
+#
+# Not declared yet: `broker_only` (decision G), [[trigger_adapters]] for the
+# `x-xero-signature` webhook (decision L), a `service` key on [[credentials]]
+# (decision H). A launch refuses this connector until credential brokering
+# lands (operator decision C).
+name = "xero-accounting"
+version = "1.0.0"
+title = "Xero Accounting Connector"
+description = "Read-only Xero bank transactions, invoices, currencies, tracking categories, aged payables and receivables, profit and loss and balance sheet, and write-gated draft bill and draft credit-note proposals."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/xero-bookkeeping.md"
+
+[[mcp_servers]]
+name = "xero"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["xero", "--mode", "${options.access_mode}"]
+
+[[credentials]]
+name = "xero-oauth"
+kind = "oauth_subscription"
+scopes = [
+  "accounting.transactions.read",
+  "accounting.reports.read",
+  "accounting.contacts.read",
+  "accounting.settings.read",
+]
+inject_as = { env = "XERO_ACCESS_TOKEN" }
+
+[[options]]
+key = "access_mode"
+type = "enum"
+enum = ["read-only", "write-gated"]
+default = "write-gated"
+label = "Connector access policy mode"
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/finance/inbox/xero"
+label = "Workspace directory for ingested Xero transactions and reports"
+
+[connector_policy]
+department = "finance"
+allowed_egress_hosts = ["api.xero.com"]
+shield_patterns = ["iban", "tax_id_ein_ssn", "crm_contact_pii"]
+read_only_tools = [
+  "xero.connections.list",
+  "xero.bank_transactions.list",
+  "xero.invoices.list",
+  "xero.currencies.list",
+  "xero.tracking_categories.list",
+  "xero.reports.aged_payables",
+  "xero.reports.aged_receivables",
+  "xero.reports.profit_and_loss",
+  "xero.reports.balance_sheet",
+]
+write_gated_tools = [
+  { tool = "xero.bills.create_draft", approval_category = "spend.approve", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/bills" },
+  { tool = "xero.credit_notes.create_draft", approval_category = "spend.approve", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
+]
+forbidden_tools = [
+  "xero.payments.create",
+  "xero.bank_transfers.create",
+  "xero.batch_payments.create",
+]
+
+[requires]
+mcp = true
+skills = true
+credentials = true

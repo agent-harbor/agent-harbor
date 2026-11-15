@@ -1,0 +1,24 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/invoices#put-invoices",
+    "method": "PUT",
+    "path": "/api.xro/2.0/Invoices",
+    "body": {"Id": "2c9d4a3e-0000-4000-8000-000000000010", "Status": "OK", "Invoices": [
+      {"Type": "ACCPAY", "InvoiceID": "0032f627-6b8a-4e8a-8b5c-2ab4e6f0a7c2", "Status": "DRAFT", "CurrencyCode": "USD",
+       "LineAmountTypes": "Inclusive", "SubTotal": 1086.96, "TotalTax": 163.04, "Total": 1250.00,
+       "Contact": {"ContactID": "c6c7b870-bb4d-489a-921e-2f0ee4192ff9", "Name": "Rex Media Group"}}
+    ]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/creditnotes#put-creditnotes",
+    "method": "PUT",
+    "path": "/api.xro/2.0/CreditNotes",
+    "body": {"Id": "2c9d4a3e-0000-4000-8000-000000000011", "Status": "OK", "CreditNotes": [
+      {"Type": "ACCRECCREDIT", "CreditNoteID": "aea95d78-ea48-456b-9b08-6bc012600072", "Status": "DRAFT", "CurrencyCode": "USD",
+       "LineAmountTypes": "Inclusive", "Total": 99.50,
+       "Contact": {"ContactID": "565acaa9-e7f3-4fbf-80c3-16b081ddae10", "Name": "Ridgeway University"}}
+    ]}
+  }
+]
