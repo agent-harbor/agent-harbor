@@ -6,9 +6,10 @@
 //!
 //! The list is compiled in: a connector is code reviewed with this crate, not
 //! something a workspace or manifest can add. It holds the M4 finance
-//! connectors ([`crate::connectors`]); the marketing and legal ones are M5 and
-//! M6. A build with the `test-hooks` feature also serves the `fixture`
-//! connector of [`crate::test_support`].
+//! connectors and the M5 marketing and CRM connectors
+//! ([`crate::connectors`]); the legal ones are M6. A build with the
+//! `test-hooks` feature also serves the `fixture` connector of
+//! [`crate::test_support`].
 
 use std::sync::Arc;
 
@@ -44,6 +45,22 @@ const BUILTIN: &[(&str, Constructor)] = &[
     (
         crate::connectors::mercury_brex::CONNECTOR,
         crate::connectors::mercury_brex::build,
+    ),
+    (
+        crate::connectors::hubspot::CONNECTOR,
+        crate::connectors::hubspot::build,
+    ),
+    (
+        crate::connectors::salesforce::CONNECTOR,
+        crate::connectors::salesforce::build,
+    ),
+    (
+        crate::connectors::google_analytics::CONNECTOR,
+        crate::connectors::google_analytics::build,
+    ),
+    (
+        crate::connectors::cms_social::CONNECTOR,
+        crate::connectors::cms_social::build,
     ),
 ];
 

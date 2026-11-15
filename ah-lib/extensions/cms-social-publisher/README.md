@@ -1,0 +1,49 @@
+# cms-social-publisher — Agent Harbor Extension
+
+The built-in CMS & social publishing connector
+([Department SaaS Connectors](../../../specs/Department-SaaS-Connectors.md),
+"Marketing, Growth & CRM Connectors"). It gives a marketing agent existing
+posts and the scheduled queue (WordPress.com), CMS collection items
+(Webflow), posts with engagement (X, LinkedIn) and local previews, and lets
+it _propose_ live publication for human approval.
+
+## Contents
+
+- `extension.toml` — the connector manifest: the `cms-social` MCP server
+  (`ah-mcp-connector cms-social --mode <access_mode>`), one credential per
+  provider and the `[connector_policy]` tool tiers.
+- `skills/cms-social-publishing.md` — how the agent drafts, previews and
+  proposes.
+
+## Tool tiers
+
+| Tier        | Tools                                                                                                                         |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Read-only   | `wordpress.posts.list`, `webflow.items.list`, `x.posts.list`, `linkedin.posts.list`, `cms.preview.render` (local, no network) |
+| Write-gated | WordPress.com publish, Webflow item publish, X post, LinkedIn post (all `publication.approve`)                                |
+| Forbidden   | deleting posts, items, collections or sites on any provider                                                                   |
+
+The credentials are sent only to `public-api.wordpress.com`,
+`api.webflow.com`, `api.x.com` and `api.linkedin.com`, each to its own.
+
+## Setup
+
+```sh
+ah credentials add --service wordpress-com --credential wordpress-com-oauth --kind oauth_subscription --client-id <ID> --egress-host public-api.wordpress.com
+ah credentials add --service webflow --credential webflow-site-token --kind bearer_token --egress-host api.webflow.com
+ah credentials add --service x --credential x-oauth --kind oauth_subscription --client-id <ID> --egress-host api.x.com
+ah credentials add --service linkedin --credential linkedin-oauth --kind oauth_subscription --client-id <ID> --egress-host api.linkedin.com
+```
+
+## Current limits
+
+- Ghost and self-hosted WordPress are not served: their API host differs per
+  site, and a per-tenant host is pending approval. Bluesky is not served.
+- A launch needs all four credentials, and is refused while they would reach
+  the sandbox in cleartext (milestone M7d); approved proposals are not
+  executed yet (M7e).
+- Staging drafts on a CMS (`wordpress.posts.create_draft`,
+  `webflow.items.create_draft`) are not offered: whether a staging draft
+  needs approval is still to be decided, so the tools are in no tier and are
+  refused.
+- The post-publish engagement poll is not declared yet.

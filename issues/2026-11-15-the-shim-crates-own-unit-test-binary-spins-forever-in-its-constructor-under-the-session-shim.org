@@ -1,0 +1,89 @@
+#+TITLE: The shim crate's own unit-test binary spins forever in its constructor when it runs under the session's command-trace shim, so =cargo nextest= never finishes listing it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor =agents= =4317d0f66c= plus the =hook-fixes= branch; fleet shim =agent-harbor-cli-0.6.17= preloaded in the session
+  :area: crates/ah-command-trace-shim (the test binary =ah_command_trace_shim-<hash>=), crates/stackable-hooks (two copies of the hooks in one process), the =just test-*= recipes and =.config/nextest.toml=
+  :spec: specs/Command-Execution-Tracing.md § Several copies of the shim
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-command-trace-shim <filter>=, run from
+  an agent session whose environment carries the session shim
+  (=LD_PRELOAD=…-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=),
+  built everything and then sat for 30 minutes (08:50 to 09:20 EET on
+  2026-11-15) in nextest's listing step. =ps= showed the two
+  =<test binary> --list --format terse= and =… --ignored= processes in
+  state =R= at 100% CPU, with no children and no wait channel. Nothing was
+  printed and nothing timed out.
+
+  Reproduced on 2026-11-15 on the same host, outside nextest, with a
+  process started and limited by the reproducer:
+
+  #+begin_example
+  B=~/.cache/ah/cargo-target/<hash>/debug/deps/ah_command_trace_shim-<hash>
+  timeout -s ABRT 15 $B --list --format terse   # rc=124, 43 bytes printed
+  AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 timeout 15 env -u LD_PRELOAD \
+      $B --list --format terse                  # finishes, 59 lines
+  #+end_example
+
+  The abort's core (=coredumpctl info=, SIGABRT after 15 s) shows the
+  constructor of the preloaded shim, before =main=:
+
+  #+begin_example
+  #0 __stackable_dispatch_fcntl         (libah_command_trace_shim.so)
+  #1 __stackable_call_real_fcntl        (the test binary)
+  #2 __stackable_dispatch_fcntl         (the test binary)
+  #3 fcntl                              (the test binary)
+  #4 ah_command_trace_client::CommandTraceClient::connect (libah_command_trace_shim.so)
+  #5 ah_command_trace_shim::platform::linux::initialize_shim (the shim's ctor)
+  #6 call_init / _dl_init (ld.so)
+  #+end_example
+
+* Expected
+
+  A test run started from a session lists and runs the shim crate's tests,
+  or fails with a message; it does not spin without output.
+
+* Analysis (not proven)
+
+  The test binary of a =cdylib= crate that also compiles the hooks carries
+  a second copy of =stackable-hooks= beside the preloaded shim. Both define
+  =fcntl= (and the rest of the hooked set); the frames show the shim's
+  dispatch calling "the real" function in the binary's copy, and that copy
+  calling back into its own dispatch, with no real libc call in between.
+  That is a loop between two copies, which the spec's "Several copies of the
+  shim" section covers for macOS (an election) and for Linux only through
+  the shared registry. A second, shorter instance of the same pattern was
+  seen the same day in an integration test binary that linked
+  =stackable-hooks= (an infinite =getpid= recursion that ended in SIGSEGV);
+  that one was removed from the test, not fixed.
+
+  Not established: whether a build of the shim without the session's shim
+  preloaded behaves (the listing finishes without it, above), and whether
+  the loop depends on this branch's marker handling: the 30 minute run was
+  before any change to =stackable-hooks= on the branch, and the frames above
+  are from a later build that has the change, so it does not.
+
+* Suggested direction
+
+  - The =just test-*= recipes (and the nextest setup) start test binaries
+    without the session's shim, as a test that did not ask for it. In an
+    unarmed session the marker =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION= now
+    does that for a child; the recipes need to set it where they start
+    nextest. In an armed session it cannot, so the recipes should refuse or
+    skip with a message rather than hang.
+  - Fix the dispatch so a second copy's "real" lookup cannot resolve to
+    another copy's hook (the loop above), with a test that runs a test
+    binary linking the hooks under the real shim (=LD_PRELOAD=, the same
+    =--list=).
+  - nextest's list step has a timeout setting; give it one, so this is a
+    failure of the run and not a half-hour spin.
+
+* Related
+
+  - =issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org=
+    (the shim reaching what must not have it; its 2026-11-15 status names this).

@@ -1,0 +1,115 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developers.google.com/analytics/devguides/reporting/data/v1/rest/v1beta/properties/runReport",
+    "method": "POST",
+    "path": "/v1beta/properties/312345678:runReport",
+    "request_body": {
+      "dateRanges": [{"startDate": "2026-10-01", "endDate": "2026-10-31"}],
+      "dimensions": [{"name": "sessionDefaultChannelGroup"}],
+      "metrics": [{"name": "sessions"}, {"name": "keyEvents"}],
+      "limit": "2",
+      "offset": "0",
+      "orderBys": [{"metric": {"metricName": "sessions"}, "desc": true}]
+    },
+    "body": {
+      "dimensionHeaders": [{"name": "sessionDefaultChannelGroup"}],
+      "metricHeaders": [{"name": "sessions", "type": "TYPE_INTEGER"}, {"name": "keyEvents", "type": "TYPE_FLOAT"}],
+      "rows": [
+        {"dimensionValues": [{"value": "Organic Search"}], "metricValues": [{"value": "18240"}, {"value": "412"}]},
+        {"dimensionValues": [{"value": "Direct"}], "metricValues": [{"value": "9120"}, {"value": "233.5"}]}
+      ],
+      "rowCount": 6,
+      "metadata": {"currencyCode": "USD", "timeZone": "America/New_York"},
+      "kind": "analyticsData#runReport"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.google.com/analytics/devguides/reporting/data/v1/api-schema",
+    "method": "POST",
+    "path": "/v1beta/properties/312345678:runReport",
+    "request_body": {
+      "dateRanges": [{"startDate": "2026-10-01", "endDate": "2026-10-31"}],
+      "dimensions": [{"name": "landingPagePlusQueryString"}],
+      "metrics": [{"name": "sessions"}, {"name": "bounceRate"}, {"name": "keyEvents"}],
+      "orderBys": [{"metric": {"metricName": "sessions"}, "desc": true}],
+      "limit": "100"
+    },
+    "body": {
+      "dimensionHeaders": [{"name": "landingPagePlusQueryString"}],
+      "metricHeaders": [{"name": "sessions", "type": "TYPE_INTEGER"}, {"name": "bounceRate", "type": "TYPE_FLOAT"}, {"name": "keyEvents", "type": "TYPE_FLOAT"}],
+      "rows": [
+        {"dimensionValues": [{"value": "/pricing"}], "metricValues": [{"value": "5210"}, {"value": "0.4123"}, {"value": "188"}]}
+      ],
+      "rowCount": 1,
+      "metadata": {"currencyCode": "USD", "timeZone": "America/New_York"}
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.google.com/webmaster-tools/v1/sites/list",
+    "method": "GET",
+    "path": "/webmasters/v3/sites",
+    "body": {"siteEntry": [
+      {"siteUrl": "sc-domain:example.com", "permissionLevel": "siteOwner"},
+      {"siteUrl": "https://www.example.com/", "permissionLevel": "siteFullUser"}
+    ]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.google.com/webmaster-tools/v1/searchanalytics/query",
+    "method": "POST",
+    "path": "/webmasters/v3/sites/sc-domain%3Aexample.com/searchAnalytics/query",
+    "request_body": {"startDate": "2026-10-01", "endDate": "2026-10-31", "dimensions": ["query", "device"], "rowLimit": 2, "startRow": 0, "type": "web"},
+    "body": {
+      "rows": [
+        {"keys": ["agent harbor pricing", "DESKTOP"], "clicks": 120, "impressions": 2400, "ctr": 0.05, "position": 2.4},
+        {"keys": ["ai agent sandbox", "MOBILE"], "clicks": 33, "impressions": 3300, "ctr": 0.01, "position": 7.9}
+      ],
+      "responseAggregationType": "byProperty"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.google.com/webmaster-tools/v1/searchanalytics/query",
+    "method": "POST",
+    "path": "/webmasters/v3/sites/https%3A%2F%2Fwww.example.com%2F/searchAnalytics/query",
+    "request_body": {"startDate": "2026-10-25", "endDate": "2026-10-31", "dimensions": ["page"], "rowLimit": 1000, "startRow": 0, "type": "web"},
+    "body": {
+      "rows": [
+        {"keys": ["https://www.example.com/pricing"], "clicks": 300, "impressions": 3000, "ctr": 0.1, "position": 3.1},
+        {"keys": ["https://www.example.com/docs"], "clicks": 100, "impressions": 2000, "ctr": 0.05, "position": 5.0},
+        {"keys": ["https://www.example.com/blog/launch"], "clicks": 5, "impressions": 60, "ctr": 0.0833, "position": 9.0}
+      ],
+      "responseAggregationType": "byPage"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.google.com/webmaster-tools/v1/searchanalytics/query",
+    "method": "POST",
+    "path": "/webmasters/v3/sites/https%3A%2F%2Fwww.example.com%2F/searchAnalytics/query",
+    "request_body": {"startDate": "2026-11-01", "endDate": "2026-11-07", "dimensions": ["page"], "rowLimit": 1000, "startRow": 0, "type": "web"},
+    "body": {
+      "rows": [
+        {"keys": ["https://www.example.com/pricing"], "clicks": 120, "impressions": 3000, "ctr": 0.04, "position": 4.6},
+        {"keys": ["https://www.example.com/docs"], "clicks": 95, "impressions": 2000, "ctr": 0.0475, "position": 5.1},
+        {"keys": ["https://www.example.com/blog/launch"], "clicks": 0, "impressions": 140, "ctr": 0.0, "position": 12.0}
+      ],
+      "responseAggregationType": "byPage"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.google.com/webmaster-tools/v1/urlInspection.index/inspect",
+    "method": "POST",
+    "path": "/v1/urlInspection/index:inspect",
+    "request_body": {"inspectionUrl": "https://www.example.com/pricing", "siteUrl": "https://www.example.com/"},
+    "body": {"inspectionResult": {
+      "inspectionResultLink": "https://search.google.com/search-console/inspect?resource_id=https://www.example.com/&id=abc",
+      "indexStatusResult": {"verdict": "NEUTRAL", "coverageState": "Crawled - currently not indexed", "robotsTxtState": "ALLOWED", "indexingState": "INDEXING_ALLOWED",
+        "lastCrawlTime": "2026-11-12T04:11:09Z", "pageFetchState": "SUCCESSFUL", "googleCanonical": "https://www.example.com/pricing", "crawledAs": "MOBILE"}
+    }}
+  }
+]

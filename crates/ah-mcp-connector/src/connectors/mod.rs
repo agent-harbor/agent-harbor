@@ -1,10 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The built-in Finance & Billing connectors (milestone M4 of
+//! The built-in connectors, one module per connector: the Finance & Billing
+//! connectors (milestone M4 of
 //! `milestones/2026-10-22-Department-SaaS-Connectors.milestones.org`,
 //! `specs/Department-SaaS-Connectors.md` § Catalog, "Finance & Billing
-//! Connectors"), one module per connector:
+//! Connectors"):
 //!
 //! | Module           | Served as      | Extension               | API base                               |
 //! | ---------------- | -------------- | ----------------------- | -------------------------------------- |
@@ -12,6 +13,22 @@
 //! | [`quickbooks`]   | `quickbooks`   | `quickbooks-accounting` | `https://quickbooks.api.intuit.com/v3` |
 //! | [`xero`]         | `xero`         | `xero-accounting`       | `https://api.xero.com`                 |
 //! | [`mercury_brex`] | `mercury-brex` | `mercury-brex-treasury` | Mercury and Brex (two bases)           |
+//!
+//! and the Marketing, Growth & CRM connectors (M5, § Marketing and CRM
+//! connector handlers):
+//!
+//! | Module               | Served as          | Extension                         | API base                                              |
+//! | -------------------- | ------------------ | --------------------------------- | ----------------------------------------------------- |
+//! | [`hubspot`]          | `hubspot`          | `hubspot-crm`                     | `https://api.hubapi.com`                              |
+//! | [`salesforce`]       | `salesforce`       | `salesforce-crm`                  | none yet (per-tenant host, pending the host template) |
+//! | [`google_analytics`] | `google-analytics` | `google-analytics-search-console` | GA4 Data API and Search Console (two bases)           |
+//! | [`cms_social`]       | `cms-social`       | `cms-social-publisher`            | WordPress.com, Webflow, X, LinkedIn (four bases)      |
+//!
+//! The marketing and CRM connectors follow the finance rules below, except
+//! that their write tools route to `publication.approve` and move no money,
+//! and that their providers take no idempotency key (the key is returned with
+//! each write result; see [`support::JsonApi`] and each module's
+//! `IDEMPOTENT_WRITE_TOOLS`).
 //!
 //! What every finance connector shares (`specs/Department-SaaS-Connectors.md`
 //! § Finance connector handlers):
@@ -42,11 +59,15 @@
 //!   `"$.total_usd"`): each write function states the currency to the provider
 //!   or checks it first, and refuses anything else.
 
+pub mod cms_social;
+pub mod google_analytics;
+pub mod hubspot;
 pub mod mercury_brex;
 pub mod normalize;
 pub mod quickbooks;
+pub mod salesforce;
 pub mod stripe;
 pub(crate) mod support;
 pub mod xero;
 
-pub use support::BearerCredential;
+pub use support::{BearerCredential, JsonApi};

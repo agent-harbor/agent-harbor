@@ -1124,8 +1124,14 @@
       status: passing 2026-11-15; just test-rust-package-focused ah-cli -E 'test(test_session_supervision_branch_id_must_be_named_by_open_obligation) | test(e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation)' (2 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator
-      description: Agent Session Supervision SS-1 and §3.1 rule 7; the real REST server on a database that is not the daemon's default one and the real =ah=: the obligation the launch commits before provisioning is the one the allocator's =--branch-id= guard finds, so a =git_worktree= session reaches its stand-in agent. The three tests of =crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs= (=rest_session_releases_its_git_workspace_on_stop_after_a_restart=, =..._on_cancel_after_a_restart=, =..._on_stop_without_a_restart=) fail on this tree with "--branch-id ... is not named by an open session obligation" and are its regression guard.
-      status: pending
+      file: crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs
+      description: Agent Session Supervision SS-1 and §3.1 rule 7; the real REST server on a SQLite ledger that is not the daemon's default database and the real =ah=: the obligation the launch commits before provisioning is the one the allocator's =--branch-id= guard finds (the launcher names its ledger in =AH_WORKSPACE_RESERVATION_DB_PATH=), so a =git_worktree= session reaches its stand-in agent; the obligation is in the server's ledger and not in the daemon's. The three tests of the same file (=rest_session_releases_its_git_workspace_on_stop_after_a_restart=, =..._on_cancel_after_a_restart=, =..._on_stop_without_a_restart=) failed before the fix with "--branch-id ... is not named by an open session obligation" and are its regression guard.
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_) | test(rest_session_releases_its_git_workspace) | test(/workspace|launch/) & binary(/executor/)' (21 selected tests passed, exit 0)
+
+    - test_name: test_session_supervision_rest_workspace_obligation_guard_still_refuses_unreserved_ids
+      file: crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs
+      description: Agent Session Supervision §3.1 rule 7; the real =ah branch create --branch-id= against real SQLite ledgers: an id the named ledger does not name, another session's open id from a caller that names a different ledger or none, an id whose obligation is terminal, and a named ledger file that does not exist are each refused with nothing allocated (and the missing file is not created); the id an open obligation of the named ledger names is created.
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_) | test(rest_session_releases_its_git_workspace) | test(/workspace|launch/) & binary(/executor/)' (21 selected tests passed, exit 0)
 
 *** Implementation Details
     - Ledger (=crates/ah-local-db=). =SessionObligationStore= (=src/session_obligations.rs=) is
@@ -1280,10 +1286,14 @@
       process dies. =ah branch create --branch-id= (hidden) allocates under a caller-supplied
       =branch-<uuid>= id, and only when an open obligation of the local ledger already names
       that id; any other id is refused before a hook runs or anything is allocated. The
-      local ledger is the daemon's default database (=open_branch_intent_db=), which is the
-      REST server's database only inside the daemon; a REST server on another database
-      commits the obligation where the allocator does not look
-      (=issues/2026-11-15-a-rest-server-whose-ledger-is-not-the-daemons-refuses-every-workspace-allocating-launch.org=).
+      guard reads the ledger the launch committed to: a launcher whose ledger is a SQLite
+      file names it in =AH_WORKSPACE_RESERVATION_DB_PATH= (=ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV=,
+      set by =provision_workspace= from =Database::sqlite_file_path=) and the allocator opens it
+      read-only (=open_reservation_ledger=); with no variable it reads the daemon's default
+      database (=open_branch_intent_db=), the daemon's own server's ledger. A launcher whose
+      ledger is not a SQLite file (PostgreSQL, in memory) cannot name it, so such a server
+      cannot allocate a workspace through =ah branch create= until the hosted ledger path of M4
+      (=issues/2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org=).
     - Process owner (=crates/ah-core/src/agent_executor.rs=, =agent_executor/process.rs=).
       =assemble_launch_command= is the one command assembly shared by spawn and capsule
       projection (=prepare_launch_command=). =AgentProcessHandle= is a cooperative,
@@ -1338,8 +1348,8 @@
 
 *** Outstanding Tasks
     - What keeps M1 from =completed= (2026-11-15):
-      1. The pending entry =test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator=. With the real =ah=, a REST server whose database is not the daemon's default one commits the workspace obligation where =ah branch create --branch-id= does not look, so every workspace-allocating launch of such a server fails; three existing tests fail on it (=issues/2026-11-15-a-rest-server-whose-ledger-is-not-the-daemons-refuses-every-workspace-allocating-launch.org=). Fix it where it lives, without weakening the guard, then run the three tests and write the entry =passing=.
-      2. After item 1, re-run the M1 entries on the resulting tree and close the milestone with =ah milestone complete M1=; every other entry passed on 2026-11-14 and 2026-11-15 (each records its command).
+      1. (done 2026-11-15) The REST workspace obligation is found by the real allocator for a server whose ledger is a SQLite file other than the daemon's default (entry =test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator=). A server whose ledger is not a SQLite file is M4's (issue =2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org=).
+      2. Re-run the M1 entries on the resulting tree and close the milestone with =ah milestone complete M1=; every other entry passed on 2026-11-14 and 2026-11-15 (each records its command).
     - Decisions that do not block M1 (operator):
       - One-off provider key retention (specification §3.1 rule 3, SS-3): the specification is silent, and M1 ships option (a), recording the variable name only so a recovery that needs the key reports a missing credential (Implementation Details, Credentials). The options and their costs are in =issues/2026-11-14-no-specification-decides-whether-a-one-off-provider-key-is-retained-for-session-recovery.org=. Rule 3 still calls the decision "an open requirement of M1"; when M1 closes, that sentence needs the operator's decision or a pointer to the credential work.
       - The Git worktree of a stopped or interrupted session: SS-6 and §2.1 conflict with =specs/FS-Snapshots/Git-Based-Snapshots.md= (=issues/2026-11-13-a-stopped-or-interrupted-session-loses-its-git-worktree-at-session-end-and-at-daemon-restart.org=). No M1 entry depends on either reading; the issue names the entries that are neutral.
@@ -1513,7 +1523,7 @@
 *** Deliverables
     - [ ] Add a reusable supervisor/runner library and daemon RPC that atomically accepts a committed obligation or continuation assignment, verifies operation/profile/checkpoint/epoch identity, spawns the per-session runner, and returns an attachable terminal/event handle; route REST, TUI, task, ask, and continuation-aware executor =LaunchSession= through it.
     - [ ] Route direct =ah <agent>= launchers through the same boundary while preserving PTY/headless behavior, detach/reattach, AHR recording, question automation, and explicit unmanaged modes. Name the surfaces: =ah claude=, =ah agent start=, =ah ask=, every other direct =ah <agent>= launcher, and sandboxed launches. Until a surface is routed it stays unmanaged or =legacy_unmanaged= and claims no ledger row; no CLI-to-ledger transport exists outside this daemon RPC.
-    - [ ] Admit launches through the hosted PostgreSQL ledger path by the same daemon RPC, with SQLite/PostgreSQL parity; until then hosted launches stay unmanaged or =legacy_unmanaged= and claim no ledger row.
+    - [ ] Admit launches through the hosted PostgreSQL ledger path by the same daemon RPC, with SQLite/PostgreSQL parity; until then hosted launches stay unmanaged or =legacy_unmanaged= and claim no ledger row. The same path lets the workspace allocator (=ah branch create --branch-id=) reach the ledger of a launcher that is not a SQLite file (specification §3.1 rule 7; =issues/2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org=).
     - [ ] Make the runner survive/reconnect across daemon loss and publish an owner-only, secret-free, write-ahead manifest with obligation/execution/epoch, process birth, socket, runtime, native/remote, and containment identities.
     - [ ] Implement Unix containment and strong termination behind the existing =ProcessContainer= trait (=crates/ah-proc-contain/src/traits.rs=, extended as the contract suite requires): process group/cgroup/pidfd where available and VM/container provider STONITH, each confirming the exact tree is gone before replacement. The macOS (process-group/audit-token equivalent) and Windows (Job Object/process-creation identity, no accidental kill-on-daemon-close) controllers are completed and verified on their own hosts in M4m and M4w against the same contract suite, so M4 builds and passes on Linux.
     - [ ] Send heartbeats and structured lifecycle/completion evidence through the reconnecting protocol, spooling while the daemon is absent and replaying idempotently on reconnect.
