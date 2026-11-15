@@ -259,33 +259,40 @@ are the templates under
 A project overrides them as it overrides any other workflow template.
 
 > [!NOTE]
-> The split is sized from a measurement. In the first test drive of this
-> lifecycle, on projects of different kinds, every confirmation that finished
-> upheld its finding: none of the first thirteen overturned one that had
-> passed its check. In the session that reported its token use by step,
-> hunting took 20% of the sub-agent tokens, the independent checks 42% and the
-> confirmations 38%. The check is where findings were dropped and corrected,
-> so it keeps the stronger agent. Confirmation changed no verdict, so it goes
-> to the cheaper one. The check is also where an unbounded strong agent spends
-> the most. In one campaign, each check by the strongest model at its highest
-> effort made 100 to 145 requests and 60 to 80 tool calls, and re-read 17 to
-> 27 million tokens of its own context. Five checks read about 110 million
-> cached tokens, while the six scope units they came from had been read in 15
-> minutes. The check template therefore bounds the check to one claim. Four findings were then confirmed a second time, from the
-> same records, by a cheaper agent. All four confirmations succeeded at the
-> first attempt, in about a tenth of the wall time. For the three whose totals
-> were read from the transcripts, the cheaper agent processed between a fifth
-> and a fourteenth of the input tokens and wrote less than a tenth of the
-> output. Its tests asserted the same failures with fewer variants and
-> controls, and none showed that the test could pass once the defect was
-> fixed. Those records had already carried one confirmer to a result, so the
-> comparison shows that a cheaper agent can carry out a specific plan. One
-> record that nobody had confirmed before, written two days earlier by a
-> different reviewer, was then given to the cheaper agent. It confirmed the
-> finding in four minutes, but its first test had no control and would have
-> been skipped under one of the proposed fixes. One round of review put that
-> right. A cheaper confirmer's answer is therefore reviewed before it is
-> accepted.
+> The split is sized from the first test drive of this lifecycle, on eight
+> groups of projects of different kinds.
+>
+> - **Confirmation changed no verdict.** None of the first thirteen
+>   confirmations overturned a finding that had passed its check, so
+>   confirmation goes to the cheaper agent.
+> - **A cheaper confirmer works from the record.** Four findings were
+>   confirmed a second time by a cheaper agent from their records as filed:
+>   four of four at the first attempt, in about a tenth of the time. For the
+>   three whose totals were read from the transcripts, it processed between a
+>   fifth and a fourteenth of the input tokens. Its tests had fewer variants
+>   and controls. On two records that no confirmer had touched, its first test
+>   needed one round of review: one had no control and would have been skipped
+>   under a proposed fix, and the other failed under one of the two fixes its
+>   record named. A cheaper confirmer's answer is therefore reviewed before it
+>   is accepted.
+> - **The check is where findings were dropped and corrected,** so it keeps
+>   the stronger agent. It dropped 2 of the first 19 findings it was given and
+>   corrected most of the others.
+> - **An unbounded check costs as much as a large part of the campaign.** Each
+>   check by the strongest model at its highest effort made 54 to 91 tool
+>   calls, re-read 8 to 15 million tokens of its own context and took 8 to 22
+>   minutes. In one campaign six checks read 67 million cached tokens, against
+>   77 million for everything the campaign session did itself, including a
+>   first reading of all six scope units that took 12 million. The check
+>   template therefore bounds a check to one claim.
+> - **A cheaper checker reached the same verdicts and lost corrections.** The
+>   same six prompts were replayed on a cheaper model. The filing decision,
+>   the severity and the status came out the same for all six, at 3% of the
+>   cached tokens and 4% of the time. Where the stronger checker had corrected
+>   a claim, the cheaper one found fewer than half of the corrections, and it
+>   left quotes unchecked in two answers. Neither model refused any of the six
+>   claims, so the comparison does not show whether a cheaper checker would
+>   refuse a false one.
 
 What the adversarial test is depends on the campaign kind:
 

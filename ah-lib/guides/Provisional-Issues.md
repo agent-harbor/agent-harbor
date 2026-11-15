@@ -42,7 +42,8 @@ An issue that was **measured** rather than read was never provisional. If you ra
 and quoted what it printed, file it `open` as [Recording-Issues.md](Recording-Issues.md)
 describes. It still gets its regression test when it is fixed (§ "Fixing: the regression test"),
 or sooner: a confirmer can write that test from the record ahead of the fix, which then starts
-from a failing test.
+from a failing test. Such a record keeps its measurement under `* Evidence`, and gains a
+`* Confirmation` section when its test is written.
 This holds claim by claim: when some of the claims in `* Observed` were run and others were
 read, the record is `provisional` and says which is which.
 
@@ -224,7 +225,7 @@ rule 6.
    - It encodes the expected behaviour, and is built to provoke the specific failure the issue
      describes: the second user, the crash between two writes, the planted link, the edit that
      keeps the timestamp, the malformed frame.
-   - It has an assertion for each claim the record makes.
+   - It has an assertion for each claim in `* Observed` that a program can check.
    - It fails on the current code, and its failure message shows the stated reason. A failure in
      setup or in an unrelated assertion demonstrates nothing.
    - It carries a control: the same setup driven in a way that works today, which passes. The

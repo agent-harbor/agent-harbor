@@ -51,8 +51,8 @@ it. Where the record is not enough to work from, what it lacks is part of your a
 5. **Write the adversarial test.**
    - It encodes the expected behaviour, and is built to provoke the specific failure the issue
      describes.
-   - It has an assertion for each claim the record makes. A claim you leave out goes in
-     `not_covered`.
+   - It has an assertion for each claim under the record's observations that a program can
+     check. A claim you leave out goes in `not_covered`.
    - It fails on the current code, and its failure message shows the stated reason. A failure
      in setup or in an unrelated assertion demonstrates nothing.
    - It carries a control: the same setup driven in a way that works today, which passes. The

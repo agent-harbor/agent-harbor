@@ -105,7 +105,8 @@ says was read.
       own at the commits the citations name, and tell it that this working copy is all it
       may read. Where the checker shares a machine with you, do not hide your files from it:
       read its record of what it opened when it answers, and discard an answer that read
-      the ledger, your notes or another checker's answer.
+      the ledger, your notes or another checker's answer. A check that is cut off is
+      resumed with no added text, or dispatched again word for word.
    4. Apply the verdict. `UPHELD`: file the claim as written. `CORRECTED`: apply every
       correction, then file. `NOT_UPHELD`, or `clears_bar` false: do not file. What is real and
       below the bar goes on that document's corrections list, and so does stale text that the
