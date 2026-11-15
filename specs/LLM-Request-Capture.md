@@ -2418,29 +2418,46 @@ compaction delivers each record once, live.
   any other value `subagent`); then a compaction body (the agents' summarization
   prompts, a Codex remote compaction); then Claude Code's `x-claude-code-agent-id`,
   which it sends on every sub-agent request, as `subagent`; then the
-  **side-call catalogue** (below); otherwise `main`. Until the catalogue
-  (M11) lands, a Claude Code request (by its `User-Agent: claude-cli/…` or
-  `x-app: cli`) that offers no tools is `auxiliary`, since its titles,
-  summaries and probes are its only tool-less requests; the catalogue
-  replaces that rule with signatures.
+  **side-call catalogue** (below); otherwise `main`. A tool-less request is
+  not `auxiliary` by that alone: Claude Code's titles and suggestions are
+  recognised by their signatures, and a tool-less main turn of any agent
+  (Codex's, aider's) stays `main`.
 - **The side-call catalogue** (operator decision, 2026-11-11). This
   requirement defines an auxiliary call by its purpose, so a proxy needs a way
   to recognise one its agent does not label. For each agent the catalogue
   lists the signatures of its unlabelled title, summary and other side calls,
   the way the classifier already recognises the agents' compaction prompts: the
   fixed text the agent's own prompt template puts at a stated place (the
-  start of the system prompt, or a template-fixed instruction message; an
-  entry names the place, so a user's own words elsewhere cannot match), the `max_tokens` (or output limit) the agent sets, and
-  whether the request offers tools, each entry naming the agent and the range
-  of its versions it was captured from. A request that matches an entry is
-  `auxiliary`. **A request that matches no entry stays `main`**, whatever its
-  agent and whether or not it offers tools, so an agent whose main turns offer
-  no tools (aider) is counted right and an unrecognized side call is counted
-  as a main turn rather than dropped from the occupancy, until its signature
-  is added. Entries are data (a versioned file the classifier reads), each
-  added from a captured request of the agent, so a new agent version's side
-  call is a data change. A signature is matched against the request body by the proxy
-  that already classifies the request.
+  start of one of the system prompt's text blocks, or the start of the last
+  user message, which the template appends; an entry names the place, so a
+  user's own words elsewhere cannot match), the `max_tokens` (or output limit)
+  the agent sets, and whether the request offers tools, each entry naming the
+  agent and the range of its versions it was captured from. A request that
+  matches an entry is `auxiliary`. **A request that matches no entry stays
+  `main`**, whatever its agent and whether or not it offers tools, so an agent
+  whose main turns offer no tools (aider) is counted right and an unrecognized
+  side call is counted as a main turn rather than dropped from the occupancy,
+  until its signature is added.
+  - **Where it lives.** The data is `crates/ah-llm-cost/src/side_call_catalogue.json`
+    (schema `ah-llm-cost.side-call-catalogue.v1`), read by
+    `ah_llm_cost::side_calls::matching_entry` beside the classifier. The agent
+    is named by the request's `User-Agent` (`claude-cli/`, `codex-tui/` or
+    `codex_exec/`, `opencode/`, `GeminiCLI`), and an entry's `versions` range
+    is inclusive over numeric segments. An entry records the `captured` file it
+    was read from, and the fixtures under `crates/ah-llm-cost/tests/fixtures/side-calls/`
+    are those captures, taken from each agent's current version.
+  - **Adding an entry** is a data change: capture the agent's side call and its
+    main turn in one session (drive the agent against a recording endpoint, so
+    no provider is called and no personal file reaches the prompt), read the
+    fixed text, the output limit and the tools off the capture, add the entry
+    with its `captured` file, and extend the classifier tests with the capture.
+    A version whose side call was not captured has no entry, and its side calls
+    are `main` until one is.
+  - **Compaction is not a catalogue entry.** OpenCode's compaction call (its
+    context summarisation agent, `You are a context summarization agent.`, in
+    the system prompt) is the agent's summarisation prompt, so it is the role
+    `compaction` through the compaction bodies, not `auxiliary`; the catalogue
+    holds OpenCode's title only.
 - **Remote proxy**: `serve-remote` with `--token-verifier server:URL` posts each
   record, and a notice for each capture session it opens, to that server (the hub)
   at `POST /api/v1/llm-proxy/usage` with its service token, which needs the

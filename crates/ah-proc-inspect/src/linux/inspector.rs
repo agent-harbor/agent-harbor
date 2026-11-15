@@ -89,7 +89,7 @@ impl LinuxProcessInspector {
     /// This reads system-wide configuration values needed for interpreting
     /// process information (clock ticks, page size, boot time).
     pub fn new() -> Self {
-        let clock_ticks_per_sec = get_clock_ticks_per_sec();
+        let clock_ticks_per_sec = procfs::stat::clock_ticks_per_sec();
         let page_size = get_page_size();
         let boot_time = get_boot_time().unwrap_or(0);
 
@@ -273,25 +273,6 @@ impl ProcessInspector for LinuxProcessInspector {
 
         Ok(tree)
     }
-}
-
-/// Gets the number of clock ticks per second.
-///
-/// This reads from `sysconf(_SC_CLK_TCK)`. Falls back to 100 (common default)
-/// if the call fails.
-fn get_clock_ticks_per_sec() -> u64 {
-    // SAFETY: sysconf is safe to call with this constant
-    #[cfg(target_os = "linux")]
-    {
-        // Use libc sysconf
-        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if ticks > 0 {
-            return ticks as u64;
-        }
-    }
-
-    // Default value (common on Linux)
-    100
 }
 
 /// Gets the system memory page size in bytes.
