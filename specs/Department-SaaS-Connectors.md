@@ -222,8 +222,9 @@ credentials = true
 
 > **Status (M4, agent-proposed, pending human approval):** ✓ the framework;
 > ✓ the four finance connectors (`stripe`, `quickbooks`, `xero`,
-> `mercury-brex`, § Finance connector handlers); ☐ the marketing and legal
-> connectors (M5-M6).
+> `mercury-brex`, § Finance connector handlers); ✓ the four marketing and
+> CRM connectors (`hubspot`, `salesforce`, `google-analytics`, `cms-social`,
+> M5, § Marketing and CRM connector handlers); ☐ the legal connectors (M6).
 
 Every built-in connector declares the same stdio MCP server,
 `ah-mcp-connector <connector> --mode <access_mode>`, as in the manifest above.
@@ -350,6 +351,135 @@ manifests are the reference for the lists. What every finance handler does:
   created in Xero's `DRAFT` status; a QuickBooks bill is categorized by a
   full update carrying the `SyncToken` read. Which process calls these
   functions on approval is M7e.
+
+### Marketing and CRM connector handlers
+
+> **Status (M5, agent-proposed, pending human approval):** ✓ the read tools
+> of the four marketing and CRM connectors and their write functions; ☐ the
+> Salesforce connector reaching Salesforce (the per-tenant host template, §
+> Manifest Validation Rules); ☐ executing an approved write (M7e, decision
+> I); ☐ webhook and polling triggers (decisions L, N); ☐ the
+> `marketing-suite` preset (decision K); ☐ staging drafts on a provider
+> (decision P: they are in no tier and not offered until it is decided).
+
+`ah-mcp-connector` serves the Extensions `hubspot-crm` (`hubspot`),
+`salesforce-crm` (`salesforce`), `google-analytics-search-console`
+(`google-analytics`) and `cms-social-publisher` (`cms-social`), packaged
+under `ah-lib/extensions/`. Each handler's tools are exactly the tools its
+manifest's tiers name; the manifests are the reference for the lists. They
+follow § Finance connector handlers for modes, arguments, provider errors
+and the server writing no file, with these differences and additions:
+
+- **Modes.** As for finance: `read-only` lists the read tier only;
+  `write-gated` also lists the write tools and never executes one received
+  over stdio. `google-analytics-search-console` forbids `"*"`, has no write
+  tier and its manifest fixes `--mode read-only`.
+- **Credentials and hosts.** Each credential is read from its `inject_as`
+  variable (`HUBSPOT_ACCESS_TOKEN`, `SALESFORCE_ACCESS_TOKEN`,
+  `GOOGLE_ANALYTICS_ACCESS_TOKEN`, and for `cms-social` one per provider:
+  `WORDPRESS_COM_ACCESS_TOKEN`, `WEBFLOW_API_TOKEN`, `X_ACCESS_TOKEN`,
+  `LINKEDIN_ACCESS_TOKEN`) and sent only as a bearer header value to its own
+  compile-time base: `api.hubapi.com`; `analyticsdata.googleapis.com` and
+  `searchconsole.googleapis.com` (one token for both); and
+  `public-api.wordpress.com`, `api.webflow.com`, `api.x.com` and
+  `api.linkedin.com`, one credential each, independent of the others. A
+  missing credential is a tool error naming the variable, with nothing sent.
+- **Providers served.** `cms-social` serves only providers whose API host is
+  the same for every customer: WordPress.com, Webflow, X and LinkedIn. Ghost
+  and self-hosted WordPress (a host per site) wait for the per-tenant host
+  template. Bluesky is not served: its app-password sessions are short-lived
+  JWTs refreshed at the user's PDS and its OAuth tokens are DPoP-bound, and
+  neither is a bearer value the broker can substitute (§ Destination lock
+  rule 3).
+- **Salesforce.** Salesforce serves an org's REST API only from its My
+  Domain host, and a connector's API base is a compile-time constant (§ The
+  connector server). Until the per-tenant host template of § Manifest
+  Validation Rules is approved and implemented, `salesforce-crm` declares
+  only `login.salesforce.com`, and the `salesforce` handler has no client:
+  it lists its tools and checks their arguments (`-32602` as usual), and
+  every other call is a tool error stating that nothing was sent. Its read
+  and write functions exist and are tested in process.
+- **Bounded SOQL.** The agent never sends SOQL text. `salesforce.soql.query`
+  takes `object` (`Account`, `Opportunity`, `Contact` or `Task`), `fields`
+  (1 to 50 field names or one relationship hop: letters, digits and `_`,
+  starting with a letter), `where` (at most 20 AND-ed filters `{field, op}`
+  with exactly one of `value`, `values` (for `IN` and `NOT IN`, at most 100),
+  `date` or `datetime`; `op` one of `=`, `!=`, `<`, `<=`, `>`, `>=`, `LIKE`,
+  `IN`, `NOT IN`), `order_by`, `descending` and `limit`. The query is built
+  with `Id` always selected, every string a quoted literal with SOQL's
+  escapes, numbers plain decimals, booleans and `NULL` as keywords, dates as
+  unquoted literals, and a `LIMIT` that is always present and from 1 to
+  **2000**, the hard row cap; an answer is also cut at 2000 rows and says
+  `truncated` when Salesforce reports more. Anything else (another object, a
+  function, a subquery, a raw `soql` argument, an operator outside the list)
+  is `-32602`. The pipeline hygiene audit reads open opportunities (same cap)
+  and flags a passed close date, stale or missing activity (`stale_days`,
+  default 30, against an `as_of` date the call gives), an empty next step
+  and a missing amount.
+- **Row caps.** A GA4 report returns at most 10000 rows and a Search Console
+  query at most 25000 (the API's maximum); a HubSpot pipeline summary covers
+  at most 1000 deals (five search pages) and says `truncated` beyond.
+- **Normalised records.** As for finance (`source`, `source_id`, a field the
+  provider did not send as `null`, dates `YYYY-MM-DD`, instants RFC 3339
+  UTC, decimal amounts as decimal strings with an upper-case ISO 4217
+  `currency`, or `null` when the provider does not state it), with these
+  kinds: CRM `contact`, `company`, `deal`, `pipeline`, `marketing_email`,
+  Salesforce records by object (their fields without `attributes`), and
+  `pipeline_finding`; analytics `report` (`columns`, and `rows` of
+  `dimensions` and `metrics` by name, metric values as GA4 sends them),
+  `site`, `search_analytics_row` (`keys` by dimension, clicks, impressions,
+  CTR, position), `url_inspection` and `ctr_anomaly`; content `post`,
+  `cms_item`, `social_post` (with engagement counts) and `preview`. Metrics
+  are measurements, not money, and are returned as numbers.
+- **Pipeline summary.** `hubspot.pipelines.summary` reports per stage, in
+  display order, the deal count, the amount summed exactly per currency, the
+  funnel (`reached`: deals in this or a later open stage, or won; lost
+  stages are outside the funnel), the conversion from the previous funnel
+  stage, and for won stages the mean days from creation to close.
+- **CTR regressions.** `gsc.ctr_anomalies.detect` queries one dimension
+  (`query` or `page`) for a baseline and a current period and reports a key
+  present in both with at least `min_impressions` (default 100) in each, a
+  baseline CTR above zero, and a CTR that fell by at least
+  `min_relative_drop` (default 0.3) of the baseline. CTR is recomputed from
+  clicks and impressions. Anomalies come largest drop first, with both
+  periods and the position change. The detector is a pure function; the
+  scheduled poll that would run it daily is decision N.
+- **Local preview.** `cms.preview.render` is a read tool that sends nothing:
+  it renders a draft as escaped HTML (title as `<h1>`, blank-line paragraphs
+  as `<p>`) for `wordpress` and `webflow`, or returns the text and its
+  character count against the channel limit (X 280, LinkedIn 3000) for a
+  social channel. The skill has the agent save it in the workspace.
+- **Staging drafts.** A draft created on a provider
+  (`wordpress.posts.create_draft`, `webflow.items.create_draft`,
+  `hubspot.marketing_emails.create_draft`) creates a record on the external
+  system, and the catalog places "Staging draft upload (unrestricted preview)"
+  and "marketing email draft creation" among the write-gated capabilities
+  while calling the preview unrestricted; whether such a tool is read-only,
+  write-gated or a tier of its own is an open operator decision (P). Until it
+  is decided no manifest tier names these tools, so the gateway refuses them
+  as unclassified; no handler lists them in any mode, so a call is an unknown
+  tool (`-32602`); and no function sends a draft. A local preview
+  (`cms.preview.render`, above) and a draft kept in the workspace need no SaaS
+  write.
+- **Write functions.** Every write tool routes to `publication.approve` with
+  no `amount_field` and an `artifact_dir` under
+  `departments/marketing/outbox/`. Each is a transport-independent function
+  (`update_deal_stage`, `create_note`, `create_task`, `enroll_in_sequence`,
+  `update_opportunity_stage`, Salesforce `create_note`, `wordpress_publish`,
+  `webflow_publish`, `x_create_post`, `linkedin_create_post`) taking the
+  call's arguments and an idempotency key, the proposal id, checked as for
+  finance. **None of these providers takes an idempotency key**, so the key is
+  not sent: each result carries
+  `idempotency: {key, provider_deduplicates: false}` for the receipt, and each connector lists its naturally idempotent
+  writes (a `PATCH` setting a stage, publishing Webflow items). For every
+  other write a lost answer is ambiguous to its executor and must not be
+  re-sent (§ Approval Proposals "Execution"); how an executor learns which
+  writes are idempotent is part of decision I (M7e). Notes and tasks name at
+  least one record to attach to; a WordPress publication is either an existing
+  draft on the site (`post_id`, one a person saved there) or new content,
+  never both; a schedule (`publish_at`) makes a WordPress post `future`.
+  Executing an approved write needs each provider's write scope, which the
+  manifests (read scopes) do not request yet (M7e).
 
 ### Manifest Validation Rules
 
@@ -1210,10 +1340,11 @@ the built-ins) and the same expansion
    as libraries and are not yet active in a running session (see "Delivered by M2,
    and what is not").
 
-The four finance connectors are packaged as built-in Extensions (M4); the
-marketing and legal connectors are packaged by M5 and M6, and the three
-presets with them (the `finance-suite` preset waits on decision K). Until then `--with` works
-for any installed Extension of those categories.
+The four finance connectors (M4) and the four marketing and CRM connectors
+(M5) are packaged as built-in Extensions; the legal connectors are packaged
+by M6, and the three presets with them (the `finance-suite` and
+`marketing-suite` presets wait on decision K). Until then `--with` works for
+any installed Extension of those categories.
 
 ### WebUI Surface
 
@@ -1246,8 +1377,8 @@ for any installed Extension of those categories.
 
 ## Implementation
 
-Delivered so far (M0 to M3; the triggers and the
-packaged connectors are later milestones):
+Delivered so far (M0 to M3, and the decision-independent parts of M4 and
+M5; the triggers, the presets and the legal connectors are later):
 
 - Manifest schema, validation and `--with` selection: [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs), [`crates/ah-extensions/src/with_selection.rs`](../crates/ah-extensions/src/with_selection.rs)
 - The exact-host rule shared by the manifest and the broker: [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs)
@@ -1260,6 +1391,7 @@ packaged connectors are later milestones):
 - Gateway endpoint, proposal reads and approve/reject with execution: [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs); the shared effect executor: [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs)
 - The connector server framework (M4): [`crates/ah-mcp-connector/`](../crates/ah-mcp-connector/) (`server.rs` the stdio MCP server, `handler.rs` the handler trait, `http.rs` the proxy-aware client, `cli.rs` the command line; `test_support.rs`, built only with `test-hooks`, holds the fixture-replay server and the intercepting proxy fixture)
 - The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
+- The marketing and CRM connectors (M5): `hubspot.rs`, `salesforce.rs` (bounded SOQL), `google_analytics.rs` (CTR anomaly detection) and `cms_social.rs` (local preview) in the same directory, with the shared JSON client `JsonApi` in `support.rs`; the packages: [`ah-lib/extensions/hubspot-crm/`](../ah-lib/extensions/hubspot-crm/), [`salesforce-crm/`](../ah-lib/extensions/salesforce-crm/), [`google-analytics-search-console/`](../ah-lib/extensions/google-analytics-search-console/), [`cms-social-publisher/`](../ah-lib/extensions/cms-social-publisher/)
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
 ## Key Integration Tests
@@ -1282,3 +1414,7 @@ packaged connectors are later milestones):
 - [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs): each write function sends exactly the approved request with the idempotency key, and refuses (sending nothing) a non-USD charge, an unbalanced entry or a draft whose lines do not sum to the approved total
 - [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs): the production gateway proxy with the packaged `stripe-finance` policy in front of the binary passes a read, refuses a payout and holds a refund as a `spend.approve` proposal on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `finance_connector_tests`: the four packages validate, the treasury connector has no write tier, write tools route to `spend.approve` with their amount fields, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C)
+- [`marketing_connectors.rs`](../crates/ah-mcp-connector/tests/marketing_connectors.rs): each marketing and CRM connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode, reaches each read endpoint with its own bearer credential and normalises the answer (pipeline summary, CTR regressions, local preview sending nothing); the Salesforce connector sends nothing; a write tool is never executed, a staging-draft tool is listed in no mode and never run (decision P), and a missing credential sends nothing
+- [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs): each write function sends exactly the approved request and returns its idempotency key, refusals send nothing, and the bounded Salesforce reads run in process
+- [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes a read, refuses a deletion and an unclassified staging draft, and holds a publication as a `publication.approve` proposal on a real server
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C)

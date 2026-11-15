@@ -1,9 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! What the finance connectors share: argument checking, the bearer
-//! credential, request sending with status mapping, query encoding and the
-//! idempotency-key rule.
+//! What the built-in connectors share: argument checking, the bearer
+//! credential, request sending with status mapping, query encoding, the
+//! idempotency-key rule, and (for the marketing and CRM connectors, M5) a
+//! JSON API client and the write-result shape.
 
 use std::fmt;
 
@@ -126,6 +127,35 @@ impl<'a> Args<'a> {
             }
         }
         Ok(text)
+    }
+
+    /// A required, non-blank free-text argument of at most `max` characters.
+    pub(crate) fn req_text(&self, key: &str, max: usize) -> Result<&'a str, ToolError> {
+        self.opt_text(key, max)?
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| invalid(format!("`{key}` is required")))
+    }
+
+    /// A non-empty array of at most `max` strings, or `None` when absent.
+    pub(crate) fn opt_strings(
+        &self,
+        key: &str,
+        max: usize,
+    ) -> Result<Option<Vec<&'a str>>, ToolError> {
+        match self.map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(items)) if !items.is_empty() && items.len() <= max => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .ok_or_else(|| invalid(format!("each `{key}` entry must be a string")))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err(invalid(format!(
+                "`{key}` must be an array of 1 to {max} strings"
+            ))),
+        }
     }
 
     pub(crate) fn opt_id(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
@@ -354,7 +384,11 @@ pub(crate) fn form_body(pairs: &[(String, String)]) -> String {
         .join("&")
 }
 
-fn percent_encode(text: &str) -> String {
+/// `text` percent-encoded per RFC 3986 (unreserved characters kept), for a
+/// value placed in one path segment (a Search Console site URL, a LinkedIn
+/// URN): `/`, `:`, `?` and `#` are all encoded, so the value cannot add a
+/// segment, a query or a fragment.
+pub(crate) fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -514,6 +548,141 @@ pub(crate) fn text(value: &Value, pointer: &str) -> Value {
         .map_or(Value::Null, |s| Value::String(s.to_string()))
 }
 
+/// A JSON REST API reached with a bearer credential: the client of the
+/// marketing and CRM connectors (M5), whose providers all take and answer
+/// JSON. `headers` are fixed request headers every call carries (LinkedIn's
+/// API version), compile-time constants like the base itself.
+#[derive(Clone, Debug)]
+pub struct JsonApi {
+    provider: &'static str,
+    http: SaasHttpClient,
+    credential: BearerCredential,
+    headers: &'static [(&'static str, &'static str)],
+}
+
+impl JsonApi {
+    /// The API of `provider` (named in tool errors) over `http` (bound to the
+    /// connector's compile-time base in production) with `credential`.
+    pub fn new(provider: &'static str, http: SaasHttpClient, credential: BearerCredential) -> Self {
+        Self {
+            provider,
+            http,
+            credential,
+            headers: &[],
+        }
+    }
+
+    /// The same API with fixed `headers` on every request.
+    pub fn with_headers(mut self, headers: &'static [(&'static str, &'static str)]) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// The provider name.
+    pub fn provider(&self) -> &'static str {
+        self.provider
+    }
+
+    fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, ToolError> {
+        let mut request = authorized(&self.http, method, path, &self.credential)?;
+        for (name, value) in self.headers {
+            request = request.header(*name, *value);
+        }
+        Ok(request)
+    }
+
+    /// `GET path`; the JSON body of a `2xx` answer.
+    pub(crate) async fn get(&self, path: &str) -> Result<Value, ToolError> {
+        let request = self.request(Method::GET, path)?;
+        send(&self.http, self.provider, request).await
+    }
+
+    /// `method path` with a JSON `body`; the JSON body of a `2xx` answer
+    /// (`null` for an empty one, such as a `204`).
+    pub(crate) async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, ToolError> {
+        let request = self
+            .request(method, path)?
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+        send(&self.http, self.provider, request).await
+    }
+}
+
+/// The result of a write function: the provider's object as a normalised
+/// `record`, the provider's raw answer, and the idempotency key the call ran
+/// under. `provider_deduplicates` says whether the provider itself refuses a
+/// second request with the same key; for the marketing and CRM providers it
+/// never does (none of their APIs takes an idempotency key), so a lost answer
+/// of a write that is not naturally idempotent is ambiguous to its executor
+/// (§ Marketing and CRM connector handlers).
+pub(crate) fn write_output(
+    connector: &str,
+    kind: &str,
+    record: Value,
+    raw: Value,
+    idempotency_key: &str,
+    provider_deduplicates: bool,
+) -> ToolOutput {
+    ToolOutput::new(json!({
+        "connector": connector,
+        "kind": kind,
+        "record": record,
+        "raw": raw,
+        "idempotency": {"key": idempotency_key, "provider_deduplicates": provider_deduplicates},
+    }))
+}
+
+/// Whether `email` is a plain ASCII `local@domain` address with a dotted
+/// domain: enough to refuse a value that is not an address before it is sent
+/// (the provider validates it fully).
+pub(crate) fn is_plain_email(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    let local_ok = !local.is_empty()
+        && local.len() <= 64
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&b));
+    let domain_ok = domain.len() <= 253
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
+    local_ok && domain_ok
+}
+
+/// An RFC 3339 instant argument (`2026-11-15T09:30:00Z`), normalised to UTC
+/// with whole seconds.
+pub(crate) fn rfc3339_utc(key: &str, text: &str) -> Result<String, ToolError> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|instant| instant.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .map_err(|_| {
+            invalid(format!(
+                "`{key}` must be an RFC 3339 instant (2026-11-15T09:30:00Z)"
+            ))
+        })
+}
+
+/// The schema of an RFC 3339 instant argument.
+pub(crate) fn instant_schema(description: &str) -> Value {
+    json!({"type": "string", "format": "date-time", "description": description})
+}
+
+/// The schema of a free-text argument of at most `max` characters.
+pub(crate) fn text_schema(max: usize, description: &str) -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": max, "description": description})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +773,37 @@ mod tests {
             let args = Args::new(map.as_object().unwrap(), &["date"]).unwrap();
             assert!(args.opt_date("date").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn emails_and_instants_are_checked() {
+        assert!(is_plain_email("ops@example.com"));
+        assert!(is_plain_email("first.last+tag@mail.example.co"));
+        for bad in [
+            "",
+            "a",
+            "a@b",
+            "@example.com",
+            "a@-x.com",
+            "a b@example.com",
+            "a@exa mple.com",
+            "é@example.com",
+        ] {
+            assert!(!is_plain_email(bad), "{bad:?}");
+        }
+        assert_eq!(
+            rfc3339_utc("at", "2026-11-15T11:30:00+02:00").unwrap(),
+            "2026-11-15T09:30:00Z"
+        );
+        assert!(rfc3339_utc("at", "2026-11-15").is_err());
+        assert_eq!(
+            percent_encode("sc-domain:example.com"),
+            "sc-domain%3Aexample.com"
+        );
+        assert_eq!(
+            percent_encode("https://example.com/"),
+            "https%3A%2F%2Fexample.com%2F"
+        );
     }
 
     #[test]

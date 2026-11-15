@@ -28,8 +28,9 @@
 //! - [`cli`]: the binary's argument parsing and entry point, as a library
 //!   function that returns errors instead of exiting.
 //! - [`connectors`]: the built-in Finance & Billing connectors (M4: `stripe`,
-//!   `quickbooks`, `xero`, `mercury-brex`). The Marketing and Legal handlers
-//!   are M5-M6 deliverables.
+//!   `quickbooks`, `xero`, `mercury-brex`) and Marketing & CRM connectors
+//!   (M5: `hubspot`, `salesforce`, `google-analytics`, `cms-social`). The
+//!   Legal handlers are an M6 deliverable.
 //!
 //! The Connector Tool Gateway (`ah extensions connector-gateway`) stays the
 //! consent boundary in front of this server: tool tiers are enforced there,
