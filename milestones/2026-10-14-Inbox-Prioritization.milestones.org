@@ -314,9 +314,10 @@
       status: passing 2026-10-23
       allowed_mocks: mock-agent stands in for the LLM-driven agent
       falsifying_mutation: The same mutation fails it (applied 2026-10-23 with ah rebuilt: red, the row stayed running; reverted)
-    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped
+    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted
+      renamed: 2026-11-15, from ..._settles_stopped; the row now reads interrupted (NI-M7 (1), Needs-Input-Classifier milestones: a SIGTERM nobody recorded a stop for is a lost execution); not yet run on Linux since
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
-      description: Higher layer, launcher-commands, Linux. A recorder-wrapped interactive ah agent start --agent claude --sandbox whose claude is signal-counting-agent, found running inside the sandbox in the process table (the sandbox sees the fixture read-only; mock-agent cannot hold a turn open there, see Deviations). The recorded tree is checked to hold the relaunch (a second ah agent start) and the row to read ("high", "running"). SIGTERM to the outermost ah agent start: the launch stops its scope with it, the recorder reports 128 + SIGTERM, nothing of the recorded tree (the daemon excepted) is left running, the row reads ("high", "stopped") straight from the daemon database, and the daemon that ran before the signal still runs.
+      description: Higher layer, launcher-commands, Linux. A recorder-wrapped interactive ah agent start --agent claude --sandbox whose claude is signal-counting-agent, found running inside the sandbox in the process table (the sandbox sees the fixture read-only; mock-agent cannot hold a turn open there, see Deviations). The recorded tree is checked to hold the relaunch (a second ah agent start) and the row to read ("high", "running"). SIGTERM to the outermost ah agent start: the launch stops its scope with it, the recorder reports 128 + SIGTERM, nothing of the recorded tree (the daemon excepted) is left running, the row reads ("high", "stopped") straight from the daemon database (("high", "interrupted") since NI-M7 (1)), and the daemon that ran before the signal still runs.
       status: passing 2026-10-23
       allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
       falsifying_mutation: The same mutation fails it (applied 2026-10-23 with ah rebuilt: red, the row stayed running; reverted)

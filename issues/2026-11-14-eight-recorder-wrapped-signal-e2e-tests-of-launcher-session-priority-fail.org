@@ -1,90 +1,78 @@
-#+TITLE: Two recorder-wrapped e2e tests of launcher_session_priority still fail on macOS: the cold-start daemon count and the operator's stop
+#+TITLE: Two recorder-wrapped e2e tests of launcher_session_priority fail on macOS: fixes are written but not yet run
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-14
-  :observed_in: agent-harbor =agents= =94d9217563f= on m3 (macOS), debug =ah= built from it; narrowed on m3 the same day after the fixes listed under "Fixed"
-  :area: =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs= (=…_cold_start_keeps_the_recorders_daemon=, =…_sigterm_keeps_an_operators_stop=); =crates/ah-tui/src/record.rs= (=daemon_spawn_args_for_recording=); =crates/ah-rest-server/src/executor.rs= (=send_stop_to_recorder=)
-  :related: specs/CLI/server.md § Signals and exit status (the macOS sender reading; the issue that measured it was resolved by the same change)
+  :observed_in: agent-harbor =agents= =94d9217563f= on m3 (macOS); causes found and fixes written 2026-11-15, not yet built or run (m3 was under its free-disk floor)
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs= (=…_cold_start_keeps_the_recorders_daemon=, =…_sigterm_keeps_an_operators_stop=); =crates/ah-rest-server/src/executor.rs= (=send_stop_to_recorder=, =attach_recorder_control=)
   :END:
 
-* Observed
+* What remains
 
-  =just test-rust-package-focused launcher-commands-e2e -E 'binary(launcher_session_priority)'=
-  on macOS, with the fixes below: of the recorder-wrapped signal cases,
-  these two still fail.
+  Run, on macOS:
+  - =just test-rust-package-focused ah-rest-server --lib -E 'test(/ni_m7_1|task_executor_cancel|recorder_control/)'=
+    (the new =test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach=);
+  - =just test-rust-package-focused launcher-commands-e2e -E 'binary(launcher_session_priority)'=,
+    the two cases below at least three times each, because one of them was
+    a race.
+  Then, on Linux, run the renamed
+  =e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted=
+  (it expected =stopped= until 2026-11-15; decision 1 of 2026-11-12 makes a
+  =SIGTERM= nobody recorded a stop for =interrupted=). Delete this issue once
+  all of them pass.
 
-** =e2e_cli_recorder_wrapped_agent_start_cold_start_keeps_the_recorders_daemon=
+* Findings (2026-11-15)
 
-   "exactly one daemon starts on a cold recorded launch: []". The case
-   counts "daemon PID file written" lines in the =daemon*.log= files under
-   the fixture. A daemon did start and publish itself: the fixture's
-   =server.pid= names a live pid whose =log_file= is
-   =<fixture>/ah-home/daemon.log=. But that file held exactly one line,
-   the =ah daemon serve= deprecation banner ("`ah daemon serve` is
-   deprecated; use `ah server start` instead…"), and no tracing output at
-   all. The recorder starts its daemon with the deprecated alias
-   (=ah --log-file <AH_HOME>/daemon.log daemon serve --daemon-child
-   --pid-file … --control-sock … --task-manager-sock … --rest-port 0=,
-   =daemon_spawn_args_for_recording= in =crates/ah-tui/src/record.rs=; the
-   process list showed exactly that command line). Where that daemon's
-   log lines go, and whether =daemon serve= opens its =--log-file= at all,
-   was not established. Either the daemon spawned this way loses its log
-   (a product defect: =ah daemon status= and the pid file name a log that
-   holds nothing), or the case must count starts from other evidence.
+** =…_cold_start_keeps_the_recorders_daemon=: the runner's =RUST_LOG= leaked into the daemon
 
-** =e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=
+   The case counts daemon starts by the =info= line "daemon PID file
+   written" in =daemon*.log=. The daemon the recorder spawns inherits the
+   launch's environment, and its log filter is =RUST_LOG= when that is set
+   (=ah_logging::init_to_file_with_config=, =EnvFilter::try_from_default_env=).
+   An agent session that runs the suite exports =RUST_LOG=error=. The daemon
+   therefore logged nothing, and =daemon.log= held only the banner that
+   =ah daemon serve= writes to stderr, which the spawner redirects there.
+   Its log was not lost. The fix is in the test: the fixture's =ah_command=
+   now removes =RUST_LOG=, as it removes =AH_LOG_FILE=.
 
-   Rewritten for decision 1 (see Fixed): =ah session stop= is expected to
-   reach the session's recorder over its task-manager connection, the
-   recorder to stop the tree, and the row to keep the operator's
-   =stopped=. It is not delivered reliably. In two runs the stop settled
-   the row =stopped= at once and the agent (=signal-counting-agent=) then
-   received no signal at all: it ran its full two minutes and the recorder
-   exited 0 (case time 127 s). In the run before the rewrite, the same
-   stop did reach the tree (the agent counted two =SIGTERM=s, the second
-   forwarded by the launch, the macOS defect fixed below). So whether the
-   daemon finds the recorder's sender (=recorder_senders= in
-   =executor.rs=) for a session whose row the launch registered itself
-   (an adopted row, not a daemon-launched task) appears to be a race, and
-   when it does not, nothing stops the agent.
+   The spelling is not the cause, and no product change follows from it. The
+   spawn uses =ah daemon serve= in three places (=record.rs=,
+   =ah-background=, =footprint.rs=), because =ah server start= refuses to start
+   without ACP agents (the TODO in =ah-background=). The specs disagree on the
+   spawn's argv. =specs/CLI/server.md= (planned) keeps a hidden =ah daemon serve=
+   for the spawn and reverses SC2, which would retire the banner.
+   =specs/Auto-Daemonization.md= § On-demand spawn still names
+   =ah server start --no-access-point-loop=. Settle that in the specs first.
 
-* Expected
+** =…_sigterm_keeps_an_operators_stop=: a stop made before the recorder's control link attached was dropped
 
-  =specs/Session-Activity-States.md= § "How an execution ends (operator
-  decisions, 2026-11-12)", decision 1: "=ah session stop= … reach a
-  recorder as a stop over its task-manager connection
-  (=TaskManagerMessage::Signal=), sent before the daemon retires or
-  signals the session's process". An operator's stop that leaves the agent
-  running is not that. For the cold start: one daemon starts, and its
-  published =log_file= is where it logs.
+   On a cold start the recorder starts the daemon, and its control link
+   (=recorder_control_link.rs=) connects with backoff (100 ms doubling to
+   5 s). The agent can already run, and its row read =running=, before the
+   link attaches. =stop_task= looked up =recorder_senders= once, found
+   nothing, settled the row =stopped= and returned. On macOS
+   =signal_detached_session_owner= is a no-op, so nothing stopped the agent.
+   The fix: =send_stop_to_recorder= now keeps a stop it could not deliver
+   (=undelivered_recorder_stops=, written under the =recorder_senders= lock).
+   =attach_recorder_control= delivers it right after the verdict, once, and
+   only while the row still reads =stopping=, =stopped= or =cancelled=.
+   =cancel_task= uses the same path. Spec:
+   =specs/Session-Activity-States.md= § How an execution ends, decision 1,
+   amended 2026-11-15 to say so.
 
-* Fixed (2026-11-14), for the record
+   Bounds (review, 2026-11-15): a kept stop expires after 60 s
+   (=UNDELIVERED_RECORDER_STOP_TTL=; a live recorder reconnects at least
+   every 5 s and waits 10 s for its verdict), expired ones are pruned
+   whenever a stop is kept, and a daemon launch of the session drops it. It
+   is in memory only, so a daemon restart forgets it: the stop is then not
+   delivered (as before), never misdelivered.
 
-  - The two "stops its agent" cases and the other =SIGTERM= cases expected
-    =stopped=; decision 1 makes them =interrupted=. Renamed
-    =…_sigterm_to_the_launch_alone_settles_interrupted=,
-    =…_sighup_to_the_launch_alone_settles_interrupted= and
-    =…_sigterm_before_the_agent_spawns_settles_interrupted=;
-    =…_sigterm_stops_agent_and_settles_row= and
-    =…_recorder_sigterm_reaches_the_agent_once= now expect =interrupted=.
-  - The double =SIGTERM= (=…_recorder_sigterm_reaches_the_agent_once=):
-    the macOS =siginfo_origin= read the sender only when =si_code= was
-    =SI_USER=, which Darwin never reports, so the supervisor's tree-wide
-    stop was forwarded a second time. It now reads =si_pid= whatever
-    =si_code= says. The 137 exit went with it.
-  - =SIGINT= to the launch alone (two cases): on macOS a =kill(2)= and the
-    terminal's Ctrl-C cannot be told apart, and the CLI spec has =SIGINT=
-    follow the terminal rule there, so it is not forwarded. The cases are
-    now Linux-only.
-  - The vacuity failure of =…_before_the_agent_spawns…=: the daemon the
-    recorder started inherited =AH_CLAUDE_BINARY= and ran the stand-in's
-    slow =--version= probe itself. The case now starts the daemon first,
-    with a launch whose environment names no stand-in.
-  - =…_sigterm_stops_agent_and_settles_row='s vacuity failure did not
-    recur in the two runs after (load, most likely).
-
-  The Linux-only =…_sandboxed_agent_start_sigterm_settles_stopped= still
-  expects =stopped= for a =SIGTERM= nobody recorded a stop for, which
-  decision 1 makes =interrupted=; not run (no Linux host was used).
+   Not covered: a stop kept for a recorder that never attaches, followed
+   within 60 s by a local resume whose new recorder attaches while the row
+   still reads =stopped=, would stop the resumed execution. The kept stop
+   cannot be keyed to the recorder it was meant for: the recorder mints its
+   identity (=RecorderControlCapability=) itself and the daemon first learns
+   it at the attach. Each resume path is specified to record a start before
+   the row runs again, so this needs a resume that writes the row after its
+   recorder connects.
