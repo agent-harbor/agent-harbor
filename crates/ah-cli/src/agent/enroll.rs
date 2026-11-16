@@ -444,6 +444,17 @@ impl EnrollArgs {
             .collect();
         hello = hello.with_resource("transports", transport_str.join(","));
 
+        // The host's identity and size (family, architecture, logical CPUs,
+        // total memory), as the enrollment pool's probes report them: a
+        // compute order's line is matched against them when this machine
+        // enrolls (FBAL-AREQ9). A probe that reports nothing leaves the Hello
+        // as it was.
+        if let Ok(Some(os)) =
+            ah_executor_features::Probe::run(&ah_executor_features::probes::os::OsProbe).await
+        {
+            hello = hello.with_features(vec![os]);
+        }
+
         info!(
             component = "ah-cli",
             executor_id = %hello.executor_id,

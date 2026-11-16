@@ -908,8 +908,12 @@ registers (`session_writer_registry.rs`), fed by the AHR reader of
 compaction behaviour, so the entry's revision digest covers them. An agent is
 an advertised target (`advertised_continuation_targets`) only when that entry
 declares an import and a production writer is registered for it; a writer
-alone does not make one (`agy` has a writer and no import). The capability
-reports:
+alone does not make one (`agy` has a writer and no import). A `native` result
+is installed by the agent's session store: `ClaudeSessionStore`,
+`CodexSessionStore`, and `GrokSessionStore`
+(`crates/ah-agents/src/grok_session/session_store.rs`, which also reads the
+index schema from the installed grok, `GrokIndexSchema::from_binary`). The
+capability reports:
 
 - the mode, and whether the result is installed in the agent's own store;
 - the registry revision it was read from (`<key>#r<n>+sha256:<hex>`) and the
@@ -934,12 +938,13 @@ reports:
   message ahead of its tool calls, so text that followed a tool result is
   seen before it.
 
-| Agent                                              | Mode                 | Result                                                                                                  |
-| -------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------- |
-| Claude Code                                        | `native`             | installed at `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`; `claude --resume <id>`                    |
-| Codex                                              | `native`             | installed at `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl`; `codex resume <thread>`     |
-| goose, opencode, Gemini CLI, Qwen Code, Grok Build | `structured_context` | the agent's own session file, its prior turns and tool results, written to a file; nothing is installed |
-| AntiGravity, and the read-only formats             | none                 | refused before anything is written                                                                      |
+| Agent                                  | Mode                 | Result                                                                                                                |
+| -------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Claude Code                            | `native`             | installed at `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`; `claude --resume <id>`                                  |
+| Codex                                  | `native`             | installed at `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl`; `codex resume <thread>`                   |
+| Grok Build                             | `native`             | installed at `$GROK_HOME/sessions/<encoded cwd>/<id>/`, with its row in the shared search index; `grok --resume <id>` |
+| goose, opencode, Gemini CLI, Qwen Code | `structured_context` | the agent's own session file, its prior turns and tool results, written to a file; nothing is installed               |
+| AntiGravity, and the read-only formats | none                 | refused before anything is written                                                                                    |
 
 What the two modes mean here:
 
@@ -950,6 +955,29 @@ What the two modes mean here:
   in its store. goose and opencode keep one database for every session; Agent
   Harbor writes into it only through the launcher that runs the agent
   (`ah <agent> --resume-session-file`).
+
+Grok Build's import is installed in its store. The operator decided this
+provisionally on 2026-11-15, and may change it. Grok keeps each session in a
+directory of its own, beside a search index that every session shares. The
+import constructs that directory under a fresh UUIDv7 and Grok resumes it by
+id, which is what `native` means here; `structured_context` would leave the
+store untouched, which this import does not. What the directory holds is what
+grok 0.2.82 was measured to need: `grok --resume <id>` resumes a directory
+with `chat_history.jsonl` and `summary.json`, and does not find one without
+`summary.json`. The search index is Grok's own database:
+
+- the import never creates it. Grok creates it, with a row for every session
+  directory, when it next starts;
+- an existing index is written only when its schema is the one the installed
+  grok creates (read from that binary: `grok sessions search` in a scratch
+  home), and only by inserting the new session's row. Another session's row
+  is never changed or removed, and an index that already names the id is
+  refused before anything is written.
+
+`ah session resume-ahr --agent grok` prints the command that resumes the
+installed session and launches nothing, because `ah agent record` follows
+only Claude Code's and Codex's transcripts; `ah session resume --agent`
+stays limited to those two.
 
 AntiGravity is refused because `agy` resumes only from its own
 `conversations/<id>.db`. `replay` is offered by no agent.
@@ -975,7 +1003,7 @@ AHR and applies the default context policy. It writes nothing, so a refusal
 leaves no trace. The policy asks for an approval only where the paragraph
 above does, for `structured_context` and `replay` results:
 
-- a `native` import (Claude Code, Codex) is admitted. What it loses is
+- a `native` import (Claude Code, Codex, Grok Build) is admitted. What it loses is
   reported in its coverage, not refused, so the archived resume of those
   sessions works with the preflight in front of it;
 - a `replay` result, and a lossy `structured_context` result, are refused,

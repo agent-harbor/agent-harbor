@@ -249,6 +249,15 @@ filesystem snapshots (AgentFS / hooks) and uses MSP fork for the chat side.
   workspace**; `muse resume <uuid|name>` resumes a specific one (sessions get an
   allocated, name that can be changed; `/rename`, MSP `session/rename`) [verified help].
 - `muse exec --session-id <uuid>` resumes headlessly [verified offline].
+- Measured on Muse Code 1.4.14 (2026-11-15, against the scripted mock LLM,
+  `llm-api-proxy test-server --agent-type muse` at `--base-url`): `muse exec`
+  creates `sessions/<YYYY>/<MM>/<DD>/<session-uuidv7>/`, and the TUI
+  `muse --base-url <url> --trust-workspace --disable-sandbox --approval-mode
+never resume <uuid>`, given its prompt on the terminal, resumes it: the
+  first model request of the typed turn carries the session's earlier turn.
+  This is the native-id cell of
+  `test_session_supervision_native_resume_history_matrix`, which proves the
+  registry entry `muse/native_cli@1.4.14`.
 - MSP `session/resume` loads a session, optionally from a client view cursor
   (returns only the suffix), with `history` preferences
   (request preference `auto|inline|snapshot|anchored`; the result reports the

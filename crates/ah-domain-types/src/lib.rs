@@ -10,6 +10,7 @@
 //! These types represent the business domain entities and should be
 //! UI-agnostic, reusable across different contexts.
 
+pub mod account_standing;
 pub mod active_proxy;
 pub mod agent;
 pub mod agent_harbor_state;

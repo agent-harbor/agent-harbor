@@ -108,8 +108,12 @@ offered as a remedy ([Remedies.md](Remedies.md)).
   Harbor's limits: research prices and offers with sources and dates, draft
   comparisons and purchase requests, prepare an enrollment or a retirement plan,
   propose a change to the [rental policy](Compute-Remedies.md#rental-policy).
-  Renting itself happens only under that policy. Ordering hardware, signing a
-  contract and retiring a machine are never done by an agent.
+  Renting itself happens only under that policy. Ordering hardware and signing a
+  contract or lease are done by a person, unless the operator granted the
+  session the payment capability and, for a contract or lease, the signing
+  capability, within their limits
+  ([Interactive-Login-Requests.md APR-AREQ4, APR-AREQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5));
+  retiring a machine is never done by an agent.
 - **Without a document.** The review reports the measurements, recommends only
   free remedies, and asks the developer to write the document, citing the guide.
 - **When the evidence outruns the document.** The review says so, recommends
