@@ -40,3 +40,43 @@
   Found while reviewing Fleet Session Archive FSA3, which does not touch
   =ah-recorder='s settings enumeration; the failure reproduces on the clean
   =origin/agents= worktree, so it is not an FSA3 regression.
+
+* Additional evidence, 2026-11-16 (45a1b0231a, the pin at Claude Code 2.1.312)
+
+  The test is reported failing against the current pin
+  (=nix/agent-versions.nix=: =claude-code-default = "2.1.312"=) with the same
+  message for the same marker: "Claude Code 2.1.312 ... no longer carries
+  the marker of 1 settings source(s) ...: the macOS MDM preference domain
+  ("com.anthropic.claudecode")". The test was not re-run for this update:
+  a focused run on a host at load average 130-150 was still compiling
+  dependencies after 25 minutes and was stopped. The byte search below is
+  the measurement, and the test reads exactly that image.
+
+  This settles the question left open above: the Linux build has not
+  carried the literal at either pin, so the cause is the platform, not a
+  version drift. A byte search of both Linux images finds no
+  =com.anthropic.claudecode=. It finds only the =com.anthropic.claude-code.*=,
+  =com.anthropic.claude_code*= and =com.anthropic.claudefordesktop= names, and
+  it does find the other markers (=managed-settings.json= 29 times in 2.1.312,
+  26 in 2.1.272):
+
+  #+begin_example
+  LC_ALL=C grep -a -o 'com\.anthropic\.claude[a-zA-Z.]*' <image> | sort | uniq -c
+  /nix/store/1dz3vjlqynv0qrhr8ym9fn8kflzwnkcd-claude-code-2.1.312/bin/.claude-wrapped
+       20 com.anthropic.claude
+        4 com.anthropic.claudefordesktop
+  /nix/store/yd4w6bkqgzq15g0dsqp5pp2bzwf7160q-claude-code-2.1.272/bin/.claude-wrapped
+       20 com.anthropic.claude
+        4 com.anthropic.claudefordesktop
+  #+end_example
+
+  In =crates/ah-recorder/tests/claude_code_settings_sources.rs= the
+  MDM-domain marker is pushed on every platform (lines 117-120). The
+  managed-preferences directory marker beside it is
+  =#[cfg(target_os = "macos")]= (lines 151-155), and the module
+  (=crates/ah-recorder/src/claude_code_settings.rs=) reads the plist only on
+  macOS. So the first fix proposed above applies: gate the domain marker on
+  macOS like the directory marker. Updating the pin will not help.
+
+  Reproduction:
+  =env -u LD_PRELOAD nix develop .#default --command just test-rust-package-focused ah-recorder -E 'test(=every_enumerated_settings_source_is_still_in_the_pinned_claude_code)'=

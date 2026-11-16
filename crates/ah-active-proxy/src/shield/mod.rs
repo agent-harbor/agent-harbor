@@ -44,7 +44,8 @@ use std::ops::Range;
 
 pub use session::{
     MAX_SHIELD_INPUT_BYTES, Rehydrated, RehydrationRefused, ShieldError, ShieldReport,
-    ShieldSession, TokenKey,
+    ShieldSession, TokenKey, TokenMinter, contains_token, is_token, tokenize_json_with,
+    tokenize_text_with,
 };
 
 /// One department shield pattern.

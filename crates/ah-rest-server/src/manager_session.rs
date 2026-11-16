@@ -242,7 +242,10 @@ pub(crate) async fn turn_of(
                 kind @ (ah_inbox::InboxItemKind::BlockedQuestion
                 | ah_inbox::InboxItemKind::PermissionGate
                 | ah_inbox::InboxItemKind::LoginRequest
-                | ah_inbox::InboxItemKind::ApprovalRequest) => return Ok(Turn::Asked(kind)),
+                | ah_inbox::InboxItemKind::ApprovalRequest
+                | ah_inbox::InboxItemKind::BudgetApprovalRequired) => {
+                    return Ok(Turn::Asked(kind));
+                }
                 // Asking for feedback while it works.
                 ah_inbox::InboxItemKind::AsyncFeedback => {}
             }

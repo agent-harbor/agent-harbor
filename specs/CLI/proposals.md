@@ -196,6 +196,12 @@ DESCRIPTION
   credential brokering exists (`specs/Department-SaaS-Connectors.md`, "The
   interceptor").
 
+  In a `third-party-no-store` session a read-only or write-gated call whose
+  `arguments` carry an `[AH_TKN_<12 hex>]` placeholder (connector data the
+  session's LLM proxy tokenized) is refused with a tool error and is neither
+  forwarded nor held: nothing in that session can restore the placeholder. A
+  forbidden call is refused as before.
+
 OPTIONS
   --extension <NAME>         The connector Extension whose policy governs the
                              tools
@@ -204,6 +210,13 @@ OPTIONS
                              the workspace it recorded for that session. Both
                              launch paths pass the launch's session id. Without
                              it a write-gated call is refused, not held
+  --session-trust-class <CLASS>
+                             trusted-local | third-party-no-store. The launch
+                             passes third-party-no-store under a third-party
+                             grant. AH_THIRD_PARTY_GRANT in the gateway's
+                             environment is a floor: without the flag it
+                             decides, and trusted-local under a grant refuses
+                             to start
   --server <NAME|URL>        The server that holds the proposals (default: this
                              machine's daemon)
 ```

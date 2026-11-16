@@ -2,11 +2,12 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-16
   :recorded: 2026-11-16
   :observed_in: AppImage/type2-runtime release 20251108 (dd6cebe, the runtime of electron-builder-binaries appimage@1.0.3), main fedfad5 and our fork a7e83f3 as built by nix/appimage-runtime.nix; the x64 AppImage 0.6.17 built by electron-builder 26.18.1 with our toolset (sha256 e2a668d0bca677cbe8b6a6af7279ac97510cace986141e5016175c2bc4b6677f) in just test-linux-appimage-runtime-incus
   :area: upstream: AppImage/type2-runtime src/runtime/runtime.c (rm_recursive) linked with musl; ours: specs/Agent-Harbor-GUI.md facts A16 and D8, rule 6, and the Incus test's extract-mode check
-  :upstream: not filed
+  :upstream: not filed; the pull request is prepared as upstream-patches/type2-runtime-remove-extract-and-run-directory/ and waits for a named reviewer's approval
   :END:
 
 * Observed
@@ -71,6 +72,41 @@
   2. Accept the leftover directory until upstream fixes it, and amend A16,
      D8, rule 6's text and the Incus check accordingly.
 
+* Decision and fix (2026-11-16)
+
+  The operator chose option 1 on 2026-11-16 (Zahary Karadjov): fix it in our
+  fork with a regression test, and offer it upstream as a second small pull
+  request, separate from the teardown one. Spec: specs/Agent-Harbor-GUI.md
+  § "Our own AppImage runtime (design D)", change 3 (second fix), D8, the A16
+  row, Tests ("Extract-and-run cleanup test"), "The upstream pull requests";
+  specs/Packaging.md correspondingly (BPP-M2i Spec Changes).
+
+  - The regression test came first:
+    =tests/appimage_runtime_extract_cleanup_test.py=
+    (=just test-appimage-runtime-extract-cleanup=), six cases in a private
+    TMPDIR. It failed on the then pinned a7e83f3 and on the unpatched fedfad5
+    build: five cases (all but =NO_CLEANUP=) left the extraction or reported
+    nothing.
+  - The fix (agent-harbor/type2-runtime f7c8a55b505c on fedfad5, branch
+    =remove-extract-and-run-directory=): =rm_recursive= passes =nftw= an
+    =fd_limit= of =PATH_MAX / 2=, because musl also reads the limit as the
+    number of levels it descends (=do_nftw= recurses with =fd_limit - 1=
+    and does not descend at 0), while glibc 2.42 (=io/ftw.c=) treats it as
+    the number of open directory streams; and the callback returns 1 when
+    =remove= or =rmdir= fails, as it already does for =FTW_NS= and =FTW_DNR=,
+    so the failure is reported (status 127 after a child that exited 0).
+    Mutations, each killed by the intended case: only the =fd_limit= change
+    leaves =removal-fails= silent; =fd_limit= 1 fails =tree= (48 levels).
+  - Our pin, agent-harbor-runtime 54e022d9a6a5, carries it after the
+    teardown fix. With it the test passes; the control still fails five
+    cases.
+  - Upstream: prepared, not submitted, as
+    upstream-patches/type2-runtime-remove-extract-and-run-directory/ (its
+    series adds =tests/test-extract-and-run-cleanup.sh=; =verify.sh=: the
+    unpatched build and the 20251108 release binary fail five of six cases,
+    the patched build passes all). Prior art: none (NOTES.md); #157 would
+    interact (recorded in PR.md).
+
 * Evidence
 
   - The Incus run: .result/test-logs/appimage-runtime-incus-designd-2
@@ -78,3 +114,13 @@
     evidence/logs/gui-extract-argument.log).
   - The minimal reproduction and the strace: the BPP-M2i scratchpad, dd/ex
     (u.AppImage and strace2.txt for fedfad5, stock.AppImage for 20251108).
+
+* Resolution (2026-11-16)
+
+  Resolved on our side: our runtime (agent-harbor/type2-runtime 54e022d9a6a5)
+  removes the directory. =just test-appimage-runtime-extract-cleanup= passes
+  (control fails five of six cases), and the full Incus run on the x64 image
+  sha256 21a2ad30... passed all 370 checks, its extract-mode "quitting
+  removes the GUI's own extraction only" checks included
+  (.result/test-logs/appimage-runtime-incus-75zcnnzy). Upstream: the PR
+  bundle waits for a named reviewer's approval; nothing is filed.

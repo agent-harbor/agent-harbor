@@ -19,6 +19,12 @@ manager-feed-poc = []
 # The shared limit-header table and model of the account limits dashboard
 # (passive recording of provider limit headers, `src/account_limits.rs`).
 ah-account-limits = { workspace = true }
+# Department SaaS Connectors M7f (decision E): the department shield pattern
+# registry and its JSON walk (`ah_active_proxy::shield`). A session's
+# connectors' `shield_patterns` run in this proxy's request path and mint into
+# the one `PlaceholderMap` the secret engine uses (`src/request_shield.rs`).
+# Default features only: no exporter is linked.
+ah-active-proxy = { workspace = true }
 # The breakage report contract (milestone AL22): the events the limit
 # recorder hands the daemon's outbox route (`src/breakage_outbox.rs`).
 # Default features only (pure: no I/O); the outbox and the sender are the

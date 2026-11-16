@@ -142,6 +142,14 @@ let
   # (`<stateDir>/postgresql/<major>`; the leaf is created by services.postgresql).
   postgresParent = "${cfg.stateDir}/postgresql";
 
+  # The hub's own database in single-owner PostgreSQL mode: the local socket,
+  # peer authentication as the hub's role, no password anywhere. `ah server
+  # start` selects the mode from this variable alone
+  # (specs/CLI/server.md, ENVIRONMENT (hub database)).
+  pgCfg = config.services.agent-harbor.postgresql;
+  postgresView = "/run/ah-postgresql";
+  hubPostgresUrl = "postgresql:///${pgCfg.database.name}?host=/run/postgresql&port=${toString pgCfg.database.port}&user=${pgCfg.database.user}";
+
   # Runs as root before the hub starts (`+` prefix): re-asserts the layout and
   # refuses a data volume that is not mounted. Idempotent, so a volume attached
   # after boot, a restored backup or a hand-made directory is brought back to
@@ -357,9 +365,13 @@ in
           `postgresql` (10-250 executors): provisions
           `services.agent-harbor.postgresql` (PostgreSQL 16, PgBouncer,
           pgBackRest) with its data under `<stateDir>/postgresql/16` and
-          orders the hub after it. The hub's own state (`daemon.sqlite`)
-          stays SQLite until `ah server start` can run its main database on
-          PostgreSQL; see the spec's "Database Profile Selection" amendment.
+          orders the hub after it. The hub's own state (what `daemon.sqlite`
+          holds on the SQLite profile) lives in that PostgreSQL, in the
+          single-owner PostgreSQL mode `AH_HUB_POSTGRES_URL` selects: one
+          owner, API-key authentication, no JWT tenancy, over the local
+          socket with `peer` authentication as the hub's account (a role and
+          a database named for it). See the spec's "Single-owner PostgreSQL
+          mode".
         '';
       };
 
@@ -651,10 +663,49 @@ in
       # a certificate and key, which an appliance has none of on first boot.
       # An operator exposing PostgreSQL can set this back to true with paths.
       database.enableSSL = lib.mkDefault false;
-      database.dataDir = lib.mkDefault "${postgresParent}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
+      # The hub's own database, in single-owner PostgreSQL mode
+      # (specs/One-Click-Cloud-Launchers.md § Single-owner PostgreSQL mode):
+      # a role and a database named for the hub's account, the role the
+      # database's owner, authenticated by `peer` over the local socket.
+      database.name = lib.mkDefault cfg.user;
+      database.user = lib.mkDefault cfg.user;
+      database.peerAuthUsers = [ config.services.agent-harbor.postgresql.database.user ];
+      # The cluster is physically `<stateDir>/postgresql/<major>` on the volume,
+      # but the volume's root is the hub account's private 0700 directory, which
+      # `postgres` cannot traverse. PostgreSQL sees that directory through a
+      # bind mount in its own unit's mount namespace (BindPaths below), at a
+      # path whose parents it can traverse, so the volume's modes stay as
+      # specified.
+      database.dataDir = lib.mkDefault "${postgresView}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
     };
     systemd.services.postgresql = lib.mkIf (cfg.database.backend == "postgresql") {
       unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      requires = [ "ah-hub-postgres-dir.service" ];
+      after = [ "ah-hub-postgres-dir.service" ];
+      serviceConfig.BindPaths = [ "${postgresParent}:${postgresView}" ];
+    };
+
+    # systemd-tmpfiles runs before the data volume is mounted (a volume that
+    # attaches later, as a cloud block device does), so the directories its
+    # rules create land on the root file system and are hidden by the mount.
+    # PostgreSQL's unit sandbox (ReadWritePaths= on its data directory) cannot
+    # even set up its mount namespace when that directory is missing, so,
+    # as the hub's own pre-start script does for the hub's hierarchy, the
+    # directories are asserted here, after the mount and before PostgreSQL.
+    systemd.services.ah-hub-postgres-dir = lib.mkIf (cfg.database.backend == "postgresql") {
+      description = "Agent Harbor hub: PostgreSQL data directory on the volume";
+      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      before = [ "postgresql.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        install -d -m 0700 -o postgres -g postgres ${postgresParent}
+        install -d -m 0700 -o postgres -g postgres ${postgresParent}/${pgCfg.package.psqlSchema}
+        # The mount point of the bind mount (a tmpfs path, gone every boot).
+        install -d -m 0711 ${postgresView}
+      '';
     };
 
     # The first-boot generation of the bootstrap token: the durable identity
@@ -776,6 +827,9 @@ in
         RUST_LOG = lib.mkDefault "info";
       }
       // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; }
+      // lib.optionalAttrs (cfg.database.backend == "postgresql") {
+        AH_HUB_POSTGRES_URL = hubPostgresUrl;
+      }
       // lib.optionalAttrs cfg.bootstrap.enable bootstrapEnvironment
       // lib.optionalAttrs (cfg.gatewayUrl != null) { AH_EXECUTOR_GATEWAY_URL = cfg.gatewayUrl; }
       // cfg.environment;

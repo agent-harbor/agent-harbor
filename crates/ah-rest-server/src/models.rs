@@ -2817,6 +2817,7 @@ impl DatabaseSessionStore {
             SessionStatus::Finished => "finished".to_string(),
             SessionStatus::Reclaimed => "reclaimed".to_string(),
             SessionStatus::Interrupted => "interrupted".to_string(),
+            SessionStatus::PausedByBudget => "paused_by_budget".to_string(),
         }
     }
 
