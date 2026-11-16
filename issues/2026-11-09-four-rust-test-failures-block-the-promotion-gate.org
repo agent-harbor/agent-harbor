@@ -1319,3 +1319,56 @@
    unchanged -- the ten required contexts -- but *merging #663 while this is
    red ships 19 refused statements past a gate whose spec says it blocks the
    merge*, and I am not doing that silently.
+
+** Who can bind it: not infra, and nothing reconciles it afterwards
+
+   Measured and reported by infra-fc, who I asked whether =dev=/=stable=
+   protection was theirs to edit. It is not, and the answer makes the
+   "branch-protection setting ... outside this repository" in the workflow
+   header concrete.
+
+   *infra's Terraform governs =metacraft-labs= only.* All four roots under
+   =terraform/github/= are =metacraft-*-prod=; the governance root carries a
+   single org literal, ="metacraft-labs"=, fed from =metacraft-org.json=;
+   =grep 'repository = "agent-harbor"' terraform/= is empty. This repository
+   is not a managed object anywhere in infra. So there is no infra change that
+   can wire =migration-promotion-gate= into =dev=: it is a manual setting in
+   agent-harbor's own configuration, by whoever holds admin there.
+
+   infra's governance root had already reached this for the sibling repository,
+   and its =DEFERRED.md= names the failure mode better than I did. On
+   =agent-harbor/agent-harbor-pm=:
+
+   #+begin_quote
+   already carries exactly the ruleset shape =mainline-protection.nix=
+   computes for the spec class, created by hand. So the protection is correct
+   and the *gap is ownership*: Terraform neither owns nor reconciles it, so
+   nothing detects it being weakened or deleted
+   #+end_quote
+
+   recorded there as "unchanged and still out of reach". So this is not a new
+   discovery: it is a known gap, previously hit on a sibling repository, that
+   nobody has been able to close.
+
+*** The generalisable finding, which is infra-fc's and better than mine
+
+    I had framed this as one gate that was never wired in. The shape is
+    org-wide:
+
+    | org                  | required-check sets      | an unbound gate is                        |
+    |----------------------+--------------------------+-------------------------------------------|
+    | =metacraft-labs=     | Terraform-expressed      | drift that something detects and reconciles |
+    | =agent-harbor=       | nothing reconciles them  | invisible, with no owner                  |
+    | =blocksense-network= | nothing reconciles them  | invisible, with no owner                  |
+
+    A workflow header reading "making it required is a setting outside this
+    repository" therefore *has an owner in one org and none in the other two*.
+    The same gate copied into a =metacraft-labs= repository would be wired in
+    and would stay wired; copied into these two it silently is not, and
+    nothing ever says so. PR #663 is a symptom of that asymmetry rather than
+    an instance of someone forgetting a checkbox.
+
+    It also changes what "wire it in" costs: the change is manual and
+    *unreconciled*, so nothing will notice it later being weakened or removed
+    -- which is an argument for treating the asymmetry rather than only this
+    gate.
