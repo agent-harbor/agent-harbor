@@ -1,0 +1,102 @@
+#+TITLE: The registry's dangling-tool-call declarations predate the agent versions the registry tests
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 46e0b972ea (the M2 P8 tree of the Agent Session Supervision plan)
+  :area: crates/ah-recovery-capability/src/registry.rs (=dangling=), crates/ah-domain-types/src/agent.rs (=interrupted_subagent_resume_behavior=)
+  :END:
+
+* Observed
+
+  Every native-CLI entry takes its =dangling_tool_calls= declaration from
+  one table, =dangling= in =registry.rs=. That table copies
+  =AgentSoftware::interrupted_subagent_resume_behavior=, last verified on
+  2026-04-30 against older releases than the entries it is attached to.
+
+  - opencode is declared =SessionCorrupts= on the evidence of opencode
+    1.2.27 (anomalyco/opencode#21326). The tested entry is 1.14.31, which
+    handles an unfinished call in two places. When a turn stops, its
+    =SessionProcessor.cleanup= stores every unfinished tool part as
+    =status: "error"=, =error: "Tool execution aborted"=,
+    =metadata.interrupted: true=: that is the form a 1.14.31 session holds
+    on disk, and the form the P8 writer writes. When a request is built, its
+    =toModelMessage= sends a part still stored as =pending= or =running= as
+    an =output-error= with the text =[Tool execution was interrupted]=, and
+    a stored =error= part as an =output-error= with the part's own =error=
+    text. So a 1.14.31 session that holds a dangling call does not reach the
+    provider with the call unanswered. Read on 2026-11-16 from
+    =/nix/store/82wxs7364ihakgh68a5djgzm15hwc2j8-opencode-baseline-1.14.31/bin/opencode=.
+  - Gemini CLI, Qwen Code and Grok Build are declared =NotApplicable=. The
+    domain enum documents that value as "Agent does not support resume or
+    sub-agents", and all three resume (the registry's own resume recipes).
+    Nothing in the registry records how any of the three treats a dangling
+    call on resume. Their installed releases do handle one:
+    - Gemini CLI 0.40.1 records a cancelled call as status =cancelled= with
+      the =functionResponse= error =[Operation Cancelled] <reason>=
+      (=ToolExecutor.createCancelledResult=, bundled =chunk-3U3NH6ER.js=).
+    - Qwen Code 0.23.4 answers every unanswered =functionCall= on resume
+      (=startChat= runs =repairOrphanedToolUseTurns=) with a synthetic
+      =functionResponse= whose =error= is =ORPHAN_TOOL_USE_REPAIR_REASON=,
+      "Tool execution result was not recorded — likely interrupted by
+      network failure, abort, or process exit. Treat as failure and retry if
+      needed." (bundled =chunks/chunk-DCRVSIK6.js= of
+      =/nix/store/x3kf7j7f92qkmmxiqr1cz3n7q1cxgmvd-qwen-code-0.23.4=). That
+      is closer to =SynthesizeAbortedResult= than to anything else declared.
+    - Grok Build 0.2.82 logs "Repaired dangling tool calls in initial
+      conversation (likely from a previous crash)" (=xai-chat-state=), so it
+      repairs one itself; the binary's strings do not establish the form of
+      the repair.
+  - The doc comment of =interrupted_subagent_resume_behavior= still says
+    "For AHR → session file conversion, always synthesize error results for
+    dangling tool calls to ensure compatibility with all agents". M2 P8
+    replaced that with per-agent handling (Agent-Session-Supervision.md
+    §7.3, "Dangling tool calls").
+
+  The M2 P8 writers follow the declarations as they stand. opencode's writer
+  closes the call in the form opencode 1.14.31 stores, which is correct
+  whether or not 1.14.31 still corrupts. The three =NotApplicable= agents
+  fall back to the provisional rule of Agent-Session-Supervision.md §7.3:
+  Gemini CLI's and Qwen Code's writers close the call in the form their
+  installed release establishes, and Grok Build's writer drops it and
+  reports the loss.
+
+  Two older writer paths still synthesize a result for a dangling call, with
+  the text =Tool execution was interrupted=, which is no agent's measured
+  form:
+  - =ClaudeCodeSessionWriter::events_to_entries= adds one for every
+    =tool_use= no =tool_result= answers. Since P8 that cannot happen from a
+    timeline: the writer drops a call with the "no result" marker and emits
+    every other call with its result.
+  - =GrokSessionWriter::trim_values= (=trim_session_file=, trimming a native
+    =chat_history.jsonl= at an event index) adds one for every call the cut
+    separates from its result, and =events_to_values= runs the same pass
+    (unreachable there, like Claude Code's). No production code calls
+    =trim_session_file= (only tests do), and no AHR import reaches it, so
+    the "never invent a result" rule of §7.3 is not violated on M2's import
+    path; a native trim that cuts a call from its result would still invent
+    one.
+
+* Expected
+
+  Agent-Session-Supervision.md §6 requires each registry entry's
+  declarations to describe the version range it was tested on. §7.3,
+  "Dangling tool calls", has each writer follow the target's declaration. A
+  declaration measured on an older release, or one that says an agent does
+  not resume when it does, does not meet that.
+
+  Proposed: measure each tested entry's dangling-call behavior on the
+  entry's own version (a session killed while a tool runs, then resumed
+  against the mocked LLM, as the 2.1.77 Claude Code observation was made).
+  Then declare the result per entry, with that evidence, and add the
+  missing value for "the agent closes the call itself" if one is needed.
+  Changing the declarations changes the entries' revision digests, so it is
+  a registry migration. Remove the two synthesizing paths above, or make
+  the Grok trim follow =GrokSessionWriter::DANGLING_TOOL_CALLS=, before any
+  production code trims a native session.
+
+* Related
+
+  - Search: =grep -ril dangling issues/= on origin/agents (2026-11-16)
+    found no issue about the declarations.
