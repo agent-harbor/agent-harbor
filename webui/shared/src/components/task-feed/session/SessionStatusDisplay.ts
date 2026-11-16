@@ -47,8 +47,11 @@ export const getStatusDisplay = (status: SessionStatus | string): StatusDisplayI
       return { icon: '●', color: 'text-status-warning', bg: 'bg-status-warning/10' };
     case 'provisioning':
       return { icon: '●', color: 'text-brand-primary', bg: 'bg-brand-light' };
+    // A budget pause (`paused_by_budget`) is a pause; its banner and approval
+    // actions are the session view's (Spend-Circuit-Breakers M5).
     case 'pausing':
     case 'paused':
+    case 'paused_by_budget':
       return { icon: '⏸', color: 'text-status-active', bg: 'bg-status-active/10' };
     case 'resuming':
       return { icon: '●', color: 'text-brand-primary', bg: 'bg-brand-light' };
