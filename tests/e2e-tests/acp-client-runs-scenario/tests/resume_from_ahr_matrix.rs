@@ -15,7 +15,10 @@
 //! # Test Flow (per agent)
 //!
 //! 1. **Record phase**: Run mock-agent through a scenario via the REST server
-//!    and keep the session's `events.ahr`.
+//!    and keep the session's `events.ahr`. The cell imports the
+//!    interrupted-turn fixture made from it (`interrupted_turn_fixture`): the
+//!    recording with one more tool call at its end that has no result, a
+//!    dangling call.
 //! 2. **Import** the AHR through the production `ah session resume-ahr
 //!    --no-launch`: the AHR reader of `ah session export` and the target's
 //!    production `AgentSessionWriter`, under its versioned
@@ -30,7 +33,16 @@
 //!    (`acp_client_runs_scenario::resume_cells`); the test adds only the
 //!    agent's one-turn mode and the mocked endpoint's address.
 //! 5. **Verify** the first LLM request carries the required history markers
-//!    (the first prompt, file and tool names, the last turn) and tool history.
+//!    (the first prompt, file and tool names, the last turn) and tool history,
+//!    and, in the native resume history matrix, that the dangling call reaches
+//!    the agent as its registry entry declares (`dangling_tool_calls`):
+//!    absent where the production writer drops it (Claude Code and goose drop
+//!    a dangling call themselves; Grok Build declares nothing and has no
+//!    sourced interrupted form, so its writer drops it and reports the loss),
+//!    and answered by exactly the agent's own interrupted result where the
+//!    writer closes it (Codex `aborted`, opencode `Tool execution aborted`,
+//!    Gemini CLI `[Operation Cancelled] Operation cancelled.`, Qwen Code its
+//!    orphaned-call repair error), never by a successful one.
 //!
 //! OpenCode's import fills the empty store the installed `opencode` migrates
 //! itself (`ah_agents::opencode_session::schema_template_from_binary`), the
@@ -1096,6 +1108,249 @@ fn first_request_payload(log_content: &str) -> std::result::Result<serde_json::V
 }
 
 // ---------------------------------------------------------------------------
+// The interrupted turn: a dangling tool call in the imported AHR
+// ---------------------------------------------------------------------------
+
+/// The marker in the arguments of the dangling call the interrupted-turn
+/// fixture appends ([`interrupted_turn_fixture`]); nothing else in the
+/// recording or the resume carries it.
+const DANGLING_CALL_MARKER: &str = "AHR-DANGLING-CALL-6d1f";
+
+/// The interrupted-turn fixture every AHR-import cell imports: a copy of the
+/// recorded `events.ahr` whose last turn ends with one more tool call, a
+/// `ToolUse` the recording holds no `ToolResult` for, as when the session
+/// stops while the tool runs. It is written next to `recorded`, with the
+/// recorder's own writer; the recorded history before it is unchanged, so
+/// every required history marker is still in it.
+///
+/// The AHR reader keeps that call with the reserved "no result" marker, and
+/// the target's production writer handles it as the agent's registry entry
+/// declares ([`expected_dangling_outcome`]).
+fn interrupted_turn_fixture(recorded: &Path) -> Result<PathBuf> {
+    use ah_recorder::format::{RecAgentEvent, session_event_kind_tag};
+    use ah_recorder::{AhrReader, AhrWriter, Record, WriterConfig};
+
+    let target = recorded.with_file_name("interrupted-turn.ahr");
+    let records = AhrReader::new(recorded)
+        .with_context(|| format!("open {}", recorded.display()))?
+        .read_all_records()
+        .with_context(|| format!("read {}", recorded.display()))?;
+    let next_event = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::AgentEvent(event) => Some(event.event_idx),
+            _ => None,
+        })
+        .max()
+        .context("the recording has no agent events")?
+        + 1;
+    let last_ts = records.iter().map(Record::ts_ns).max().unwrap_or(0);
+    let call = ApiSessionEvent::ToolUse(ah_rest_api_contract::SessionToolUseEvent {
+        tool_name: b"runCmd".to_vec(),
+        tool_args: serde_json::to_vec(&serde_json::json!({
+            "cmd": format!("printf {DANGLING_CALL_MARKER}"),
+            "description": "Run the interrupted command",
+        }))?,
+        tool_execution_id: b"ahr-dangling-call-6d1f".to_vec(),
+        status: SessionToolStatus::Started,
+        timestamp: Utc::now().timestamp().max(0) as u64,
+    });
+    let tag = session_event_kind_tag(&call);
+    let payload = serde_json::to_vec(&call)?;
+    let mut writer = AhrWriter::create(&target, WriterConfig::default())
+        .with_context(|| format!("create {}", target.display()))?;
+    for record in records {
+        writer.append_record_sync(record).context("copy a recorded record")?;
+    }
+    writer
+        .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+            last_ts + 1,
+            next_event,
+            tag,
+            payload,
+        )))
+        .context("append the dangling call")?;
+    writer.finalize().context("finalize the interrupted-turn AHR")?;
+    Ok(target)
+}
+
+/// What the first resumed request must show of the dangling call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DanglingOutcome {
+    /// The call is not in the request: the agent drops a dangling call.
+    Absent,
+    /// The call is in the request, answered by exactly the result the
+    /// agent itself gives an interrupted call.
+    ClosedWith(&'static str),
+}
+
+/// The outcome `software`'s registry entry declares for a dangling call,
+/// through its production writer's handling, which must follow that
+/// declaration (`DanglingCallHandling::follows`): absent when the writer
+/// drops it, closed with the agent's own interrupted result when it closes
+/// it.
+fn expected_dangling_outcome(
+    software: AgentSoftware,
+    selection: &ah_recovery_capability::Selection<'_>,
+) -> Result<DanglingOutcome> {
+    use ah_agents::session_writer_registry::{DanglingCallHandling, production_writer_fidelity};
+
+    let agent_type = CoreAgentType::from_software(software)
+        .with_context(|| format!("{software:?} has no agent type"))?;
+    let handling = production_writer_fidelity(&agent_type)
+        .with_context(|| format!("{software:?} has no production writer"))?
+        .dangling_tool_calls;
+    let declared = selection.capability.dangling_tool_calls.behavior;
+    anyhow::ensure!(
+        handling.follows(declared),
+        "{software:?}'s writer handles a dangling call as {handling:?}, but the selected entry \
+         declares {declared:?}"
+    );
+    Ok(match handling {
+        DanglingCallHandling::Dropped => DanglingOutcome::Absent,
+        DanglingCallHandling::ClosedAsInterrupted { .. } => {
+            DanglingOutcome::ClosedWith(match software {
+                AgentSoftware::Codex => ah_agents::CodexSessionWriter::ABORTED_CALL_OUTPUT,
+                AgentSoftware::Opencode => ah_agents::OpenCodeSessionWriter::ABORTED_TOOL_ERROR,
+                AgentSoftware::Gemini => ah_agents::GeminiSessionWriter::CANCELLED_CALL_ERROR,
+                AgentSoftware::Qwen => ah_agents::QwenSessionWriter::ORPHANED_CALL_ERROR,
+                other => {
+                    anyhow::bail!("{other:?} closes a dangling call in no form this matrix knows")
+                }
+            })
+        }
+    })
+}
+
+/// The first logged request that carries the recorded history (every
+/// required history marker): the resumed request the dangling call is
+/// judged on. OpenCode may send a title request before it.
+fn history_request_payload(log_path: &Path) -> Result<serde_json::Value> {
+    let log = std::fs::read_to_string(log_path)
+        .with_context(|| format!("read {}", log_path.display()))?;
+    serde_json::Deserializer::from_str(&log)
+        .into_iter::<serde_json::Value>()
+        .flatten()
+        .filter(|value| value.get("type").and_then(serde_json::Value::as_str) == Some("request"))
+        .filter_map(|value| {
+            value
+                .get("request")
+                .or_else(|| value.get("payload"))
+                .or_else(|| value.get("body"))
+                .cloned()
+        })
+        .find(|payload| {
+            let text = payload.to_string();
+            REQUIRED_HISTORY_MARKERS.iter().all(|marker| text.contains(marker))
+        })
+        .context("no logged request carries the recorded history")
+}
+
+/// Every JSON object in `value`, depth first.
+fn json_objects(value: &serde_json::Value) -> Vec<&serde_json::Map<String, serde_json::Value>> {
+    let mut found = Vec::new();
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Object(map) => {
+                found.push(map);
+                stack.extend(map.values());
+            }
+            serde_json::Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The keys under which the request formats the cells speak name a tool
+/// call, on the call and on the result that answers it: Anthropic
+/// (`id`/`tool_use_id`), OpenAI chat (`id`/`tool_call_id`), OpenAI Responses
+/// (`call_id`), Gemini (`id` on `functionCall`/`functionResponse`).
+const TOOL_CALL_ID_KEYS: &[&str] = &["id", "call_id", "tool_call_id", "tool_use_id", "toolCallId"];
+
+/// Check the dangling call's outcome in the request that carries the
+/// recorded history, and describe it. `Absent`: the marker is nowhere in
+/// the request. `ClosedWith(text)`: the call is in the request, and an item
+/// that names the same call (by its id, or for a format without ids by the
+/// call's name) and does not repeat its arguments carries `text`, so the
+/// call is answered by the agent's interrupted result and by no successful
+/// one.
+fn verify_dangling_call_outcome(
+    request: &serde_json::Value,
+    expected: DanglingOutcome,
+) -> Result<String> {
+    let carries = |map: &serde_json::Map<String, serde_json::Value>, text: &str| {
+        serde_json::Value::Object(map.clone()).to_string().contains(text)
+    };
+    let objects = json_objects(request);
+    let calls: Vec<_> = objects.iter().filter(|map| carries(map, DANGLING_CALL_MARKER)).collect();
+    match expected {
+        DanglingOutcome::Absent => {
+            anyhow::ensure!(
+                !request.to_string().contains(DANGLING_CALL_MARKER),
+                "the agent drops a dangling call, but the resumed request carries it"
+            );
+            Ok("dangling call absent from the resumed request".to_string())
+        }
+        DanglingOutcome::ClosedWith(text) => {
+            anyhow::ensure!(
+                !calls.is_empty(),
+                "the dangling call is closed for this agent, but the resumed request does not \
+                 carry it"
+            );
+            let ids: Vec<&str> = calls
+                .iter()
+                .flat_map(|map| TOOL_CALL_ID_KEYS.iter().filter_map(|key| map.get(*key)))
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            let names: Vec<&str> = calls
+                .iter()
+                .filter_map(|map| map.get("name").and_then(serde_json::Value::as_str))
+                .collect();
+            let answers: Vec<_> = objects
+                .iter()
+                .filter(|map| !carries(map, DANGLING_CALL_MARKER))
+                .filter(|map| {
+                    TOOL_CALL_ID_KEYS.iter().any(|key| {
+                        map.get(*key)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|id| ids.contains(&id))
+                    })
+                })
+                .collect();
+            let answers = if answers.is_empty() && ids.is_empty() {
+                objects
+                    .iter()
+                    .filter(|map| !carries(map, DANGLING_CALL_MARKER))
+                    .filter(|map| {
+                        map.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| names.contains(&name))
+                            && carries(map, text)
+                    })
+                    .collect()
+            } else {
+                answers
+            };
+            anyhow::ensure!(
+                !answers.is_empty(),
+                "the resumed request carries the dangling call (ids {ids:?}, names {names:?}) \
+                 but no result that answers it"
+            );
+            anyhow::ensure!(
+                answers.iter().all(|map| carries(map, text)),
+                "the dangling call is answered by {answers:?}, not by the agent's interrupted \
+                 result {text:?}"
+            );
+            Ok(format!(
+                "dangling call closed in the resumed request with {text:?} (ids {ids:?})"
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The production path every arm resumes through
 // ---------------------------------------------------------------------------
 //
@@ -1134,6 +1389,10 @@ struct ResumedSession {
     import: ProductionImport,
     /// The argv the agent was launched with (after the program).
     argv: Vec<String>,
+    /// The first resumed request that carries the recorded history
+    /// ([`history_request_payload`]), on which the cell judges the dangling
+    /// call of the interrupted turn.
+    history_request: serde_json::Value,
 }
 
 /// One import into `agent` (an `ah session resume-ahr --agent` value).
@@ -1564,6 +1823,23 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
         &resumed.import.native_session_id,
     )?;
     let _ = writeln!(report, "resume=delivered the recorded history");
+    // The interrupted turn: the dangling call reaches the agent as its
+    // registry entry declares.
+    let expected = expected_dangling_outcome(software, &selection)?;
+    let _ = writeln!(report, "dangling_expected={expected:?}");
+    match verify_dangling_call_outcome(&resumed.history_request, expected) {
+        Ok(outcome) => {
+            let _ = writeln!(report, "dangling={outcome}");
+        }
+        Err(error) => {
+            return native_resume_gap(
+                report,
+                software,
+                "dangling_call_mishandled",
+                &format!("{error:#}"),
+            );
+        }
+    }
     require_supported_by_matrix(
         report,
         software,
@@ -1593,6 +1869,11 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
 /// session the agent created, not AHR history. An agent this matrix has no
 /// native-id arm for, and an entry not `Supported` by this test, fail the
 /// cell as reported gaps.
+///
+/// A native-id cell has no interrupted-turn case: Agent Harbor writes
+/// nothing for the agent, so there is no dangling call an import could
+/// preserve or lose. A dangling call in a session the agent created is
+/// handled by the agent's own resume, which this cell does not change.
 async fn run_native_id_resume_cell(software: AgentSoftware) -> Result<()> {
     init();
     let log_path = resume_test_log_path(&format!("native-id-resume-{}", software.cli_arg()));
@@ -2810,6 +3091,7 @@ async fn run_resume_from_ahr_claude_code_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import, into the isolated Claude Code store.
     let resume_dir = tempfile::tempdir()?;
@@ -2916,7 +3198,11 @@ async fn run_resume_from_ahr_claude_code_impl(
         verification_passed,
         "Claude Code first resumed request did not contain the exact AHR-derived history: {detail}"
     );
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 /// Level 3 test body: record a session via AHR, import it into Codex through
@@ -2939,6 +3225,7 @@ async fn run_resume_from_ahr_codex_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import, into the isolated Codex store.
     let resume_dir = tempfile::tempdir()?;
@@ -3059,7 +3346,11 @@ async fn run_resume_from_ahr_codex_impl(
         verification_passed,
         "Codex first resumed request did not contain the exact AHR-derived history: {detail}"
     );
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3166,6 +3457,7 @@ async fn run_resume_from_ahr_goose_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import of the AHR into goose's store.
     let resume_dir = tempfile::tempdir()?;
@@ -3326,7 +3618,11 @@ async fn run_resume_from_ahr_goose_impl(
         "Goose first resumed request did not contain the exact AHR-derived history: {detail}"
     );
 
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3423,6 +3719,7 @@ async fn run_resume_from_ahr_opencode_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import of the AHR into opencode's store, the
     // single `<XDG_DATA_HOME>/opencode/opencode.db` the binary reads when its
@@ -3670,7 +3967,11 @@ async fn run_resume_from_ahr_opencode_impl(
         log_size,
     );
 
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 /// The `(providerID, modelID)` every message of the opencode store at
@@ -4017,6 +4318,7 @@ async fn run_resume_from_ahr_gemini_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import of the AHR as a gemini auto-session.
     let resume_dir = tempfile::tempdir()?;
@@ -4199,7 +4501,11 @@ async fn run_resume_from_ahr_gemini_impl(
         );
     }
 
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 /// SW3 resume matrix for Gemini — one sub-test per version listed in
@@ -4346,6 +4652,7 @@ async fn run_resume_from_ahr_qwen_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import of the AHR as a qwen native record log.
     let resume_dir = tempfile::tempdir()?;
@@ -4519,7 +4826,11 @@ async fn run_resume_from_ahr_qwen_impl(
         "No Qwen resumed request contained the exact AHR-derived history: {detail}"
     );
 
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 /// SW4 resume matrix for Qwen — one sub-test per version listed in
@@ -4655,6 +4966,7 @@ async fn run_resume_from_ahr_grok_impl(
     let (ahr_events, _capture_dir, ahr_path) =
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", started).await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     let resume_dir = tempfile::tempdir()?;
     let home = resume_dir.path().join("home");
@@ -4841,7 +5153,11 @@ async fn run_resume_from_ahr_grok_impl(
             !first.to_string().contains(GROK_OTHER_SESSION_MARKER),
             "Grok's first resumed request carries the other session's turn"
         );
-        Ok(ResumedSession { import, argv })
+        Ok(ResumedSession {
+            import,
+            argv,
+            history_request: history_request_payload(&request_log)?,
+        })
     }
     .await;
     let _ = writeln!(arm_log, "outcome={:?}", outcome.as_ref().map(|_| ()));
