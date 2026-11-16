@@ -27,11 +27,14 @@ pub(super) async fn require_install(
     network: &str,
     id: i64,
 ) -> Result<ChatOrgInstall, ServerError> {
+    // The lookup runs in the tenant's own signed transaction on the hosted
+    // plane (`ChatOrgInstallStore::get_in_org`), so another organization's
+    // install is never read, and is `None` exactly like a missing one.
     state
         .chat_org_installs
-        .get_by_id(id)
+        .get_in_org(tenant.org_id().as_str(), id)
         .await
-        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_by_id: {e}")))?
+        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_in_org: {e}")))?
         .filter(|install| {
             install.org_id == tenant.org_id().as_str() && install.channel_type == network
         })

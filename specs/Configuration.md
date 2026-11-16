@@ -3551,6 +3551,14 @@ min-length = 8           # ignore trivially short/low-entropy declared values
 only in proxy memory; they are never written to AHR records (only the tokenized form
 is persisted) and never appear in logs or events.
 
+**Connector shield patterns are not a key here.** A session's Department SaaS
+connectors bring their own `shield_patterns` (financial identifiers, contact and
+signatory PII). The launch passes their union to the session's LLM proxy as
+`--shield-department-pattern <name>` flags, separate from the `patterns` backstop
+toggle; with any of them the proxy shields in `strict` mode even when `mode` is
+`off`, and a launch whose LLM traffic would not pass through the proxy is refused
+(see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
+
 #### Trust-tiered secret-shielding sources
 
 `secrets[]` sources instruct the proxy to **read host secret material into memory**.

@@ -107,6 +107,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
 
@@ -456,6 +457,15 @@ impl Server {
                 notifier.abort_handle(),
             );
         }
+
+        // Spend Circuit-Breakers M5: a session whose recorder reports a
+        // tripped budget is moved to `paused_by_budget` and its approver is
+        // paged (`crate::budget_pause`).
+        let coordinator = crate::budget_pause::start_budget_pause_coordinator(&state);
+        dependency_tasks.push(
+            task_names::BUDGET_PAUSE_COORDINATOR,
+            coordinator.abort_handle(),
+        );
 
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
@@ -5529,6 +5539,7 @@ mod tests {
                 task_names::RATE_LIMIT_WAKE_WORKER,
                 task_names::HISTORY_RETENTION,
                 task_names::PRACTICE_RESOURCES_RECONCILER,
+                task_names::BUDGET_PAUSE_COORDINATOR,
             ]),
             "local Server::new must own exactly these dependency tasks"
         );
@@ -5689,6 +5700,7 @@ mod tests {
                 task_names::HISTORY_RETENTION,
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BRANCH_MAINTENANCE,
+                task_names::BUDGET_PAUSE_COORDINATOR,
             ]),
             "injected local state must own exactly these dependency tasks"
         );

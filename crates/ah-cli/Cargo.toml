@@ -408,6 +408,13 @@ ah-account-limits = { workspace = true }
 ah-account-limits-hub = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
+# Department SaaS Connectors M7f: the launch resolves the union of its
+# connectors' `shield_patterns` in the department registry
+# (`ah_active_proxy::shield::resolve_patterns`), so an unknown name refuses the
+# launch, and the Connector Tool Gateway recognises an `[AH_TKN_…]` token in a
+# tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
+# features only; `llm-api-proxy`, which ah-cli already links, links it too.
+ah-active-proxy = { workspace = true }
 ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
@@ -710,6 +717,7 @@ shell-words = "1.1"
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
+  "postgres",
   "any",
 ] }
 syn = { workspace = true }

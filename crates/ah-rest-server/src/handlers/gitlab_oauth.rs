@@ -617,7 +617,7 @@ pub async fn install_gat(
 
     state
         .chat_org_installs
-        .update_install_metadata(install.id, &metadata)
+        .update_install_metadata_in_org(&install.org_id, install.id, &metadata)
         .await
         .map_err(|e| ServerError::Internal(format!("update_install_metadata: {e}")))?;
 
@@ -1301,7 +1301,11 @@ pub async fn webhook_rescue(
 
     state
         .chat_org_installs
-        .update_install_metadata(install.id, &serde_json::Value::Object(metadata_obj))
+        .update_install_metadata_in_org(
+            &install.org_id,
+            install.id,
+            &serde_json::Value::Object(metadata_obj),
+        )
         .await
         .map_err(|e| ServerError::Internal(format!("update_install_metadata: {e}")))?;
 

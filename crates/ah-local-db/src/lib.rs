@@ -173,8 +173,8 @@ impl Error {
 /// Database connection and management.
 pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
-    PostgresConfig, ReadConsistency, RoutedReads, SslMode, TenantTransactionContext,
-    is_lock_timeout_message, migrate_postgres_to_current,
+    PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
+    TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and

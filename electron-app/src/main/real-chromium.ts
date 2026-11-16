@@ -13,11 +13,19 @@
  * would add one (`specs/Email-Login-Link-Forwarding.md` § 4, "Launch and
  * transport").
  *
+ * The automation-tell removal here (dropping `--enable-automation`,
+ * {@link STEALTH_INIT_SCRIPT}, {@link PAGE_VISIBILITY_SPOOF_SCRIPT}) is also
+ * what the browser voice backend applies to its provider runs
+ * (`browser-automation/voice/voice-browser.ts`, the "end-user" posture of
+ * `specs/Voice-Backend-System.md`), together with
+ * {@link AUTOMATION_CONTROLLED_DISABLED_ARG} and the offscreen headed window
+ * ({@link OFFSCREEN_WINDOW_ARGS}, {@link moveWindowOffscreen}).
+ *
  * @see https://playwright.dev/docs/api/class-browsertype#browser-type-launch-persistent-context
  * @module real-chromium
  */
 
-import { chromium, type BrowserContext } from 'playwright';
+import { chromium, type BrowserContext, type Page } from 'playwright';
 
 /**
  * Stealth / "look like an ordinary browser" init script, applied before any
@@ -108,6 +116,99 @@ export const PAGE_VISIBILITY_SPOOF_SCRIPT = (): void => {
   }
 };
 
+/**
+ * Playwright default switches a real-Chromium launch drops
+ * (`ignoreDefaultArgs`). `--enable-automation` turns on Blink's
+ * `AutomationControlled` feature, which makes `navigator.webdriver` true, and
+ * shows the "controlled by automated test software" infobar.
+ *
+ * @see https://playwright.dev/docs/api/class-browsertype#browser-type-launch-option-ignore-default-args
+ * @see https://developer.mozilla.org/en-US/docs/Web/API/Navigator/webdriver
+ */
+export const REAL_CHROMIUM_DROPPED_DEFAULT_ARGS: readonly string[] = Object.freeze([
+  '--enable-automation',
+]);
+
+/**
+ * Turns Blink's `AutomationControlled` feature off, so `navigator.webdriver`
+ * is false even though the browser is driven over Playwright's pipe. Chromium
+ * keeps only the last `--disable-blink-features` switch of a command line, so
+ * a caller must not pass a second one.
+ *
+ * @see https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/platform/runtime_enabled_features.json5
+ */
+export const AUTOMATION_CONTROLLED_DISABLED_ARG = '--disable-blink-features=AutomationControlled';
+
+/**
+ * Add the init scripts that remove the in-page automation tells to every page
+ * of `context`, before any page script runs: {@link STEALTH_INIT_SCRIPT}
+ * always, and {@link PAGE_VISIBILITY_SPOOF_SCRIPT} only for a window the
+ * operator does not see (`offscreen`), as the offscreen `ah ask` paths do.
+ */
+export async function addEndUserInitScripts(
+  context: BrowserContext,
+  options: { offscreen: boolean },
+): Promise<void> {
+  await context.addInitScript(STEALTH_INIT_SCRIPT);
+  if (options.offscreen) await context.addInitScript(PAGE_VISIBILITY_SPOOF_SCRIPT);
+}
+
+/**
+ * The window placement of an offscreen HEADED real Chromium: a window asked
+ * for far off the screen, at a desktop size.
+ *
+ * A headed window (rather than a headless browser) is what keeps the browser
+ * an ordinary one: headless Chromium has its own tells (`HeadlessChrome` in
+ * the user agent, `navigator.webdriver` true). The position does not keep the
+ * window off the screen everywhere, though. Measured on m4 (macOS, Chrome for
+ * Testing 147, 2026-11-16): the first window of a persistent context opened
+ * at 0,30 despite `--window-position=-32000,-32000`, and moving it there with
+ * CDP left it clamped to the screen's left edge with 40 px showing. So
+ * {@link moveWindowOffscreen} minimizes the window once the browser is up,
+ * and the position only helps where the window system honours it. The size
+ * keeps `window.outerWidth`/`outerHeight` consistent with Playwright's
+ * default 1280×720 viewport, as an ordinary window's are; a window smaller
+ * than the page's viewport is itself an automation tell.
+ */
+export const OFFSCREEN_WINDOW_ARGS: readonly string[] = Object.freeze([
+  '--window-position=-32000,-32000',
+  '--window-size=1280,800',
+]);
+
+/**
+ * Take the window that shows `page` off the operator's screen: minimize it
+ * (CDP `Browser.setWindowBounds`). The page keeps running as in a visible
+ * window: timers and animation frames are not throttled, because Playwright's
+ * default switches include `--disable-backgrounding-occluded-windows` and
+ * `--disable-renderer-backgrounding`, and Web Audio, `getUserMedia` and input
+ * events work (measured on m4, 2026-11-16). Resolves once the window reports
+ * itself minimized, and throws if it does not within `timeoutMs`, so an
+ * offscreen launch never silently leaves a window on the screen.
+ *
+ * @see https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setWindowBounds
+ */
+export async function moveWindowOffscreen(page: Page, timeoutMs = 10_000): Promise<void> {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { windowId } = await cdp.send('Browser.getWindowForTarget');
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+    // The state changes asynchronously (the minimize animation on macOS).
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const { bounds } = await cdp.send('Browser.getWindowBounds', { windowId });
+      if (bounds.windowState === 'minimized') return;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `the browser window did not minimize within ${timeoutMs} ms (state ${bounds.windowState})`,
+        );
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  } finally {
+    await cdp.detach().catch(() => undefined);
+  }
+}
+
 /** What {@link launchRealChromiumContext} launches. */
 export interface RealChromiumLaunch {
   /** The browser executable. */
@@ -176,7 +277,7 @@ export async function launchRealChromiumContext(
     headless: options.headless,
     timeout: options.timeoutMs,
     viewport: options.viewport,
-    ignoreDefaultArgs: ['--enable-automation'],
+    ignoreDefaultArgs: [...REAL_CHROMIUM_DROPPED_DEFAULT_ARGS],
     args,
   });
 }

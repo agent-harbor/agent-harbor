@@ -222,6 +222,32 @@ impl SpendGate {
 }
 
 impl SpendGate {
+    /// The breaker a turn refusal stands for, for the session's recorder
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 1: a refused
+    /// turn signals the recorder so the session parks in `PausedByBudget`).
+    ///
+    /// A refused turn of a session whose own settlement never armed the
+    /// breaker is how a campaign's running sibling learns that a shared cap
+    /// tripped: it finished its turn, and its next one is refused here.
+    /// `Some` for a tripped USD or token cap of this gate, with that limit's
+    /// thresholds; `None` for a subscription-window or unpriced-model
+    /// refusal, which no budget approval clears.
+    pub fn refused_breaker(&self, refusal: &SpendRefusal) -> Option<BudgetEvent> {
+        let SpendRefusal::BudgetExhausted(utilization) = refusal else {
+            return None;
+        };
+        let limit = self.limits.iter().find(|limit| {
+            limit.scope_kind == utilization.scope_kind
+                && limit.scope_id == utilization.scope_id
+                && limit.window == utilization.window
+        })?;
+        Some(BudgetEvent {
+            utilization: utilization.clone(),
+            soft_warn_percent: limit.soft_warn_percent,
+            hard_limit_percent: limit.hard_limit_percent,
+        })
+    }
+
     /// The committed spend of every limit's scope and window at `now_ms`,
     /// read per limit from the ledger (`SpendLedgerStore::rollup`). A limit
     /// with no row has spent nothing and is absent from the result.
