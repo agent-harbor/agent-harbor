@@ -332,7 +332,8 @@ fn read_recording_events(recordings_dir: &Path, session_id: &str) -> Vec<AhrEven
 /// AHR — what `all_snapshots()` would produce after replay.
 fn local_snapshot_lines(events: &[AhrEvent]) -> Vec<(usize, usize, Option<String>)> {
     let (cols, rows) = initial_dims(events);
-    let mut terminal = TerminalState::new_with_scrollback(rows, cols, 1_000_000);
+    let mut terminal =
+        TerminalState::new_with_scrollback(rows, cols, ah_recorder::LIVE_SCROLLBACK_LINES);
     let mut out = Vec::new();
     for event in events {
         match event {
@@ -356,7 +357,8 @@ fn local_snapshot_lines(events: &[AhrEvent]) -> Vec<(usize, usize, Option<String
 /// the snapshot at ordinal `stop_snapshot` (0-based).
 fn local_grid_up_to_snapshot(events: &[AhrEvent], stop_snapshot: usize) -> Vec<String> {
     let (cols, rows) = initial_dims(events);
-    let mut terminal = TerminalState::new_with_scrollback(rows, cols, 1_000_000);
+    let mut terminal =
+        TerminalState::new_with_scrollback(rows, cols, ah_recorder::LIVE_SCROLLBACK_LINES);
     let mut seen = 0usize;
     for event in events {
         match event {
