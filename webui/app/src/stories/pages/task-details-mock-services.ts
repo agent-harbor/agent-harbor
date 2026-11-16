@@ -22,11 +22,13 @@
 
 import type {
   AgentHarborFsBranchDiffResponse,
+  ContextBreakdown,
   Session,
   SessionEvent,
   SessionUsageSummary,
   TaskSessionsResponse,
 } from '@agent-harbor/rest-client';
+import { ApiClientError } from '@agent-harbor/rest-client';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
@@ -72,6 +74,8 @@ export interface TaskDetailsFixture {
    * on connect; none (the default) is a session with no usage source, which shows no chip.
    */
   usageSummaries?: SessionUsageSummary[];
+  /** The answer of the context popup's ask; none (the default) refuses it as `not available`. */
+  contextBreakdown?: ContextBreakdown;
   /** The stored `show_real_cost` preference; unset reads as on. */
   showRealCost?: boolean;
 }
@@ -264,6 +268,15 @@ export function createMockTaskDetailsServices(
       writeCenterView: () => undefined,
     },
     statusChips: createMockStatusChips(fixture),
+    contextBreakdown: {
+      // The stories have no hub: an ask gets the fixture's answer, or is refused as a session the
+      // caller may not read.
+      fetchBreakdown: () =>
+        fixture.contextBreakdown
+          ? Promise.resolve(fixture.contextBreakdown)
+          : Promise.reject(new ApiClientError('not available', 404)),
+      now: () => Date.now(),
+    },
     router: {
       routeId: () => fixture.taskId,
       navigate: path => {

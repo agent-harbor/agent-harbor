@@ -1,0 +1,33 @@
+#+TITLE: The single-account status view test does not expect the weekly reset and unspent lines the view now prints
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 23f955f1b83 (origin/agents), merged under the LSM2 change
+  :area: crates/ah-cli/src/credentials/status.rs
+  :END:
+
+* Observed
+
+  =credentials::status::tests::the_single_account_view_breaks_the_credentials_down=
+  fails after merging =origin/agents=. The view now prints =Weekly reset= and
+  =Unspent= lines (=dense::expiry_lines=, called from =render_account_details=,
+  added with the MAS-AREQ7 work), between =Available= and =Agent credential=;
+  the =expected= string of the test, identical on =origin/agents=, does not
+  contain them. The other 33 =credentials::status= tests pass. The LSM2 change
+  touches neither the test nor =expiry_lines=; its own hunks only add a
+  =Last weekly window= line that is absent unless a last-window cell is set.
+  Not reproduced by building =origin/agents= alone (the failure was found in the
+  merge of the two); the two sides of the pair are unchanged by the merge.
+
+* Expected
+
+  =specs/Credentials-Management.md= MAS-AREQ7 states the weekly reset and the
+  unspent share are shown in the single-account view. The golden string of the
+  test should list them (with the clock fixed so the zone does not matter: the
+  line holds a local clock time, =Mon 14:00=).
+
+* Notes
+
+  Found while merging; not LSM2's to fix. No fix was made here.

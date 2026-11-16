@@ -205,16 +205,60 @@ test('every other start reaches Electron with its arguments unchanged', async ()
   });
 });
 
-test('the flag in a later position is not dispatched', async () => {
+// electron-builder 26's AppRun puts --no-sandbox before the arguments where
+// unprivileged user namespaces are restricted (spec D6, change 5), so the
+// login start reaches the dispatcher as `--no-sandbox --background-process`.
+test('--no-sandbox then --background-process runs ah-background without --no-sandbox', async () => {
   await withLayout(async layout => {
-    await runDispatcher(layout, layout.dispatcher, ['--no-sandbox', '--background-process']);
+    const image = '/home/user/Applications/Agent Harbor-0.6.17.AppImage';
+    await runDispatcher(
+      layout,
+      layout.dispatcher,
+      ['--no-sandbox', '--background-process', 'install', 'a b', '--no-sandbox'],
+      { APPIMAGE: image, APPIMAGELAUNCHER_DISABLE: '1', APPIMAGE_SILENT_INSTALL: '1' },
+    );
 
-    expect(await readRecord(layout, 'helper')).toBeNull();
-    expect((await readRecord(layout, 'electron'))?.args).toEqual([
-      '--no-sandbox',
-      '--background-process',
-    ]);
+    expect(await readRecord(layout, 'electron')).toBeNull();
+    const helper = await readRecord(layout, 'helper');
+    // Both leading flags go; a later --no-sandbox is the helper's argument.
+    expect(helper?.args).toEqual(['install', 'a b', '--no-sandbox']);
+    expect(helper?.env['AH_BACKGROUND_APP_BIN']).toBe(image);
+    expect(helper?.env['AH_BACKGROUND_AH_BIN']).toBe(join(layout.root, 'resources', 'cli', 'ah'));
+    expect(helper?.env).not.toHaveProperty('APPIMAGELAUNCHER_DISABLE');
+    expect(helper?.env).not.toHaveProperty('APPIMAGE_SILENT_INSTALL');
   });
+});
+
+test('--no-sandbox followed by anything else reaches Electron unchanged', async () => {
+  for (const args of [
+    ['--no-sandbox'],
+    ['--no-sandbox', 'agent-harbor://open?session=1'],
+    ['--no-sandbox', '--background-processes'],
+    ['--no-sandbox', ''],
+    ['--no-sandbox', '--no-sandbox', '--background-process'],
+  ]) {
+    await withLayout(async layout => {
+      await runDispatcher(layout, layout.dispatcher, args);
+
+      expect(await readRecord(layout, 'helper')).toBeNull();
+      expect((await readRecord(layout, 'electron'))?.args).toEqual(args);
+    });
+  }
+});
+
+test('the flag in any other position is not dispatched', async () => {
+  for (const args of [
+    ['agent-harbor://open', '--background-process'],
+    ['--no-sandbox', 'agent-harbor://open', '--background-process'],
+    ['--disable-gpu', '--no-sandbox', '--background-process'],
+  ]) {
+    await withLayout(async layout => {
+      await runDispatcher(layout, layout.dispatcher, args);
+
+      expect(await readRecord(layout, 'helper')).toBeNull();
+      expect((await readRecord(layout, 'electron'))?.args).toEqual(args);
+    });
+  }
 });
 
 test('no arguments start Electron with no arguments', async () => {

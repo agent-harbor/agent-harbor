@@ -451,6 +451,29 @@ pub async fn publish(
             Published::Copy { holder, reason } => copies.push((account, holder, reason)),
         }
     }
+    // The standing records (`specs/Account-Onboarding.md` § Synchronised):
+    // the account's own state, written by any device as a retire is, so a
+    // record set here reaches the account entry whether or not this device
+    // holds a secret of the account (a metadata entry included). The entry
+    // takes the merge of its record and the registry's
+    // (`model::account_with_standing`); an entry already carrying it is not
+    // written again.
+    for account in registry.accounts.iter().filter(|account| select(account)) {
+        let Some(standing) = account.standing.as_ref() else {
+            continue;
+        };
+        let Some(entry) = snapshot.accounts.iter().find(|entry| {
+            entry.account.name == account.name && entry.account.agent == account.agent
+        }) else {
+            // Not in the vault yet: the publish that records the account
+            // derives its entry with the registry's record.
+            continue;
+        };
+        if let Some(next) = model::account_with_standing(entry, Some(standing), &device.stamp()) {
+            seal_account_entry(vault, &mut snapshot, &next)?;
+            report.sealed.push(label_of(&account.name, account.agent));
+        }
+    }
     if changed_registry {
         save_registry(config, &registry).await.context("save the credential registry")?;
     }

@@ -485,13 +485,13 @@
           pkgs.apk-tools # Alpine APK repository management (apk index command)
           pkgs.pacman # Arch Linux repository management (repo-add command)
           pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
-          pkgs.p7zip # 7zip for electron-builder (USE_SYSTEM_7ZA=true avoids dynamically linked 7zip-bin)
+          pkgs.p7zip # 7za for electron-builder (ELECTRON_BUILDER_7ZIP_PATH in the Linux recipes; its own 7-Zip is dynamically linked)
           pkgs.fpm # Ruby-based packaging tool for electron-builder (USE_SYSTEM_FPM=true avoids dynamically linked fpm)
           pkgs.rpm # rpmbuild for creating .rpm packages (required by fpm when building RPMs)
           pkgs.cpio # For extracting .rpm packages (rpm2cpio | cpio)
           pkgs.libarchive # Provides bsdtar for reliable RPM/tar extraction (used by verify-package-deps.sh)
           pkgs.zstd # For extracting Arch .pkg.tar.zst packages
-          pkgs.squashfsTools # mksquashfs for electron-builder AppImage (USE_SYSTEM_MKSQUASHFS=true)
+          pkgs.squashfsTools # unsquashfs/mksquashfs for the AppImage tests (electron-builder takes mksquashfs from our toolset, nix/appimage-runtime.nix)
           # M17: nfpm for lightweight deb/rpm packaging from portable binaries
           nfpmWithApkTreeModeFix # Packaging tool for creating .deb/.rpm/.apk files
           # dpkg for post-processing bundled .deb packages (adding symlinks)

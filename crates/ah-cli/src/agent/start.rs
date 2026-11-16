@@ -618,6 +618,42 @@ pub(crate) fn launch_own_conversation(
         .flatten()
 }
 
+/// The Manager's feed stage (FM-AREQ36) answers Anthropic Messages turns in the
+/// capture proxy of a launch on this host, so a launch that names one is
+/// refused for any other agent, for a launch handed to a server (its task
+/// carries no feed spec) and for one run in a devcontainer or VM (it never
+/// reaches the capture wrapper).
+pub(crate) fn manager_feed_launch_check(
+    agent: AgentSoftware,
+    spec: Option<&ah_domain_types::manager_feed::ManagerFeedSpec>,
+    handed_to_server: bool,
+    in_container: bool,
+) -> anyhow::Result<()> {
+    if spec.is_none() {
+        return Ok(());
+    }
+    if agent != AgentSoftware::Claude {
+        anyhow::bail!(
+            "--manager-feed is for Claude Code launches only: the Manager's feed stage answers \
+             Anthropic Messages turns, and this launch is {}",
+            agent.display_name()
+        );
+    }
+    if handed_to_server {
+        anyhow::bail!(
+            "--manager-feed is not carried to a server (--server, --api-base-url): the task it \
+             creates would run its baseline without the feed stage"
+        );
+    }
+    if in_container {
+        anyhow::bail!(
+            "--manager-feed is not carried into a devcontainer or VM sandbox: the baseline would \
+             run without the feed stage"
+        );
+    }
+    Ok(())
+}
+
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -3710,6 +3746,19 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub monitor_bootstrap: Option<ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec>,
 
+    /// The Manager's proxy-fed baseline feed stage for this launch
+    /// (`specs/Manager-Agent.md` FM-AREQ36): the JSON of a `ManagerFeedSpec`.
+    /// Only Claude Code takes it, and only behind a capture proxy that runs
+    /// the stage: a launch that cannot give it one fails rather than make
+    /// model turns on a baseline.
+    #[arg(
+        long = "manager-feed",
+        value_name = "JSON",
+        hide = true,
+        value_parser = ah_domain_types::manager_feed::ManagerFeedSpec::from_json
+    )]
+    pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+
     /// The launch's durable account affinity (`RAR4`), filled by `run` from the
     /// daemon session registry before credentials are resolved (not a CLI
     /// flag).
@@ -5405,6 +5454,16 @@ impl AgentStartArgs {
             return Err(refusal);
         }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
+        // FM-AREQ36: a baseline without its feed stage would make model turns,
+        // so a launch that names one and is not captured fails, whatever
+        // `--no-monitoring` says.
+        if self.manager_feed.is_some() && !capture_requested {
+            Self::release_host_home_projections_of_this_process().await;
+            anyhow::bail!(
+                "--manager-feed needs the capture proxy that runs the Manager's feed stage, \
+                 and this launch does not request request capture"
+            );
+        }
         // Decision Q108: the local proxy's device CA is read now, before
         // anything is prepared for the agent. A launch of an agent that needs
         // it and cannot have it (agy, after an upgrade nobody approved yet)
@@ -5537,6 +5596,13 @@ impl AgentStartArgs {
             ),
         );
         let Some((proxy_program, proxy_args, notification_endpoint)) = wrapped else {
+            if self.manager_feed.is_some() {
+                Self::release_host_home_projections_of_this_process().await;
+                anyhow::bail!(
+                    "no transparent capture wrapper was available for this launch, and \
+                     --manager-feed will not run a baseline without its feed stage"
+                );
+            }
             // Fail open: a trusted session still launches, without capture.
             // The agent's `AH_MONITORING_CAPABILITIES` keeps the uncaptured
             // profile `build_agent_config` gave it, and the recorder reports
@@ -5559,6 +5625,18 @@ impl AgentStartArgs {
                     &session_id,
                 ))?,
             ),
+            None => proxy_args,
+        };
+        // FM-AREQ36: and the Manager's feed stage, which fails the launch when
+        // the wrapper has nowhere to carry it.
+        let proxy_args = match &self.manager_feed {
+            Some(spec) => match crate::agent_launchers::with_manager_feed_args(proxy_args, spec) {
+                Ok(args) => args,
+                Err(refusal) => {
+                    Self::release_host_home_projections_of_this_process().await;
+                    return Err(refusal);
+                }
+            },
             None => proxy_args,
         };
         // Agent Notification Channel M9: the wrapper's MITM is the proxy this
@@ -8485,6 +8563,12 @@ impl AgentStartArgs {
         // launch's agent follows the resolved account exactly as it does for
         // a bare name (`effective_agent_for_account` below). The ACP client's
         // bridged agent, when known, must be served by the label's account.
+        manager_feed_launch_check(
+            self.agent,
+            self.manager_feed.as_ref(),
+            self.direct_remote_base_url().is_some(),
+            self.skips_host_workspace_prep_for_remote_sandbox(),
+        )?;
         if let Some(given) = self.account.take() {
             let account = super::account_resolution::LaunchAccount::parse(&given)?;
             // The ACP client's bridged agent, and a placed session's agent
@@ -13890,12 +13974,19 @@ impl AgentStartArgs {
                 let opened = super::remote_llm_proxy::open_capture_session(
                     launch
                         .with_session_context(llm_policy, hint)
-                        .with_continued_native_session(continued),
+                        .with_continued_native_session(continued)
+                        .with_manager_feed(self.manager_feed.clone()),
                     self.session_id.as_deref(),
                     self.account.as_deref(),
                     true,
                 )
                 .await?;
+                if opened.is_none() && self.manager_feed.is_some() {
+                    anyhow::bail!(
+                        "--manager-feed needs a remote LLM proxy capture session to carry the \
+                         Manager's feed stage, and this launch opened none"
+                    );
+                }
                 if opened.is_none() {
                     // A Q31 direct launch: it selects locally, under the policy
                     // evaluated against this device's accounts.

@@ -6,7 +6,7 @@
   :recorded: 2026-11-13
   :observed_in: the runtime electron-builder 25.1.8 puts in the x64 AppImage 0.6.17 (AppImageKit type-2 runtime, libfuse2 2.9.9 through dlopen, fusermount from fuse3 3.14), Ubuntu 24.04 in an unprivileged Incus container on home-pc
   :area: upstream: AppImageKit and AppImage/type2-runtime (=src/runtime/runtime.c=), through electron-builder's AppImage target; ours: the consequences in specs/Agent-Harbor-GUI.md fact A19
-  :upstream: not filed (the operator has not chosen whether to); this file is written to be filed as is
+  :upstream: not filed; the fix is committed on the fork agent-harbor/type2-runtime (branch ignore-termination-signals-during-teardown, a7e83f37388f29967bf4ffc9a212c829741982bf on upstream main fedfad5, pushed 2026-11-16); the pull request text is drafted and waits for the operator's approval before it is opened
   :END:
 
 * Summary (for upstream)
@@ -98,6 +98,55 @@
     =auto_unmount= change, #93, was merged and then reverted in #134. #138
     and #154 are open; #154 reworks the keepalive thread's EPIPE path, the
     path of cause 1 above.
+
+* Next steps (2026-11-15)
+
+  The operator (Zahary Karadjov) chose on 2026-11-15 to fix the runtime
+  ourselves, ship it, and submit the fix upstream as a pull request (design D).
+  Proposed fix, for type2-runtime =main= (=fedfad5=): in =fusefs_main=, as soon
+  as =fuse_session_loop= returns and before =fuse_remove_signal_handlers=, set
+  SIGHUP, SIGINT, SIGTERM and SIGPIPE to SIG_IGN, and keep them ignored until
+  the daemon exits. They are ignored rather than blocked, because SIGPIPE from
+  the keepalive thread is delivered to that thread. Libfuse's handlers are not
+  kept through the unmount, because =sqfs_ll_unmount= destroys the session they
+  refer to. A draft applies unchanged to =main=, =20251108=, #154 (=9dc5b93=)
+  and #138 (=38a08cc=), whose changes are outside =fusefs_main=. The pull
+  request will carry this file's reproduction and the before/after counts of
+  a runtime teardown test that sends SIGTERM storms. #99 may be the same race.
+  Nothing is created on GitHub before the operator approves the fork, the
+  commit and the PR text (specs/Agent-Harbor-GUI.md, "Our own AppImage
+  runtime (design D)", "The upstream pull request"; the spec was approved
+  2026-11-16 by Zahary Karadjov, with the fork at
+  agent-harbor/type2-runtime, but not the pull request itself).
+
+* The fix, and what it measured (2026-11-16)
+
+  The proposed fix above is committed, alone, on the fork
+  agent-harbor/type2-runtime, branch
+  =ignore-termination-signals-during-teardown=: commit
+  =a7e83f37388f29967bf4ffc9a212c829741982bf= on upstream =main= =fedfad5=,
+  with a neutral message in AppImage terms. Our runtime is built from that
+  commit in =nix/appimage-runtime.nix= (BPP-M2i), and the same derivation
+  built from =fedfad5= is the negative control.
+
+  The runtime teardown test (=tests/appimage_runtime_teardown_test.py=,
+  =just test-appimage-runtime-teardown=; home-pc, x86_64, Linux 6.12, NixOS's
+  setuid =fusermount3=) builds a minimal image from each runtime and runs 200
+  rounds of each kind: SIGTERM to the client and the daemon together
+  (=both=); the same followed by SIGTERM to the daemon every millisecond
+  until it exits (=storm=); and the client exiting by itself 0 to 30 ms
+  after such a storm begins (=client-exit=, the SIGPIPE path). Dead mounts:
+
+  | kind        | fedfad5 (unpatched) | a7e83f3 (the fix) |
+  |-------------+---------------------+-------------------|
+  | both        | 23 / 200            | 0 / 200           |
+  | storm       | 137 / 200           | 0 / 200           |
+  | client-exit | 23 / 200            | 0 / 200           |
+
+  An earlier run, with the same change applied from a patch file, gave 42,
+  136 and 51 unpatched, and 0, 0 and 0 with the change. Nothing has been
+  filed or opened upstream; the pull request's title and body are drafted
+  for the operator (BPP-M2i).
 
 * What remains on our side
 

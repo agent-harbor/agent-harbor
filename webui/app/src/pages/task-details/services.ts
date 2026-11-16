@@ -23,6 +23,7 @@ import type { SessionListStore } from '../../state/session-list-store';
 import type { SessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { subscribeToSession } from '../../lib/sse-manager.js';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import type { ContextBreakdownServices } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 
 /** The REST client; a fake implements the methods the page calls. */
@@ -74,6 +75,11 @@ export interface TaskDetailsServices {
    * usage-summary stream (WPAR-AREQ1, WPAR-AREQ2).
    */
   statusChips: StatusChipsServices;
+  /**
+   * The context popup's ask of `GET /api/v1/sessions/{id}/context-breakdown` and the clock that
+   * counts the cache's time left down (WPAR-AREQ2). Asked on open and on Refresh only.
+   */
+  contextBreakdown: ContextBreakdownServices;
   router: RouterService;
   platform: { capabilities: Accessor<PlatformCapabilities> };
 }

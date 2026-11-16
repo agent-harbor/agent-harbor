@@ -972,6 +972,25 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Notes**: See [Issue-Hunting-Campaigns.md](Fleet-Balance/Issue-Hunting-Campaigns.md).
   It stops when its yield of confirmed issues falls below its floor.
 
+**Provisional Issue**
+
+- **Definition**: An issue recorded from reading specifications or code, grounded
+  in quotes, that nobody has watched fail. It is not ready work until an
+  adversarial test demonstrates it.
+- **Code**: Planned. No code yet.
+- **Notes**: See [`ah-lib/guides/Provisional-Issues.md`](../ah-lib/guides/Provisional-Issues.md)
+  and [`Issue-Files.md` → The provisional state](../ah-lib/specs/Issue-Files.md#the-provisional-state).
+  Distinct from a `filed` issue, which nobody has investigated at all.
+
+**Adversarial Test**
+
+- **Definition**: A test built to make the failure a provisional issue claims
+  happen. Failing for the stated reason confirms the issue; the fix makes the
+  same test pass, and it stays in the suite as the regression test.
+- **Code**: Planned. No code yet.
+- **Notes**: See [`ah-lib/guides/Provisional-Issues.md`](../ah-lib/guides/Provisional-Issues.md).
+  Proven by reverting the fix and watching the test fail again.
+
 ## Usage Guidance
 
 1. Prefer **Tool Invocation**, **Shell Execution**, **Process Execution** in specs and docs.

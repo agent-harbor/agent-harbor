@@ -49,7 +49,13 @@ export {
 export type { ApiClientOptions } from './client.js';
 
 // Re-export error types
-export { ApiClientError, TimeoutError, NetworkError, isNonJsonResponseError } from './errors.js';
+export {
+  ApiClientError,
+  TimeoutError,
+  NetworkError,
+  isNonJsonResponseError,
+  readContextBreakdownRefusal,
+} from './errors.js';
 export type { ApiError } from './errors.js';
 
 // Re-export all types
@@ -284,6 +290,21 @@ export type {
   TemplateEscalationNode,
   WorkspaceTemplateExtension,
   WorkspaceTemplateCatalogResponse,
+  ConnectorWriteGatedToolNode,
+  ConnectorPolicyNode,
+  ConnectorAccessModeNode,
+  ConnectorCatalogExtension,
+  ConnectorCatalogResponse,
+  ConnectorProposalStatus,
+  ConnectorProposalRoutedLevel,
+  ConnectorProposalRouting,
+  ConnectorProposalDecision,
+  ConnectorProposalEscalation,
+  ConnectorProposalReceipt,
+  ConnectorProposalExecution,
+  ConnectorProposal,
+  ConnectorProposalListResponse,
+  ConnectorProposalListQuery,
   ApplyWorkspaceTemplateRequest,
   ApplyWorkspaceTemplateResponse,
   WorkspaceTemplatePlan,
@@ -759,6 +780,29 @@ export type {
   SessionUsageCompaction,
   UsageSummaryEnd,
   UsageSummaryStreamHandlers,
+  // Context breakdown (specs/REST-Service/API.md § Context Breakdown)
+  ContextBreakdown,
+  ContextBreakdownWindow,
+  ContextBreakdownTokens,
+  ContextBreakdownCountingMethod,
+  ContextBreakdownCountingReason,
+  ContextBreakdownCounting,
+  ContextBreakdownPartKind,
+  ContextBreakdownPart,
+  ContextBreakdownToolSet,
+  ContextBreakdownLineRange,
+  ContextBreakdownFile,
+  ContextBreakdownFilesOmitted,
+  ContextBreakdownOtherToolResults,
+  ContextBreakdownLargestItem,
+  ContextBreakdownCacheLifetime,
+  ContextBreakdownCache,
+  ContextBreakdownPriceBasis,
+  ContextBreakdownErrorCode,
+  ContextBodyUnavailableReason,
+  ContextBreakdownProblem,
+  ContextBreakdownQuery,
+  ContextBreakdownRefusal,
   // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
   AccountLimitsSort,
   AccountLimitsQuery,
