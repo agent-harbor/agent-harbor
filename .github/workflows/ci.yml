@@ -773,6 +773,17 @@ jobs:
       # all. `sandbox-isolation` already uploads these; this job did not, which
       # left every failure here ("full log: /var/lib/github-runner-work/...")
       # undiagnosable without shell access to the runner.
+      # A fourth log root, and the one that cost this campaign a draw:
+      # `CARGO_TARGET_TMPDIR` is `target/tmp/`, and 40 suites under
+      # `crates/ah-cli/tests/` put their per-test log there rather than in
+      # `target/test-logs/`. `tmux_areq2_view_first_content_under_1s_private_tmux`
+      # is one of them. When it timed out at 600s in run 43714181191 nextest's
+      # capture held only "(test timed out)" -- no panic, so not even the path --
+      # and the daemon log that would have said where it wedged was written,
+      # kept, and then discarded with the runner. Collect the logs only: the
+      # same directory is also the scratch root for whole materialised
+      # workspaces (`wa2_workspace_materialize_e2e`), which must not be
+      # uploaded.
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -783,6 +794,8 @@ jobs:
             target/ah-w6f/
             target/ah-report/
             target/sandbox-core-tests/
+            target/tmp/**/*.log
+            target/tmp/**/*.timing
             target/nextest/single/junit.xml
             target/nextest/default/junit.xml
           if-no-files-found: ignore
@@ -1117,6 +1130,8 @@ jobs:
             target/ah-w6f/
             target/ah-report/
             target/sandbox-core-tests/
+            target/tmp/**/*.log
+            target/tmp/**/*.timing
             target/nextest/default/junit.xml
             target/nextest/single/junit.xml
           if-no-files-found: ignore
