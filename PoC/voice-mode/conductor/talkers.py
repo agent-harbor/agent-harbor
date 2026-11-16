@@ -62,8 +62,18 @@ class Talker:
     # at once while this connection was open (x_clients, x.talker.clients);
     # None when the server does not report it.
     clients_max = None
+    # Whether the talker still answers a reply that was asked for but not yet
+    # started when the user speaks again. Realtime: yes, every response.create
+    # gets a response, so the conductor cancels it when it starts. Gemini Live:
+    # no (GeminiTalker), so the conductor forgets the request instead.
+    answers_superseded_requests = True
 
     def __init__(self):
+        # The session the server confirmed, which the conductor's report
+        # records (meta.talker_session): RealtimeTalker, session.created /
+        # session.updated; GeminiTalker, its setup once setupComplete arrives
+        # (without the instructions). Empty until then.
+        self.session = {}
         self.queue: asyncio.Queue[TalkerEvent] = asyncio.Queue()
         self._ws = None
         self._reader = None
@@ -334,6 +344,13 @@ class GeminiTalker(Talker):
     """
 
     input_rate = 16000
+    # A new activityStart interrupts the model, and a reply it had not started
+    # never comes: after a turn split at a pause (activityEnd, activityStart,
+    # ..., activityEnd) Gemini Live answers the last activity only. Measured
+    # 2026-11-16 (VMP-M8): one reply, 2.3 s after the third part of a split
+    # utterance ended; mapped to the first part's request it was cut off as
+    # stale and the last part got no reply.
+    answers_superseded_requests = False
 
     def __init__(self, *, instructions, voice=None, model=None, api_key=None, url=None):
         super().__init__()
@@ -384,6 +401,12 @@ class GeminiTalker(Talker):
             await asyncio.wait_for(self._ready, timeout)
         except asyncio.TimeoutError:
             raise RuntimeError(f"Gemini Live: no setupComplete within {timeout}s") from None
+        # setupComplete carries no session (https://ai.google.dev/api/live,
+        # BidiGenerateContentSetupComplete), so the record is what the setup
+        # asked for, without the instructions (they may carry screen context).
+        setup = self.setup_message()["setup"]
+        self.session = {"model": setup["model"], "voice": self.voice,
+                        "response_modalities": setup["generationConfig"]["responseModalities"]}
 
     async def _read_loop(self):
         await super()._read_loop()
@@ -441,6 +464,8 @@ class GeminiTalker(Talker):
         return rid
 
     async def begin_user_audio(self):
+        # Replies asked for and not started will not come (answers_superseded_requests).
+        self._expected.clear()
         await self._send({"realtimeInput": {"activityStart": {}}})
 
     async def append(self, pcm16k: bytes):

@@ -255,6 +255,61 @@ describe('schema-backed admission', () => {
     }));
 });
 
+describe('list-entry record rules', () => {
+  it('test_oq_validate_reports_verification_and_spec_changes_records', () =>
+    logged('oq-validate-records', record => {
+      // `verification.entry` and `spec-changes.record` through the real oq
+      // CLI and the shipped schema: a clean twin, then each rule's rejection.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-oq-records-'));
+      try {
+        const file = path.join(dir, 'plan.milestones.org');
+        const records = VALID_PLAN.replace(
+          '*** Verification',
+          [
+            '*** Spec Changes',
+            '    - spec: specs/A.md',
+            '      summary: Changes A.',
+            '      commits: 1234567',
+            '      approval: approved 2026-11-14 by operator (relayed by fm-mgr)',
+            '',
+            '*** Verification',
+          ].join('\n'),
+        );
+        fs.writeFileSync(file, records);
+        expect(oqValidate(SHIPPED_SCHEMA, file)).toEqual({ mode: 'inline', diagnostics: [] });
+        fs.writeFileSync(
+          file,
+          records
+            .replace('approved 2026-11-14 by', 'approved 2026-02-30 by')
+            .replace('      status: passing', '      status: green'),
+        );
+        const report = oqValidate(SHIPPED_SCHEMA, file);
+        record('report', report);
+        expect(report).toEqual({
+          mode: 'inline',
+          diagnostics: [
+            {
+              rule_id: 'verification.entry',
+              severity: 'error',
+              line: 40,
+              message:
+                "Invalid status 'green' for test 'test_first', leading verb must be one of: pending, passing/passed, failing/failed, completed, done, delivered/DELIVERED",
+            },
+            {
+              rule_id: 'spec-changes.record',
+              severity: 'warning',
+              line: 34,
+              message:
+                'milestone M1 Spec Changes entry 1 (specs/A.md): malformed spec approval "approved 2026-02-30 by operator (relayed by fm-mgr)"',
+            },
+          ],
+        });
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }));
+});
+
 describe('reading list items through oq', () => {
   it('test_parser_keeps_list_text_around_a_bare_double_colon', () =>
     logged('parser-double-colon', record => {

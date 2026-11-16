@@ -74,6 +74,16 @@ a --baseline must itself be an m1-mini export. Without the option (m4, the
 default) nothing changes: an m1-mini export fails, since its threshold is not
 guard.IdleThreshold's.
 
+With --cloud gemini (VMP-M8: the conductor's Gemini Live adapter through
+the bench, `bench.py --preset gemini`) the cases are the cloud preset's
+instead of the gpu ones, every run must record guard.cloud_talker() for
+that API where the talker host's load and the talker's health would be (a
+cloud API has no host of ours and reports no client count), and the steps
+in CLOUD_UNMEASURED_STEPS may be missing from every run, because that
+talker's protocol has no event for them. The other checks (repeats,
+threshold and host mode, the conductor host's load, the breakdown and the
+markdown and README) are as above. It cannot be combined with --baseline.
+
 Standard library only (bench.py and guard.py are imported for the matrix and
 the threshold; neither needs the conductor's venv at import time).
 """
@@ -117,15 +127,26 @@ MIN_SILENCE_GAIN = 0.1  # seconds: the median leading silence over the cases mus
 # Karadjov: on m1-mini the measure includes the loaded desktop's playback
 # path, so one case may come out longer while the talker's trim held).
 SHORTER_RULES = {"m4": "every case", "m1-mini": "median and majority"}
+# Chain steps (bench.CHAIN labels) a cloud talker's protocol cannot show, per
+# guard.CLOUD_TALKERS spec. Gemini Live acknowledges no commit: with automatic
+# activity detection off, activityEnd ends the user's turn and starts the
+# reply, and the first server content is the reply itself
+# (https://ai.google.dev/api/live, BidiGenerateContentRealtimeInput;
+# ../conductor/talkers.py GeminiTalker), so "committed" never happens and
+# "commit sent → response.created" is one wait, not two steps.
+CLOUD_UNMEASURED_STEPS = {
+    "gemini": ("commit sent → committed", "committed → response.created"),
+}
 
 
-def required_groups(excluded: set[str] | None = None) -> list[tuple[str, str, str]]:
-    """(preset, variant, utterance) of every preset that runs on the gpu path,
-    without the `excluded` group names."""
+def required_groups(excluded: set[str] | None = None, cloud: str | None = None) -> list[tuple[str, str, str]]:
+    """(preset, variant, utterance) of every preset that runs on the gpu path
+    (with `cloud`, on that cloud talker's path instead), without the
+    `excluded` group names."""
     out = []
     for preset, p in bench.PRESETS.items():
         for variant, over in p["variants"].items():
-            if dict(bench.BASE, **over)["path"] != "gpu":
+            if dict(bench.BASE, **over)["path"] != (cloud or "gpu"):
                 continue
             out += [(preset, variant, utt) for utt in p["utts"]
                     if group_name(preset, variant, utt) not in (excluded or set())]
@@ -150,7 +171,8 @@ def _has_load(snap, server: bool) -> bool:
     return ok
 
 
-def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None, host_mode: str = "m4") -> list[str]:
+def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None, host_mode: str = "m4",
+               cloud: str | None = None) -> list[str]:
     problems = []
     if doc.get("schema") != bench.RESULTS_SCHEMA:
         problems.append(f"schema {doc.get('schema')!r}, expected {bench.RESULTS_SCHEMA!r}")
@@ -168,7 +190,7 @@ def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None, host_mo
     for r in runs:
         key = (r.get("preset"), r.get("variant"), r.get("utt"), r.get("repeat"))
         seen.setdefault(key, []).append(r)
-    for preset, variant, utt in required_groups(excluded):
+    for preset, variant, utt in required_groups(excluded, cloud):
         for k in range(1, repeat + 1):
             got = seen.get((preset, variant, utt, k), [])
             name = f"{group_name(preset, variant, utt)} repeat {k}"
@@ -176,23 +198,34 @@ def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None, host_mo
                 problems.append(f"{name}: no run")
             elif len(got) > 1:
                 problems.append(f"{name}: {len(got)} runs, expected one")
-    required = {(p, v, u) for p, v, u in required_groups(excluded)}
+    required = {(p, v, u) for p, v, u in required_groups(excluded, cloud)}
     for r in runs:
         name = r.get("name", "?")
         if (r.get("preset"), r.get("variant"), r.get("utt")) not in required:
-            problems.append(f"{name}: not a required gpu preset/variant/utterance")
+            problems.append(f"{name}: not a required {cloud or 'gpu'} preset/variant/utterance")
         if r.get("accepted") is not True or r.get("rejected"):
             problems.append(f"{name}: not accepted ({r.get('rejected')})")
         for field in ("load_before", "load_after"):
             if not _has_load(r.get(field), server=False):
                 problems.append(f"{name}: conductor host {field} missing or incomplete")
         for field in ("server_before", "server_after"):
-            if not _has_load(r.get(field), server=True):
+            if cloud is not None:
+                if not guard.is_cloud(r.get(field)) or r[field]["cloud"] != cloud:
+                    problems.append(f"{name}: {field} is not the {cloud} cloud talker's record ({r.get(field)})")
+            elif not _has_load(r.get(field), server=True):
                 problems.append(f"{name}: talker host {field} missing or incomplete")
+        if cloud is None and any(guard.is_cloud(r.get(f)) or (isinstance(r.get(f), dict) and "cloud" in r[f])
+                                 for f in ("server_before", "server_after", "talker_health_before")):
+            # A gpu export has no cloud run: a cloud record here was put in place of a talker host's
+            # load or its health, which the gpu checks above may then not have seen.
+            problems.append(f"{name}: carries a cloud talker record; only --cloud checks cloud runs")
+        if cloud is not None and (not guard.is_cloud(r.get("talker_health_before"))
+                                  or r["talker_health_before"]["cloud"] != cloud):
+            problems.append(f"{name}: talker_health_before is not the {cloud} cloud talker's record")
         # Re-check the verdict from the recorded values: a run edited into
         # "accepted", or measured above the threshold, fails here.
         reasons = threshold.run_reasons(
-            {k: r.get(k) for k in ("rc", "load_before", "load_after", "server_before", "server_after",
+            {k: r.get(k) for k in ("rc", "config", "load_before", "load_after", "server_before", "server_after",
                                    "talker_health_before", "talker_recovery")},
             {"talker_clients_max": r.get("talker_clients_max"), "feed_lag_max": r.get("feed_lag_max")})
         problems += [f"{name}: {why}" for why in reasons]
@@ -214,14 +247,15 @@ def recovery_understated(r: dict) -> list[str]:
             for k, n in seen.items() if isinstance(rec.get(k), int) and rec[k] < n]
 
 
-def check_breakdown(doc: dict, excluded: set[str] | None = None) -> list[str]:
+def check_breakdown(doc: dict, excluded: set[str] | None = None, cloud: str | None = None) -> list[str]:
     problems = []
     chain = [label for label, _, _ in bench.CHAIN]
     if doc.get("chain") != chain:
         problems.append("chain labels differ from bench.CHAIN")
     breakdown = doc.get("breakdown") or {}
     runs = doc.get("runs") or []
-    for preset, variant, utt in required_groups(excluded):
+    unmeasured = CLOUD_UNMEASURED_STEPS.get(cloud, ()) if cloud else ()
+    for preset, variant, utt in required_groups(excluded, cloud):
         key = group_name(preset, variant, utt)
         rs = [r for r in runs if (r.get("preset"), r.get("variant"), r.get("utt")) == (preset, variant, utt)]
         bd = breakdown.get(key)
@@ -237,7 +271,10 @@ def check_breakdown(doc: dict, excluded: set[str] | None = None) -> list[str]:
             continue
         recorded = bd.get("steps") or {}
         for label, value in zip(chain, steps):
-            if value is None:
+            if value is None and label in unmeasured:
+                if recorded.get(label) is not None:
+                    problems.append(f"{key}: step {label!r} is {recorded[label]}, but no run has it")
+            elif value is None:
                 problems.append(f"{key}: step {label!r} missing from every run")
             elif not isinstance(recorded.get(label), (int, float)) or abs(recorded[label] - value) > 0.002:
                 problems.append(f"{key}: step {label!r} is {recorded.get(label)}, the runs give {value:.4f}")
@@ -248,7 +285,7 @@ def check_breakdown(doc: dict, excluded: set[str] | None = None) -> list[str]:
 
 
 def check_markdown(doc: dict, md: Path, readme: Path, excluded: set[str] | None = None,
-                   host_mode: str = "m4") -> list[str]:
+                   host_mode: str = "m4", cloud: str | None = None) -> list[str]:
     problems = []
     if not md.exists():
         return [f"{md}: missing"]
@@ -283,7 +320,7 @@ def check_markdown(doc: dict, md: Path, readme: Path, excluded: set[str] | None 
     for key in (doc.get("breakdown") or {}):
         if key not in first_cells:
             problems.append(f"{md.name}: no breakdown row for {key}")
-    for preset in sorted({p for p, _, _ in required_groups(excluded)}):
+    for preset in sorted({p for p, _, _ in required_groups(excluded, cloud)}):
         if f"### {preset}\n" not in text:
             problems.append(f"{md.name}: no section for preset {preset}")
     if not readme.exists():
@@ -339,13 +376,14 @@ def rule_notes(doc: dict, host_mode: str) -> list[str]:
                   "operator accepted (the plan's item (f), Q6, decided 2026-11-08 by Zahary Karadjov)"]
 
 
-def check(path: Path, repeat: int, readme: Path, comparison: bool = False, host_mode: str = "m4") -> list[str]:
+def check(path: Path, repeat: int, readme: Path, comparison: bool = False, host_mode: str = "m4",
+          cloud: str | None = None) -> list[str]:
     doc, problems = load(path)
     if doc is None:
         return problems
     excluded, problems = exclusions(doc, comparison)
-    return (problems + check_runs(doc, repeat, excluded, host_mode) + check_breakdown(doc, excluded)
-            + check_markdown(doc, path.with_suffix(".md"), readme, excluded, host_mode))
+    return (problems + check_runs(doc, repeat, excluded, host_mode, cloud) + check_breakdown(doc, excluded, cloud)
+            + check_markdown(doc, path.with_suffix(".md"), readme, excluded, host_mode, cloud))
 
 
 def check_deploys(doc: dict) -> list[str]:
@@ -467,9 +505,14 @@ def main(argv=None) -> int:
     ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
                     help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
                          "guard.EverydayThreshold); a --baseline is checked in the same mode")
+    ap.add_argument("--cloud", choices=sorted(guard.CLOUD_TALKERS),
+                    help="the export is of that cloud talker's preset (bench.py --preset gemini, VMP-M8), not the "
+                         "gpu matrix")
     args = ap.parse_args(argv)
+    if args.cloud and args.baseline is not None:
+        ap.error("--cloud cannot be combined with --baseline")
     problems = check(args.results, args.repeat, args.readme, comparison=args.baseline is not None,
-                     host_mode=args.host_mode)
+                     host_mode=args.host_mode, cloud=args.cloud)
     rows, verdict = [], None
     if args.baseline is not None:
         old_problems = check(args.baseline, args.repeat, args.readme, host_mode=args.host_mode)
@@ -499,7 +542,10 @@ def main(argv=None) -> int:
     excluded = set((doc.get("excluded") or {}).get("cases") or [])
     if args.host_mode == "m1-mini":
         print(f"m1-mini mode: {guard.EVERYDAY_LABEL}")
-    print(f"ok: {len(doc['runs'])} accepted runs ({len(required_groups(excluded))} cases × {args.repeat}"
+    if args.cloud:
+        print(f"cloud talker {args.cloud}: steps no run can have ({', '.join(CLOUD_UNMEASURED_STEPS[args.cloud])}) "
+              "are not required")
+    print(f"ok: {len(doc['runs'])} accepted runs ({len(required_groups(excluded, args.cloud))} cases × {args.repeat}"
           f"{f', {len(excluded)} left out: ' + (doc['excluded'].get('why') or '') if excluded else ''}), "
           f"{len(doc.get('rejected') or [])} rejected attempts recorded, breakdown for "
           f"{len(doc['breakdown'])} cases, {args.results.with_suffix('.md').name} and {args.readme.name} complete")

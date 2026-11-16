@@ -32,7 +32,7 @@ The cleanup commit alone on `fedfad5` is `f7c8a55b505c` (branch
 `remove-extract-and-run-directory`). The earlier teardown commit `a7e83f3`
 (branch `ignore-termination-signals-during-teardown`) has the same
 `runtime.c` change without the test and without a sign-off; it is no longer
-pinned.
+pinned, and that branch was deleted on 2026-11-16.
 
 When upstream merges either fix, move the pin to an upstream commit that has
 it, drop it from the fork branch we pin, and record the upstream commit in
