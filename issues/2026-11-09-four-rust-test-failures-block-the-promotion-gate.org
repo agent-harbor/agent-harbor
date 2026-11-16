@@ -1372,3 +1372,92 @@
     *unreconciled*, so nothing will notice it later being weakened or removed
     -- which is an argument for treating the asymmetry rather than only this
     gate.
+
+* The draw on 6805a8abc9: seven of ten, and the three reds are three different things
+
+  Resolved 21:16Z. =Build devshell= both platforms, =Build package |
+  aarch64-darwin= and all three Deploy contexts green -- seven. The three reds
+  are not one story, and two of them are not about this branch's code at all.
+
+** areq2 passed, on both shards
+
+   =tmux_areq2_view_first_content_under_1s_private_tmux= does not appear in
+   any failure list this draw, and =Rust tests | aarch64-darwin= passed
+   outright on =m3=. Last draw it was the *only* failure on linux
+   (=TIMEOUT 600.007s=). So the log-collection commit =8ec1a95dd2= was never
+   needed for its stated purpose this round -- there was no wedge to read.
+   It stays useful for the next one.
+
+** =Rust tests=: eleven timing failures on a contended host, not eleven bugs
+
+   The linux shard reported =5 failed, 6 timed out= of 22142. Six of the
+   timeouts are at almost exactly the 60 s per-test ceiling, across six
+   unrelated crates, and the five failures are timing-sensitive by name
+   (=idle_timeout_fires_when_no_connection=,
+   =test_a_progressing_command_gets_its_deadline_extended=,
+   =coordinated_session_feed_drains_before_ahr_finalization=,
+   =rest_zfs_resume_lifetime_survives_transient_handle_until_session_stops=).
+
+   The comparison that settles it -- same suite, same shard class, same tree
+   apart from docs commits:
+
+   | draw                  | unit run     | result                        | slow |
+   |-----------------------+--------------+-------------------------------+------|
+   | 43714181191 (prev)    |   686.672 s  | 22142 passed                  |    1 |
+   | 43884234831 (this)    |  1611.957 s  | 22131 passed, 5 fail, 6 t/o   |   32 |
+
+   *2.35x the wall time and 32x the slow count, on an identical test set.*
+   That is the host, not the tests. It lands inside the fleet-wide starvation
+   infra-fc measured for the same window (24 queued runs, every bare-metal
+   runner busy, deployment manifests unmoved since 00:31).
+
+   A correction to my own earlier note: two of these eleven --
+   =test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process= and
+   =the_sha1_ceiling_is_asserted_at_the_bound_and_one_past_it= -- are cells I
+   had reported as fixed. They are red here, but *the previous draw passed all
+   22142 including both*, so this is not those fixes failing; it is the same
+   contention that took nine unrelated tests with it. The hedge I put on them
+   ("one green draw each, not proven") was the right hedge, and it still is.
+
+** =lint=: cancelled at exactly its 240-minute timeout, for the second time
+
+   17:13:20Z to 21:13:48Z, four hours to the second, on
+   =gpu-server-001-agent-harbor-002= -- which was also carrying the =Release=
+   run's =Build Linux packages= for seventeen hours.
+
+   =ci.yml:51= carries my own warning from an earlier session, and it has now
+   come true a second time:
+
+   : A timed-out job also reports as `cancelled`, not `failure`, which is why
+   : this read as flaky rather than as a required gate that never got to
+   : speak -- every earlier `lint` in that session was cancelled, so its two
+   : one-line failures stayed hidden behind a capacity story for a day.
+
+   So =lint= is not known-good or known-bad: *nobody got to speak*. The 240
+   was set as "twice the longest success" (120 min). On a host shared with a
+   17-hour release build, twice the longest success is not enough, and raising
+   it again runs into the same finding recorded there -- "a cold guest simply
+   spends whatever it is given". The lever is host contention, not the budget.
+
+** =Build package | x86_64-linux=: the fifth failure, and the fourth identical one
+
+   =exit code 137= again (SIGKILL), on =garm-ocvtfnshsniw=, 15:33:56Z to
+   18:37:15Z. And, as before, *at the moment of death exactly one derivation
+   was building*: =agent-harbor-cli=, alone, for the last 200 log lines.
+
+   The tally is now four exit-137 at the same derivation plus the one exit-143
+   from the host swap guard. The 137s reproduce. This is the thing that
+   settles the =--cores= question:
+
+   - derivation concurrency at death is *1*, so =--max-jobs= has nothing left
+     to reduce;
+   - the kill is the container ceiling, so an idle fleet does not move it --
+     and the fleet *is* idle now (6 of 10 online runners free), which removes
+     the remaining competing explanation;
+   - what is left inside one derivation is cargo's own parallelism, which is
+     =--cores= / =NIX_BUILD_CORES=.
+
+   *A re-draw of this job unchanged is not worth capacity.* Five for five, four
+   of them the same signature at the same derivation, with the contention
+   explanation now excluded by measurement. It needs the one-line change in
+   =scripts/nix-pkg-build.sh:337= or a cap raise, and both are the operator's.
