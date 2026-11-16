@@ -1194,3 +1194,128 @@
     the only lever that helps both constraints -- and, as infra-fc adds, the
     only one that works on a host whose memory this repository does not
     control.
+
+* An eleventh gate refuses this promotion, and nothing makes it binding
+
+  Found while waiting on the draw on =6805a8abc9=, not looked for. The
+  =Migration promotion gate= workflow has failed on *every head of PR #663
+  since 2026-11-09* -- =bdad106c01=, =be42146284=, =e184414df9= (the merge
+  base), =20ec9950ca=, =f8d1da83ef=, =77b2e3b8d1=, =b630279220=,
+  =16db77b394=, =4b39aa9426=, =8ec1a95dd2=, =6805a8abc9= -- and I had not
+  once looked at it, because it is not one of =dev='s ten required contexts
+  and so never appeared in the watcher.
+
+  It should have been. Its own workflow header calls it "the range check of
+  specs/Database-Promotion-Gates.md § The range check, *a required status
+  check of =dev= and =stable=*". The spec's own table of triggers says, for a
+  pull request into =dev=:
+
+  : Blocks the merge; the job does not read SKIP
+
+  And the header says why it does not block in fact:
+
+  : Making it required is a branch-protection setting of `dev` and `stable`
+  : (status check `migration-promotion-gate`), outside this repository.
+
+  That setting was never made. =dev='s =required_status_checks.contexts= is
+  the ten this campaign has been chasing; =migration-promotion-gate= is not
+  among them under either spelling. So the gate written to block exactly this
+  merge has refused exactly this merge eleven times, and the merge is
+  available anyway. The job deliberately bypasses =SKIP= so that no one can
+  silence it -- and then branch protection silences it for free.
+
+** What it refuses, read statement by statement
+
+   19 complaints, over the four logical changes the promotion carries, each
+   counted twice because each ships in both backends:
+
+   | class                                            | n | file(s)                             |
+   |--------------------------------------------------+---+-------------------------------------|
+   | added column "must be nullable or have a default" | 2 | sqlite 20261028000200, 20261102000200 |
+   | =DROP TABLE= outside the allow-list              | 4 | sqlite 20261030000100, 20261030000200 |
+   | =UPDATE= outside the allow-list                  | 1 | sqlite 20261107000100               |
+   | "only ADD COLUMN is allowed on an existing table" | 11 | postgres, five files               |
+   | =DO= block outside the allow-list                | 1 | postgres 20261107000100             |
+
+   *Two of them are an outright bug in the checker*, not a policy call.
+   =scripts/hooks/check-migrations-append-only.py:991= is
+
+   #+begin_src python
+   if re.search(r"\bNOT\s+NULL\b", definition) and not re.search(r"\bDEFAULT\b", definition):
+       return f"ALTER TABLE {name}: an added column must be nullable or have a default"
+   #+end_src
+
+   and =definition= is the whole column definition *including its =CHECK=
+   expression*. So
+
+   #+begin_src sql
+   ALTER TABLE issued_svids ADD COLUMN session_id TEXT
+       CHECK (scope <> 'session' OR session_id IS NOT NULL);
+   #+end_src
+
+   is refused for not being nullable. It is nullable -- it is a bare =TEXT=.
+   The =NOT NULL= the regex found is the one inside =IS NOT NULL=, in a
+   constraint, about a different thing. Reproduced against the predicate in
+   isolation: the same false positive hits =managed_os TEXT CHECK (...
+   managed_os IS NOT NULL)= in =20261102000200=, and the two columns that
+   really do say =NOT NULL= pass, because they carry a =DEFAULT=. A column
+   whose =CHECK= mentions =IS NOT NULL= cannot be added by any migration in
+   this repository.
+
+   *The other seventeen are the gate declining to recognise the idiom it
+   itself forces.* SQLite cannot alter a =CHECK= constraint, so widening the
+   =limit_provider= list means the twelve-step rebuild: create the new table,
+   copy every row, drop the old, rename. The script knows this idiom -- line
+   983 says so, "the SQLite rebuild idiom renames before it copies" -- but
+   only in the rename-first ordering, so the copy-first ordering these two
+   migrations use trips the =DROP TABLE= rule four times. In Postgres the same
+   widening is =DROP CONSTRAINT= + =ADD CONSTRAINT=, and in Postgres a =CHECK=
+   on a new column is =ADD CONSTRAINT= alongside it rather than inline; both
+   are "only ADD COLUMN is allowed on an existing table". *The gate forbids in
+   one backend the only expression available in the other.*
+
+** Whether it is right in substance: my reading, and its limits
+
+   On the evidence I gathered, every one of the four changes is backward
+   compatible, and the refusals are mechanical:
+
+   - the rebuilds copy every row first and restore the original table name,
+     so a build predating the migration finds the same table with the same
+     columns, keys and indexes;
+   - the =CHECK= widenings only ever *add* accepted values, so an older build
+     writing an older spelling still satisfies them;
+   - the constraints added to existing tables reference only the new columns,
+     whose defaults satisfy them for every pre-existing row (=scope= defaults
+     to ='executor'=, which is in the list and is not ='session'=);
+   - the two backfills are bounded by =WHERE imported = 1=, and
+     =20261107000100= carries an explicit "Backward compatibility within the
+     lineage" section citing rule 8, keeps =sessions.imported= and
+     =imported_sessions.recording_generation= in place for older builds, and
+     installs two triggers to hold the marker and the property in step. The
+     Postgres =DO= block saves =relforcerowsecurity= for both tables and
+     restores it only if it was set.
+
+   The limit of that reading: it is *mine, from the migration text*, not a
+   measurement. I did not restore a database written by a pre-promotion build
+   and upgrade it. The fixture upgrade test the spec names is the thing that
+   would settle it, and it runs inside this same red job, so its verdict is
+   not visible either. Whoever decides this should not take my four bullets
+   as the fixture test having passed.
+
+** What I did not do
+
+   I did not touch the checker, the migrations, or =dev='s branch protection.
+   The regex fix is two lines and I can see it, but:
+
+   - the migrations belong to features that landed on =agents=, and under the
+     promotion spec this branch may not grow new work;
+   - changing a promotion gate's checker *during* the promotion it is
+     refusing is the operator's call, not an inference I should act on;
+   - and pushing anything right now cancels the draw in flight (=ci.yml=
+     =cancel-in-progress: true=), which is how this campaign already lost one
+     draw.
+
+   Added to the operator's decision list. The campaign's own target is
+   unchanged -- the ten required contexts -- but *merging #663 while this is
+   red ships 19 refused statements past a gate whose spec says it blocks the
+   merge*, and I am not doing that silently.
