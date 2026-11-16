@@ -1,7 +1,7 @@
 ---
 title: External Conversation Routing
 status: Draft
-last_updated: 2026-06-02
+last_updated: 2026-11-16
 ---
 
 # External Conversation Routing
@@ -452,6 +452,12 @@ The `{network}` segment is `telegram` / `slack` / `discord`. The
 `manager_channels` row, so a single bot's webhook can't be replayed
 against another bot.
 
+For an org-having network the `{secret}` is the install's routing secret
+(`chat_org_installs.install_metadata.webhook_secret`). On the real-hosted
+plane the route is not reached (the tenant middleware answers `401`) and
+that resolution is refused, until the mechanism is decided; see
+[Hosted storage](#hosted-storage).
+
 ### Channel CRUD (existing surface, unchanged)
 
 The existing `/api/v1/manager/channels[/...]` endpoints continue to
@@ -547,6 +553,31 @@ row IS the install. `chat_org_installs` is empty for Telegram rows;
 the dispatcher special-cases `channel_type = "telegram"` to skip the
 org lookup. This keeps the existing M2-M5 code path unchanged while
 the new layer lights up only for the org-having networks.
+
+#### Hosted storage
+
+On the real-hosted plane `chat_org_installs` is a PostgreSQL relation
+(migration `20261116000100_chat_org_installs_hosted_store`, the SQLite
+columns, keys and indexes) under the forced tenant floor on `org_id`, class
+R of [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry): the
+request login holds SELECT, INSERT and UPDATE (nothing deletes an install;
+revocation sets `revoked_at`) and USAGE on the id sequence. Every operation
+that names the install's organization runs in that organization's signed
+transaction: the install callbacks' insert, the install routes' reads, their
+metadata updates and revocations, and
+`GET /api/v1/chat-installs/{id}/placement-info`. Another organization's
+install answers exactly as a missing one.
+
+The lookups that name no organization are refused on that plane: the webhook
+receivers' resolution by `{secret}`, the GitHub management events'
+resolution by installation id, the Slack event and slash-command
+resolution by team or enterprise, and the poll supervisors' cross-tenant
+listings. On a multi-tenant server the webhook receivers below are also not
+exempt from the tenant middleware, which answers a delivery `401` before its
+handler runs (a delivery carries no user credential). So on the real-hosted
+plane no delivery reaches an install. How the receivers are admitted and
+resolve their install there is an open decision
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#open-decisions)).
 
 ### Per-tenant base URL handling
 
