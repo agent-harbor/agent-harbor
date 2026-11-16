@@ -66,6 +66,11 @@ Two proxy pieces are needed and neither exists in production:
 
 Blocks: production use of both agents.
 
+**Answered (agent-upgrades, 2026-11-16).** proxy-acp-feed (on nixos-ci-bare-002)
+builds both pieces: rule 4 in production, and one capture wrapper serving a
+baseline and its forks by session id. The host is built against the mocks
+meanwhile, and the interface is agreed through agent-upgrades.
+
 ## Q4. May the server launch the agent process outside task admission?
 
 The host starts the agent under the capture wrapper itself, in the Manager's

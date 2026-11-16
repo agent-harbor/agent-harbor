@@ -1062,6 +1062,22 @@ already drive against both agents' mocks.
   is reinstalled; a process left by a previous run is found by its pid file in
   the feed state directory and ended at install.
 
+**The proxy's side** (agent-upgrades, 2026-11-16, Q3). Two proxy pieces are
+needed and are built by a separate session (proxy-acp-feed), in
+`llm-api-proxy`:
+
+1. Prefix normalization rule 4, dropping agy's fork notice, in production
+   (today test-only: `manager_prefix_norm_poc.rs`, feature `manager-feed-poc`).
+2. One capture wrapper serving a baseline and its forks: the feed stage answers
+   feed turns for the baseline's session id and forwards, while observing, the
+   requests of each fork by its own session id (`X-Claude-Code-Session-Id`), so
+   one long-lived process's baseline and forks share one wrapper.
+
+The host is built against the mocks and the test-only stage meanwhile. The
+interface between the two (how the host names the baseline session to the
+wrapper, and how it learns that a feed turn was answered) is agreed through
+agent-upgrades, and recorded here when it is.
+
 The host registers under `ManagerSessionHost` for `ManagerAgent::ClaudeCodeAcp`
 (mechanism `ProxyFedBaseline`) and `ManagerAgent::Agy` (mechanism
 `AgyInProcessFork`); `manager.agent = "acp"` names its command in
