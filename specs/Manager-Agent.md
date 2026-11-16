@@ -1018,8 +1018,9 @@ operator can change it; the questions it raises for the operator are in
 
 **What the server owns.** The host (☐ planned:
 `crates/ah-rest-server/src/manager_acp_host.rs`) starts the agent process,
-watches it, restarts it, and shuts it down; no task, recorder or `ah agent
-start` process stands between them. It talks ACP over the process's stdio
+watches it, restarts it, and shuts it down, and records the Manager session
+and its forks from the ACP stream it is the client of (below, "The Manager
+session and its forks are sessions"). It talks ACP over the process's stdio
 through the multi-session ACP client `ah_agents::agent_fork::acp_host::AcpForkHost`
 (`session/new`, `session/prompt`, `session/fork`, `session/load`), which tests
 already drive against both agents' mocks.
@@ -1065,8 +1066,46 @@ The host registers under `ManagerSessionHost` for `ManagerAgent::ClaudeCodeAcp`
 (mechanism `ProxyFedBaseline`) and `ManagerAgent::Agy` (mechanism
 `AgyInProcessFork`); `manager.agent` must therefore be able to name an ACP
 command (☐ Open, in the questions file). Each spawn's decision is read from
-the fork's turn rather than from a session's events, so these forks are not
-tasks and do not appear in the session list (☐ Open, in the questions file).
+the fork's turn, recorded as below.
+
+**The Manager session and its forks are sessions** (operator decision,
+2026-11-16, Q1 of `notes/manager-acp-host-questions.md`; it replaces that
+question's options (a) and (b)). In the operator's words: "We should
+definitely be able to show the manager session as a regular session (ACP or
+not, each session produces AHR events, it just lacks native TUI recordings; it
+can be displayed with our session viewer TUI and our session viewer WebUI, the
+task details page). The manager forks can be expressed as regular forked
+sub-agents, something that arises naturally in normal agentic sessions, for
+which we should have suitable UI."
+
+- **The Manager session.** The long-lived agent's baseline is a regular
+  session: a session row, in the session list, shown by the session viewer TUI
+  and the WebUI task details page. Its AHR events are made from the ACP stream
+  (`session/prompt` as the user turn, each `session/update` as the event it
+  maps to, the `session/prompt` response as the turn end), as for every ACP
+  session; it has no native terminal recording, which the viewers already
+  show for a session that lacks one. A feed turn is one of its turns. A new
+  baseline (a seed that no longer extends it, or a restarted process) is a new
+  Manager session, as the journal it holds starts over.
+- **Each fork is a forked sub-agent of it**, through the model every session's
+  sub-agents use, not a Manager special case: a session of its own whose
+  parent is the Manager session (`parentSessionId`, and `parent_session_ids`
+  for the session tree, `FM-AREQ20`), whose events the server also adds to the
+  Manager session wrapped as `SubAgent` events (`SessionStore` fan-out,
+  [AHR-Event-Fusion.md § Sub-Agent Detection via Session Files](AHR-Event-Fusion.md#sub-agent-detection-via-session-files)),
+  and whose relation to its parent is `fork`, the relation an imported fork
+  carries ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+  "Sub-agents and forks"). Its events are its own turn only: the evaluation's
+  prompt, the agent's updates and its turn end. The history it inherits is the
+  parent's, not replayed into it, so its reply is read from its events as any
+  spawn's is (`ManagerSessionHost::events`), and the inbox and the activity
+  state read it as any sub-session ([Session-Activity-States.md](Session-Activity-States.md)).
+  Its session ends when its reply is read, as a fresh spawn's does.
+- ☐ **UI for forked sub-agents.** The viewers show sub-agents, but not that one
+  is a fork, from which point of its parent, or a link from the parent's
+  sub-agent card to the fork's own session. That is its own milestone item
+  (`milestones/2026-10-14-Inbox-Prioritization.milestones.org`, M14), as it
+  serves every session's forks, not only the Manager's.
 
 ☐ Proposed, for the operator: **the order.**
 

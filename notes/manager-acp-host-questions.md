@@ -19,6 +19,16 @@ and the reply text is all that is kept.
 
 Blocks: nothing; (a) is built unless you choose (b).
 
+**Answered (the operator, 2026-11-16): neither.** "We should definitely be able
+to show the manager session as a regular session (ACP or not, each session
+produces AHR events, it just lacks native TUI recordings; it can be displayed
+with our session viewer TUI and our session viewer WebUI, the task details
+page). The manager forks can be expressed as regular forked sub-agents,
+something that arises naturally in normal agentic sessions, for which we should
+have suitable UI." Recorded in `specs/Manager-Agent.md` § "The long-lived ACP
+agent host", "The Manager session and its forks are sessions"; the missing UI
+is milestone M14.
+
 ## Q2. How does `manager.agent` name an ACP agent?
 
 Today `manager.agent = "acp"` is refused at install ("names no ACP command").
