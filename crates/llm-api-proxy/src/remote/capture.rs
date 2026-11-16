@@ -69,8 +69,13 @@
 //! - **Idle TTL.** A session not used for `idle_ttl` expires. "Used" means
 //!   bound by a `CONNECT` / base-URL request, or carrying a request inside a
 //!   tunnel (every HTTP/1.1 request, HTTP/2 stream and WebSocket upgrade).
-//! - **Maximum age.** A session expires `max_age` after it was issued,
-//!   however busy it is.
+//! - **Maximum age (opt-in).** By default a session has no maximum age: a
+//!   busy session never expires for being old (operator decision
+//!   2026-11-14, `specs/LLM-Request-Capture.md` § Capture-session bounds).
+//!   The idle TTL, the per-device cap and a relay that opens a new session
+//!   itself when its own is closed (LRC-AREQ5) already bound the table.
+//!   Only when `max_age` is configured (`--capture-session-max-age`) does a
+//!   session expire `max_age` after it was issued, however busy it is.
 //! - **Per-device cap.** A device holds at most `max_per_device` sessions.
 //!   Issuing one more first drops every expired session (of any device), then
 //!   evicts the device's **least recently used** sessions (ties: the older,
@@ -174,8 +179,10 @@ const REQUESTS_FILE: &str = "requests.jsonl";
 pub struct CaptureSessionLimits {
     /// A session unused this long expires.
     pub idle_ttl: Duration,
-    /// A session this old expires.
-    pub max_age: Duration,
+    /// A session this old expires, however busy it is. `None` (the default)
+    /// sets no maximum age: only the idle TTL and the per-device cap end a
+    /// session.
+    pub max_age: Option<Duration>,
     /// Most sessions one device holds at a time (at least 1).
     pub max_per_device: usize,
 }
@@ -183,8 +190,6 @@ pub struct CaptureSessionLimits {
 impl CaptureSessionLimits {
     /// Default idle TTL: a day, longer than an agent session normally idles.
     pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-    /// Default maximum age: a week.
-    pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     /// Default per-device cap: room for many concurrent agent launches on
     /// one device, with one small entry each.
     pub const DEFAULT_MAX_PER_DEVICE: usize = 64;
@@ -194,7 +199,7 @@ impl Default for CaptureSessionLimits {
     fn default() -> Self {
         Self {
             idle_ttl: Self::DEFAULT_IDLE_TTL,
-            max_age: Self::DEFAULT_MAX_AGE,
+            max_age: None,
             max_per_device: Self::DEFAULT_MAX_PER_DEVICE,
         }
     }
@@ -242,6 +247,19 @@ pub struct CaptureSessionRequest {
     /// replaced by this proxy's own ([`MANAGER_FEED_DIR`]).
     #[serde(default)]
     pub manager_feed: Option<ManagerFeedSpec>,
+    /// The launch's class (`interactive`, `scheduled` or `automated`;
+    /// interactive when absent): a non-interactive opening that no account
+    /// admits is answered `409 remote_proxy_admission_deferred`
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` step 4,
+    /// `specs/Credentials-Management.md` § Placement, "Opening protocol").
+    /// Any other value refuses the request as invalid.
+    #[serde(default)]
+    pub launch_class: Option<ah_credentials::LaunchClass>,
+    /// How long the launch has waited so far, in milliseconds (a retried
+    /// deferral). Accepted and not read yet: the queue order it serves is the
+    /// scheduler's (`MAS-AREQ4`).
+    #[serde(default)]
+    pub deferral_age_ms: Option<u64>,
 }
 
 /// An agent conversation id in its canonical spelling (a lowercase,
@@ -659,7 +677,8 @@ impl CaptureSession {
         *self.last_used.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether the session is past its idle TTL or its maximum age at `now`.
+    /// Whether the session is past its idle TTL, or its maximum age when one
+    /// is configured, at `now`.
     fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
         is_expired(&self.record, self.last_used(), &self.limits, now)
     }
@@ -938,15 +957,21 @@ fn record_is_bound_to(record: &CaptureSessionRecord, device: &AuthenticatedDevic
     record.device_id == device.identity.device_id && record.token_sha256 == device.token_sha256
 }
 
-/// The expiry rule: idle for `idle_ttl`, or `max_age` old.
+/// The expiry rule: idle for `idle_ttl`, or `max_age` old when a maximum
+/// age is configured. With no maximum age (the default) a session's age
+/// never expires it, including a session reloaded after a restart, which is
+/// then judged by its idle time only.
 fn is_expired(
     record: &CaptureSessionRecord,
     last_used: DateTime<Utc>,
     limits: &CaptureSessionLimits,
     now: DateTime<Utc>,
 ) -> bool {
-    now.signed_duration_since(last_used) >= chrono_duration(limits.idle_ttl)
-        || now.signed_duration_since(record.created_at) >= chrono_duration(limits.max_age)
+    let idle = now.signed_duration_since(last_used) >= chrono_duration(limits.idle_ttl);
+    let too_old = limits.max_age.is_some_and(|max_age| {
+        now.signed_duration_since(record.created_at) >= chrono_duration(max_age)
+    });
+    idle || too_old
 }
 
 /// What the state directory holds for a session id.
@@ -1016,9 +1041,9 @@ impl CaptureSessions {
     }
 
     /// Whether capture session `id`, which this proxy holds in memory, is
-    /// closed or past its idle TTL or maximum age at `now`. A session this
-    /// proxy does not hold in memory (never issued here, or issued before a
-    /// restart) is not known to have ended.
+    /// closed or past its idle TTL or (when one is configured) its maximum
+    /// age at `now`. A session this proxy does not hold in memory (never
+    /// issued here, or issued before a restart) is not known to have ended.
     pub fn is_ended_at(&self, id: &str, now: DateTime<Utc>) -> bool {
         self.lock()
             .get(id)
@@ -2390,7 +2415,7 @@ mod tests {
     fn limits(idle_secs: u64, max_age_secs: u64, max_per_device: usize) -> CaptureSessionLimits {
         CaptureSessionLimits {
             idle_ttl: Duration::from_secs(idle_secs),
-            max_age: Duration::from_secs(max_age_secs),
+            max_age: Some(Duration::from_secs(max_age_secs)),
             max_per_device,
         }
     }
@@ -2477,6 +2502,60 @@ mod tests {
             sessions.bind_at(idle.id(), &device("device-b", "bb"), at(220)),
             Err(CaptureSessionError::Rejected)
         ));
+    }
+
+    /// Operator decision 2026-11-14 (`specs/LLM-Request-Capture.md` §
+    /// Capture-session bounds): with the default limits a busy session never
+    /// expires for being old. A configured maximum age still ends it, and the
+    /// idle TTL ends an unused session either way.
+    #[test]
+    fn busy_session_outlives_seven_days_without_a_configured_max_age() {
+        const DAY: i64 = 24 * 60 * 60;
+        let defaults = CaptureSessionLimits::default();
+        let seven_days = CaptureSessionLimits {
+            max_age: Some(Duration::from_secs(7 * 24 * 60 * 60)),
+            ..defaults
+        };
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(state.path(), defaults).expect("open");
+        let record = sessions
+            .issue_at(
+                &device("device-a", "aa"),
+                &request(None),
+                "work",
+                SelectionReason::Policy,
+                at(0),
+            )
+            .expect("issue")
+            .record();
+        assert_eq!(record.created_at, at(0), "the session was issued at at(0)");
+        let now = at(8 * DAY);
+        let idle_ttl = i64::try_from(defaults.idle_ttl.as_secs()).expect("idle TTL fits");
+
+        // Vacuity guard: a session unused for longer than the idle TTL is
+        // expired under both limits, so a rule that never expires anything
+        // fails here.
+        let long_unused = at(8 * DAY - idle_ttl - 1);
+        assert!(
+            is_expired(&record, long_unused, &defaults, now),
+            "idle past the TTL, default limits"
+        );
+        assert!(
+            is_expired(&record, long_unused, &seven_days, now),
+            "idle past the TTL, seven-day maximum age"
+        );
+
+        // Eight days old and used a minute ago: alive by default...
+        let busy = at(8 * DAY - 60);
+        assert!(
+            !is_expired(&record, busy, &defaults, now),
+            "a busy eight-day-old session is not expired without a configured maximum age"
+        );
+        // ...and expired once a seven-day maximum age is configured.
+        assert!(
+            is_expired(&record, busy, &seven_days, now),
+            "a busy eight-day-old session is expired under a seven-day maximum age"
+        );
     }
 
     #[test]

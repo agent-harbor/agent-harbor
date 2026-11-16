@@ -1650,6 +1650,15 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   conversation's account. The daemon reads it from the host's layers; a value that is
   blank or not a string, in any layer, is logged naming its layer, and no account is
   named. Nothing uses it until the daemon starts a Manager session.
+- ☐ Proposed: `manager.acp-command`: **ENV** `AH_MANAGER_ACP_COMMAND`. The command of the
+  ACP agent the Manager runs when `manager.agent` is `acp`, as `--acp-agent-cmd` names one:
+  `claude-code-acp`, or `agy acp` (agent-upgrades, 2026-11-16;
+  [Manager-Agent.md → The long-lived ACP agent host](Manager-Agent.md)). Read only when
+  `manager.agent` is `acp`, and ignored otherwise. Default: none; `manager.agent = "acp"`
+  without it, or with a command whose program is neither `claude-code-acp` nor `agy`, has no
+  Manager mechanism and is refused at install, logged and shown by the Manager status as an
+  uninstalled agent is. Its layers are read as `manager.account`'s are: a value that is blank or
+  not a string is logged naming its layer and skipped.
 - **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
   With neither key set and no installed `default-agents` entry there is no Manager session, and
   the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is

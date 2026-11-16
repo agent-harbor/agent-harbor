@@ -23,6 +23,16 @@
 //!    least-loaded go by preference tier, then earliest weekly reset, then
 //!    name ([`ah_credentials::rank_load_fallback`], `MAS-AREQ7`).
 //!
+//! [`candidate_order_admitted`] adds the five-hour admission stage (stage 2 of
+//! `MAS-INV1`) to step 3, through the selection library's own entry point
+//! ([`ah_credentials::select_assignments_admitted`]), so the proxy host and
+//! the local launcher decide admission with the same code (`MAS-INV7`): an
+//! account the gate denies is never ranked by the score, a tier or the
+//! overdue boost, and never reached by the load fallback; when nothing passes,
+//! an interactive opening is overridden onto the lowest-load account
+//! (`five_hour_override`) and any other opening is deferred (`409
+//! remote_proxy_admission_deferred`, [`AdmittedOrder::deferred`]).
+//!
 //! [`candidate_order`] is pure (no I/O, no clock but `now`), so the order is
 //! unit-tested here; `RegistryCredentialSource::select` (`super::injection`)
 //! resolves the accounts it returns, in order, until one can be presented.
@@ -48,6 +58,10 @@ use ah_credentials::{
     NoPermittedAccountError, OverdueBoostSettings, PolicyWeights, RotationState,
     StoreLimitSnapshots, filter_candidates_by_repo_policy, rank_load_fallback,
     reset_ordering_decided_with_tiers, select_assignments_with_tiers,
+};
+use ah_credentials::{
+    AdmissionInputs, AdmissionWait, SlotAdmission, admission::GateStateRow,
+    reset_ordering_decided_admitted, select_assignments_admitted,
 };
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
@@ -116,6 +130,10 @@ pub enum SelectionReason {
     LoadFallback,
     /// A runtime switch moved the session to it.
     Switched,
+    /// No account passed the five-hour admission gate and the opening is
+    /// never refused (an interactive one, or a runtime re-bind): the account
+    /// with the lowest gate load (`#mas-admission` § When no account passes).
+    FiveHourOverride,
 }
 
 impl SelectionReason {
@@ -130,6 +148,7 @@ impl SelectionReason {
             Self::Policy => "policy",
             Self::LoadFallback => "load_fallback",
             Self::Switched => "switched",
+            Self::FiveHourOverride => "five_hour_override",
         }
     }
 
@@ -144,6 +163,7 @@ impl SelectionReason {
             Self::Policy,
             Self::LoadFallback,
             Self::Switched,
+            Self::FiveHourOverride,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == text)
@@ -366,6 +386,11 @@ struct BookInner {
     limited_until: HashMap<String, i64>,
     /// `<agent>:<name>` -> (window kind, scope) -> latest values.
     windows: HashMap<String, HashMap<(WindowKind, String), WindowValues>>,
+    /// `<agent>:<name>` -> the account's closed state of the five-hour
+    /// admission gate (`account_gate_state`, in memory at the proxy host:
+    /// `specs/Credentials-Management.md` § Five-hour admission). No row is
+    /// open, so a restart only forgets the hysteresis.
+    gate_states: HashMap<String, GateStateRow>,
 }
 
 impl LimitBook {
@@ -436,6 +461,47 @@ impl LimitBook {
         let holds = values.status == ah_account_limits::WindowStatus::Limited
             && values.reset_at_ms.is_some_and(|reset| reset > now_ms);
         Some((values.observed_at_ms, holds))
+    }
+
+    /// The closed-state rows of `accounts` (`(account agent, name)`), by
+    /// name, for the admission stage of the next selection.
+    pub fn gate_states<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = (AgentSoftware, &'a str)>,
+    ) -> HashMap<String, GateStateRow> {
+        let inner = self.lock();
+        accounts
+            .into_iter()
+            .filter_map(|(agent, name)| {
+                let row = inner.gate_states.get(&account_id(agent, name))?;
+                Some((name.to_string(), *row))
+            })
+            .collect()
+    }
+
+    /// Keep the closed-state rows a selection returned: a row replaces the
+    /// account's, `None` opens it. `agent_of` gives an account's own agent by
+    /// name; a name it does not know is skipped.
+    pub fn store_gate_states(
+        &self,
+        rows: &[(String, Option<GateStateRow>)],
+        agent_of: impl Fn(&str) -> Option<AgentSoftware>,
+    ) {
+        let mut inner = self.lock();
+        for (name, row) in rows {
+            let Some(agent) = agent_of(name) else {
+                continue;
+            };
+            let id = account_id(agent, name);
+            match row {
+                Some(row) => {
+                    inner.gate_states.insert(id, *row);
+                }
+                None => {
+                    inner.gate_states.remove(&id);
+                }
+            }
+        }
     }
 
     /// Hand every window this book records from now on to `reporter` too
@@ -612,6 +678,37 @@ pub struct RankedAccount {
     /// reset ([`ah_credentials::weekly_expiry`]). `None` without a weekly
     /// reading (neutral, `MAS-INV4`).
     pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
+    /// How a scored account passed the five-hour admission stage
+    /// ([`candidate_order_admitted`]): `Admitted`, `Unavailable` (the shipped
+    /// cap applied) or `Overridden` (with its warning). `None` for an account
+    /// the stage did not rank (a named, affinity or hint binding, the load
+    /// fallback) and for every account of [`candidate_order_explained`].
+    pub admission: Option<SlotAdmission>,
+}
+
+/// What [`candidate_order_admitted`] decided for one opening.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AdmittedOrder {
+    /// The accounts to try, in order, each with why.
+    pub ranked: Vec<RankedAccount>,
+    /// Set when nothing passed the gate, no hint applies and the opening is
+    /// not interactive: the opening is answered `409
+    /// remote_proxy_admission_deferred` with this wait, and `ranked` is
+    /// empty.
+    pub deferred: Option<AdmissionWait>,
+    /// The closed-state rows after the decision, by account name (`None`:
+    /// open), for the proxy host's in-memory gate state.
+    pub gate_states: Vec<(String, Option<GateStateRow>)>,
+}
+
+/// What `rank_candidates` collects beside the order.
+#[derive(Default)]
+struct RankNotes {
+    decided: HashMap<String, LoadFallbackDecider>,
+    scored_by_reset: HashSet<String>,
+    admission: HashMap<String, SlotAdmission>,
+    deferred: Option<AdmissionWait>,
+    gate_states: Vec<(String, Option<GateStateRow>)>,
 }
 
 /// How one capture session came to be bound to its account, as the
@@ -684,16 +781,52 @@ pub fn candidate_order(
 pub fn candidate_order_explained(
     inputs: &OrderInputs<'_>,
 ) -> Result<Vec<RankedAccount>, NoPermittedAccountError> {
-    let mut decided: HashMap<String, LoadFallbackDecider> = HashMap::new();
-    let mut scored_by_reset: HashSet<String> = HashSet::new();
-    let order = rank_candidates(inputs, &mut decided, &mut scored_by_reset)?;
+    Ok(explain(inputs, None)?.ranked)
+}
+
+/// [`candidate_order_explained`] with the five-hour admission stage
+/// (`MAS-INV1` stage 2, `specs/Remote-LLM-Proxy-Account-Selection.md` step 4,
+/// `specs/Credentials-Management.md` § Five-hour admission) applied to the
+/// scored selection by the selection library itself
+/// ([`ah_credentials::select_assignments_admitted`]):
+///
+/// - the gate tests every eligible account before the score and the overdue
+///   boost rank them; the accounts it denies are never ranked and never
+///   reached by the load fallback (`MAS-INV2`, `MAS-INV28`);
+/// - named, affinity and hint bindings (steps 1 to 3) are not gated, and the
+///   load fallback of step 5 is not either (`MAS-INV5`); they reach the gate
+///   as live load through `inputs.live` at the next opening;
+/// - when nothing passes: an interactive opening, or a runtime re-bind
+///   (`alternates_only`, which fails open: SEL-T-114), is offered the denied
+///   accounts by lowest load with [`SelectionReason::FiveHourOverride`] and
+///   the warning in [`RankedAccount::admission`]; any other opening with no
+///   hint is [`AdmittedOrder::deferred`].
+///
+/// `admission.launch_class` is the opening's class; the clock is
+/// `inputs.now`.
+pub fn candidate_order_admitted(
+    inputs: &OrderInputs<'_>,
+    admission: &AdmissionInputs,
+) -> Result<AdmittedOrder, NoPermittedAccountError> {
+    explain(inputs, Some(admission))
+}
+
+fn explain(
+    inputs: &OrderInputs<'_>,
+    admission: Option<&AdmissionInputs>,
+) -> Result<AdmittedOrder, NoPermittedAccountError> {
+    let mut notes = RankNotes::default();
+    let order = rank_candidates(inputs, admission, &mut notes)?;
     let ranked: Vec<RankedAccount> = order
         .into_iter()
         .map(|(name, reason)| {
-            let decided_by =
-                decided.get(&name).copied().filter(|_| reason == SelectionReason::LoadFallback);
+            let decided_by = notes
+                .decided
+                .get(&name)
+                .copied()
+                .filter(|_| reason == SelectionReason::LoadFallback);
             let reset_ordering_decided = decided_by == Some(LoadFallbackDecider::WeeklyReset)
-                || scored_by_reset.contains(&name);
+                || notes.scored_by_reset.contains(&name);
             let weekly_expiry =
                 inputs.accounts.iter().find(|account| account.name == name).and_then(|account| {
                     ah_credentials::weekly_expiry(
@@ -701,15 +834,45 @@ pub fn candidate_order_explained(
                         inputs.now,
                     )
                 });
+            let admission = notes.admission.get(&name).copied();
             RankedAccount {
                 name,
                 reason,
                 decided_by,
                 reset_ordering_decided,
                 weekly_expiry,
+                admission,
             }
         })
         .collect();
+    if let Some(first) = ranked.first() {
+        if let Some(outcome) = first.admission {
+            match outcome.warning() {
+                Some(warning) => tracing::warn!(
+                    agent = inputs.agent.cli_arg(),
+                    account = %first.name,
+                    admission = outcome.as_str(),
+                    %warning,
+                    "remote proxy: no account passes the five-hour admission gate; overriding"
+                ),
+                None => tracing::info!(
+                    agent = inputs.agent.cli_arg(),
+                    account = %first.name,
+                    admission = outcome.as_str(),
+                    "remote proxy: the five-hour admission stage passed the session's account"
+                ),
+            }
+        }
+    }
+    if let Some(wait) = &notes.deferred {
+        tracing::info!(
+            agent = inputs.agent.cli_arg(),
+            retry_after_ms = wait.retry_after_ms,
+            eta_account = %wait.account_name,
+            cause = wait.cause,
+            "remote proxy: no account passes the five-hour admission gate; the opening waits"
+        );
+    }
     if let Some(first) = ranked.first().filter(|first| first.reset_ordering_decided) {
         tracing::info!(
             agent = inputs.agent.cli_arg(),
@@ -719,13 +882,17 @@ pub fn candidate_order_explained(
             "remote proxy: the weekly reset ordering decided the session's account"
         );
     }
-    Ok(ranked)
+    Ok(AdmittedOrder {
+        ranked,
+        deferred: notes.deferred,
+        gate_states: notes.gate_states,
+    })
 }
 
 fn rank_candidates(
     inputs: &OrderInputs<'_>,
-    decided: &mut HashMap<String, LoadFallbackDecider>,
-    scored_by_reset: &mut HashSet<String>,
+    admission: Option<&AdmissionInputs>,
+    notes: &mut RankNotes,
 ) -> Result<Vec<(String, SelectionReason)>, NoPermittedAccountError> {
     let eligible: Vec<&Account> = inputs
         .accounts
@@ -806,39 +973,129 @@ fn rank_candidates(
     } else {
         SelectionReason::Policy
     };
+    // A runtime re-bind fails open: a limited account cannot continue, so the
+    // switch never fails for admission (`#mas-admission` § What the gate does
+    // not touch, SEL-T-114).
+    let admission: Option<AdmissionInputs> = admission.map(|admission| AdmissionInputs {
+        launch_class: if inputs.alternates_only {
+            ah_credentials::LaunchClass::Interactive
+        } else {
+            admission.launch_class
+        },
+        ..admission.clone()
+    });
+    // The accounts stage 2 denied: never ranked, never a load fallback.
+    let mut denied: HashSet<String> = HashSet::new();
+    let mut first_pass = true;
+    let mut admitted_any = false;
     while !pool.is_empty() {
         let tiers: Vec<usize> = pool.iter().map(|candidate| tier(&candidate.account)).collect();
-        let picked = select_assignments_with_tiers(
-            &pool,
-            1,
-            inputs.weights,
-            inputs.rotation,
-            &inputs.agent,
-            inputs.now,
-            &tiers,
-        );
-        let Some(first) = picked.into_iter().next() else {
+        let (picked, admitted_as) = match &admission {
+            None => (
+                select_assignments_with_tiers(
+                    &pool,
+                    1,
+                    inputs.weights,
+                    inputs.rotation,
+                    &inputs.agent,
+                    inputs.now,
+                    &tiers,
+                )
+                .into_iter()
+                .next(),
+                None,
+            ),
+            Some(admission) => {
+                let selection = select_assignments_admitted(
+                    &pool,
+                    1,
+                    inputs.weights,
+                    inputs.rotation,
+                    &inputs.agent,
+                    inputs.now,
+                    &tiers,
+                    admission,
+                );
+                // The first pass tests every account of the pool on the
+                // opening's snapshot; later passes repeat it on fewer.
+                if first_pass {
+                    denied.extend(selection.denied.iter().map(|(name, _)| name.clone()));
+                    notes.gate_states = selection.gate_states.clone();
+                }
+                if let Some(wait) = selection.deferred {
+                    // Nothing passed: an opening with an account already in
+                    // the order (a hint, or an admitted account an earlier
+                    // pass ranked) is bound to it; otherwise it waits.
+                    if order.is_empty() {
+                        notes.deferred = Some(wait);
+                        return Ok(Vec::new());
+                    }
+                    break;
+                }
+                (
+                    selection.assignments.into_iter().next(),
+                    selection.admissions.into_iter().next(),
+                )
+            }
+        };
+        first_pass = false;
+        let Some(first) = picked else {
             break;
         };
-        if reset_ordering_decided_with_tiers(
-            &pool,
-            inputs.weights,
-            inputs.rotation,
-            &inputs.agent,
-            inputs.now,
-            &tiers,
-            &first.account_name,
-        ) {
-            scored_by_reset.insert(first.account_name.clone());
+        let reset_decided = match &admission {
+            None => reset_ordering_decided_with_tiers(
+                &pool,
+                inputs.weights,
+                inputs.rotation,
+                &inputs.agent,
+                inputs.now,
+                &tiers,
+                &first.account_name,
+            ),
+            Some(admission) => reset_ordering_decided_admitted(
+                &pool,
+                inputs.weights,
+                inputs.rotation,
+                &inputs.agent,
+                inputs.now,
+                &tiers,
+                admission,
+                &first.account_name,
+            ),
+        };
+        if reset_decided {
+            notes.scored_by_reset.insert(first.account_name.clone());
         }
-        push(&mut order, &first.account_name, scored_reason);
+        let reason = match admitted_as {
+            Some(SlotAdmission::Overridden { .. }) => {
+                // An override is the fail-open of a launch nothing admits;
+                // once the gate admitted an account, the accounts it denied
+                // are not alternates of it.
+                if admitted_any {
+                    break;
+                }
+                SelectionReason::FiveHourOverride
+            }
+            Some(_) => {
+                admitted_any = true;
+                scored_reason
+            }
+            None => scored_reason,
+        };
+        if let Some(admitted_as) = admitted_as {
+            notes.admission.insert(first.account_name.clone(), admitted_as);
+        }
+        push(&mut order, &first.account_name, reason);
         pool.retain(|candidate| candidate.account.name != first.account_name);
     }
 
     // What the scored selection excluded (at the cap, backed off, limited).
+    // An account the gate denied is not among them (`MAS-INV2`): it is
+    // reached only by the reasoned override above.
     let rest: Vec<AccountCandidate> = permitted
         .iter()
         .filter(|candidate| !order.iter().any(|(name, _)| *name == candidate.account.name))
+        .filter(|candidate| !denied.contains(&candidate.account.name))
         .cloned()
         .collect();
     let limited: Vec<bool> = rest
@@ -859,7 +1116,7 @@ fn rank_candidates(
         } else {
             SelectionReason::LoadFallback
         };
-        decided.insert(candidate.account.name.clone(), decider);
+        notes.decided.insert(candidate.account.name.clone(), decider);
         push(&mut order, &candidate.account.name, reason);
     }
     Ok(order)

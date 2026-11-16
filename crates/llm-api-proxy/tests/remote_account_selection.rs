@@ -117,6 +117,11 @@ fn session(id: &str) -> serde_json::Value {
     serde_json::json!({ "ah_session_id": id, "agent": "claude" })
 }
 
+/// [`session`] with the device's `associated_account` hint.
+fn hinted_session(id: &str, hint: &str) -> serde_json::Value {
+    serde_json::json!({ "ah_session_id": id, "agent": "claude", "associated_account": hint })
+}
+
 /// A base-URL request through `auth`'s capture session; the answer.
 async fn call(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
     call_offering(proxy, ca_pem, auth, None).await
@@ -232,6 +237,11 @@ async fn logged_accounts(
 /// twelve unnamed sessions over three accounts with a cap of four are spread
 /// four per account, and each session's requests carry its own account's
 /// key; a thirteenth session is still served (load never refuses).
+///
+/// Amended for EWS8 step 2 (`OD-10`, the manager's decision of 2026-11-15):
+/// no account has a 5-hour reading yet, so every gate is unavailable and the
+/// shipped cap of 2 bounds the configured 4: the scored selection places two
+/// per account, and the load fallback (which never refuses) the other two.
 #[tokio::test]
 async fn twelve_sessions_spread_over_three_accounts_within_the_cap() {
     let mut log = TestLog::new("twelve_sessions_spread_over_three_accounts_within_the_cap");
@@ -248,6 +258,7 @@ async fn twelve_sessions_spread_over_three_accounts_within_the_cap() {
     let ca_pem = setup.ca_pem();
 
     let mut per_account: HashMap<String, usize> = HashMap::new();
+    let mut by_policy: HashMap<String, usize> = HashMap::new();
     let mut opened = Vec::new();
     for index in 0..12 {
         let answer = open(&proxy, &ca_pem, session(&format!("spread-{index}"))).await;
@@ -258,14 +269,25 @@ async fn twelve_sessions_spread_over_three_accounts_within_the_cap() {
             answer.reason()
         ));
         log.check(answer.status == 201, "the session is issued");
+        let expected = if index < 6 { "policy" } else { "load_fallback" };
         log.check(
-            answer.reason() == "policy",
-            "an unnamed session is chosen by the scored selection",
+            answer.reason() == expected,
+            format!(
+                "session {index} is chosen by {expected}: two per account under the shipped \
+                 cap while no 5-hour reading exists, then the load fallback"
+            ),
         );
         *per_account.entry(answer.account()).or_default() += 1;
+        if index < 6 {
+            *by_policy.entry(answer.account()).or_default() += 1;
+        }
         opened.push(answer);
     }
     log.line(format!("spread: {per_account:?}"));
+    log.check(
+        by_policy.len() == 3 && by_policy.values().all(|count| *count == 2),
+        format!("the scored selection placed two per account: {by_policy:?}"),
+    );
     log.check(
         per_account.len() == 3 && per_account.values().all(|count| *count == 4),
         "twelve sessions spread four per account under a cap of four",
@@ -1834,9 +1856,21 @@ async fn concurrent_requests_do_not_hammer_limited_accounts() {
         let session = open(
             &proxy,
             &ca_pem,
-            ranked_session(&format!("burst-{index}"), "claude", &all, &limited, None),
+            ranked_session(
+                &format!("burst-{index}"),
+                "claude",
+                &all,
+                &limited,
+                Some("con-1"),
+            ),
         )
         .await;
+        // EWS8 step 2 (`OD-10`, the manager's decision of 2026-11-15): no
+        // account has a 5-hour reading yet, so the shipped cap of 2 bounds the
+        // configured 8 and would put the third session on con-2. The device's
+        // hint (an ungated binding, decision Q98; con-1 is not yet known
+        // limited) keeps all three on con-1, so the three concurrent requests
+        // still start on the same limited account and roll over the same six.
         log.check(
             session.account() == "con-1",
             format!("bound to the first preferred account: {}", session.json),
@@ -1879,8 +1913,12 @@ async fn concurrent_requests_do_not_hammer_limited_accounts() {
     .await;
     // Decision Q98: the hint is a preference that never binds a session to
     // an account the limit book holds as limited while another is free.
+    // EWS8 step 2 (`OD-10`, the manager's decision of 2026-11-15): the three
+    // sessions moved to zz-free, which has no 5-hour reading, so it is above
+    // the shipped cap of 2 and the session reaches it by the load fallback,
+    // which ranks the limited accounts last.
     log.check(
-        hinted.account() == "zz-free" && hinted.reason() == "policy",
+        hinted.account() == "zz-free" && hinted.reason() == "load_fallback",
         format!(
             "the hint does not bind the session to a limited account: {}",
             hinted.json
@@ -2198,8 +2236,10 @@ async fn a_401_moves_sessions_only_when_it_persists() {
         ProviderSim::start_with(work.path(), auth_failure_responder(script.clone())).await;
     let clock = work.path().join("health-clock-offset-ms");
     std::fs::write(&clock, "0").expect("write the clock offset");
-    // A cap of 4: the sessions this test opens never push the default
-    // account into the load fallback, so only health decides.
+    // A cap of 4. EWS8 step 2 (`OD-10`, the manager's decision of
+    // 2026-11-15): no account has a 5-hour reading here, so the shipped cap
+    // of 2 bounds it; the sessions opened after main holds two are hinted
+    // to main (below), so only health decides.
     let mut setup = setup_with(
         work.path(),
         &provider,
@@ -2280,10 +2320,16 @@ async fn a_401_moves_sessions_only_when_it_persists() {
 
     // ---- 2. 401s persisting past the window: unhealthy, sessions move ----
     script.lock().expect("script").insert(key_of("main"), u32::MAX);
-    let persistent = open(&proxy, &ca_pem, session("health-2")).await;
+    // EWS8 step 2 (`OD-10`, the manager's decision of 2026-11-15): main holds
+    // health-1's two capture sessions and has no 5-hour reading, so the
+    // shipped cap of 2 keeps a plain new session off it. The device's hint
+    // (an ungated binding, decision Q98) offers it main instead: a hint
+    // binds only an account that is not held back, so the healed account is
+    // still what is tested here.
+    let persistent = open(&proxy, &ca_pem, hinted_session("health-2", "main")).await;
     log.check(
-        persistent.account() == "main",
-        "the healed account is selected again",
+        persistent.account() == "main" && persistent.reason() == "associated_account",
+        format!("the healed account is selected again: {}", persistent.json),
     );
     for (offset, label) in [(0, "+0"), (2 * 60_000, "+2m")] {
         minutes(offset);
@@ -2337,7 +2383,9 @@ async fn a_401_moves_sessions_only_when_it_persists() {
             && served_accounts(&mut provider) == ["spare"],
         "the session's later requests cost the unhealthy account nothing",
     );
-    let fresh = open(&proxy, &ca_pem, session("health-3")).await;
+    // Hinted to main, as above, so the shipped cap alone cannot keep the new
+    // session off it: only main's health can.
+    let fresh = open(&proxy, &ca_pem, hinted_session("health-3", "main")).await;
     log.check(
         fresh.account() == "spare",
         format!(

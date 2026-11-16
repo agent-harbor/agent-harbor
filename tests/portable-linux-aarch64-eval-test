@@ -60,4 +60,23 @@ for pkg in agentharborfs-fuse-musl ah-musl ah-fs-snapshots-daemon-musl; do
   done
 done
 
+# The aarch64 release guests cannot compile the big crates at the release
+# profile's codegen-units = 1 (see nix/workspace-rust-platform.nix); x86_64 must
+# keep the profile's value, i.e. carry no override at all.
+for pkg in ah ah-musl; do
+  got="$(nix_eval "${root}#packages.aarch64-linux.${pkg}.CARGO_PROFILE_RELEASE_CODEGEN_UNITS" 2>/dev/null || true)"
+  if [[ "${got}" == "16" ]]; then
+    printf 'ok: %s on aarch64-linux builds with 16 codegen units\n' "${pkg}"
+  else
+    printf 'FAIL: %s on aarch64-linux has codegen units %q, want 16\n' "${pkg}" "${got}" >&2
+    failures=$((failures + 1))
+  fi
+done
+if nix_eval "${root}#packages.x86_64-linux.ah.CARGO_PROFILE_RELEASE_CODEGEN_UNITS" >/dev/null 2>&1; then
+  printf 'FAIL: ah on x86_64-linux overrides the release codegen units\n' >&2
+  failures=$((failures + 1))
+else
+  printf 'ok: ah on x86_64-linux keeps the release profile codegen units\n'
+fi
+
 ((failures == 0)) || { printf '%d check(s) failed\n' "${failures}" >&2; exit 1; }

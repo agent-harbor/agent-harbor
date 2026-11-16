@@ -243,7 +243,7 @@ impl AcpBridge {
         // as `$PWD`: an ACP agent binary is routinely an npm launcher or a shell
         // wrapper around a Node/Bun CLI, and those resolve their project root
         // from `$PWD`. See `ah_core::child_working_dir`.
-        let mut command = Command::new(&config.launch_command.binary);
+        let mut command = acp_agent_command(&config.launch_command.binary);
         ah_core::child_working_dir::set_tokio_child_working_dir(&mut command, &config.working_dir);
         let mut child = command
             .args(&config.launch_command.args)
@@ -979,7 +979,7 @@ impl AcpBridge {
 
                 // For now, we'll execute the command and return output directly
                 // A full implementation would manage terminal IDs and async output
-                let output = tokio::process::Command::new(command)
+                let output = create_terminal_command(command)
                     .args(&args)
                     .current_dir(working_dir)
                     .output()
@@ -1450,10 +1450,42 @@ impl SessionNotificationHandler for SessionStoreNotificationHandler {
     }
 }
 
+/// An ACP agent's process: a third party's code, with none of the server's
+/// secrets.
+fn acp_agent_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(binary);
+    ah_core::server_secrets::scrub_tokio(&mut command);
+    command
+}
+
+/// A command an ACP agent asked for through `createTerminal`: the agent's
+/// choice, with none of the server's secrets.
+fn create_terminal_command(program: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    ah_core::server_secrets::scrub_tokio(&mut command);
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::InMemorySessionStore;
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn acp_processes_inherit_no_server_secret() {
+        let agent = acp_agent_command("agent");
+        assert!(
+            ah_core::server_secrets::command_is_scrubbed(agent.as_std()),
+            "the agent"
+        );
+        let terminal = create_terminal_command("sh");
+        assert!(
+            ah_core::server_secrets::command_is_scrubbed(terminal.as_std()),
+            "createTerminal"
+        );
+    }
+
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     use ah_rest_api_contract::{
         CreateTaskRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,

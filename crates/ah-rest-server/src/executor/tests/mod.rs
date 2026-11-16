@@ -4995,6 +4995,85 @@ async fn a_session_the_recorder_ends_forgets_its_llm_credential() -> anyhow::Res
     Ok(())
 }
 
+/// `ah branch create` and workspace cleanup run a repository's hooks, so they
+/// inherit no server secret; what the launch configures still arrives. A real
+/// process reports its environment; a script stands where `ah` stands.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn workspace_commands_inherit_no_server_secret() -> anyhow::Result<()> {
+    std::env::set_var("AH_API_KEY", "SERVER-SECRET");
+    std::env::set_var("AH_VAULT_PASSPHRASE_FILE", "SERVER-SECRET");
+    std::env::set_var("AH_PLAIN_MARKER", "kept");
+    let output = workspace_command(
+        std::path::Path::new("env"),
+        &[(
+            "AH_SDK_TOKEN".to_string(),
+            "the-launch-set-this".to_string(),
+        )],
+    )
+    .output()
+    .await;
+    std::env::remove_var("AH_API_KEY");
+    std::env::remove_var("AH_VAULT_PASSPHRASE_FILE");
+    std::env::remove_var("AH_PLAIN_MARKER");
+    let seen = String::from_utf8(output?.stdout)?;
+    assert!(
+        seen.contains("AH_PLAIN_MARKER=kept"),
+        "vacuity guard: {seen}"
+    );
+    assert!(seen.contains("AH_SDK_TOKEN=the-launch-set-this"), "{seen}");
+    assert!(!seen.contains("SERVER-SECRET"), "{seen}");
+    Ok(())
+}
+
+/// `terminalStatusPersisted` (`GET /api/v1/sessions/{id}`): a session's terminal
+/// status event reaches its log, and the API, before its row. The store's status
+/// stays the row's until the row is written, so the flag is false in that window
+/// and true after it, on the production store on a real database.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_terminal_status_is_reported_persisted_only_once_it_is_in_the_row() -> anyhow::Result<()>
+{
+    use crate::handlers::sessions::terminal_status_is_persisted;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let id = store.create_session(&make_request()).await?.pop().expect("session");
+    executor.transition_session_status(&id, SessionStatus::Running, None).await?;
+    ah_local_db::SessionEventStore::new(db.pool())
+        .append(
+            &id,
+            "status",
+            Some(r#"{"type":"status","status":"completed","timestamp":1793338925989}"#),
+        )
+        .await?;
+    let reported = SessionStatus::Completed;
+    let stored = store.get_session(&id).await?.expect("session").session.status;
+    assert_eq!(
+        stored,
+        SessionStatus::Running,
+        "vacuity guard: the row lags the event"
+    );
+    assert!(!terminal_status_is_persisted(&reported, Some(&stored)));
+
+    store.publish_recorder_terminal_status(&id, SessionStatus::Completed).await?;
+    let stored = store.get_session(&id).await?.expect("session").session.status;
+    assert!(terminal_status_is_persisted(&reported, Some(&stored)));
+
+    // Not terminal, or another status than the one reported, or no row: false.
+    assert!(!terminal_status_is_persisted(
+        &SessionStatus::Running,
+        Some(&SessionStatus::Running)
+    ));
+    assert!(!terminal_status_is_persisted(
+        &SessionStatus::Failed,
+        Some(&SessionStatus::Stopped)
+    ));
+    assert!(!terminal_status_is_persisted(&reported, None));
+    Ok(())
+}
+
 /// At start the server forgets the kept credential of every session that
 /// ended (or is gone) while it was down, and keeps a Dormant session's.
 #[tokio::test]

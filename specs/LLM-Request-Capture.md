@@ -1467,11 +1467,11 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     when its session closes ([LRC-AREQ5](#lrc-areq5)) together bound the
     table, so an age limit protects nothing and only ends sessions that are
     working. `--capture-session-max-age` sets one when an operator wants it
-    ([Identity-Lifetimes.md](Identity-Lifetimes.md) §2 rule 1). Until
-    2026-11-14 it was seven days by default; on 2026-11-14 an agent session
-    on arch, launched with a relay that predates LRC-AREQ5, lost its session
-    exactly seven days after launch and failed every request with
-    `ERR_PROXY_TUNNEL` until it was relaunched.
+    ([Identity-Lifetimes.md](Identity-Lifetimes.md) §2 rule 1). The evidence:
+    on 2026-11-14 a seven-day age limit closed the session of an agent on
+    arch, launched with a relay that predates LRC-AREQ5, exactly seven days
+    after launch, and the agent failed every request with `ERR_PROXY_TUNNEL`
+    until it was relaunched.
   - A device holds at most `--capture-sessions-per-device` sessions (default
     64). Issuing one more first drops every expired session. It then evicts
     the device's least recently used sessions until the new one fits; ties
