@@ -635,6 +635,10 @@ glob = { workspace = true }
 ah-proxy-ca-custody = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
+# `ah spec bootstrap-index` honours each repository's Git ignore rules
+# (`.gitignore`, `$GIT_DIR/info/exclude`, `core.excludesFile`) with ripgrep's
+# gitignore matcher; every crate it depends on is already in Cargo.lock.
+ignore = "0.4.25"
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =
 # { keychain = … }` secrets in the OS keystore when a default store is reachable,
 # reusing the same pure `keyring-core` API `ah-vault` uses for its OS-keystore
