@@ -1920,6 +1920,7 @@ dependencies = [
 name = "ah-container-runtime"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "anyhow",
  "async-trait",
@@ -3524,6 +3525,7 @@ dependencies = [
 name = "ah-proc-contain"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ci-skip-tracker",
  "libc",
  "nix 0.30.1",

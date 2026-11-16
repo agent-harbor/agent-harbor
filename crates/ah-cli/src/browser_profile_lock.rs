@@ -8,9 +8,13 @@
 //! email-forwarding setup --browser-profile` (which holds it for the run;
 //! `specs/Email-Login-Link-Forwarding.md` § 4, "Profile").
 //!
-//! The file is created with `O_CREAT | O_EXCL` (`create_new`), so exactly one
-//! process wins; a lock whose holder is no longer alive (same pid *and* start
-//! time) is stale and is replaced.
+//! The file is published complete: its content is written to a private
+//! temporary file, which is then hard-linked to the lock's name. The link fails
+//! when the name exists, so exactly one process wins, and no reader ever finds
+//! the lock empty. (A lock created empty and written afterwards was taken for
+//! stale by a peer that read it in between, which then removed it and took the
+//! profile too.) A lock whose holder is no longer alive (same pid *and* start
+//! time), or that cannot be read as a lock, is stale and is replaced.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -111,11 +115,8 @@ pub(crate) fn try_acquire_profile_lock(
         };
         let serialized =
             serde_json::to_vec_pretty(&lock).map_err(|e| ProfileLockError::Io(e.into()))?;
-        match OpenOptions::new().write(true).create_new(true).open(lock_path) {
-            Ok(mut file) => {
-                file.write_all(&serialized)
-                    .with_context(|| format!("writing {}", lock_path.display()))
-                    .map_err(ProfileLockError::Io)?;
+        match publish_new_lock(lock_path, &lock, &serialized) {
+            Ok(()) => {
                 return Ok(ReservedProfileLock {
                     path: lock_path.to_path_buf(),
                     instance_id: instance_id.to_string(),
@@ -147,6 +148,35 @@ pub(crate) fn try_acquire_profile_lock(
         "could not take {} (it keeps changing)",
         lock_path.display()
     )))
+}
+
+/// Create the lock at `path` holding `body`, failing with `AlreadyExists` when
+/// it exists. The content is written to a temporary file first and then linked
+/// to `path` (link(2) does not replace an existing name), so the lock is never
+/// visible without its content. Where hard links are not supported, it falls
+/// back to `O_CREAT | O_EXCL` and a write.
+fn publish_new_lock(path: &Path, lock: &BrowserProfileLock, body: &[u8]) -> std::io::Result<()> {
+    let tmp_path = profile_lock_tmp_path(path, lock);
+    let written = (|| {
+        let mut file =
+            OpenOptions::new().write(true).create(true).truncate(true).open(&tmp_path)?;
+        file.write_all(body)?;
+        file.sync_all()
+    })();
+    let linked = written.and_then(|()| fs::hard_link(&tmp_path, path));
+    let _ = fs::remove_file(&tmp_path);
+    match linked {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            file.write_all(body)
+        }
+        other => other,
+    }
 }
 
 /// Replace the lock's content atomically (write a temporary file, rename).
@@ -233,6 +263,83 @@ mod tests {
         assert_eq!(
             read_profile_lock(taken.path()).unwrap().instance_id,
             "third"
+        );
+    }
+
+    /// A peer never finds the lock without its holder. While one thread takes and
+    /// releases the lock over and over, another reads it whenever it exists: every
+    /// read must parse and name the holder. With a lock created empty and written
+    /// afterwards, the reader finds it empty, which is when a peer took it for
+    /// stale and removed it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_lock_is_never_visible_without_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILE_LOCK_FILE);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let (mut seen, mut torn) = (0u32, Vec::new());
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok(body) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    seen += 1;
+                    if serde_json::from_slice::<BrowserProfileLock>(&body).is_err() {
+                        torn.push(body.len());
+                    }
+                }
+                (seen, torn)
+            })
+        };
+        for round in 0..3000 {
+            let lock = try_acquire_profile_lock(&path, &format!("holder-{round}"), "work")
+                .expect("the lock is free between rounds");
+            drop(lock);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (seen, torn) = reader.join().unwrap();
+        assert!(
+            seen > 0,
+            "vacuity guard: the reader saw the lock at least once"
+        );
+        assert!(
+            torn.is_empty(),
+            "the reader found the lock incomplete {} times of {seen}",
+            torn.len()
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temporary file is left: {leftovers:?}"
+        );
+    }
+
+    /// A lock that exists is not replaced by a new one, and keeps its content.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn publishing_over_an_existing_lock_fails_and_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILE_LOCK_FILE);
+        std::fs::write(&path, b"held").unwrap();
+        let lock = BrowserProfileLock {
+            instance_id: "second".into(),
+            pid: std::process::id(),
+            pid_start_time: 1,
+            profile: "work".into(),
+        };
+        let error = publish_new_lock(&path, &lock, b"{}").expect_err("an existing lock stays");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"held");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temporary file is left"
         );
     }
 }

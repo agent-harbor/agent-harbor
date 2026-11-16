@@ -646,7 +646,7 @@ fn relaunch_in_delegated_scope(
     // *thread* exits; this thread waits in the loop below for as long as the
     // child runs.
     arm_death_signal(&mut command);
-    let mut child = command
+    command
         .arg(format!("--unit={unit_name}"))
         .arg("--property=Delegate=yes")
         .arg("--property=KillMode=control-group")
@@ -654,14 +654,17 @@ fn relaunch_in_delegated_scope(
         .arg(&current_exe)
         .args(&original_args)
         .env(DELEGATED_SCOPE_ENV, &scope_leaf)
-        .envs(handover.iter().map(|(key, value)| (key, value)))
-        .spawn()
-        .with_context(|| {
-            format!(
-                "failed to launch {} for mandatory cgroup delegation",
-                systemd_run.display()
-            )
-        })?;
+        .envs(handover.iter().map(|(key, value)| (key, value)));
+    // `systemd-run --scope` execs the relaunch in place, so the descriptor reaches it.
+    let handed_over = ah_proc_contain::launch_secrets::hand_to_rerun(&mut command)
+        .context("handing the launch's secrets to the relaunch")?;
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to launch {} for mandatory cgroup delegation",
+            systemd_run.display()
+        )
+    })?;
+    drop(handed_over);
 
     loop {
         let mut signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;

@@ -68,13 +68,19 @@ async fn detect_desktop() -> Option<DesktopDetection> {
     None
 }
 
+fn appium_version_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("appium");
+    // Its plugins are whatever the host installed.
+    ah_proc_contain::server_secrets::scrub_tokio(&mut command);
+    command.arg("--version");
+    command
+}
+
 async fn detect_appium_version() -> Option<String> {
     if which::which("appium").is_err() {
         return None;
     }
-    use tokio::process::Command;
-    let mut command = Command::new("appium");
-    command.arg("--version");
+    let command = appium_version_command();
     let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
@@ -125,6 +131,14 @@ impl Probe for DesktopAutomationProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_appium_probe_inherits_no_server_secret() {
+        let command = appium_version_command();
+        assert!(ah_proc_contain::server_secrets::command_is_scrubbed(
+            command.as_std()
+        ));
+    }
 
     #[test]
     fn id_non_empty() {

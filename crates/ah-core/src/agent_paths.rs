@@ -142,6 +142,10 @@ pub fn codex_rollout_relative_path(thread_id: &str, created_at: DateTime<Utc>) -
 /// (`AH_CMDTRACE_*`, `AH_REMOTE_COMMAND_EXEC_SOCKET`) has a separate,
 /// agent-class-specific policy and is deliberately not listed here.
 pub const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
+    // The raw values the proxy masks from the agent.
+    "AH_SHIELD_SECRET",
+    "AH_SHIELD_FROM",
+    "AH_SHIELD_ENV",
     "AH_HOME",
     "AH_DAEMON_PID_FILE",
     "AH_DAEMON_CONTROL_SOCK",
