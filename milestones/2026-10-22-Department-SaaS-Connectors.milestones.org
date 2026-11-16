@@ -1715,32 +1715,32 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed); Manifest Validation Rules (`approval_category` pointer); Approval Proposals ("Who may decide" pointer); Catalog of Built-In Department SaaS Connectors (pointer)
       summary: Proposal for decisions P and O (operator direction 2026-11-15, relayed by fm-mgr). A write-gated rule names one registered capability (closed registry, each with a built-in bundle, a class draft/record/outward/spend/binding, and an optional `refines`) in place of `approval_category`, with optional `escalate` conditions that can only select a stricter refinement, evaluated by the server alone from its Extension store and trusted option values, failing toward the stricter capability, re-selected at decision time. A `draft` capability can be settled by the session's APR-AREQ4 capability grant (announced, cancel window, audited); every other class always needs a person holding the capability. Staging drafts get `cms.draft.create` and `email.draft.create`, separate from `cms.publish.public`. Lists the capability of every built-in write tool, the REST/CLI/record changes, the M5/M6 work once approved, and eight open questions.
-      commits: <uncommitted>
+      commits: 57323a2887
       approval: pending
     - spec: specs/Organizational-Context.md
       sections: Capabilities and grant bundles (proposed, new); Escalation and spend-envelope consumption (pointer)
       summary: Proposed: `[[org.roles]].grants` may also name a capability or an organization bundle (`[[org.bundles]]`: a flat, dot-free id with registered capabilities); the three approval categories also name the built-in bundles; `OrgContext::holds_capability` is the single check for deciding proposals, granting session capabilities and deciding approval requests; `[org.escalation]` may be keyed by capability (capability, then its bundle category, then `default`); spend envelopes stay per role. The request-category vocabulary does not change.
-      commits: <uncommitted>
+      commits: 57323a2887
       approval: pending
     - spec: specs/Interactive-Login-Requests.md
       sections: APR-AREQ4 (proposed note)
       summary: Proposed: the session-capability list also holds the connector capabilities; only `draft`-class connector capabilities may be granted to a session; a grant that covers a held connector call settles it (announced, cancel window, audited); granting and approving require holding the capability, not only its category.
-      commits: <uncommitted>
+      commits: 57323a2887
       approval: pending
     - spec: specs/Extensions.md
       sections: Capability-bearing parts and grants (proposed note)
       summary: Proposed: states that a connector capability (the effect of one tool call and who decides it, from a closed registry) is not a part capability (what a part may reach), and that the two are granted separately.
-      commits: <uncommitted>
+      commits: 57323a2887
       approval: pending
     - spec: specs/REST-Service/API.md
       sections: Proposals (write-gated connector tool calls) (proposed capabilities bullet)
       summary: Proposed: the server selects one capability per held call (a request's `capability` is ignored); `Proposal` gains `capability`, `capability_selection` and `routing.chain_key` and keeps `approval_category` as the bundle; `proposal_granted` answers when a session grant settles a draft; `?capability=` filter and a read-only `GET /api/v1/capabilities`.
-      commits: <uncommitted>
+      commits: 57323a2887
       approval: pending
     - spec: specs/CLI/proposals.md
       sections: Status (proposed note)
       summary: Proposed: `ah proposals list` shows the capability and filters by `--capability`; `show` prints the capability, its bundle and the condition that selected it.
-      commits: <uncommitted>
+      commits: 57323a2887
       approval: pending
 
 *** Verification
@@ -1996,7 +1996,7 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed: argument-conditioned selection, the legal and knowledge capabilities)
       summary: Proposal for decision O, part of the capability model whose full entry is in M5 (P needs it first). `escalate = [{ field, in_option, capability }]` selects a refinement when a target field is in a `json` string-list option read only from user or organization scope; a missing field or untrusted list selects the stricter capability. The Google Docs suggestion and reply tools take `folder_id` and the connector refuses unless it is the document's Drive parent (`docs.suggest`, escalated to `docs.suggest.legal` on `legal_folder_ids`); PandaDoc/DocuSign drafts get `contracts.draft`, sends `contracts.send`, the Notion writes `knowledge.write`.
-      commits: <uncommitted>
+      commits: 57323a2887
       approval: pending
 
 *** Verification
