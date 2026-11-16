@@ -27,6 +27,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use ah_active_proxy::shield::{
+    MAX_SHIELD_INPUT_BYTES, ShieldPattern, ShieldReport, TokenMinter, tokenize_json_with,
+};
 use ah_config_types::secret_shielding::SecretShieldMode;
 use aho_corasick::{AhoCorasick, MatchKind};
 
@@ -396,6 +399,9 @@ pub enum ShieldDecision {
         known: ShieldOutcome,
         /// M3 pattern-backstop detections (placeholder + detector + count).
         backstop: BackstopOutcome,
+        /// Department pattern detections (Department SaaS Connectors M7f):
+        /// occurrences per registry pattern, never a value.
+        department: ShieldReport,
         /// True when `on` mode forwarded a body it could not fully scan
         /// (unparseable / non-JSON). The caller records a degraded signal.
         degraded: bool,
@@ -430,6 +436,24 @@ pub struct RequestShieldRuntime {
     /// by the backstop becomes visible to the response path immediately, with no
     /// rebuild of a static automaton.
     map: Arc<Mutex<PlaceholderMap>>,
+    /// The department shield patterns of the session's connectors (Department
+    /// SaaS Connectors M7f, decision E). They run after the known-value
+    /// transform and the backstop, over the same parsed body, and mint into the
+    /// same [`PlaceholderMap`], so the one response rehydrator restores a
+    /// department token exactly as it restores a secret token. Empty when no
+    /// connector of the session declares `shield_patterns`.
+    department: Vec<ShieldPattern>,
+}
+
+/// The department walk mints into the secret engine's map: a detected IBAN,
+/// tax id or contact field gets the same neutral, value-independent
+/// `[AH_TKN_<12 hex>]` token a declared secret does, stable for the session,
+/// and is reversed by the same lookup (`specs/Outbound-Secret-Shielding.md`
+/// § Department pattern registry: "one response rehydrator handles both").
+impl TokenMinter for PlaceholderMap {
+    fn token_for(&mut self, value: &str) -> String {
+        self.placeholder_for(value)
+    }
 }
 
 impl RequestShieldRuntime {
@@ -454,7 +478,29 @@ impl RequestShieldRuntime {
             mode: resolved.mode(),
             known_values,
             map: Arc::new(Mutex::new(resolved.placeholders().clone())),
+            department: Vec::new(),
         }
+    }
+
+    /// This runtime with the session's department shield patterns
+    /// (Department SaaS Connectors M7f). With any pattern the runtime fails
+    /// closed on a body it cannot fully scan whatever its mode: a body over
+    /// [`MAX_SHIELD_INPUT_BYTES`], one that is not JSON, or one nested deeper
+    /// than the walk's bound is blocked, never forwarded unscanned. The
+    /// runtime's [`Self::mode`] becomes `strict` too, so the MITM's own
+    /// strict-only gates (an undecompressible or unrecompressible body) also
+    /// block, whichever caller built the runtime.
+    pub fn with_department_patterns(mut self, patterns: Vec<ShieldPattern>) -> Self {
+        if !patterns.is_empty() {
+            self.mode = SecretShieldMode::Strict;
+        }
+        self.department = patterns;
+        self
+    }
+
+    /// The department shield patterns this runtime applies.
+    pub fn department_patterns(&self) -> &[ShieldPattern] {
+        &self.department
     }
 
     /// The shielding mode for this session.
@@ -494,7 +540,20 @@ impl RequestShieldRuntime {
                 bytes: Vec::new(),
                 known: ShieldOutcome::default(),
                 backstop: BackstopOutcome::default(),
+                department: ShieldReport::default(),
                 degraded: false,
+            };
+        }
+        // Department data is fail-closed whatever the mode: a body above the
+        // registry's scan bound is not parsed, let alone forwarded.
+        if !self.department.is_empty() && body.len() > MAX_SHIELD_INPUT_BYTES {
+            return ShieldDecision::Blocked {
+                reason: format!(
+                    "shield_input_too_large: the outbound inference body ({} bytes) exceeds the \
+                     {MAX_SHIELD_INPUT_BYTES}-byte department scan bound; blocked so connector \
+                     data is not sent unscanned",
+                    body.len()
+                ),
             };
         }
 
@@ -502,7 +561,7 @@ impl RequestShieldRuntime {
             Ok(json) => json,
             Err(_) => {
                 // Unscannable body (not the JSON we expect to parse and walk).
-                if self.mode == SecretShieldMode::Strict {
+                if self.mode == SecretShieldMode::Strict || !self.department.is_empty() {
                     return ShieldDecision::Blocked {
                         reason: "outbound inference body is not parseable JSON; \
                                  blocked in strict mode to avoid leaking an unscanned secret"
@@ -514,6 +573,7 @@ impl RequestShieldRuntime {
                     bytes: body.to_vec(),
                     known: ShieldOutcome::default(),
                     backstop: BackstopOutcome::default(),
+                    department: ShieldReport::default(),
                     degraded: true,
                 };
             }
@@ -531,13 +591,37 @@ impl RequestShieldRuntime {
             None => BackstopOutcome::default(),
         };
 
-        if known.is_empty() && backstop.is_empty() {
+        // Department patterns (M7f): the connectors' registry detectors over
+        // every string leaf and structured contact field, minting into the
+        // same shared map. Runs last so a value the known-value transform or
+        // the backstop already replaced is one token, never re-tokenized. A
+        // scan error blocks: the body may be partly tokenized, and a body that
+        // could not be fully scanned must not leave.
+        let department = if self.department.is_empty() {
+            ShieldReport::default()
+        } else {
+            let mut map = self.map.lock().unwrap();
+            match tokenize_json_with(&mut json, &self.department, &mut *map) {
+                Ok(report) => report,
+                Err(error) => {
+                    return ShieldDecision::Blocked {
+                        reason: format!(
+                            "{error}; the outbound inference body was blocked so connector data \
+                             is not sent unscanned"
+                        ),
+                    };
+                }
+            }
+        };
+
+        if known.is_empty() && backstop.is_empty() && department.total() == 0 {
             // Nothing matched; forward the original bytes to avoid a needless
             // re-serialization (and any key-ordering churn).
             return ShieldDecision::Forward {
                 bytes: body.to_vec(),
                 known,
                 backstop,
+                department,
                 degraded: false,
             };
         }
@@ -547,13 +631,14 @@ impl RequestShieldRuntime {
                 bytes,
                 known,
                 backstop,
+                department,
                 degraded: false,
             },
             Err(_) => {
                 // Re-serialization of a value we just parsed should never fail.
                 // Treat it as an unscannable body: block in strict, forward
                 // (degraded) otherwise — never relay a half-shielded body.
-                if self.mode == SecretShieldMode::Strict {
+                if self.mode == SecretShieldMode::Strict || !self.department.is_empty() {
                     ShieldDecision::Blocked {
                         reason: "outbound inference body could not be re-serialized after \
                                  shielding; blocked in strict mode"
@@ -564,6 +649,7 @@ impl RequestShieldRuntime {
                         bytes: body.to_vec(),
                         known: ShieldOutcome::default(),
                         backstop: BackstopOutcome::default(),
+                        department: ShieldReport::default(),
                         degraded: true,
                     }
                 }
@@ -940,6 +1026,7 @@ mod tests {
                 known,
                 degraded,
                 bytes,
+                ..
             } => {
                 assert!(backstop.is_empty(), "false positive: {backstop:?}");
                 assert!(known.is_empty());
@@ -981,6 +1068,7 @@ mod tests {
                 degraded,
                 known,
                 backstop,
+                ..
             } => {
                 assert_eq!(bytes, unscannable, "on mode must forward the body verbatim");
                 assert!(degraded, "on mode must record a degraded signal");

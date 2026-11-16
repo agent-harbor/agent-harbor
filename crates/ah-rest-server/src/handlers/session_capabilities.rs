@@ -85,11 +85,11 @@ fn grant_document(record: &LoginRequestRecord) -> ServerResult<CapabilityGrantDo
 
 /// The policy record of `scope`, if one was ever written.
 async fn find_policy(
-    state: &AppState,
+    db: &ah_local_db::Database,
     tenant: &TenantContext,
     scope: PolicyScope,
 ) -> ServerResult<Option<LoginRequestRecord>> {
-    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let store = LoginRequestStore::new(db, tenant);
     let rows = store
         .list(&LoginRequestFilter {
             kind: Some(RequestKind::CapabilityPolicy),
@@ -113,7 +113,7 @@ async fn ensure_policy(
     scope: PolicyScope,
     actor: &Caller,
 ) -> ServerResult<LoginRequestRecord> {
-    if let Some(row) = find_policy(state, tenant, scope).await? {
+    if let Some(row) = find_policy(state.db.as_ref(), tenant, scope).await? {
         return Ok(row);
     }
     let document = CapabilityPolicyDocument {
@@ -160,14 +160,16 @@ pub async fn get_capability_policy(
     )?;
     let mut out = Vec::new();
     for scope in [PolicyScope::Org, PolicyScope::Workspace] {
-        out.push(match find_policy(&state, &tenant, scope).await? {
-            Some(row) => policy_response(&row)?,
-            None => CapabilityPolicy {
-                scope,
-                policy: CapabilityPolicyBody::default(),
-                audit: Vec::new(),
+        out.push(
+            match find_policy(state.db.as_ref(), &tenant, scope).await? {
+                Some(row) => policy_response(&row)?,
+                None => CapabilityPolicy {
+                    scope,
+                    policy: CapabilityPolicyBody::default(),
+                    audit: Vec::new(),
+                },
             },
-        });
+        );
     }
     Ok(Json(out))
 }
@@ -188,7 +190,7 @@ pub(crate) async fn workspace_template(
     tenant: &TenantContext,
     name: &str,
 ) -> ServerResult<Option<MessageTemplate>> {
-    let Some(row) = find_policy(state, tenant, PolicyScope::Workspace).await? else {
+    let Some(row) = find_policy(state.db.as_ref(), tenant, PolicyScope::Workspace).await? else {
         return Ok(None);
     };
     Ok(policy_document(&row)?.policy.templates.get(name).cloned())
@@ -368,7 +370,7 @@ fn within_policy(
 /// workspace policy is an empty ceiling: nothing) and within the organization's
 /// cap when it has one. Returns the resolved expiry.
 async fn check_ceilings(
-    state: &AppState,
+    db: &ah_local_db::Database,
     tenant: &TenantContext,
     spec: &GrantSpec,
 ) -> ServerResult<Result<String, String>> {
@@ -377,14 +379,14 @@ async fn check_ceilings(
         Ok(expires) => expires,
         Err(why) => return Ok(Err(why)),
     };
-    let workspace = match find_policy(state, tenant, PolicyScope::Workspace).await? {
+    let workspace = match find_policy(db, tenant, PolicyScope::Workspace).await? {
         Some(row) => policy_document(&row)?.policy,
         None => CapabilityPolicyBody::default(),
     };
     if let Err(why) = within_policy(spec, PolicyScope::Workspace, &workspace, &expires, now) {
         return Ok(Err(why));
     }
-    if let Some(row) = find_policy(state, tenant, PolicyScope::Org).await? {
+    if let Some(row) = find_policy(db, tenant, PolicyScope::Org).await? {
         let org = policy_document(&row)?.policy;
         if let Err(why) = within_policy(spec, PolicyScope::Org, &org, &expires, now) {
             return Ok(Err(why));
@@ -447,7 +449,7 @@ struct NewGrant<'a> {
 /// session's older in-force grant of the same capability (a newer grant
 /// narrows or raises it; it never stacks a second budget on it).
 async fn create_grant(
-    state: &AppState,
+    db: &ah_local_db::Database,
     tenant: &TenantContext,
     new: NewGrant<'_>,
 ) -> ServerResult<LoginRequestRecord> {
@@ -459,7 +461,7 @@ async fn create_grant(
         source,
         actor,
     } = new;
-    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let store = LoginRequestStore::new(db, tenant);
     let older = store
         .list(&LoginRequestFilter {
             kind: Some(RequestKind::CapabilityGrant),
@@ -601,7 +603,7 @@ pub async fn create_capability_grants(
     // the profile's grant of the same capability.
     let mut specs: Vec<(GrantSpec, Option<String>)> = Vec::new();
     if let Some(name) = &body.profile {
-        let row = find_policy(&state, &tenant, PolicyScope::Workspace).await?;
+        let row = find_policy(state.db.as_ref(), &tenant, PolicyScope::Workspace).await?;
         let policy = match row {
             Some(row) => policy_document(&row)?.policy,
             None => CapabilityPolicyBody::default(),
@@ -646,7 +648,7 @@ pub async fn create_capability_grants(
             checked.push((spec, source, expires));
             continue;
         }
-        match check_ceilings(&state, &tenant, spec).await? {
+        match check_ceilings(state.db.as_ref(), &tenant, spec).await? {
             Ok(expires) => checked.push((spec, source, expires)),
             Err(why) => return Err(refuse_grant(&state, &tenant, &caller, spec, &why).await),
         }
@@ -655,7 +657,7 @@ pub async fn create_capability_grants(
     let mut items = Vec::new();
     for (spec, source, expires) in checked {
         let record = create_grant(
-            &state,
+            state.db.as_ref(),
             &tenant,
             NewGrant {
                 session_id: &body.session_id,
@@ -791,11 +793,11 @@ pub(crate) struct Covered {
 /// grant. A capability the session has any grant record for, in force, revoked
 /// or expired, is left alone: a revocation is not undone by a default.
 async fn materialize_defaults(
-    state: &AppState,
+    db: &ah_local_db::Database,
     tenant: &TenantContext,
     session_id: &str,
 ) -> ServerResult<()> {
-    let Some(row) = find_policy(state, tenant, PolicyScope::Workspace).await? else {
+    let Some(row) = find_policy(db, tenant, PolicyScope::Workspace).await? else {
         return Ok(());
     };
     let defaults = policy_document(&row)?.policy.defaults;
@@ -803,7 +805,7 @@ async fn materialize_defaults(
         return Ok(());
     }
     let _guard = MATERIALIZE.lock().await;
-    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let store = LoginRequestStore::new(db, tenant);
     let existing = store
         .list(&LoginRequestFilter {
             kind: Some(RequestKind::CapabilityGrant),
@@ -818,10 +820,10 @@ async fn materialize_defaults(
         if had {
             continue;
         }
-        match check_ceilings(state, tenant, spec).await? {
+        match check_ceilings(db, tenant, spec).await? {
             Ok(expires) => {
                 create_grant(
-                    state,
+                    db,
                     tenant,
                     NewGrant {
                         session_id,
@@ -858,7 +860,7 @@ pub(crate) async fn reserve_cover(
     step: &ApprovalStep,
     request_id: &str,
 ) -> ServerResult<Option<Covered>> {
-    materialize_defaults(state, tenant, session_id).await?;
+    materialize_defaults(state.db.as_ref(), tenant, session_id).await?;
     let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let rows = store
         .list(&LoginRequestFilter {
@@ -980,5 +982,169 @@ pub(crate) async fn cancel_use(
         .await
     {
         warn!(grant_id, error = %error, "a cancelled granted step could not be recorded on its grant");
+    }
+}
+
+// =============================================================================
+// Captcha solves (BRW-AREQ3)
+// =============================================================================
+
+/// What a session's grants say about solving a captcha on a site through a
+/// solver provider (`specs/Browser-Automation/Browser-Command.md` § "Solving a
+/// captcha").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptchaCover {
+    /// Grant `grant_id` covers it; the use is recorded on the grant.
+    Covered { grant_id: String },
+    /// No grant of the session in force covers it: the person solves it.
+    NotGranted,
+    /// A covering grant has a cancel window. A captcha cannot wait for one
+    /// (it expires in minutes and the page waits on it), so the person
+    /// solves it; a grant meant for solving captchas sets
+    /// `cancelWindowSeconds = 0`.
+    HasCancelWindow {
+        grant_id: String,
+        window_seconds: u64,
+    },
+}
+
+/// Find a grant of `session_id` in force that covers solving a captcha on
+/// `site` (`solve_captcha`, its `sites` limit; [`ah_rest_api_contract::CapabilityLimits::covers`]
+/// with a captcha step), and record the attempt `attempt_id` as a use of it,
+/// with an audit entry, inside the write that re-checks the grant is still in
+/// force. The workspace defaults the session has not been given yet first
+/// become grant records of its own, as for any granted step
+/// (`materialize_defaults`).
+///
+/// Called by the daemon's browser host (`ah browser` outside every sandbox)
+/// with the session id the daemon gave it, never with one a session names,
+/// over the daemon's own database.
+///
+/// A grant with an amount cap does not cover a solve: a captcha step states
+/// no amount (its cost is known only after the provider answers), and the
+/// provider's own monthly cap bounds the spend.
+pub async fn reserve_captcha_cover(
+    database: &ah_local_db::Database,
+    tenant: &TenantContext,
+    session_id: &str,
+    site: &str,
+    attempt_id: &str,
+) -> ServerResult<CaptchaCover> {
+    let step = ApprovalStep {
+        kind: ah_rest_api_contract::ApprovalStepKind::Captcha,
+        summary: format!("solve the captcha on {site}"),
+        counterparty: None,
+        template: None,
+        template_fields: None,
+        rendered_from_template: false,
+        text: None,
+        details: Vec::new(),
+        site: Some(site.to_string()),
+        amount_minor: None,
+        currency: None,
+    };
+    // The workspace defaults apply to a solve as to any granted step: they
+    // become grant records of the session's own first.
+    materialize_defaults(database, tenant, session_id).await?;
+    let store = LoginRequestStore::new(database, tenant);
+    let rows = store
+        .list(&LoginRequestFilter {
+            kind: Some(RequestKind::CapabilityGrant),
+            status: Some(DbStatus::Pending),
+            session_id: Some(session_id.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let mut windowed = None;
+    for row in rows {
+        if is_past(row.expires_at.as_deref()) {
+            continue;
+        }
+        let Ok(document) = grant_document(&row) else {
+            continue;
+        };
+        let spec = &document.spec;
+        if spec.deny
+            || spec.capability != Capability::SolveCaptcha
+            || spec.limits.covers(spec.capability, &step).is_err()
+        {
+            continue;
+        }
+        let grant_id = row.id.0.to_string();
+        if spec.window_seconds() > 0 {
+            if windowed.is_none() {
+                windowed = Some(CaptchaCover::HasCancelWindow {
+                    grant_id,
+                    window_seconds: spec.window_seconds(),
+                });
+            }
+            continue;
+        }
+        let expires = row.expires_at.clone();
+        let entry = audit_entry(
+            ApprovalAuditEvent::Used,
+            None,
+            None,
+            Some(format!("captcha solve {attempt_id} on {site}")),
+        );
+        let now = now_timestamp();
+        let reserved = store
+            .update_approval(row.id, |current, stored| {
+                if !current.is_pending() || is_past(expires.as_deref()) {
+                    return Err(ah_local_db::Error::generic(
+                        "Cannot transition login request: grant no longer in force",
+                    ));
+                }
+                let mut uses: Vec<GrantUse> = stored
+                    .get("uses")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| ah_local_db::Error::generic(error.to_string()))?
+                    .unwrap_or_default();
+                uses.push(GrantUse {
+                    at: now.clone(),
+                    request_id: attempt_id.to_string(),
+                    amount_minor: None,
+                    cancelled: false,
+                });
+                set_field(stored, "uses", &uses)?;
+                push_audit(stored, &entry)?;
+                Ok(None)
+            })
+            .await;
+        if reserved.is_ok() {
+            return Ok(CaptchaCover::Covered { grant_id });
+        }
+    }
+    Ok(windowed.unwrap_or(CaptchaCover::NotGranted))
+}
+
+/// Add an entry to grant `grant_id`'s audit trail about captcha solve
+/// `attempt_id` (its outcome: solved, failed, the cap reached). A failure to
+/// write is logged; the solve's own audit event stands.
+pub async fn audit_captcha_use(
+    database: &ah_local_db::Database,
+    tenant: &TenantContext,
+    grant_id: &str,
+    attempt_id: &str,
+    detail: &str,
+) {
+    let Ok(id) = parse_id(grant_id) else { return };
+    let store = LoginRequestStore::new(database, tenant);
+    let entry = audit_entry(
+        ApprovalAuditEvent::Used,
+        None,
+        None,
+        Some(format!("captcha solve {attempt_id}: {detail}")),
+    );
+    if let Err(error) = store
+        .update_approval(id, |_current, stored| {
+            push_audit(stored, &entry)?;
+            Ok(None)
+        })
+        .await
+    {
+        warn!(grant_id, error = %error, "a captcha solve could not be recorded on its grant");
     }
 }

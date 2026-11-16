@@ -596,6 +596,132 @@ interface BrowserRunArtifact {
   body_base64: string;
 }
 
+/**
+ * The largest captcha image `ah.solveCaptcha` sends to the solver, as base64
+ * (about 768 KiB of image).
+ */
+const CAPTCHA_IMAGE_MAX_BASE64_CHARS = 1024 * 1024;
+
+/**
+ * The shortest `site_key` `ah.solveCaptcha` accepts. Real widget keys are 20
+ * to 40 characters; a short one would be found in a frame URL by chance.
+ */
+const CAPTCHA_SITE_KEY_MIN_CHARS = 8;
+
+/**
+ * The isolated world `ah.solveCaptcha` reads the page in, so neither page
+ * script nor the run's own `browser.evaluate` (the main world) can replace
+ * the DOM methods the probes call
+ * (https://www.electronjs.org/docs/latest/api/web-contents#contentsexecutejavascriptinisolatedworldworldid-scripts-usergesture).
+ * The DOM itself is shared, so the probes bind what goes to the solver to
+ * what the page holds, not to who put it there.
+ */
+const CAPTCHA_PROBE_WORLD_ID = 1999;
+
+/** The host of `url`, or `''` when it has none (`about:blank`). */
+export function captchaPageSite(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Whether `siteKey` is on the page: the URL of the page or of one of its
+ * frames carries it (the widget frames of the common captcha services name
+ * their key in their URL), or an attribute of an element of the top-level
+ * document has it as its whole value (a `data-site-key` attribute and the like).
+ */
+export async function captchaSiteKeyOnPage(
+  webContents: WebContents,
+  siteKey: string,
+): Promise<boolean> {
+  const frames = webContents.mainFrame?.framesInSubtree ?? [];
+  for (const url of [webContents.getURL(), ...frames.map(frame => frame.url)]) {
+    let decoded = url;
+    try {
+      decoded = decodeURIComponent(url);
+    } catch {
+      // A malformed escape: the raw URL is checked.
+    }
+    if (url.includes(siteKey) || decoded.includes(siteKey)) return true;
+  }
+  try {
+    const found = await webContents.executeJavaScriptInIsolatedWorld(CAPTCHA_PROBE_WORLD_ID, [
+      {
+        code: `((key) => {
+          let seen = 0;
+          for (const element of document.querySelectorAll('*')) {
+            if (++seen > 50000) return false;
+            for (const attribute of element.attributes) {
+              if (attribute.value === key) return true;
+            }
+          }
+          return false;
+        })(${JSON.stringify(siteKey)})`,
+      },
+    ]);
+    return found === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The image of the `<img>` or `<canvas>` element `selector` names in the
+ * top-level document, as PNG base64, read by this host (never taken from
+ * the script). A cross-origin image the page may not read, a missing or
+ * unloaded element, or an image above {@link CAPTCHA_IMAGE_MAX_BASE64_CHARS}
+ * is an `error`.
+ */
+export async function captchaImageFromPage(
+  webContents: WebContents,
+  selector: string,
+): Promise<{ data: string } | { error: string }> {
+  let read: unknown;
+  try {
+    read = await webContents.executeJavaScriptInIsolatedWorld(CAPTCHA_PROBE_WORLD_ID, [
+      {
+        code: `((selector) => {
+          let element;
+          try { element = document.querySelector(selector); } catch { return { error: 'the selector is not valid' }; }
+          if (element === null) return { error: 'no element matches the selector' };
+          let canvas;
+          if (element instanceof HTMLCanvasElement) {
+            canvas = element;
+          } else if (element instanceof HTMLImageElement) {
+            if (!element.complete || element.naturalWidth === 0) return { error: 'the image has not loaded' };
+            canvas = document.createElement('canvas');
+            canvas.width = element.naturalWidth;
+            canvas.height = element.naturalHeight;
+            canvas.getContext('2d').drawImage(element, 0, 0);
+          } else {
+            return { error: 'the element is not an img or a canvas' };
+          }
+          try {
+            return { data: canvas.toDataURL('image/png').split(',')[1] ?? '' };
+          } catch {
+            return { error: 'the page may not read the image (cross-origin)' };
+          }
+        })(${JSON.stringify(selector)})`,
+      },
+    ]);
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  if (typeof read !== 'object' || read === null) return { error: 'the page gave no image' };
+  const result = read as { data?: unknown; error?: unknown };
+  if (typeof result.error === 'string') return { error: result.error };
+  if (typeof result.data !== 'string' || result.data === '') {
+    return { error: 'the page gave no image' };
+  }
+  if (result.data.length > CAPTCHA_IMAGE_MAX_BASE64_CHARS) {
+    return { error: 'the image is too large' };
+  }
+  return { data: result.data };
+}
+
 interface BrowserRunEvent {
   type: string;
   ts_ms: number;
@@ -3255,9 +3381,153 @@ export class AutomationRpcServer {
         detail: typeof detail === 'string' ? detail.slice(0, 500) : undefined,
       });
     };
+    /**
+     * `ah.solveCaptcha(opts)`: have the captcha on the page solved
+     * (`specs/Browser-Automation/Browser-Command.md` § "Solving a captcha",
+     * BRW-AREQ3). The calling `ah` decides, outside every sandbox, whether a
+     * solver provider may solve it (a provider is configured, the session
+     * holds the captcha capability, the site's mode allows it and the
+     * monthly cap is not spent) and answers with the provider's solution;
+     * otherwise, or when the calling `ah` answers no captcha requests, the
+     * page goes to the person exactly as `ah.requestHumanAttention` with
+     * kind `captcha` hands it over, and this resolves once they are done.
+     * Resolves `{ via: 'solver', solution }` or `{ via: 'person', reason }`.
+     *
+     * What reaches the solver is bound to the page, not to what the script
+     * says: the page URL is the top-level page's, a token captcha's
+     * `site_key` must appear on the page ({@link captchaSiteKeyOnPage}), an
+     * image captcha's image is read by this host from the page element the
+     * script names ({@link captchaImageFromPage}), and a solution is handed
+     * back only while the top-level page is still on the site it was asked
+     * for (`page_changed` otherwise).
+     */
+    const solveCaptcha = async (opts: unknown): Promise<unknown> => {
+      if (typeof opts !== 'object' || opts === null || Array.isArray(opts)) {
+        throw browserError('INVALID_ARGUMENT', 'ah.solveCaptcha(opts): opts must be an object');
+      }
+      const options = opts as Record<string, unknown>;
+      const type = options.type ?? 'token';
+      if (type !== 'token' && type !== 'image') {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          "ah.solveCaptcha(opts): opts.type must be 'token' or 'image'",
+        );
+      }
+      if (options.image_base64 !== undefined) {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          'ah.solveCaptcha(opts): the host reads the image from the page; pass opts.image_selector',
+        );
+      }
+      const limits: Array<[string, number, number]> = [
+        ['site_key', CAPTCHA_SITE_KEY_MIN_CHARS, 512],
+        ['action', 1, 128],
+        ['title', 0, 500],
+        ['image_selector', 1, 500],
+      ];
+      for (const [key, min, max] of limits) {
+        const value = options[key];
+        if (
+          value !== undefined &&
+          (typeof value !== 'string' || value.length < min || value.length > max)
+        ) {
+          throw browserError(
+            'INVALID_ARGUMENT',
+            `ah.solveCaptcha(opts): opts.${key} must be a string of ${min} to ${max} characters`,
+          );
+        }
+      }
+      if (type === 'token' && typeof options.site_key !== 'string') {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          "ah.solveCaptcha(opts): a 'token' captcha needs opts.site_key",
+        );
+      }
+      if (type === 'image' && typeof options.image_selector !== 'string') {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          "ah.solveCaptcha(opts): an 'image' captcha needs opts.image_selector",
+        );
+      }
+      let reason = 'solver_unavailable';
+      let message = 'the calling ah does not run captcha solvers';
+      const handToPerson = async (): Promise<unknown> => {
+        pushEvent({ type: 'captcha_handoff', text: reason });
+        await requestHumanAttention({
+          kind: 'captcha',
+          title:
+            typeof options.title === 'string' && options.title.trim() !== ''
+              ? options.title
+              : 'Solve the captcha on this page',
+          body: `No captcha solver was used: ${message}`,
+          expires_in_secs: options.expires_in_secs,
+        });
+        return { via: 'person', reason };
+      };
+      if (!hostRequests.includes('solveCaptcha')) return handToPerson();
+      const webContents = instance.window.webContents;
+      if (webContents.isDestroyed()) {
+        throw browserError('PROFILE_NOT_READY', 'the page is gone');
+      }
+      const pageUrl = webContents.getURL();
+      const askedSite = captchaPageSite(pageUrl);
+      let imageBase64: string | undefined;
+      if (type === 'token') {
+        if (!(await captchaSiteKeyOnPage(webContents, options.site_key as string))) {
+          reason = 'site_key_not_on_page';
+          message = 'the site key the script names is not on the page';
+          return handToPerson();
+        }
+      } else {
+        const image = await captchaImageFromPage(webContents, options.image_selector as string);
+        if ('error' in image) {
+          reason = 'image_not_on_page';
+          message = `the captcha image could not be read from the page: ${image.error}`;
+          return handToPerson();
+        }
+        imageBase64 = image.data;
+      }
+      this.hostRequestSeq += 1;
+      const requestId = `host-${this.hostRequestSeq}`;
+      runHandoffs.requestIds.add(requestId);
+      let answer: { solved?: unknown; solution?: unknown; reason?: unknown; message?: unknown };
+      try {
+        answer = ((await this.sendHostRequest(requestId, 'solveCaptcha', {
+          type,
+          site_key: options.site_key,
+          action: options.action,
+          image_base64: imageBase64,
+          pageUrl,
+        })) ?? {}) as typeof answer;
+      } catch (error) {
+        answer = {
+          solved: false,
+          reason: 'solver_failed',
+          message: error instanceof Error ? error.message : String(error),
+        };
+      } finally {
+        runHandoffs.requestIds.delete(requestId);
+      }
+      if (answer.solved === true && typeof answer.solution === 'string') {
+        // The solution is for the page it was asked for: a page that went
+        // elsewhere meanwhile gets none (the cost is already counted).
+        const nowSite = webContents.isDestroyed() ? '' : captchaPageSite(webContents.getURL());
+        if (askedSite === '' || nowSite !== askedSite) {
+          reason = 'page_changed';
+          message = 'the page left the site the captcha was solved for';
+          return handToPerson();
+        }
+        pushEvent({ type: 'captcha_solved', text: 'solver' });
+        return { via: 'solver', solution: answer.solution };
+      }
+      if (typeof answer.reason === 'string') reason = answer.reason;
+      if (typeof answer.message === 'string') message = answer.message;
+      return handToPerson();
+    };
     return Object.freeze({
       requestHumanAttention,
       reportHandoffOutcome,
+      solveCaptcha,
       hasHandoff: () => lastHandoffId !== undefined,
     });
   }
@@ -5464,6 +5734,7 @@ function normalizeHeaders(
 interface SandboxAhApi {
   requestHumanAttention(opts: unknown): Promise<unknown>;
   reportHandoffOutcome(completed: unknown, detail?: unknown): void;
+  solveCaptcha(opts: unknown): Promise<unknown>;
   /** Whether a handoff's remote view started in this run. */
   hasHandoff(): boolean;
 }
@@ -5533,6 +5804,7 @@ function callSandboxedAhMethod(ah: SandboxAhApi, method: string, rawArgs: unknow
   }
   const args = sandboxArgs(rawArgs);
   if (method === 'requestHumanAttention') return ah.requestHumanAttention(args[0]);
+  if (method === 'solveCaptcha') return ah.solveCaptcha(args[0]);
   return ah.reportHandoffOutcome(args[0], args[1]);
 }
 

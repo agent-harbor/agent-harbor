@@ -411,7 +411,8 @@ snapshot that captures content and nothing otherwise (never a false `0`).
 sender's `Snapshot` still parses; a sender facing a recorder that cannot decode it
 falls back to the legacy `Snapshot`. The headless passthrough recorder declines snapshot-service
 notifications (its snapshots arrive on its own snapshot-moment channel, which carries
-no usage), so its command spans never carry `ah.snapshot.reclaimable_bytes`.
+no usage), so its command spans never carry `ah.snapshot.reclaimable_bytes`
+(tracked by [2026-11-16-a-rest-launched-sessions-command-spans-never-carry-reclaimable-snapshot-bytes.org](../issues/2026-11-16-a-rest-launched-sessions-command-spans-never-carry-reclaimable-snapshot-bytes.org)).
 
 How the common attributes are sourced on recorder spans (each omitted when unknown,
 never invented): `ah.session_id` from `--session-id`, `ah.agent.harness` from
@@ -645,7 +646,7 @@ The recorder samples its session's CPU and I/O; it is the only producer of
   no window.
 - **Platforms.** Linux only. On macOS and Windows the recorder starts no sampler and
   a session exports neither metric: nothing, never a zero for a quantity that was
-  not measured.
+  not measured (tracked by [2026-11-16-the-session-resource-sampler-runs-only-on-linux.org](../issues/2026-11-16-the-session-resource-sampler-runs-only-on-linux.org)).
 
 ---
 
@@ -919,7 +920,8 @@ exists between them.
   campaign whose root was running when the daemon stopped is not emitted by the
   next daemon (the executor that observes the root's end emits it). The loop
   driver emits no campaign span: it neither propagates a trace context to the
-  sessions it launches nor runs an exporter.
+  sessions it launches nor runs an exporter
+  (tracked by [2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org](../issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org)).
   Ownership: M4 left the campaign span to M5's campaign trace, and the operator
   confirmed on 2026-11-12 that M5 owns it (implemented there).
 - **Recorder**: `ah agent record` (foreground and headless passthrough) and the
@@ -933,9 +935,10 @@ exists between them.
   recording ends. The loop driver
   hands its campaign id, its current milestone and the role `implementer` to the
   implementation sessions it launches the same way; its coordinator, reviewer and
-  supervisor launches carry no attributes yet. A foreground `ah <agent>` run started
+  supervisor launches carry no attributes yet
+  (tracked by [2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org](../issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org)). A foreground `ah <agent>` run started
   from a shell has no launcher attributes, so its recorder exports only what it
-  knows itself.
+  knows itself (tracked by [2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org](../issues/2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org)).
 - **Proxies**: install from `AH_TELEMETRY_OTEL` as above (component
   `llm-api-proxy`).
 - With no table, or `enabled = false`, no process starts an exporter.

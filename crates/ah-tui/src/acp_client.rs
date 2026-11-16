@@ -3297,7 +3297,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             viewer_config: ViewerConfig {
                 terminal_cols: 120,
                 terminal_rows: 40,
-                scrollback: 1_000_000,
+                scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
                 is_replay_mode: true,
             },
             task_manager: NullTaskManager::new(),

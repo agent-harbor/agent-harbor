@@ -1284,7 +1284,7 @@
 
 ** M7f: Live Shielding of Connector Data
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M7a
    :complexity: large
    :END:
@@ -1298,46 +1298,142 @@
    tokens.
 
 *** Deliverables
-    - [ ] (Decision E: the LLM proxy shields.) Carry the union of the session's effective connectors' `shield_patterns` from the launch to the session's LLM proxy through a proxy configuration surface this sub-milestone specifies (distinct from the boolean `--shield-patterns` backstop toggle), resolving names with `ah_active_proxy::shield::resolve_patterns` at launch so an unknown name is a launch-time error (Outbound-Secret-Shielding.md § Department pattern registry).
-    - [ ] (Decision E: one `PlaceholderMap` in the proxy.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
-    - [ ] (Decision E: the gateway refuses tokenized arguments under `third_party_no_store`.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
-    - [ ] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none.
-    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); pending Spec Changes entries.
+    - [x] (Decision E: the LLM proxy shields.) Carry the union of the session's effective connectors' `shield_patterns` from the launch to the session's LLM proxy through a proxy configuration surface this sub-milestone specifies (distinct from the boolean `--shield-patterns` backstop toggle), resolving names with `ah_active_proxy::shield::resolve_patterns` at launch so an unknown name is a launch-time error (Outbound-Secret-Shielding.md § Department pattern registry).
+    - [x] (Decision E: one `PlaceholderMap` in the proxy.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
+    - [x] (Decision E: the gateway refuses tokenized arguments under `third_party_no_store`.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
+    - [ ] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none. Done for the local `ah <agent>` launch path (`department_shield_for_launch`, the wrapper checks in `prepare_agent_command_with_optional_request_capture`); open for the REST server's task materialization and remote executors (Outstanding Tasks).
+    - [x] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); pending Spec Changes entries.
 
 *** Verification
     - test_name: e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them
       file: crates/llm-api-proxy/tests/department_shield_live.rs
       description: The real proxy process between a scripted agent and a recording mock provider, configured with a stripe-finance policy's patterns: a conversation whose tool_result carries an IBAN, a routing number, an EIN and a CRM email reaches the provider with [AH_TKN_<hex>] tokens only (leak oracle over raw, base64, hex and URL encodings); in a trusted-local session the provider's answer naming a token reaches the agent with the original value
-      status: pending
+      status: passing
       vacuity_guard: The mock provider asserts the tokens it received are present and distinct per value, so a proxy that dropped the tool_result passes no assertion
       falsifying_mutation: Omitting the department patterns from the proxy configuration sends the IBAN to the provider in cleartext
     - test_name: department_and_secret_tokens_share_one_rehydrator
       file: crates/llm-api-proxy/tests/department_shield_live.rs
       description: One request carrying a shielded secret and a shielded IBAN: both tokens are restored by the one response rehydrator in a trusted-local session and neither is in a third_party_no_store session
-      status: pending
+      status: passing
     - test_name: the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy
       file: crates/ah-cli/src/agent/extras_launch.rs
       description: Two connectors with overlapping shield_patterns produce one deduplicated pattern list on the proxy's configuration; an unknown pattern name refuses the launch before anything is materialized
-      status: pending
+      status: passing
     - test_name: a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy
       file: crates/ah-cli/src/agent/extras_launch.rs
       description: A launch whose LLM traffic does not pass through the shielding proxy is refused when any effective connector declares shield_patterns, and allowed when none does
-      status: pending
+      status: passing
     - test_name: a_tokenized_argument_is_refused_in_a_third_party_no_store_session
       file: crates/ah-cli/src/extras/gateway.rs
       description: In a third_party_no_store session a read-only or write-gated call whose arguments contain an [AH_TKN_<hex>] token is refused with a tool error and reaches neither the connector nor the proposal store; in a trusted-local session the same call is forwarded
-      status: pending
+      status: passing
 
 *** Modules to Study & Entry Points
     - `crates/ah-active-proxy/src/shield/`: `resolve_patterns`, `ShieldSession::{tokenize_json, tokenize_text, rehydrate_for}` (in-memory, per process; tokens depend on mint order, so two processes cannot share a map).
     - `crates/llm-api-proxy/src/request_shield.rs` (`RequestShieldRuntime`), `response_rehydrate.rs`, `pattern_backstop.rs`, `main.rs` (`SecretShieldingCliArgs`).
     - `crates/ah-cli/src/agent_launchers.rs`: `secret_shielding_launch_args` (today's env-to-flag surface: `AH_SHIELD_PATTERNS` is a boolean).
 
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Architecture; Credential Vault Acquisition and Egress Brokering (status); Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data (new "Where the patterns run: the session's LLM proxy"); The interceptor; Implementation; Key Integration Tests
+      summary: The connectors' shield_patterns run in the session's LLM proxy (decision E). The launch resolves their union (unknown name refuses it before anything is materialized) and passes it as repeatable --shield-department-pattern flags; the proxy mints department tokens into the one PlaceholderMap so one rehydrator restores both kinds in trusted-local sessions; any department pattern makes the session strict (unscannable, >8 MiB or >128-deep bodies blocked) even with [secret-shielding] mode off; a launch whose LLM traffic bypasses the proxy (capture off, endpoint override, remote relay, no wrapper) is refused when a connector declares patterns; under third_party_no_store the gateway refuses a read-only or write-gated call whose arguments carry a token. Item 3 is delivered for the local launch path; the REST server's task materialization and remote executors do not yet carry the patterns. The Architecture diagram no longer claims contract dollar figures are tokenized.
+      commits: b6faa83abd
+      approval: pending
+    - spec: specs/Outbound-Secret-Shielding.md
+      sections: Department pattern registry; Implementation; Key Integration Tests
+      summary: Specifies the proxy surface (--shield-department-pattern, resolved before any side effect), one PlaceholderMap fed through a TokenMinter with no re-tokenizing of tokens, strict mode whenever a department pattern is present, one SecretShielded event per pattern named pattern:<name>, and the launch and gateway refusals.
+      commits: b6faa83abd
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: Outbound Secret Shielding
+      summary: Connector shield patterns are not a [secret-shielding] key; they come from the session's connectors as --shield-department-pattern flags and force strict shielding even when mode is off, and a launch whose LLM traffic bypasses the proxy is refused.
+      commits: b6faa83abd
+      approval: pending
+    - spec: specs/CLI/proposals.md
+      sections: ah extensions connector-gateway
+      summary: New --session-trust-class option (the grant marker is a floor; trusted-local under a grant refuses to start); in a third-party-no-store session a read-only or write-gated call whose arguments carry an [AH_TKN_…] placeholder is refused with a tool error and neither forwarded nor held.
+      commits: b6faa83abd
+      approval: pending
+
 *** Implementation Details
-    `llm-api-proxy` does not depend on `ah-active-proxy` today, and
-    `ShieldSession` keeps its own map; the department detectors must feed the
-    proxy's `PlaceholderMap` rather than a second map, or one rehydrator
-    cannot restore both kinds of token.
+    `ah_active_proxy::shield` gains `TokenMinter` and the free walk functions
+    `tokenize_text_with` / `tokenize_json_with` (the detectors and the
+    structured-key JSON walk, unchanged in behaviour, minting through the
+    caller's map); `ShieldSession` implements the trait over its own map, and
+    `llm-api-proxy` implements it for `PlaceholderMap`, so department tokens
+    land in the one map the secret engine and the response rehydrator use. The
+    walk skips any span overlapping an existing `[AH_TKN_<12 hex>]` token and a
+    keyed value that is already a token (`is_token`, `contains_token` are public).
+
+    `llm-api-proxy`: `RequestShieldRuntime::with_department_patterns` runs the
+    walk last in `shield_outbound` (after known values and the backstop); with
+    any pattern the runtime's mode becomes `strict` (so the MITM's
+    undecompressible-body gate blocks too), a body over 8 MiB or not JSON is
+    blocked and a walk error blocks. `ShieldDecision::Forward` carries a `department`
+    `ShieldReport`; the MITM emits one `SecretShielded` event per pattern named
+    `pattern:<name>`. `build_shielding_components` moved from `main.rs` into the
+    library (`shielding_launch.rs`) so the integration test builds a
+    `third_party_no_store` session's components with the launcher's own
+    function (that class cannot be launched without the out-of-uid broker).
+    Department patterns force `strict`. `raw-tls-mitm-launch` gains
+    `--shield-department-pattern` (repeatable, conflicts with `--remote-proxy`),
+    resolved in the registry right after the trust class, before any side effect.
+
+    `ah-cli`: `extras_launch::department_shield_for_launch` resolves the union
+    (refusing unknown names, naming the connector) and refuses an
+    `LlmTrafficRoute::Unshielded` route when any pattern is declared;
+    `apply_launch_extras` calls it before materialization with
+    `AgentStartArgs::llm_traffic_route` (remote relay or capture off is
+    unshielded) and exports the list in `AH_SHIELD_DEPARTMENT_PATTERNS`, which
+    `secret_shielding_launch_args` turns into the flags (also with no
+    `[secret-shielding]` mode). `materialize_and_apply_for_session` also resolves
+    the union (so its own callers fail closed) and records it on
+    `MaterializedLaunch`. `prepare_agent_command_with_optional_request_capture`
+    refuses the launch when patterns are exported and the remote relay runs,
+    capture is off, no wrapper can be built, or the wrapper's options do not
+    carry every pattern. `wrap_connector_servers` takes the grant presence and
+    emits `--session-trust-class third-party-no-store` under a grant (both the
+    CLI and the REST server pass `third_party_grant_presence_from_env()`); the
+    gateway resolves its class with `resolve_session_trust_class` over its own
+    marker before anything else and refuses tokenized arguments for read-only and
+    write-gated calls under `third_party_no_store`.
+
+    Deviation from the Verification text: the e2e test's patterns are the
+    shipped `stripe-finance` plus `mercury-brex-treasury` lists (a finance
+    launch), because `stripe-finance` alone declares no `tax_id_ein_ssn` and the
+    test's EIN would not be a department value. The `third_party_no_store` half
+    of `department_and_secret_tokens_share_one_rehydrator` runs on the
+    components `build_shielding_components` builds (no rehydrator exists), the
+    trusted-local half through the real proxy process.
+
+    Evidence (2026-11-16, `just test-rust-package-focused`): llm-api-proxy
+    `binary(department_shield_live) | test(/shield/) | test(/request_shield/)`
+    29/29; ah-active-proxy `test(/shield/)` 19/19; ah-cli
+    `test(/extras::gateway/) | test(/extras_launch/) | binary(connector_gateway_cli)`
+    46/46; ah-extensions 252/252; ah-rest-server
+    `binary(task_create_extras_consume) | test(/extras_consume/)` 2/2; clippy
+    `-D warnings` clean on the five crates. Falsifying mutation of the e2e
+    test: passing no department patterns to `build_shielding_components` in
+    `raw-tls-mitm-launch` made it fail (the IBAN reached the provider raw and
+    URL-encoded).
+
+*** Outstanding Tasks
+    - The REST server's task materialization (`ah-rest-server/src/extras_consume.rs`) and remote executors' in-VM materialization resolve connectors but do not carry their shield patterns to a proxy or refuse without one; only the local `ah <agent>` launch path does.
+    - Tool-result text that is itself JSON is scanned as text (emails, phones, identifiers are found), not walked by key, so a structured contact name inside a JSON-string tool result is not tokenized by its key.
+    - Operator approval of the four Spec Changes entries above (all `approval: pending`; decision E approved the design, not this text). `:status:` stays `partially_completed` until they are approved.
+
+*** Key Source Files
+    - `crates/ah-active-proxy/src/shield/session.rs`: `TokenMinter`, `tokenize_json_with`, `tokenize_text_with`, `is_token`, `contains_token`.
+    - `crates/llm-api-proxy/src/request_shield.rs`: the department walk in `RequestShieldRuntime::shield_outbound`, `TokenMinter for PlaceholderMap`.
+    - `crates/llm-api-proxy/src/shielding_launch.rs`: `ShieldingLaunch`, `build_shielding_components` (new).
+    - `crates/llm-api-proxy/src/main.rs`: `--shield-department-pattern`, resolved beside the trust class.
+    - `crates/llm-api-proxy/src/mitm.rs`: per-pattern `SecretShielded` events.
+    - `crates/ah-cli/src/agent/extras_launch.rs`: `connector_shield_patterns`, `department_shield_for_launch`, `LlmTrafficRoute`, `export_department_shield_patterns`.
+    - `crates/ah-cli/src/agent/start.rs`: `llm_traffic_route`, the refusals in `prepare_agent_command_with_optional_request_capture`.
+    - `crates/ah-cli/src/agent_launchers.rs`: `SHIELD_DEPARTMENT_PATTERNS_ENV`, `secret_shielding_launch_args`.
+    - `crates/ah-cli/src/extras/gateway.rs`: `--session-trust-class`, the tokenized-argument refusal.
+    - `crates/ah-extensions/src/gateway_launch.rs`: `wrap_connector_servers` emits the strict class under a grant.
+    - `crates/llm-api-proxy/tests/department_shield_live.rs` (new).
 
 ** M7: Connector Runtime Enforcement Closure (live shielding, broker materialization, tools/list, chat-binding)
    :PROPERTIES:

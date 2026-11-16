@@ -4847,6 +4847,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::ProxyCredentialRotated(_)
         | RestSessionEvent::ProxyRateLimitAbsorbed(_)
         | RestSessionEvent::SpendWarning(_)
+        | RestSessionEvent::BudgetCircuitBreakerTripped(_)
+        | RestSessionEvent::BudgetOverrideApproved(_)
         | RestSessionEvent::DispatcherRestarted(_)
         | RestSessionEvent::AntiHaltingResumeConfirmed(_)
         | RestSessionEvent::SessionLeadershipMigrated(_)
@@ -12441,7 +12443,8 @@ touch '{}'
         // Local oracle: replay Data up to (exclusive of) byte offset 10 through
         // the public TerminalState API — exactly the leader's local render.
         let oracle_grid: Vec<String> = {
-            let mut terminal = TerminalState::new_with_scrollback(24, 80, 1_000_000);
+            let mut terminal =
+                TerminalState::new_with_scrollback(24, 80, ah_recorder::LIVE_SCROLLBACK_LINES);
             for (off, bytes) in &chunks {
                 if *off >= 10 {
                     break;

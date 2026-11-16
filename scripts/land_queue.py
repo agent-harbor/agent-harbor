@@ -222,6 +222,35 @@ class Registration:
 
 
 @dataclass
+class GateTime:
+    """How long a landed batch took to gate (§5's landing notice)."""
+
+    last: float  # the gate run of the push that landed
+    total: float  # every gate run of the batch, lost races included
+    lost: int  # pushes lost to a moved agents before it landed
+
+
+def landing_message(m: Merged, tip: str, gate: GateTime | None) -> str:
+    """The notice a session gets when its snapshot lands (§5)."""
+
+    merge = m.merge[:12]
+    where = f"Its merge: {merge}" + ("." if m.merge == tip else f", below the batch tip {tip[:12]}.")
+    if gate is None:
+        timing = "Gate: not measured (the landing was recorded after a restart)."
+    elif gate.lost:
+        races = "race" if gate.lost == 1 else "races"
+        timing = f"Gate: {gate.last:.0f} s for the landing push, {gate.total:.0f} s in all after {gate.lost} lost {races}."
+    else:
+        timing = f"Gate: {gate.last:.0f} s for the landing push."
+    return "\n".join((
+        f"landing queue: {m.candidate.branch} @ {m.candidate.sha[:12]} landed on {TARGET} in {tip[:12]}.",
+        where,
+        timing,
+        f"Before your next push, merge origin/{TARGET} into your branch: the next snapshot must contain {merge} (R2).",
+    ))
+
+
+@dataclass
 class Bounce:
     """Why a snapshot did not land (§5)."""
 
@@ -1024,7 +1053,13 @@ class Queue:
 
     # -- records after a landing (§3.4, §3.6) ----------------------------------
 
-    def record_landed(self, merged: Sequence[Merged], tip: str) -> None:
+    def record_landed(self, merged: Sequence[Merged], tip: str, gate: GateTime | None = None) -> None:
+        """Records a landed batch in the registry, then tells each session (§5).
+
+        ``gate`` is None for a batch a previous run landed and this one
+        recovers (§4): its gate time was not kept.
+        """
+
         now_iso = _iso(self.c.clock())
 
         def apply() -> list[Path]:
@@ -1046,6 +1081,8 @@ class Queue:
         self.metrics["landing_landed_total"] += len(merged)
         self.last_landed_at = self.c.clock()
         self._lock_merges([m.merge for m in merged if m.merge != tip], tip)
+        for m in merged:
+            self._send(m.candidate.session, landing_message(m, tip, gate), f"landing of {m.candidate.short()}")
 
     def workspace_root(self) -> Path:
         """The reprobuild workspace that holds the queue's checkout and record store.
@@ -1122,15 +1159,17 @@ class Queue:
             key = f'landing_bounces_total{{reason="{b.reason}"}}'
             self.metrics[key] = self.metrics.get(key, 0) + 1
             self.log(f"bounced {b.branch}@{b.snapshot[:12]}: {b.reason}")
-            self._notify(b)
+            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}")
         self._save_state()
 
-    def _notify(self, bounce: Bounce) -> None:
-        if not self.c.notify or not bounce.session:
+    def _send(self, session: str, message: str, what: str) -> None:
+        """Sends ``message`` to a registration's bounce address, through ``notify`` (§5)."""
+
+        if not self.c.notify or not session:
             return
-        address = bounce.session.split()[0]
+        address = session.split()[0]
         host, _, window = address.partition(":")
-        argv = [part.format(host=host, window=window, session=address, message=bounce.message()) for part in self.c.notify]
+        argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
         try:
             sent = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
             ok = sent.returncode == 0
@@ -1138,7 +1177,7 @@ class Queue:
             ok = False
         if not ok:
             self.metrics["landing_notify_failures_total"] += 1
-            self.log(f"could not notify {address} of the bounce of {bounce.branch}@{bounce.snapshot[:12]}")
+            self.log(f"could not notify {address} of the {what}")
 
     # -- the loop ---------------------------------------------------------------
 
@@ -1161,6 +1200,7 @@ class Queue:
     def land(self, candidates: Sequence[Candidate], retries: int = 3) -> None:
         """Merges, gates and lands ``candidates``; bounces or splits on red (§3.2–§3.5)."""
 
+        gated, lost = 0.0, 0  # over this batch's retries, for the landing notice (§5)
         for _ in range(retries):
             base = self._fetch_target()
             merged, bounces = self.merge_batch(base, candidates)
@@ -1176,20 +1216,44 @@ class Queue:
             self._save_state()
             self.log(f"gating {len(merged)} candidate(s) on {base[:12]}: " + ", ".join(m.candidate.short() for m in merged))
             result = self.gate_push(base, tip)
+            gated += self.last_gate_seconds or 0.0
             self.state["in_flight"] = None
             self._save_state()
             if result.status == "landed":
                 self.log(f"landed {tip[:12]} on {self.c.target}")
                 self.suspect = 0
-                self.record_landed(merged, tip)
+                self.record_landed(merged, tip, GateTime(self.last_gate_seconds or 0.0, gated, lost))
                 return
             if result.status == "lost":
+                lost += 1
                 self.log(f"{self.c.target} moved during the gate; merging again onto the new tip")
-                candidates = [m.candidate for m in merged]
+                candidates = self._retry_candidates([m.candidate for m in merged])
                 continue
             self._on_red(base, merged, result)
             return
         self.log(f"lost the race {retries} times in a row; the candidates wait for the next round")
+
+    def _retry_candidates(self, batch: Sequence[Candidate]) -> list[Candidate]:
+        """The batch to merge again after a lost race: this one, plus what arrived meanwhile.
+
+        A retry collects again (§3.1) on the new tip, so a branch pushed during
+        the gate joins it rather than waiting behind a batch that keeps losing
+        (fm-mgr, 2026-11-16). The batch keeps its candidates first; a branch
+        with a newer tip takes the newer snapshot; new branches follow in
+        arrival order, up to ``batch_max``. Snapshots the new collection
+        bounces are published, and dropped from the batch.
+        """
+
+        fresh, bounces = self.collect(self._fetch_target())
+        self.publish_bounces(bounces)
+        bounced = {b.branch for b in bounces}
+        newest = {c.branch: c for c in fresh}
+        kept = [newest.get(c.branch, c) for c in batch if c.branch not in bounced]
+        joined = [c for c in fresh if c.branch not in {k.branch for k in kept}]
+        retry = (kept + joined)[: max(self.c.batch_max, len(kept))]
+        if joined and len(retry) > len(kept):
+            self.log("the retry also takes " + ", ".join(c.short() for c in retry[len(kept):]))
+        return retry
 
     def _on_red(self, base: str, merged: Sequence[Merged], result: GateResult) -> None:
         if len(merged) == 1:

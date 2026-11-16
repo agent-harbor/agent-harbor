@@ -200,7 +200,8 @@ let
       postgresConfig.services.agent-harbor.postgresql.enable
     )
     ++ check "postgresql: the data directory is not /var/lib/ah/postgresql/16" (
-      postgresConfig.services.postgresql.dataDir == "/var/lib/ah/postgresql/16"
+      postgresConfig.services.postgresql.dataDir == "/run/ah-postgresql/16"
+      && lib.elem "/var/lib/ah/postgresql:/run/ah-postgresql" postgresConfig.systemd.services.postgresql.serviceConfig.BindPaths
     )
     ++ check "postgresql: /var/lib/ah/postgresql is not owned by postgres" (
       hasRule postgresConfig "d /var/lib/ah/postgresql 0700 postgres postgres -"
@@ -213,6 +214,27 @@ let
     )
     ++ check "sqlite: the PostgreSQL parent directory is declared" (
       !(hasAny sqliteConfig "d /var/lib/ah/postgresql")
+    )
+    # Single-owner PostgreSQL mode (specs/One-Click-Cloud-Launchers.md): the
+    # profile selects it through the hub unit's environment, over the local
+    # socket as the hub's own role, and no other profile does.
+    ++
+      check "postgresql: the hub is not pointed at its database over the local socket as its own role"
+        (
+          (hub postgresConfig).environment.AH_HUB_POSTGRES_URL or ""
+          == "postgresql:///ah?host=/run/postgresql&port=5432&user=ah"
+        )
+    ++ check "sqlite: the hub selects single-owner PostgreSQL mode" (
+      !((hub sqliteConfig).environment ? AH_HUB_POSTGRES_URL)
+    )
+    ++ check "postgresql: the hub's role is not set to authenticate by peer" (
+      postgresConfig.services.agent-harbor.postgresql.database.peerAuthUsers == [ "ah" ]
+      && lib.hasInfix "local   ah  ah  peer" postgresConfig.services.postgresql.authentication
+    )
+    ++ check "postgresql: the hub's role does not own a database of its own" (
+      postgresConfig.services.postgresql.ensureDatabases == [ "ah" ]
+      && (lib.head postgresConfig.services.postgresql.ensureUsers).name == "ah"
+      && (lib.head postgresConfig.services.postgresql.ensureUsers).ensureDBOwnership
     );
 
   # -- 4: first boot -------------------------------------------------------------

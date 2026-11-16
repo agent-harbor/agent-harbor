@@ -208,7 +208,7 @@ Comma-separated, extensible, with two shortcuts:
 | `permissions`       | Tool/approval gates — ACP `request_permission`, policy gates, sudo-style approvals. |
 | `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                  |
 | `product-decisions` | The Manager decides an open product question itself rather than waiting.            |
-| `safety-prompts`    | A third-party agent's own destructive-command confirmation (not in `all`).          |
+| `safety-prompts`    | A third-party agent's own destructive-command confirmation (on by default).         |
 | `all`               | Shorthand for every category above **except** `safety-prompts`.                     |
 | `none`              | Shorthand for the empty set (no category auto-answered).                            |
 
@@ -217,10 +217,16 @@ asks or relays; it covers the confirmation screen a third-party agent raises for
 destructive command — today Claude Code's critical-path `rm` prompt, the one that survives
 `--dangerously-skip-permissions`. That prompt exists because the command can wipe a disk, so
 answering it removes a check, and Agent Harbor may do so only when it has put its own check in
-place. Hence the category is **not** part of `all` — a user writing `--auto-answer all` is
-asking for the Manager's ordinary autonomy, not for this — it must be named explicitly, and even
-when named it is only _permission_ to accept: acceptance is additionally gated on the session
-being veto-live and sandboxed. The recognizers, the gate, and the logging are specified in
+place. It has: the session writes to its own branch/overlay filesystem and the supervising agent
+reviews at the session's end what changed outside the workspace, so an accepted prompt is
+reviewable rather than irreversible. The category is therefore **on by default**, and being on is
+only _permission_ to accept: acceptance is additionally gated on the session being veto-live and
+write-confined. It is still **not** part of `all`, because `all` mirrors the Manager's four own
+actions and this is none of them — so how a default-on `safety-prompts` composes with `all`,
+`none` and the engine-derived default below, and how a session that wants the halts back turns it
+off, is settled by S6 of
+[`milestones/2026-10-17-Agent-Safety-Prompts.milestones.org`](../milestones/2026-10-17-Agent-Safety-Prompts.milestones.org).
+The recognizers, the gate, and the logging are specified in
 [`Agent-Safety-Prompts.md`](Agent-Safety-Prompts.md#auto-accepting-safety-prompts).
 
 ### Mapping onto `ConsentBoundary`
@@ -336,9 +342,9 @@ strings across all four surfaces:
 
 Every category value, `safety-prompts` included, is accepted on all four surfaces — the one
 `AutoAnswerCategory` enum is what each surface parses, so there is no surface on which it is
-spelled differently or silently dropped. What no surface does is imply it: it is reachable only
-by naming it, never through `all` and never through the engine-derived default below (which is
-`all` or `none`).
+spelled differently or silently dropped. `safety-prompts` is on by default rather than reachable
+only by naming it; what that default does to `all`, to `none` and to the engine-derived default
+below (which is `all` or `none`) is S6's, as above.
 
 Precedence is the standard chain (CLI flags > `AH_*` env > repo-user > repo > user > system).
 As with every precedence-participating option, the CLI flag is `Option<Vec<…>>` (no clap
