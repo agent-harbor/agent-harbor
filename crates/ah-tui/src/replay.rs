@@ -10,7 +10,7 @@
 use crate::record::CliGutterPosition;
 use crate::theme::Theme;
 use crate::viewer::{ViewerConfig, ViewerEventLoop, build_session_viewer_view_model};
-use ah_recorder::replay_ahr_file;
+use ah_recorder::{REPLAY_SCROLLBACK_LINES, replay_ahr_file};
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::io::Write;
@@ -221,9 +221,10 @@ async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
         replay_ahr_file(ahr_path).context("Failed to replay recording for viewer")?;
 
     // Create a TerminalState and replay all events to get the final state
-    let terminal_state = Arc::new(Mutex::new(ah_recorder::TerminalState::new(
+    let terminal_state = Arc::new(Mutex::new(ah_recorder::TerminalState::new_with_scrollback(
         replay_result.initial_rows,
         replay_result.initial_cols,
+        REPLAY_SCROLLBACK_LINES,
     )));
 
     // Replay all events through the TerminalState
@@ -255,8 +256,11 @@ async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
 
     // Create TerminalState and replay all events to build accurate state,
     // at the recorded terminal size
-    let mut recording_state =
-        ah_recorder::TerminalState::new(replay_result.initial_rows, replay_result.initial_cols);
+    let mut recording_state = ah_recorder::TerminalState::new_with_scrollback(
+        replay_result.initial_rows,
+        replay_result.initial_cols,
+        REPLAY_SCROLLBACK_LINES,
+    );
 
     // Replay all data events and snapshots in chronological order
     // This builds the correct terminal state with accurate snapshot positioning
