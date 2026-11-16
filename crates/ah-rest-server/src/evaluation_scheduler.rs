@@ -830,8 +830,11 @@ impl ManagerItemEvaluator {
             }
             // An approval is a person's decision (APR-AREQ2): no agent, the
             // Manager included, approves a request an agent raised.
+            // A budget approval needs a person's `spend.approve` authority
+            // (`specs/Spend-Circuit-Breakers.md` § "Authority Check").
             InboxItemKind::LoginRequest
             | InboxItemKind::ApprovalRequest
+            | InboxItemKind::BudgetApprovalRequired
             | InboxItemKind::AsyncFeedback => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),

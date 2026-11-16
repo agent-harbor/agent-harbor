@@ -7793,6 +7793,7 @@ async fn cursor_proxy_openai_request(
         })
         .await?;
     if let Some(tx) = &state.event_tx {
+        llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
         broadcast_llm_api_call_openai(
             response.provider_payload(),
             &request_id,
@@ -8968,6 +8969,7 @@ async fn handle_gemini_generate_content_inner(
         Ok(response) => {
             let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
             if let Some(tx) = &event_tx {
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 extract_and_broadcast_gemini_events(&gemini_payload, &request_id, tx);
             }
 
@@ -9091,6 +9093,7 @@ async fn handle_chat_completion(
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_openai_chat_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -10646,6 +10649,11 @@ async fn handle_anthropic_messages(
             // For streaming responses, SSE data contains the events; for non-streaming,
             // the payload contains the complete message with tool_use blocks.
             if let Some(tx) = event_tx.as_ref().filter(|_| !synthesized) {
+                // The spend signals of a settled or refused turn
+                // (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the
+                // recorder writes `SpendWarning` and
+                // `BudgetCircuitBreakerTripped` from them.
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
                 } else {

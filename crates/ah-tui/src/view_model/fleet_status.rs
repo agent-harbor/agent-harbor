@@ -317,7 +317,8 @@ impl From<SessionStatus> for SessionStatusVM {
             SessionStatus::Provisioning => Self::Provisioning,
             SessionStatus::Running => Self::Running,
             SessionStatus::Pausing => Self::Pausing,
-            SessionStatus::Paused => Self::Paused,
+            // A budget pause shows as a pause on the fleet status line.
+            SessionStatus::Paused | SessionStatus::PausedByBudget => Self::Paused,
             SessionStatus::Resuming => Self::Resuming,
             SessionStatus::Stopping => Self::Stopping,
             SessionStatus::Stopped => Self::Stopped,
