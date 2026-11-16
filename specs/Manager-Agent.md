@@ -985,7 +985,7 @@ over its fresh-spawn launcher, so the baseline's sessions are made the way a
 fresh spawn's are (caller `manager`, the Manager's fixed directory) and are
 swept on restart the same way. Each conversation's feed state is under the
 `feed_state` directory of the server's Manager configuration. claude-code-acp
-keeps the fresh spawn until its own host is built.
+keeps the fresh spawn until the long-lived ACP agent host (below) is built.
 
 - The launch needs the capture proxy: the executor renders the setting as the
   launcher's hidden `--manager-feed` flag, which hands the proxy the feed spec
@@ -1003,6 +1003,70 @@ keeps the fresh spawn until its own host is built.
   spec's `baseline_conversation` (Active Proxy, "One account"). This is
   proposed instead of the launcher sending `continues_native_session` for a
   `--session-id` launch, which keeps that field meaning a continuation.
+
+#### The long-lived ACP agent host (claude-code-acp, agy)
+
+Chosen by the Manager's upgrade agent (agent-upgrades, 2026-11-16) under the
+operator's per-agent decisions (`FM-AREQ37`): a single server capability holds
+one long-lived ACP agent process for the Manager, and both claude-code-acp's
+proxy-fed baseline and agy's in-process fork run on it, rather than one process
+per launch. It is how both were measured (§ Results, 2026-11-15), and agy's
+in-process fork needs one running agy instance anyway. ☐ Not approved by a
+human yet: the design below is the agent's and is built as specified, so the
+operator can change it; the questions it raises for the operator are in
+`notes/manager-acp-host-questions.md`.
+
+**What the server owns.** The host (☐ planned:
+`crates/ah-rest-server/src/manager_acp_host.rs`) starts the agent process,
+watches it, restarts it, and shuts it down; no task, recorder or `ah agent
+start` process stands between them. It talks ACP over the process's stdio
+through the multi-session ACP client `ah_agents::agent_fork::acp_host::AcpForkHost`
+(`session/new`, `session/prompt`, `session/fork`, `session/load`), which tests
+already drive against both agents' mocks.
+
+- **Start.** The process is started once, when the first spawn needs it, under
+  the capture wrapper (`llm-api-proxy raw-tls-mitm-launch`), in the Manager's
+  fixed directory, on the account `manager.account` names (projected into its
+  environment as an `ah agent start --account` launch projects it; one process
+  holds one account, so the account is pinned for its life), and with its MCP
+  servers fixed: `session/new` and `session/fork` name the Manager's servers
+  (none by default) and, for claude-code-acp, carry
+  `_meta.claudeCode.options.strictMcpConfig = true`; agy's equivalent is ☐ to be
+  found, and until it is, agy runs with no user-level MCP configuration in its
+  isolated home (`FM-AREQ38`).
+- **One baseline per conversation.** The baseline is one ACP session of that
+  process. Its first `session/prompt` is the seed's start, and each journal item
+  is a later `session/prompt` on it, as the proxy-fed baseline host feeds Claude
+  Code (the same prefix test: a seed that no longer extends what was fed starts a
+  new baseline session). For claude-code-acp the proxy's feed stage answers
+  those turns; agy's are real model turns, as measured.
+- **Forks through the agent's own fork.** claude-code-acp: ACP `session/fork` of
+  the baseline session, then `session/prompt` with the event. agy:
+  `ForkConversation` on agy's language server at the baseline's last step
+  (`ah_agents::agent_fork::agy`), then `session/load` of the new conversation,
+  `session/set_model` (a loaded conversation starts on agy's default model) and
+  `session/prompt`, with prefix normalization rule 4 dropping agy's fork notice.
+  A fork's reply is the text of its turn (`TurnOutcome`); the fork is closed
+  (claude-code-acp `session/close`, agy `DeleteCascadeTrajectory`) once read.
+  Forks of agy may run at once; claude-code-acp refuses a fork of a session with
+  a turn in flight, so its feeds and forks are serialized as the proxy-fed
+  baseline host's are.
+- **Health and restart.** A process that exits, or a request that times out
+  (the feed limit, five minutes, and the fork turn's own limit), ends the
+  process and its baselines. The next spawn starts a new process and rebuilds
+  the baseline from the journal: the seed it is handed is the whole prefix, so
+  nothing else needs saving. A crash while forks are in flight fails those
+  spawns, as any failed spawn fails.
+- **Shutdown.** The server ends the process when it stops and when the Manager
+  is reinstalled; a process left by a previous run is found by its pid file in
+  the feed state directory and ended at install.
+
+The host registers under `ManagerSessionHost` for `ManagerAgent::ClaudeCodeAcp`
+(mechanism `ProxyFedBaseline`) and `ManagerAgent::Agy` (mechanism
+`AgyInProcessFork`); `manager.agent` must therefore be able to name an ACP
+command (☐ Open, in the questions file). Each spawn's decision is read from
+the fork's turn rather than from a session's events, so these forks are not
+tasks and do not appear in the session list (☐ Open, in the questions file).
 
 ☐ Proposed, for the operator: **the order.**
 
