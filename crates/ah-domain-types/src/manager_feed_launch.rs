@@ -129,7 +129,7 @@ impl ManagerFeedLaunch {
             .get("stateDir")
             .and_then(Value::as_str)
             .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
+            .filter(|dir| crate::manager_feed::is_normal_state_dir(dir))
             .ok_or(ManagerFeedLaunchError::InvalidStateDir)?;
         Ok(Some(Self {
             conversation,
@@ -145,6 +145,34 @@ impl ManagerFeedLaunch {
             "launch": self.launch.as_str(),
             "stateDir": self.state_dir.to_string_lossy(),
         })
+    }
+
+    /// The proxy feed stage's configuration for this launch: `start` and
+    /// `resume` are the baseline (a resume is always a feed turn the proxy
+    /// answers), `fork` is a fork of it. The conversation and the state
+    /// directory carry over; the margin and warming keep the spec's defaults.
+    ///
+    /// # Errors
+    ///
+    /// The spec's own validation, which the setting's checks already satisfy.
+    pub fn to_feed_spec(
+        &self,
+    ) -> Result<crate::manager_feed::ManagerFeedSpec, crate::manager_feed::InvalidManagerFeedSpec>
+    {
+        use crate::manager_feed::{DEFAULT_FORK_MARGIN_BLOCKS, ManagerFeedRole, ManagerFeedSpec};
+        ManagerFeedSpec {
+            role: match self.launch {
+                ManagerFeedLaunchKind::Start | ManagerFeedLaunchKind::Resume => {
+                    ManagerFeedRole::Baseline
+                }
+                ManagerFeedLaunchKind::Fork => ManagerFeedRole::Fork,
+            },
+            baseline_conversation: self.conversation.clone(),
+            state_dir: self.state_dir.clone(),
+            fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
+            never_warm: false,
+        }
+        .validated()
     }
 
     /// Claude Code's own arguments for this launch, after the launcher's
@@ -214,6 +242,53 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(again, parsed, "{launch}");
+        }
+    }
+
+    /// The launch maps to the proxy's spec: start and resume are the
+    /// baseline, fork is the fork, the conversation and the state directory
+    /// carry over, and the margin and warming stay the spec's defaults.
+    #[test]
+    fn each_launch_maps_to_the_proxy_feed_spec() {
+        use crate::manager_feed::{DEFAULT_FORK_MARGIN_BLOCKS, ManagerFeedRole};
+        for (launch, role) in [
+            ("start", ManagerFeedRole::Baseline),
+            ("resume", ManagerFeedRole::Baseline),
+            ("fork", ManagerFeedRole::Fork),
+        ] {
+            let parsed = ManagerFeedLaunch::from_settings(&settings(serde_json::json!({
+                "conversation": ID.to_uppercase(),
+                "launch": launch,
+                "stateDir": "/var/lib/ah/manager-feed/conv",
+            })))
+            .unwrap()
+            .unwrap();
+            let spec = parsed.to_feed_spec().expect("a valid spec");
+            assert_eq!(spec.role, role, "{launch}");
+            assert_eq!(spec.baseline_conversation, ID, "{launch}");
+            assert_eq!(
+                spec.state_dir,
+                std::path::PathBuf::from("/var/lib/ah/manager-feed/conv"),
+                "{launch}"
+            );
+            assert_eq!(spec.fork_margin_blocks, DEFAULT_FORK_MARGIN_BLOCKS);
+            assert!(!spec.never_warm);
+        }
+    }
+
+    /// A state directory with a `..` segment is refused where the setting is
+    /// read, so task creation and the launch share the one check.
+    #[test]
+    fn a_state_dir_with_a_parent_segment_is_refused() {
+        for dir in ["/state/../etc", "/state/..", "/../state"] {
+            let setting = settings(serde_json::json!({
+                "conversation": ID, "launch": "start", "stateDir": dir,
+            }));
+            assert_eq!(
+                ManagerFeedLaunch::from_settings(&setting),
+                Err(ManagerFeedLaunchError::InvalidStateDir),
+                "{dir}"
+            );
         }
     }
 

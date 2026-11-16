@@ -9,6 +9,11 @@
 > [Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md#read-only-default-vs-write-gated-tool-policies);
 > the server side is
 > [REST-Service/API.md](../REST-Service/API.md#proposals-write-gated-connector-tool-calls).
+> ☐ Proposed, approval pending (2026-11-16): `list` shows each proposal's
+> capability in place of its approval category, with a `--capability <NAME>`
+> filter, and `show` prints the capability, its grant bundle and the condition
+> that selected it
+> ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
 
 A write-gated tool of a Department SaaS connector (a Stripe refund, a QuickBooks
 journal entry, a CMS post, a DocuSign envelope) is never run by the agent that

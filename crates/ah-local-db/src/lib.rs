@@ -8,6 +8,7 @@
 
 pub mod account_limit_changes;
 pub mod account_limits;
+pub mod account_standings;
 pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
@@ -232,6 +233,9 @@ pub use account_limits::{
     LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
     RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
+/// The hub's copy of each account's standing record
+/// (specs/Account-Onboarding.md § The standing record, MAS-AREQ8).
+pub use account_standings::AccountStandingStore;
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from
 /// which the cache-warmth estimate fits a surface's lifetime

@@ -1,0 +1,79 @@
+#+TITLE: Access-point test fixtures inherit RUST_LOG and read an empty log
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 25dd747b66 (agents), plus the adapter-lifetime change on top; measured on m4 on 2026-11-16
+  :area: crates/ah-cli/tests/access_point_account_selection.rs, crates/ah-cli/tests/access_point_adapter_session_ids.rs (their server fixtures); scripts/run-test-suite.sh (the variables it scrubs)
+  :END:
+
+* Observed
+
+  Run from an agent session whose environment exports =RUST_LOG=error=,
+  =just test-rust-single -p ah-cli --test access_point_account_selection
+  --test access_point_adapter_session_ids= fails two tests that read the
+  =ah= server's log, because the log holds no line at all:
+
+  - =each_account_gets_its_own_adapter_and_a_session_joins_its_accounts=:
+    "expected [("access-point session starts an adapter on its account", 2),
+    ("access-point session joins the adapter of its account", 1)] in the
+    log, found [0, 0]:" followed by an empty log, after waiting 66 s.
+  - =an_adapter_cannot_reach_a_session_of_another_adapter=: "the access
+    point must drop the intruding update as unknown; log:" followed by an
+    empty log.
+
+  Both pass when the same suite runs under =env -i= with only =HOME=,
+  =USER=, =PATH= and the like (27 of 28 and 28 of 28 on m4; the 28th was
+  unrelated), and both passed on m3 and on nixos-ci-bare-004, from shells
+  without =RUST_LOG=.
+
+  The fixtures set =AH_LOG_LEVEL=debug= and remove the session variables
+  they know (=AH_SESSION_ID=, =AH_ACP_AGENT_CMD=, =AH_LLM_PROXY_URL=), but
+  not =RUST_LOG=. =ah_logging= takes its filter from =RUST_LOG= when it is
+  set and uses the requested level only as the default otherwise (the
+  =default_level= parameters of its initialisers: "Default log level when
+  RUST_LOG is not set"), so the child's =error= filter drops every =info=
+  and =debug= line the tests wait for. =scripts/run-test-suite.sh= scrubs
+  the inherited agent-session variables (=_session_ah_vars=, =AH_LOG_FILE=
+  among them) before a run, but not =RUST_LOG=.
+
+  The same leak was fixed for one fixture on 2026-11-15
+  (cc1a38f141, "test(launcher-commands): isolate RUST_LOG and expect
+  interrupted on SIGTERM"), and the new =access_point_adapter_lifetime=
+  suite removes =RUST_LOG= in its own fixture. The two suites above still
+  do not.
+
+* Expected
+
+  Not specified. Proposed: a test whose assertion reads a child process's
+  log controls that child's log filter, so the developer's or agent
+  session's =RUST_LOG= cannot change the result. specs/Logging-Guidelines.md
+  § "Environment Variable Integration" makes =RUST_LOG= the standard
+  filter, which is why an inherited value reaches the child.
+
+* Evidence
+
+  Measured on m4, 2026-11-16, from an agent session (=RUST_LOG=error= and
+  the session's =AH_*= variables in the environment); the failing run's
+  output quoted above. The re-run used =env -i HOME USER LOGNAME SHELL TERM
+  TMPDIR LANG PATH CARGO_INCREMENTAL=0 direnv exec . just test-rust-single
+  ...=. Isolated the same day: the same clean environment with only
+  =RUST_LOG=error= added fails
+  =each_account_gets_its_own_adapter_and_a_session_joins_its_accounts=
+  again ("found [0, 0]", 67.6 s), while the eight
+  =access_point_adapter_lifetime= tests, whose fixture removes =RUST_LOG=,
+  pass in that run (12 of 13).
+
+* Suggested direction
+
+  Either remove =RUST_LOG= in each fixture that reads a child's log (as
+  cc1a38f141 did; precise, but every new fixture must remember it), or add
+  =RUST_LOG= to the variables =scripts/run-test-suite.sh= scrubs (one
+  place, but it also discards a =RUST_LOG= a developer sets on purpose to
+  debug a test; an =AH_TEST_RUST_LOG= pass-through would keep that).
+
+* Related
+
+  - cc1a38f141 (the launcher-commands fixture fix).
+  - =scripts/run-test-suite.sh=, the comment on =_session_ah_vars=.

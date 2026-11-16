@@ -154,3 +154,51 @@ before building it; inbox5's interface review goes to this work's successor.
   never above 8 jobs or threads.
 - The pre-push gate runs whole-workspace clippy (~20 min) and fails fast when
   `agents` moved (#688): fetch, rebase, retry.
+
+## Step B.1 landed (2026-11-16, feed-stage2)
+
+`ce4918ec7f` (on `agents`): the `managerFeed` launch reaches the proxy.
+inbox5 confirmed the mapping (start/resume => baseline, fork => fork; a resume
+is always a feed turn; one stateDir per conversation, forks included; margin
+fixed at 5; `--strict-mcp-config` is inbox5's, to add after the `--` once this
+is on `agents`).
+
+- `ManagerFeedLaunch::to_feed_spec` and `ManagerFeedSpec::from_json`
+  (`ah-domain-types`); one state-directory rule, `is_normal_state_dir`
+  (absolute, no `.` or `..` segment, read from the text because
+  `Path::components` hides `.`), shared by the spec and `from_settings`.
+- `manager_feed_cli_args` renders `--manager-feed <JSON>` before the `--`; the
+  flag is hidden on `CommonAgentFlags` and `AgentStartArgs`
+  (`ah claude ... <prompt> --manager-feed J -- --resume S` parses).
+- `ah-cli`: refused for any agent but Claude Code, for `--server` or
+  `--api-base-url`, and for a devcontainer or VM sandbox. Local: spliced into
+  the capture wrapper, and the launch fails with no wrapper
+  (`with_manager_feed_args`). Fleet: `CaptureSessionParams.manager_feed`; the
+  Q119 retry without the conversation is never taken for such a launch
+  (`retries_without_continuation`); a launch that opens no capture session
+  fails; a launch that joins a recorder's session opened without the spec
+  fails (`joined_session_carries_manager_feed`); `prepare_recorded_launch`
+  takes a `RecordedContinuation`.
+- The executor refuses to relaunch a dormant session that carries `managerFeed`
+  (`resumed_launch_inputs`): that relaunch is a plain native `--resume`.
+- Review: one adversarial round; its findings (recorded launcher, `--server`,
+  dormant relaunch, devcontainer/VM, `.` segment, bail cleanup) are fixed, and
+  each fix's revert is caught by a test.
+
+Not covered by a test of its own: the wiring in `agent/start.rs` (the three
+local bails and their host-home release, the `with_manager_feed_args` call, the
+fleet `.with_manager_feed`, the no-capture-session bail) and the
+`prepare_recorded_launch` call site in `agent_launchers.rs`. The helpers they
+call are tested; deleting a call leaves the tests green. Step B.2's e2e
+(`manager_fork.rs`, through `ah claude`) is the natural place to cover it.
+
+Landing: the queue pilot was not open to this session (no record store), so it
+pushed `HEAD:agents` through the pre-push gate; two attempts lost the race
+(`agents` moved during the 39-minute gate), the third passed.
+
+Still to do: B.2 (real Claude Code 2.1.322 prefix e2e against the scenario
+mock), B.3 (`proxy-fed-baseline-prod` in `scripts/measure_manager_fork_live.py`),
+B.4 (live parity check, `--path fleet-local --account-file`, account pinned).
+Working notes: run shell commands through a bash script file when a variable
+holds a command (zsh does not word-split `$VAR`), read the full log of any
+revert check before counting it, and read clippy output in full, not its tail.
