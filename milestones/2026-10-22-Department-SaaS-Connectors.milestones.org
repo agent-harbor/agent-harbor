@@ -1337,22 +1337,22 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Architecture; Credential Vault Acquisition and Egress Brokering (status); Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data (new "Where the patterns run: the session's LLM proxy"); The interceptor; Implementation; Key Integration Tests
       summary: The connectors' shield_patterns run in the session's LLM proxy (decision E). The launch resolves their union (unknown name refuses it before anything is materialized) and passes it as repeatable --shield-department-pattern flags; the proxy mints department tokens into the one PlaceholderMap so one rehydrator restores both kinds in trusted-local sessions; any department pattern makes the session strict (unscannable, >8 MiB or >128-deep bodies blocked) even with [secret-shielding] mode off; a launch whose LLM traffic bypasses the proxy (capture off, endpoint override, remote relay, no wrapper) is refused when a connector declares patterns; under third_party_no_store the gateway refuses a read-only or write-gated call whose arguments carry a token. Item 3 is delivered for the local launch path; the REST server's task materialization and remote executors do not yet carry the patterns. The Architecture diagram no longer claims contract dollar figures are tokenized.
-      commits: <uncommitted>
+      commits: b6faa83abd
       approval: pending
     - spec: specs/Outbound-Secret-Shielding.md
       sections: Department pattern registry; Implementation; Key Integration Tests
       summary: Specifies the proxy surface (--shield-department-pattern, resolved before any side effect), one PlaceholderMap fed through a TokenMinter with no re-tokenizing of tokens, strict mode whenever a department pattern is present, one SecretShielded event per pattern named pattern:<name>, and the launch and gateway refusals.
-      commits: <uncommitted>
+      commits: b6faa83abd
       approval: pending
     - spec: specs/Configuration.md
       sections: Outbound Secret Shielding
       summary: Connector shield patterns are not a [secret-shielding] key; they come from the session's connectors as --shield-department-pattern flags and force strict shielding even when mode is off, and a launch whose LLM traffic bypasses the proxy is refused.
-      commits: <uncommitted>
+      commits: b6faa83abd
       approval: pending
     - spec: specs/CLI/proposals.md
       sections: ah extensions connector-gateway
       summary: New --session-trust-class option (the grant marker is a floor; trusted-local under a grant refuses to start); in a third-party-no-store session a read-only or write-gated call whose arguments carry an [AH_TKN_…] placeholder is refused with a tool error and neither forwarded nor held.
-      commits: <uncommitted>
+      commits: b6faa83abd
       approval: pending
 
 *** Implementation Details
