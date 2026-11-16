@@ -1067,3 +1067,62 @@
     repository; lowering =--cores= is in it but costs every future build.
     Either way the choice is the operator's, and it is not a choice this
     branch can avoid by being more correct.
+
+** The fourth failure mode: the host's swap guard, not the container's cap
+
+   The draw on 8ec1a95dd2 failed =Build package | x86_64-linux= a *fourth*
+   consecutive time, and for a new reason. Exit **143** (SIGTERM), not the 137
+   (SIGKILL) of the three before it, and the fleet's guard says why in the job
+   log (run 43772... job 133246132797, runner =garm-r5fpulglvbul=):
+
+   #+begin_example
+     nixos-ci-bare-003: the host has been swapping 165 MiB/s for 65s (the
+     guard's limit is 64 MiB/s for 60s), and this job's container held the most
+     memory on it (9.9 GiB of its 20 GiB cap). Excessive swapping can take the
+     whole host down, so the host stopped this job. It needs less memory (fewer
+     parallel builds, e.g. nix --max-jobs/--cores, cargo -j) or a larger
+     runner; re-running it unchanged can fail the same way.
+   #+end_example
+
+   The container was stopped holding **9.9 GiB of a 20 GiB cap** -- under half
+   its ceiling. This was not the container reaching its limit. It was the host
+   swapping, and the guard stopping the largest consumer on it.
+
+*** This splits the problem in two, and the two want opposite things
+
+    Infra's dossier gives =nixos-ci-bare-003= 4 x 32 GiB = **128 GiB** of
+    physical RAM. Two slots at a 20 GiB ceiling is 40 GiB against 128, so
+    over-committed CI ceilings cannot be what made it swap; something else on
+    that host held the rest, which fits the =nixos-ci-bare-*= machines being
+    campaign hosts as well as CI hosts. So:
+
+    | constraint | failure | raising the cap |
+    |------------+---------+-----------------|
+    | container ceiling | exit 137, x3 | fixes it |
+    | host physical RAM | exit 143, this one | makes it *worse* |
+
+    A cap is a ceiling, not a reservation, so raising ceilings on a host whose
+    physical memory is already spent brings the guard forward rather than
+    pushing it back. Lowering cargo's =-j= (=NIX_BUILD_CORES=, 6 here) is the
+    only lever that addresses both, and the guard recommends exactly that
+    without being asked.
+
+    That is a reversal of what this file argued one section ago, where the
+    cap was the ask and =--cores= the reluctant fallback. The earlier reasoning
+    was sound on the evidence it had -- three identical SIGKILLs at a ceiling --
+    but it generalised from one failure mode to the job, and the fourth draw
+    showed a second mechanism that the first reading cannot accommodate.
+
+*** What it is still not
+
+    Not this promotion's defect. The same job has been failing on =dev= since
+    2026-10-27 (run 40530772341). Not a flake to be re-run blindly either: the
+    guard says so itself, and it is right -- a re-draw only asks whether that
+    day's host had room. One re-draw is worth taking because the pool now holds
+    two 64 GiB slots on a high-memory host, but a green one would evidence the
+    host, not the build.
+
+    It does give the first real number, though. The build held 9.9 GiB
+    mid-flight, during =agent-harbor-background= and well before the
+    =agent-harbor-cli= closing burst where the SIGKILLs landed. So >9.9 GiB at
+    =cores=6= is a floor on the peak, measured rather than inferred.
