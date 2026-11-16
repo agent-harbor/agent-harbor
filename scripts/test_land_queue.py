@@ -258,7 +258,8 @@ class QueueTests(Harness, unittest.TestCase):
         notify = [
             sys.executable,
             "-c",
-            f"import sys; open({str(self.messages)!r}, 'a').write(sys.argv[1] + ' ' + sys.argv[2].splitlines()[0] + chr(10))",
+            f"import json, sys; open({str(self.messages)!r}, 'a').write(sys.argv[1] + ' ' + sys.argv[2].splitlines()[0] + chr(10)); "
+            f"open({str(self.messages) + '.jsonl'!r}, 'a').write(json.dumps([sys.argv[1], sys.argv[2]]) + chr(10))",
             "{host}:{window}",
             "{message}",
         ]
@@ -277,6 +278,15 @@ class QueueTests(Harness, unittest.TestCase):
         queue = lq.Queue(lq.Config(**config))
         queue.log = lambda m: None
         return queue
+
+    def sent(self, address: str) -> list[str]:
+        """The whole messages the queue sent to ``address``, oldest first."""
+
+        path = Path(str(self.messages) + ".jsonl")
+        if not path.exists():
+            return []
+        pairs = [json.loads(line) for line in path.read_text().splitlines()]
+        return [message for to, message in pairs if to == address]
 
     def gate_log(self) -> list[tuple[str, str]]:
         path = self.control / "gate.log"
@@ -380,6 +390,28 @@ class QueueTests(Harness, unittest.TestCase):
         below = self.out(self.origin, "rev-parse", f"{tip}^1")
         self.assertEqual(calls.read_text().split(), [str(workspace), below])
         self.assertEqual(self.out(self.tmp / "q-checkout", "rev-parse", "HEAD"), tip, "the checkout is back at the tip")
+
+    def test_a_landing_notifies_each_session_with_the_agents_commit_its_merge_and_the_gate_time(self) -> None:
+        """§5: a driver learns of its landing without polling ``agents``."""
+
+        shas = [self.push(self.session(name), (f"{name}.rs", f"fn {name}\n")) for name in ("one", "two")]
+        q = self.make_queue()
+        for i, name in enumerate(("one", "two")):
+            q.state["seen"][name] = {"sha": shas[i], "first_seen": 100.0 + i}
+        self.assertTrue(q.step())
+        tip = self.agents()
+        below = self.out(self.origin, "rev-parse", f"{tip}^1")
+        for name, sha, merge in (("one", shas[0], below), ("two", shas[1], tip)):
+            sent = self.sent(f"host-{name}:{name}@mgr")
+            self.assertEqual(len(sent), 1, sent)
+            notice = sent[0]
+            self.assertTrue(notice.startswith(f"landing queue: {name} @ {sha[:12]} landed on agents in {tip[:12]}."), notice)
+            self.assertIn(f"Its merge: {merge[:12]}", notice)
+            self.assertRegex(notice, r"Gate: \d+ s for the landing push\.")
+            self.assertIn(f"must contain {merge[:12]}", notice, "the R2 reminder names the merge")
+        self.assertIn(f"below the batch tip {tip[:12]}", self.sent("host-one:one@mgr")[0])
+        self.assertNotIn("below the batch tip", self.sent("host-two:two@mgr")[0])
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
 
     def test_batch_max_bounds_a_batch(self) -> None:
         for name in ("a1", "a2", "a3"):
@@ -551,8 +583,46 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(q.metrics["landing_lost_races_total"], 1)
         self.assertIsNone(self.bounce("feat", sha))
         self.assertEqual(len(self.gate_log()), 2, "the new tree is gated again")
+        (notice,) = self.sent("host-feat:feat@mgr")
+        self.assertRegex(notice, r"Gate: \d+ s for the landing push, \d+ s in all after 1 lost race\.")
         passed = {t for t, v in self.gate_log() if v == "pass"}
         self.assertIn(self.out(self.origin, "rev-parse", "agents^{tree}"), passed)
+
+    def test_a_retry_after_a_lost_race_takes_in_candidates_pushed_during_the_gate(self) -> None:
+        """§3.4: a looping batch never starves a branch pushed while it gates.
+
+        The interloper moves ``agents`` during the first gate. A branch pushed
+        during that gate joins the retry, in arrival order, and ``batch_max``
+        still bounds the batch: of two late branches only one fits.
+        """
+
+        first = self.push(self.session("first"), ("first.rs", "fn first\n"))
+        late = self.session("late")
+        later = self.session("later")
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct push\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        (self.origin / "move-to").write_text(interloper)
+        self.interlopers.add(interloper)
+        q = self.make_queue(batch_max=2)
+        gate_push = q.gate_push
+        pushed: list[str] = []
+
+        def push_during_the_first_gate(base: str, tip: str):
+            if not pushed:
+                pushed.append(self.push(late, ("late.rs", "fn late\n")))
+                time.sleep(1.1)  # a later arrival
+                pushed.append(self.push(later, ("later.rs", "fn later\n")))
+            return gate_push(base, tip)
+
+        q.gate_push = push_during_the_first_gate
+        self.assertTrue(q.step())
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        self.assertEqual(self.landed_snapshots(self.base), [first, pushed[0]], "the retry took in the first late branch")
+        self.assertEqual(self.out(self.origin, "rev-parse", f"{self.agents()}~2"), interloper)
+        self.assertEveryTipGated()
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base)[-1], pushed[1], "the second lands in the next round")
 
     # -- lease (§4) -----------------------------------------------------------
 
@@ -723,8 +793,11 @@ class QueueTests(Harness, unittest.TestCase):
             path.write_text(reg.to_toml())
             return [path]
         reg_store.write(forget, "test: forget the landing")
-        fresh.state["in_flight"] = {"base": self.base, "tip": landed, "merged": [{"branch": "feat", "sha": sha, "session": "", "merge": landed}]}
+        fresh.state["in_flight"] = {"base": self.base, "tip": landed, "merged": [{"branch": "feat", "sha": sha, "session": "host-feat:feat@mgr", "merge": landed}]}
         fresh.recover()
+        notices = self.sent("host-feat:feat@mgr")
+        self.assertEqual(len(notices), 2, "the first run's notice, then the recovered one")
+        self.assertIn("Gate: not measured (the landing was recorded after a restart).", notices[-1])
         self.manager_store.refresh()
         self.assertEqual(self.manager_store.registration("feat").last_landed_merge, landed)
         # A batch whose tip never reached agents is abandoned, never pushed.

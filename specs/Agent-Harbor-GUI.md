@@ -1875,8 +1875,12 @@ cleans up; and a Tier 1 test covers the deleted-image rule.
 > **Status: Approved 2026-11-16 by Zahary Karadjov (operator answer in the bg-packaging driver session).**
 > Implemented 2026-11-16 (BPP-M2i deliverable 5); the release dry run that
 > verifies the macOS and Windows packages (deliverable 6) is pending, and the
-> upstream pull request awaits the operator. Facts D5 and the A11 row, and
-> the Tests, were amended during implementation (BPP-M2i Spec Changes). The
+> upstream pull requests await the operator. Facts D5 and the A11 row, and
+> the Tests, were amended during implementation (BPP-M2i Spec Changes).
+> Amended 2026-11-16 by the operator's decision (Zahary Karadjov) on the
+> extract-and-run cleanup defect found during implementation (D8): the
+> runtime carries a second fix, for `rm_recursive`, with its own regression
+> test and its own upstream pull request (change 3). The
 > operator's decision of 2026-11-15 (design D of
 > [the dead-mount issue](../issues/2026-11-13-a-logout-can-leave-the-appimage-runtimes-fuse-mount-dead-in-tmp.org)):
 > upgrade electron-builder to the release that builds AppImages with the
@@ -1922,7 +1926,7 @@ electron-builder-binaries `appimage@1.0.3`, AppImage/type2-runtime at `main`
 | D5  | electron-builder 26 drops `app-builder-bin`, the Go app-builder: AppImage support moved to TypeScript in 26.13.0, and `app-builder-bin` was removed after that. `USE_SYSTEM_MKSQUASHFS` and `USE_SYSTEM_7ZA` are no longer read; `USE_SYSTEM_FPM` and `CUSTOM_FPM_PATH` still are, and `ELECTRON_BUILDER_7ZIP_PATH` names a 7-Zip. Downloads are cached as `<cache>/<release>/<file stem>-<URL hash>/`, so the `<cache>/<name>/<name>-<version>/` layout that `scripts/materialize-electron-builder-cache.sh` writes for Windows is no longer read. `ELECTRON_BUILDER_NSIS_DIR`, `ELECTRON_BUILDER_NSIS_RESOURCES_DIR` and `SIGNTOOL_PATH` name the NSIS, plugin and signing toolsets instead (`ELECTRON_BUILDER_WINDOWS_KITS_PATH` only for AppX and a non-default `winCodeSign` toolset). WiX has no such variable: the MSI target still downloads `wix-4.0.0.5512.2.7z` and checks its built-in SHA-256 (corrected 2026-11-16 during implementation). 26.0.0 made `linux.desktop` an object with an `entry` map, and its schema rejects other keys (`LinuxDesktopFile`, `additionalProperties: false`), so this repository's flat `MimeType`, `Categories`, `Keywords` and `StartupWMClass` keys must move under `desktop.entry`. `msiProjectCreated`, `win.signtoolOptions`, `beforePack`, `afterPack` and the `AfterPackContext` fields `afterPack.cjs` reads (`electronPlatformName`, `arch` with x64 = 1 and arm64 = 3, `appOutDir`, `packager.projectDir`, `packager.appInfo`) are unchanged. | `app-builder-lib/CHANGELOG.md` (26.0.0, 26.13.0 and later); `out/util/electronGet.js` `downloadBuilderToolset`; `scheme.json`; `out/configuration.d.ts`; `builder-util` `out/arch.js` |
 | D6  | 26.x writes `AppRun` itself (`generateAppRunScript`), with any toolset, `0.0.0` included. Its exports are those of A17, with `$APPDIR/usr/sbin` also added to `PATH`. Since 26.9.0, when no argument is `--no-sandbox` and `unshare -Ur true` fails, its `EXIT` trap runs `exec "$BIN" --no-sandbox <arguments>`. That happens wherever unprivileged user namespaces are restricted, as on Ubuntu since 23.10 ([Ubuntu](https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces)). The licence check still reads `${XDG_CONFIG_HOME:-$HOME/.config}/<productFilename>/eulaAccepted` and is skipped with `APPIMAGE_SILENT_INSTALL`. It now sets `isEulaAccepted=0` before zenity, Xdialog and kdialog alike, so under `set -e` a refusal or a dialog that cannot open exits 1 and starts nothing with any of them.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `out/targets/appimage/appImageUtil.js` `generateAppRunScript`; `CHANGELOG.md` 26.9.0 (#9590)                                                                                          |
 | D7  | type2-runtime (`src/runtime/runtime.c`) is built in an Alpine chroot. It is linked statically with musl, libfuse 3.15.0 (with its `patches/libfuse/mount.c.diff`, which takes the `fusermount` path from `FUSERMOUNT_PROG`), squashfuse 0.5.2, zstd, zlib and mimalloc, as a static PIE built with `-T data_sections.ld`. That linker script reserves the zero-filled sections `.digest_md5` (16 bytes), `.upd_info` (1 KiB), `.sha256_sig` (1 KiB) and `.sig_key` (8 KiB), plus the `.appimage` and `.static` markers. The magic `AI\x02` is written at offset 8 after stripping. Upstream CI signs the release files with GPG; electron-builder fills none of the sections.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `scripts/common/install-dependencies.sh`, `src/runtime/Makefile`, `scripts/build-runtime.sh`, `.github/workflows/build.yaml`, `scripts/sign.sh`                                       |
-| D8  | Compared with A10 and A16, type2-runtime's mount branch mounts at `$TMPDIR/.mount_<first 6 characters of the name><6 random>` (`/tmp` when `TMPDIR` is unset). It needs no libfuse 2: it finds a setuid-root `fusermount*` on `PATH`, runs it with `--version`, and gives it to the FUSE daemon as `FUSERMOUNT_PROG`. The keepalive pipe and the `exec` of `AppRun` work as A10 says. It also keeps a descriptor to the mount directory at fd 1023 in the process that `exec`s `AppRun`, and sets `OWD`. The extract-and-run branch is A10's and A16's: the same argument handling and the three variables, `$TMPDIR/appimage_extracted_<MD5>`, the size check ("File exists and file size matches, skipping"), `NO_CLEANUP`, and the child's exit status or 127. On `main` since `8f39b89` (2026-09-28, after release 20251108), it creates missing directories with mode 0700 instead of 0755. Corrected 2026-11-16 (observed, BPP-M2i): as built, with musl, the branch never removes the directory. `rm_recursive` calls `nftw` with an `fd_limit` of 0, and musl's `nftw` then walks nothing and returns 0; upstream's 20251108 binary does the same ([the issue](../issues/2026-11-16-the-type2-runtime-never-removes-its-extract-and-run-directory.org); open for the operator).                                                                                                                                                                                                               | type2-runtime `runtime.c` `build_mount_point`, `find_fusermount`, `main`, `mkdir_p`; `git log 20251108..main`                                                                         |
+| D8  | Compared with A10 and A16, type2-runtime's mount branch mounts at `$TMPDIR/.mount_<first 6 characters of the name><6 random>` (`/tmp` when `TMPDIR` is unset). It needs no libfuse 2: it finds a setuid-root `fusermount*` on `PATH`, runs it with `--version`, and gives it to the FUSE daemon as `FUSERMOUNT_PROG`. The keepalive pipe and the `exec` of `AppRun` work as A10 says. It also keeps a descriptor to the mount directory at fd 1023 in the process that `exec`s `AppRun`, and sets `OWD`. The extract-and-run branch is A10's and A16's: the same argument handling and the three variables, `$TMPDIR/appimage_extracted_<MD5>`, the size check ("File exists and file size matches, skipping"), `NO_CLEANUP`, and the child's exit status or 127. On `main` since `8f39b89` (2026-09-28, after release 20251108), it creates missing directories with mode 0700 instead of 0755. Corrected 2026-11-16 (observed, BPP-M2i): as built upstream, with musl, the branch never removes the directory. `rm_recursive` calls `nftw` with an `fd_limit` of 0, and musl's `nftw` then walks nothing and returns 0 (glibc's treats 0 as 1); its callback also returns 0, "continue", when a removal fails. Upstream's 20251108 binary and `main` do the same. Our runtime carries the fix (change 3, second fix; [the issue](../issues/2026-11-16-the-type2-runtime-never-removes-its-extract-and-run-directory.org)).                                                                          | type2-runtime `runtime.c` `build_mount_point`, `find_fusermount`, `main`, `mkdir_p`; `git log 20251108..main`                                                                         |
 | D9  | A19 is unchanged on `main`. libfuse 3.15's `fuse_set_signal_handlers` installs `exit_handler` for `SIGHUP`, `SIGINT` and `SIGTERM` and `do_nothing` for `SIGPIPE`. `fuse_remove_signal_handlers` sets a signal back to `SIG_DFL` only while its handler is still libfuse's own. `fuse_kern_unmount` closes the `/dev/fuse` descriptor first, then tries `umount2`, then forks `fusermount3 -u -q -z` and waits for it. The daemon dying anywhere between handler removal and that fork leaves the mount dead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | libfuse 3.15.0 `lib/fuse_signals.c`, `lib/mount.c`; `runtime.c` `fusefs_main`                                                                                                         |
 | D10 | Upstream on 2026-11-15: #154 (open, behind `main`) makes `write_pipe_thread` wait until no process uses the mount before it sends `SIGTERM`. It adds functions above `write_pipe_thread` and one line in `main`. #138 (open, behind) makes the runtime fork before `exec`ing `AppRun` and wait for it, so the runtime would stay the main process, as it does when extracting. Neither touches `fusefs_main`. A draft of the change below applies with `git apply --check` to `main`, to `20251108`, to #154's head `9dc5b93` and to #138's head `38a08cc`. #99 (a systemd service leaves mounts behind) and #153 (Electron helpers get `SIGBUS` when the mount goes away at quit) are open.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | GitHub API for AppImage/type2-runtime; the PR diffs                                                                                                                                   |
 
@@ -1950,9 +1954,16 @@ electron-builder-binaries `appimage@1.0.3`, AppImage/type2-runtime at `main`
    electron-builder would download the stock runtime without a word. After the
    build, the Linux recipes check that the image's first bytes are exactly
    that runtime.
-3. **The patch, and only it.** Our runtime is type2-runtime `main`, or the
-   upstream commit the pull request is based on, plus one change to
-   `src/runtime/runtime.c`. As soon as `fuse_session_loop` returns, and
+3. **The two patches, and only they.** Our runtime is type2-runtime `main`,
+   or the upstream commit the pull requests are based on, plus two changes to
+   `src/runtime/runtime.c`, each with its regression test. The first is the
+   teardown fix, the one this design was chosen for. The second fixes the
+   extract-and-run cleanup that implementing it showed to be broken (D8). The
+   operator decided on 2026-11-16 (Zahary Karadjov) to fix that in our fork
+   too, with a regression test, and to offer it upstream as a second pull
+   request, separate from the first.
+
+   The teardown fix: as soon as `fuse_session_loop` returns, and
    before `fuse_remove_signal_handlers`, the daemon sets `SIGHUP`, `SIGINT`,
    `SIGTERM` and `SIGPIPE` to `SIG_IGN`. It keeps them ignored until it
    exits. These must hold:
@@ -1976,22 +1987,49 @@ electron-builder-binaries `appimage@1.0.3`, AppImage/type2-runtime at `main`
    - The session loop, the mount and the error paths are unchanged. A daemon
      still stops on the first `SIGTERM` or on the keepalive pipe breaking.
 
+   The cleanup fix: `rm_recursive` passes `nftw` a positive `fd_limit`,
+   `PATH_MAX / 2`, and its callback returns 1 instead of 0 when `remove` or
+   `rmdir` fails. These must hold:
+   - Without `NO_CLEANUP`, the extract-and-run branch removes
+     `$TMPDIR/appimage_extracted_<MD5>` once its child has exited, whatever
+     the child's exit status, also for nested directories, hard links and
+     symbolic links, and files the program wrote there itself. With
+     `NO_CLEANUP` the directory stays (rule 6 relies on that).
+   - The limit is positive because musl returns 0 at once for 0 or less. It is
+     that large because musl also uses it as the number of levels it descends,
+     while glibc uses it as the number of directories open at once. No tree
+     reachable within `PATH_MAX` is deeper than `PATH_MAX / 2` levels, and with
+     both libraries only as many descriptors as the tree has levels are open.
+   - `FTW_DEPTH | FTW_MOUNT | FTW_PHYS` stay, so symbolic links are removed
+     and never followed, and their targets outside the directory survive.
+   - A removal that fails stops the walk. `rm_recursive` then returns false,
+     so the runtime prints "Failed to clean up cache directory" and, if its
+     child exited 0, exits with 127, as `main` was written to do.
+
    Nothing else is in scope. That excludes `KillMode=`, #154's
    still-in-use wait, #138's fork, and the window at start-up between the mount
    and `fuse_set_signal_handlers`. A daemon killed there could leave a mount
    behind too, but no observation points to it: every traced dead mount
-   came from the teardown. The patch touches only `fusefs_main` and adds one
-   helper just above it, so it applies unchanged on #154 and on #138 (D10).
+   came from the teardown. It also excludes making the cleanup add write
+   permission to directories before it empties them, which only matters if
+   upstream's #157 (stored directory modes) is merged. The teardown fix
+   touches only `fusefs_main` and adds one helper just above it, so it
+   applies unchanged on #154 and on #138 (D10). The cleanup fix touches only
+   `rm_recursive` and its callback. The two touch different functions and add
+   different test files, so each applies on the upstream commit alone and on
+   top of the other.
 
 4. **Where the source lives.** The fix lives upstream; our pin is only a
    stopgap. Its source is a fork of AppImage/type2-runtime under the
    `agent-harbor` GitHub organisation, `agent-harbor/type2-runtime` (decided
-   2026-11-16 by Zahary Karadjov). Its branch carries the one
-   commit on an upstream commit, and the pull request is opened from it. The
-   Nix derivation fetches that exact commit with a fixed hash, so the binary we
-   ship is built from the commit we propose, and no patch file can drift from
-   it. Creating the fork is public, so it waits for the operator like the
-   pull request (the plan below).
+   2026-11-16 by Zahary Karadjov). The branch we pin,
+   `agent-harbor-runtime`, carries the two commits on an upstream commit,
+   each the whole series of one upstream pull request, the teardown fix
+   first. The Nix derivation fetches its head with a fixed hash, so the
+   binary we ship is built from the commits we propose, and no patch file can
+   drift from them. Each pull request is pushed from its own branch, built
+   from its bundle's patch on upstream's head when it is submitted (the
+   plan below).
 5. **The dispatcher.** Option 1's dispatcher also dispatches when its first
    argument is `--no-sandbox` and its second is `--background-process`. It
    removes both, because `AppRun` adds `--no-sandbox` itself on hosts that
@@ -2013,7 +2051,7 @@ electron-builder-binaries `appimage@1.0.3`, AppImage/type2-runtime at `main`
 | A13                   | Unchanged as read. The static runtime carries the `.static` marker AppImageLauncher's binfmt bypass looks for (D7). Not observed: the Incus test installs no AppImageLauncher.                                                                                                                                                                                                                                                                                                                                             |
 | A14, A18              | Unchanged.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | A15                   | With zenity, Xdialog or kdialog, a refusal or a dialog that cannot open exits 1 and starts nothing; kdialog no longer starts the app anyway (D6). `APPIMAGE_SILENT_INSTALL` still skips the check, so the unit is unchanged.                                                                                                                                                                                                                                                                                               |
-| A16                   | Unchanged except that missing directories are created 0700 (D8), and that, as observed on 2026-11-16, the runtime does not remove the extraction directory when its program exits (D8; open for the operator). The other-user pre-creation stays possible, because an existing directory is accepted, so rule 6's private base stays necessary.                                                                                                                                                                            |
+| A16                   | Unchanged except that missing directories are created 0700 (D8), and that a cleanup that fails is reported (exit status 127 when the program exited 0). Upstream's runtime as built does not remove the extraction directory at all (D8); ours does, because it carries the cleanup fix (change 3). The other-user pre-creation stays possible, because an existing directory is accepted, so rule 6's private base stays necessary.                                                                                       |
 | A17                   | The same four variables, with `$APPDIR/usr/sbin` also on `PATH`. `$APPDIR/usr/lib` now holds the GTK 3 indicator libraries and the others of D4, for arm64 too. Tier 1 is unaffected, because its launcher loads through its own loader (A8).                                                                                                                                                                                                                                                                              |
 | A19                   | The race stays in upstream's runtime until upstream fixes it. The runtime we ship no longer has it (change 3), which the runtime test proves before the change is used.                                                                                                                                                                                                                                                                                                                                                    |
 | Option 1's dispatcher | Change 5.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -2044,10 +2082,28 @@ code before it. The failures are recorded in BPP-M2i's Verification.
   (in `/proc/self/mountinfo`, `stat` failing with `ENOTCONN`) is counted and
   removed with `fusermount3 -u -z`. With our runtime: 0 dead mounts in 200
   rounds of each kind. The negative control is the same derivation built
-  without the patch, and it must leave at least one dead mount; a control
+  from the upstream commit without the fixes, and it must leave at least one dead mount; a control
   without one makes the run inconclusive, not passing. It signals only the
   processes it started. The test file's header justifies the stand-in
   `AppRun`.
+- **Extract-and-run cleanup test**
+  (`tests/appimage_runtime_extract_cleanup_test.py`,
+  `just test-appimage-runtime-extract-cleanup`, on home-pc; it needs no
+  FUSE). It builds a minimal image from the runtime under test and the
+  toolset's `mksquashfs`, whose stand-in `AppRun` records `$APPDIR` and exits
+  with a chosen status, and runs it in extract-and-run mode with `TMPDIR` set
+  to a private directory. With our runtime, `$TMPDIR/appimage_extracted_<MD5>`
+  must be gone after the argument form and after the variable form, both
+  exiting 0; after a non-zero exit, whose status the runtime must pass on;
+  and after a tree of 48 nested directories with a hard link and symbolic
+  links, two of them pointing outside the extraction, whose targets must
+  survive, plus files `AppRun` wrote itself. With `NO_CLEANUP=1` it must stay.
+  When `AppRun` leaves a directory the user cannot write, the runtime must
+  report "Failed to clean up cache directory" and exit 127. The negative
+  control is the same derivation without the fixes (`passthru.unpatched`): at
+  least one cleanup case must find the extraction left behind, and
+  `NO_CLEANUP` must still hold, or the run is inconclusive (exit 2). The test
+  file's header justifies the stand-in `AppRun`.
 - **Toolset check** (Nix `checks`, and `tests/appimage_toolset_test.py`).
   Each runtime is a static PIE with no `PT_INTERP` and no `DT_NEEDED`, of the
   right architecture. It has `AI\x02` at offset 8 and the four zero-filled
@@ -2069,7 +2125,19 @@ code before it. The failures are recorded in BPP-M2i's Verification.
 - **Real runtime** (`tests/linux_appimage_runtime_incus.py`), changed as
   follows. The container no longer installs `libfuse2t64`. The image must
   start, mount and run Tier 1 without libfuse 2, and its runtime must be
-  our toolset's, compared byte for byte. The closing part grows to at
+  our toolset's, compared byte for byte. The one exception is the migration
+  step (`--previous-image`): the previous build is electron-builder 25.1.8's,
+  whose runtime needs libfuse 2, as it did on every host it ran on. So that
+  step installs `libfuse2t64`, runs the previous build, and purges it again,
+  and the run checks that libfuse 2 is gone before the build under test
+  starts (amended 2026-11-16, when the first full run stopped there). That
+  step also ends what the previous build still runs from its mounts after its
+  unit's stop (the `ah` daemon its GUI spawned), so nothing of it is left
+  when the build under test starts. A dead mount that the previous build's
+  runtime leaves in that step is recorded and removed, not counted: that
+  runtime still has the race of A19, which is not what the run verifies. The
+  extract-mode steps keep requiring that quitting removes the GUI's own
+  extraction, which our runtime does again (change 3). The closing part grows to at
   least 10 cycles, and every cycle must leave zero dead `/tmp/.mount_*`
   mounts. The cycles are at least 4 logouts (`loginctl terminate-user`), at
   least 3 `systemctl --user stop` of a healthy unit, and at least 3 rounds of
@@ -2084,25 +2152,44 @@ code before it. The failures are recorded in BPP-M2i's Verification.
   runtime are the negative control and must leave at least one dead mount.
   The run also records A11's measurements and the image size.
 
-#### The upstream pull request
+#### The upstream pull requests
 
-Opening it is public, so nothing is created on GitHub until the operator
-has seen and approved these:
+Each of change 3's two fixes is offered upstream as its own pull request,
+prepared as a bundle under metacraft-dev-guidelines'
+`policies/preparing-prs-for-internal-review.md`, in this repository's
+`upstream-patches/` (operator decision of 2026-11-16, Zahary Karadjov):
+`type2-runtime-ignore-termination-signals-during-teardown/` and
+`type2-runtime-remove-extract-and-run-directory/`, with
+`upstream-patches/SERIES.md` stating their order (the teardown fix first) and
+that each stands alone. Each bundle holds:
 
-1. The owner and name of the fork (`agent-harbor/type2-runtime`, decided
-   2026-11-16 by Zahary Karadjov), and the account that opens the pull
-   request.
-2. The commit: the diff of change 3 on upstream `main`, with its message.
-   The message is user-facing: it describes the race and the fix in
-   AppImage terms and says nothing of Agent Harbor's design.
-3. The pull request's title and body, from the upstream-facing issue: the
-   symptom, the minimal reproduction, the cause with source lines, the fix,
-   why ignoring rather than blocking or reordering, and the results of the
-   runtime teardown test with and without the change (rounds and dead
-   mounts per kind). It notes that the change applies on #154 and #138 and
-   that #99 may be the same race. Whether to file the issue separately
-   first is the operator's call.
-4. The test evidence it cites, for the operator to check against the logs.
+1. `bundle.toml`: upstream AppImage/type2-runtime, `main`, the full base
+   commit (upstream's head when the bundle was cut), the fork
+   `agent-harbor/type2-runtime` (decided 2026-11-16 by Zahary Karadjov), a
+   neutral branch name, and a `forbid` list of our private identifiers that
+   must not reach the published diff, messages, title or body.
+2. The `git format-patch` series cut on a clean upstream clone at that base:
+   one signed-off commit with the fix and its regression test in upstream's
+   tree (`tests/`), standalone, using nothing of ours. The message is
+   user-facing: it describes the bug and the fix in AppImage terms and says
+   nothing of Agent Harbor's design.
+3. `PR.md`: the title and the body for upstream (summary, the bug with source
+   lines, impact, the fix and the alternatives rejected, the tests with the
+   commands and their results with and without the fix, known limitations,
+   how it was found in neutral terms). The teardown body notes that the
+   change applies on #154 and #138 and that #99 may be the same race.
+4. `verify.sh`: the bundle's own test, taken from its patch, run against the
+   runtime built from the base commit with and without the patch, and
+   against upstream's release binary; exit 0 fixed, 1 reproduced, 2
+   inconclusive. `NOTES.md` records, for us only, the status, the evidence,
+   the prior-art search of the upstream tracker and the identity in the
+   sign-off.
+
+`submit-prepared-pr --verify --against-head` and its dry run must pass on
+each bundle. Opening a pull request is public, so nothing is created on
+AppImage/type2-runtime until a named reviewer has approved the bundle
+(`submit-prepared-pr --approve`); only then is it submitted, by the account
+the operator chooses. Whether to file an issue first is the operator's call.
 
 #### Risks and rollback
 
@@ -2141,16 +2228,18 @@ has seen and approved these:
 #### Exit criterion for our runtime
 
 We stop building the runtime once both of these hold. First, upstream
-type2-runtime has merged a fix for the teardown race, ours or an equivalent,
-and published a release that contains it. Second, our runtime teardown test
-passes against that release's binary, with the negative control still
-failing on an older one. The toolset's runtime then becomes that release's
+type2-runtime has merged a fix for the teardown race and one for the
+extract-and-run cleanup, ours or equivalents, and published a release that
+contains both. Second, our runtime teardown test and our extract-and-run
+cleanup test pass against that release's binary, with their negative
+controls still failing on an older one. The toolset's runtime then becomes that release's
 binary, fetched with a fixed hash and checked against upstream's GPG
 signature, until an electron-builder stable release ships a toolset that
-carries it. The fork's branch is then archived, and the teardown test stays
-as a regression test on whatever runtime we ship. Until upstream merges, a
-move of our pin to a newer upstream commit re-runs the runtime teardown test
-and the Incus run.
+carries it. The fork's branch is then archived, and both tests stay
+as regression tests on whatever runtime we ship. Until upstream merges both,
+a move of our pin to a newer upstream commit re-runs both tests and the
+Incus run; once upstream has merged one of them, our branch drops that
+commit.
 
 ### Open questions for AppImage login start
 

@@ -757,9 +757,19 @@ pub struct Captured {
     pub requested_at: Option<DateTime<Utc>>,
     /// When the proxy answered it.
     pub responded_at: Option<DateTime<Utc>>,
+    /// The request headers as the mock logged them (`LLM_API_PROXY_LOG_HEADERS`,
+    /// on by default), `Null` when the log holds none.
+    pub headers: Value,
 }
 
 impl Captured {
+    /// The value of header `name` (case-insensitive), when the mock logged it.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.as_object()?.iter().find_map(|(key, value)| {
+            key.eq_ignore_ascii_case(name).then(|| value.as_str()).flatten()
+        })
+    }
+
     /// The request's wire format.
     pub fn format(&self) -> WireFormat {
         WireFormat::detect(self.path.as_deref(), &self.body)
@@ -879,6 +889,7 @@ pub fn read_request_log(path: &Path) -> Result<Vec<Captured>> {
                     api_key: entry.get("api_key").and_then(Value::as_str).map(str::to_string),
                     path: entry.get("path").and_then(Value::as_str).map(str::to_string),
                     body: entry.get("body").cloned().unwrap_or(Value::Null),
+                    headers: entry.get("headers").cloned().unwrap_or(Value::Null),
                     requested_at: timestamp,
                     responded_at: None,
                 });

@@ -25,11 +25,14 @@
 #     data_sections.ld; then stripped, with its debug information kept in
 #     the `debug` output, and the magic bytes `AI\x02` written at offset 8.
 #
-# The source is our fork's commit, which carries exactly one change on an
-# upstream commit (the teardown fix, change 3 of the spec), so the binary we
-# ship is built from the commit proposed upstream. The same derivation built
-# from the upstream commit underneath is the runtime teardown test's negative
-# control (`passthru.unpatched`).
+# The source is our fork's commit, which carries exactly two changes on an
+# upstream commit, each with its regression test (change 3 of the spec): the
+# teardown fix and the extract-and-run cleanup fix. They are the two commits
+# offered upstream as two independent pull requests
+# (upstream-patches/type2-runtime-*), so the binary we ship is built from the
+# commits proposed upstream. The same derivation built from the upstream
+# commit underneath is the negative control of the runtime teardown test and
+# of the extract-and-run cleanup test (`passthru.unpatched`).
 #
 # Upstream links with Alpine's zstd, zlib and mimalloc, so our binary is not
 # byte-identical to upstream's even without the patch. It is reproducible
@@ -48,13 +51,19 @@ let
     hash = "sha256-OSwpZKe+r67kXGaSlYsIYRljmjnsxd7fHul62GwMUrA=";
   };
 
-  # agent-harbor/type2-runtime, branch `ignore-termination-signals-during-teardown`:
-  # upstreamSource plus one commit, the one opened upstream as a pull request.
+  # agent-harbor/type2-runtime, branch `agent-harbor-runtime`: upstreamSource
+  # plus two commits, each the series of one upstream pull request:
+  # a5a04ad5d0ee (ignore termination signals while the FUSE daemon unmounts,
+  # upstream-patches/type2-runtime-ignore-termination-signals-during-teardown)
+  # and 54e022d9a6a5 (remove the extract-and-run directory when built with
+  # musl, upstream-patches/type2-runtime-remove-extract-and-run-directory; the
+  # same change as f7c8a55b505c on the branch `remove-extract-and-run-directory`,
+  # cut from upstreamSource alone).
   forkSource = {
     owner = "agent-harbor";
     repo = "type2-runtime";
-    rev = "a7e83f37388f29967bf4ffc9a212c829741982bf";
-    hash = "sha256-TONVEmGqUiv9vnUyn+zSmBTn/89R5c/VqL1ig3UFlOI=";
+    rev = "54e022d9a6a52f623c66b086e86a8e25e0cc2e6a";
+    hash = "sha256-OLsDc931S6o/331pG9X+oFSFW0QEWJ5Lc6M4GE9S6LM=";
   };
 
   # libfuse and squashfuse exactly as upstream's install-dependencies.sh

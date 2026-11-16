@@ -6,7 +6,7 @@ last_updated: 2026-11-16
 
 # Pre-Built Department SaaS Connectors and Extension Presets
 
-<!-- cspell:words esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname -->
+<!-- cspell:words esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator -->
 
 > **Status:** ☐ Proposed. Composes [Extensions](Extensions.md),
 > [Workspace Templates](Workspace-Templates.md),
@@ -101,8 +101,8 @@ connector bundles:
                 ▼                                              ▼
 ┌───────────────────────────────────────────┐  ┌───────────────────────────────┐
 │ Active Proxy & Outbound Secret Shielding  │  │ Connector Tool Gateway        │
-│ • Tokenizes bank acct #, EIN/SSN, PII,    │  │ • Inspects [connector_policy] │
-│   and contract dollar figures before LLM  │  │ • Read tool? ──► Execute      │
+│ • Tokenizes IBANs, routing #, EIN/SSN,    │  │ • Inspects [connector_policy] │
+│   contact PII (shield_patterns) pre-LLM   │  │ • Read tool? ──► Execute      │
 │ • Rehydrates only in trusted sessions     │  │ • Write tool? ──► Intercept & │
 └───────────────────────────────────────────┘  │   emit Approval Proposal      │
                                                └───────┬───────────────┬───────┘
@@ -691,8 +691,9 @@ field yet.
 > ✓ the broker's destination lock, substitution and refresh (as a library);
 > ✓ the shield registry and tokenizer; ☐ launching a session with the
 > placeholder in the sandbox's environment; ☐ the broker process that terminates
-> TLS for a SaaS host and hosts the relay; ☐ activating a connector's
-> `shield_patterns` in the live LLM proxy path. See
+> TLS for a SaaS host and hosts the relay; ✓ (M7f) activating a connector's
+> `shield_patterns` in the live LLM proxy path for a local `ah <agent>`
+> launch. See
 > [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
 
 ### Vault Sealing & OAuth2 Flows (`ah credentials`)
@@ -885,12 +886,13 @@ written (they name `destination.rs`, `relay.rs`, `escape.rs` and the registry in
    the four LLM provider hosts through the closed `validate_destination`
    allowlist only. Items 1 and 2 are one piece of work: a placeholder in the
    sandbox is useful only once a process substitutes it.
-3. _Live shielding._ `ah-active-proxy` is not yet linked by `llm-api-proxy`
-   (Active Proxy M3 and later), whose own detectors (`pattern_backstop.rs`)
-   run in the live request path. Applying a connector's `shield_patterns` there
-   needs a configuration surface (connector policy to proxy session) that no
-   spec defines. The registry and tokenizer are what the Tool Gateway (M3) and
-   that integration apply.
+3. _Live shielding._ Delivered by M7f (operator decision E, 2026-11-15) for
+   the local launch path: `llm-api-proxy` links the registry and the launch
+   passes the union of its connectors' `shield_patterns` to it, as described in
+   [Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy).
+   Still open: a task the REST server materializes
+   (`ah-rest-server/src/extras_consume.rs`) and a remote executor's in-VM
+   materialization do not yet carry the patterns to a proxy.
 4. _The per-tenant host template_ `${options.<key>}` (M5); until then
    `--egress-host` records the exact tenant host.
 5. _Live provider verification_ needs a registered OAuth application per provider.
@@ -939,6 +941,57 @@ claim shielding for them.
   is keyed by a keyed hash, and `Debug` shows counts only.
 - **Reporting carries no value.** Counts are per pattern, and the audit id is the
   static `pattern:<name>` (Outbound Secret Shielding § Security and audit).
+
+#### Where the patterns run: the session's LLM proxy
+
+Operator decision E (2026-11-15) put the patterns in the session's LLM proxy,
+the `llm-api-proxy raw-tls-mitm-launch` wrapper that transparent request
+capture puts around the agent, rather than in the Connector Tool Gateway. A
+tool result reaches the provider only inside the agent's next LLM request, so
+the proxy sees every connector value the provider could see, whichever
+connector or tool produced it.
+
+- **The surface.** At launch, `ah <agent>` resolves the union of the
+  effective connectors' `shield_patterns` (first-seen order, no duplicates)
+  in the registry, before anything is translated, written or injected; an
+  unknown name refuses the launch, naming the connector. The capture wrapper's
+  command line carries one `--shield-department-pattern <name>` per pattern
+  (repeatable; distinct from the boolean `--shield-patterns` backstop toggle),
+  and the proxy resolves the names again before any side effect, so an unknown
+  name refuses it too. The patterns are not a `[secret-shielding]` key: they
+  come only from the connectors the session runs.
+- **One map, one rehydrator.** The proxy runs the patterns over the parsed
+  request body after the known-value transform and the backstop, through the
+  registry's JSON walk (every string leaf, and the structured contact and
+  signer fields), minting each detected value into the same `PlaceholderMap`
+  the secret engine uses. A department token and a secret token are therefore
+  the same `[AH_TKN_<12 hex>]` shape from the same map, and the one response
+  rehydrator restores both in a trusted-local session; in a
+  `third_party_no_store` session no rehydrator exists, so neither is restored.
+  A value already replaced by a token is never tokenized again.
+- **Strict.** With any department pattern the session's shielding is active
+  and `strict`, whatever `[secret-shielding] mode` says: a body that is not
+  JSON, cannot be decompressed, exceeds 8 MiB or nests deeper than 128 levels
+  is blocked (`SecretLeakBlocked`), never forwarded unscanned. Each pattern's
+  hits are reported as one `SecretShielded` event whose name is the static
+  `pattern:<name>`.
+- **No shielding proxy, no launch.** A launch whose connectors declare
+  `shield_patterns` is refused when its LLM traffic would not pass through
+  that proxy: transparent capture is off (`--no-monitoring`, a provider
+  endpoint override, `--llm-api-proxy-url`), the agent runs behind the remote
+  LLM proxy's device relay, or no capture wrapper can be built on the host. A
+  pattern that silently does not run is worse than none. A launch whose
+  connectors declare none is unaffected.
+- **Tokens in tool arguments.** In a trusted-local session the agent's tool
+  calls carry the restored values. In a `third_party_no_store` session the
+  agent only ever holds tokens, and nothing can restore one at the
+  connector, so the Connector Tool Gateway refuses a read-only or write-gated
+  call whose arguments carry an `[AH_TKN_<12 hex>]` token with a tool error;
+  neither the connector nor the proposal store sees it
+  ([The interceptor](#the-interceptor)). The gateway takes the session's class
+  from `--session-trust-class`, which the launch passes as
+  `third-party-no-store` under a third-party grant, over the grant marker in
+  its own environment as a floor.
 
 ## Read-Only Default vs. Write-Gated Tool Policies
 
@@ -1008,6 +1061,13 @@ passes the policy:
   result (an MCP tool result, `isError: false`);
 - a forbidden or unclassified one is refused with an MCP tool error
   (`isError: true`); the real server never sees it.
+- in a `third_party_no_store` session (`--session-trust-class`, over the
+  grant marker as a floor), a read-only or write-gated call whose `arguments`
+  carry an `[AH_TKN_<12 hex>]` token is refused with an MCP tool error before
+  either happens: nothing could restore the token, so the connector would act
+  on the placeholder (M7f;
+  [Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy)). In
+  a trusted-local session such a call is forwarded or held as above.
 
 The proxy forwards its own canonical re-serialization of each message it parsed,
 never the original bytes, so a message that two JSON parsers would read
@@ -1977,6 +2037,7 @@ and M6; the triggers and the finance and marketing presets are later):
 - OAuth sign-in, the sealed bundle and the broker hand-off: [`crates/ah-cli/src/credentials/service_oauth.rs`](../crates/ah-cli/src/credentials/service_oauth.rs), [`crates/ah-cli/src/credentials/service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs)
 - Destination lock: [`crates/ah-credential-broker/src/destination.rs`](../crates/ah-credential-broker/src/destination.rs); placeholder substitution and refresh: [`crates/ah-credential-broker/src/relay.rs`](../crates/ah-credential-broker/src/relay.rs)
 - Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
+- Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the launch's union and refusals in [`crates/ah-cli/src/agent/extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) (`department_shield_for_launch`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
 - Tool-tier decision: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`)
 - Proposals (artifact, approver credential directory, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
 - The proposal store (both database backends): the tables and their compare-and-swap writes in [`crates/ah-local-db/src/connector_proposals.rs`](../crates/ah-local-db/src/connector_proposals.rs) and migration `20261113000900_connector_proposals`, the state machine over them in [`crates/ah-rest-server/src/proposal_store.rs`](../crates/ah-rest-server/src/proposal_store.rs); the hosted floor in `UNSERVED_TENANT_TABLES` ([`crates/ah-migrate/src/lib.rs`](../crates/ah-migrate/src/lib.rs)) and its boot check ([`crates/ah-rest-server/src/dependencies.rs`](../crates/ah-rest-server/src/dependencies.rs))
@@ -1993,6 +2054,9 @@ and M6; the triggers and the finance and marketing presets are later):
 - [`service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs) `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`: PKCE sign-in against a loopback mock issuer, sealing, out-of-process refresh of an expired token with rotation re-sealed, and no refresh token in anything the sandbox is given
 - [`destination.rs`](../crates/ah-credential-broker/src/destination.rs) `test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host`, and the SNI/Host, case, trailing-dot, punycode, userinfo and redirect tables beside it
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
+- [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
+- [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
+- [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `a_tokenized_argument_is_refused_in_a_third_party_no_store_session`: in a `third_party_no_store` session a read-only or write-gated call carrying a token reaches neither the connector nor the proposal store; in a trusted-local session it is forwarded or held
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: drives the production stdio proxy (`run_proxy`, which decides on `evaluate_connector_tool`) in front of a recording stdio connector. Read-only tools reach the connector and its answers (an error included) reach the agent unchanged; forbidden tools (Stripe payouts, transfers, account deletion, a treasury connector's catch-all) and unclassified names are refused and never reach it; a write-gated tool is held, not forwarded
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_gateway_tools_list_hides_forbidden_and_unclassified_tools` (with `every_page_of_a_paginated_tools_list_is_filtered`, `only_answers_to_the_agents_tools_list_requests_are_rewritten` and `an_unparseable_tools_list_answer_fails_closed`): `tools/list` through the production proxy lists exactly the read-only and write-gated tools, each byte for byte the connector's, on every page; other connector output is relayed byte-identical; an answer that cannot be filtered becomes an error; a hidden tool is still refused when called
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_gateway_tools_list_through_the_ah_binary_lists_only_callable_tools`: the same through the `ah` binary

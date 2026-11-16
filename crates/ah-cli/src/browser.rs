@@ -2532,7 +2532,9 @@ fn handoff_broker_for(
     match crate::browser_handoff::HandoffContext::from_env(&local.instance.id, &local.profile.name)
     {
         Ok(context) => Some(std::sync::Arc::new(
-            crate::browser_handoff::HandoffBroker::new(context),
+            crate::browser_handoff::HandoffBroker::new(
+                context.with_site_policy(local.site_policy.clone()),
+            ),
         )),
         Err(error) => {
             tracing::warn!(%error, "browser handoffs are unavailable for this run");

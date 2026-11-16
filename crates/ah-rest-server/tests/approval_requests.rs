@@ -2487,3 +2487,207 @@ async fn agent_cannot_spend_another_sessions_capability_grants() {
         .await
         .expect("a person reads it");
 }
+
+/// BRW-AREQ3 / APR-AREQ4: what `reserve_captcha_cover` (the daemon's browser
+/// host's check before a captcha goes to a solver provider) accepts. Only the
+/// session's own `solve_captcha` grant in force, whose `sites` limit names
+/// the page's host, with no cancel window and no amount cap, covers a solve,
+/// and each covered attempt is recorded as a use on the grant. Another
+/// session's grant, another capability, a site outside the grant, a grant
+/// with a window or an amount cap, and a revoked grant do not cover it.
+#[tokio::test]
+async fn captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window() {
+    use ah_rest_server::handlers::session_capabilities::{
+        CaptchaCover, audit_captcha_use, reserve_captcha_cover,
+    };
+    let mut log = FailureLog::new("approval-requests", "captcha-cover");
+    let harness = Harness::new().await;
+    let session = harness.session().await;
+    let other_session = harness.session().await;
+    let site = "captcha.example.invalid";
+    harness
+        .operator_ceiling(vec![
+            ceiling(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&[site, "other.example.invalid"]),
+                    ..limits()
+                },
+            ),
+            ceiling(Capability::MessageNew, limits()),
+        ])
+        .await;
+    let db = harness.state.db.as_ref();
+    let tenant = harness.tenant.clone();
+    let cover = |session: String, site: &'static str, attempt: &'static str| {
+        let tenant = tenant.clone();
+        async move {
+            reserve_captcha_cover(db, &tenant, &session, site, attempt)
+                .await
+                .expect("cover")
+        }
+    };
+
+    // Nothing granted by default.
+    assert_eq!(
+        cover(session.clone(), site, "a0").await,
+        CaptchaCover::NotGranted
+    );
+
+    // Another capability, and another session's captcha grant, do not cover.
+    harness
+        .grant_specs(
+            &session,
+            vec![spec(Capability::MessageNew, limits(), Some(0))],
+        )
+        .await
+        .expect("message grant");
+    harness
+        .grant_specs(
+            &other_session,
+            vec![spec(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&[site]),
+                    ..limits()
+                },
+                Some(0),
+            )],
+        )
+        .await
+        .expect("other session's grant");
+    assert_eq!(
+        cover(session.clone(), site, "a1").await,
+        CaptchaCover::NotGranted
+    );
+
+    // A grant with a cancel window is reported, and does not cover.
+    let windowed = harness
+        .grant_specs(
+            &session,
+            vec![spec(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&[site]),
+                    ..limits()
+                },
+                Some(600),
+            )],
+        )
+        .await
+        .expect("windowed grant")
+        .items[0]
+        .id
+        .clone();
+    match cover(session.clone(), site, "a2").await {
+        CaptchaCover::HasCancelWindow {
+            grant_id,
+            window_seconds: 600,
+        } if grant_id == windowed => {}
+        other => panic!("a windowed grant must not cover a solve: {other:?}"),
+    }
+    harness.revoke(&Caller::Person("operator"), &windowed).await.expect("revoke");
+
+    // The covering grant: its site only.
+    let granted = harness
+        .grant_specs(
+            &session,
+            vec![spec(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&[site]),
+                    ..limits()
+                },
+                Some(0),
+            )],
+        )
+        .await
+        .expect("grant")
+        .items[0]
+        .id
+        .clone();
+    log.record(format_args!("grant={granted}"));
+    assert_eq!(
+        cover(session.clone(), "other.example.invalid", "a3").await,
+        CaptchaCover::NotGranted,
+        "a site outside the grant"
+    );
+    assert_eq!(
+        cover(session.clone(), site, "a4").await,
+        CaptchaCover::Covered {
+            grant_id: granted.clone()
+        }
+    );
+    audit_captcha_use(
+        db,
+        &tenant,
+        &granted,
+        "a4",
+        "solved by fixture for 1 USD minor units",
+    )
+    .await;
+    let record = harness
+        .grants_of(&session)
+        .await
+        .into_iter()
+        .find(|grant| grant.id == granted)
+        .expect("the grant");
+    log.record(format_args!("record={record:?}"));
+    let recorded = serde_json::to_string(&record).unwrap();
+    assert!(
+        recorded.contains("captcha solve a4 on captcha.example.invalid")
+            && recorded.contains("solved by fixture"),
+        "the attempt and its outcome are on the grant's trail: {recorded}"
+    );
+    assert!(
+        !recorded.contains("captcha solve a3"),
+        "an uncovered attempt is not a use: {recorded}"
+    );
+    assert_eq!(record.uses.len(), 1, "one covered attempt, one use");
+
+    // Revoked, it covers nothing.
+    harness.revoke(&Caller::Person("operator"), &granted).await.expect("revoke");
+    assert_eq!(
+        cover(session.clone(), site, "a5").await,
+        CaptchaCover::NotGranted
+    );
+
+    // A workspace default covers a session that has no grant of its own, as
+    // for any granted step; it does not undo the revocation above.
+    let captcha_ceiling = ceiling(
+        Capability::SolveCaptcha,
+        CapabilityLimits {
+            sites: names(&[site]),
+            ..limits()
+        },
+    );
+    harness
+        .put_policy(
+            &Caller::Person("operator"),
+            "workspace",
+            CapabilityPolicyBody {
+                ceiling: vec![captcha_ceiling],
+                defaults: vec![spec(
+                    Capability::SolveCaptcha,
+                    CapabilityLimits {
+                        sites: names(&[site]),
+                        ..limits()
+                    },
+                    Some(0),
+                )],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a workspace default");
+    let defaulted = harness.session().await;
+    match cover(defaulted.clone(), site, "a6").await {
+        CaptchaCover::Covered { .. } => {}
+        other => panic!("a workspace default must cover a solve: {other:?}"),
+    }
+    assert_eq!(
+        cover(session.clone(), site, "a7").await,
+        CaptchaCover::NotGranted,
+        "a default does not undo a revocation"
+    );
+}

@@ -4105,6 +4105,13 @@ impl UpstreamRequestHooks for ConnectionInjection {
         self.session.manager_feed()
     }
 
+    /// The capture session's prefix-normalization stage: in fleet mode this
+    /// proxy's interception rewrites a Manager fork's prefix details
+    /// (`specs/Active-Proxy.md` § "Prefix normalization (Manager forks)").
+    fn prefix_normalization(&self) -> Option<Arc<crate::prefix_normalization::PrefixNormalizer>> {
+        self.session.prefix_normalization()
+    }
+
     /// Step 4 of the shim's sequence, once per request the agent sent (never
     /// for a replay, a detour or an overload retry, which carry the headers
     /// the agent sent before the switch): whether a switched session adopted

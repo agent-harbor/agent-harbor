@@ -1,0 +1,57 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Prepared pull request for AppImage/type2-runtime. The process is
+# metacraft-dev-guidelines policies/preparing-prs-for-internal-review.md; this
+# bundle is checked with its scripts/submit-prepared-pr (--verify
+# --against-head, then the dry run) and is submitted only after a named
+# reviewer has approved it (--approve). NOTES.md holds what is for us only.
+
+[upstream]
+repo = "AppImage/type2-runtime"
+base_branch = "main"
+# AppImage/type2-runtime main on 2026-11-16 ("Make dependency builds
+# independent of the temporary directory path").
+base_sha = "fedfad51acc2860b2916a1eef32ba4a500ff31ef"
+
+[fork]
+# The fork the operator chose on 2026-11-16 (it also carries our pinned
+# runtime, branch agent-harbor-runtime).
+repo = "agent-harbor/type2-runtime"
+
+[pr]
+branch = "fix-dead-mount-after-teardown-signal"
+title = "Ignore termination signals while the FUSE daemon unmounts"
+body = "PR.md"
+patches = ["0001-Ignore-termination-signals-while-the-FUSE-daemon-unm.patch"]
+
+[review]
+# Case-insensitive regexes that must not appear in the published diff, commit
+# messages, title or body. The Signed-off-by address is our contributor
+# identity and is deliberately allowed (the look-ahead).
+forbid = [
+  'agent[-_ ]?harbor(?!\.com>)',
+  'metacraft',
+  'schelling',
+  'home-pc',
+  'high-mem-server',
+  'gpu-server',
+  'nixos-ci-bare',
+  'm1-mini',
+  '\bbpp\b',
+  'bpp-m2',
+  'ah-background',
+  'tier 1',
+  'electron-builder',
+  'appimage-toolset',
+  'upstream-patches',
+  'scratchpad',
+  '/home/',
+  '/tmp/claude',
+  '\.result/',
+  'milestones?/',
+  'specs?/',
+  'issues/20',
+  '100\.\d+\.\d+\.',
+  'agent-harbor\.dev',
+]
