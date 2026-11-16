@@ -59,6 +59,28 @@ new-must-fix count is the number of `STATUS: ACCEPT` entries the campaign itself
 total: a number that disagreed with the entries corrupted the gate silently). An override
 that drops one of those output contracts will stall the campaign at "no readable result".
 
+## Issue hunting (`ah fleet hunt`)
+
+A campaign is hunt → check → file as provisional → confirm with an adversarial test; see
+[`issue-hunting/README.md`](issue-hunting/README.md) and
+[`guides/Provisional-Issues.md`](../guides/Provisional-Issues.md).
+
+| Template                             | Variables                                                                                                                                                                                |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `issue-hunting/campaign.md`          | `PROJECT`, `KIND`, `SCOPE`, `REPOSITORIES`, `TRACKER`, `SOURCE`, `CONFIRMATION`, `CHECKER`, `CONFIRMER`, `MAX_UNCONFIRMED`, `MAX_AWAITING_DECISION`, `BUDGET`, `LEDGER_PATH`, `GUIDANCE` |
+| `issue-hunting/hunt.md`              | `KIND`, `SCOPE_UNIT`, `REPOSITORIES`, `GUIDANCE`                                                                                                                                         |
+| `issue-hunting/check.md`             | `CLAIM`, `CITATIONS`, `REPOSITORIES`                                                                                                                                                     |
+| `issue-hunting/confirm.md`           | `ISSUE`, `REPOSITORIES`, `TRACKER`, `GUIDANCE`                                                                                                                                           |
+| `issue-hunting/confirmation-pass.md` | `PROJECT`, `SELECTION`, `REPOSITORIES`, `TRACKER`, `CONFIRMER`, `BUDGET`, `LEDGER_PATH`, `GUIDANCE`                                                                                      |
+
+`check.md` is given the claim and its citations and never the finder's reasoning: a checker
+that has read the argument checks the argument, not the sources. Its `verdict` and
+`clears_bar`, and `confirm.md`'s `outcome`, are what the campaign acts on. The loop that
+dispatches these templates is specified in
+[`specs/Fleet-Balance/Issue-Hunting-Campaigns.md`](../../specs/Fleet-Balance/Issue-Hunting-Campaigns.md)
+and not implemented yet; until it is, `campaign.md` and `confirmation-pass.md` are filled in
+and given to a session by hand.
+
 ## Milestone execution (`ah implement --loop=rigid`)
 
 | Template                                | Variables                                                      |

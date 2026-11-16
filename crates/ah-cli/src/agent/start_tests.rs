@@ -8211,6 +8211,7 @@ async fn test_mcp_config_tilde_expansion() {
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -8358,6 +8359,7 @@ async fn test_mcp_config_absolute_path() {
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -11678,6 +11680,7 @@ fn vm_orch_test_args(
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -17553,4 +17556,30 @@ fn a_launch_keeps_the_conversation_its_arguments_name() {
         launch_own_conversation(AgentSoftware::Codex, &args(&["--session-id", ID])),
         None
     );
+}
+
+/// The Manager's feed stage reads Anthropic Messages only and runs in the
+/// capture proxy of a launch on this host, so a launch that names one is
+/// refused for any other agent, for a launch handed to a server, and for one
+/// in a devcontainer or VM, none of which could carry it.
+#[test]
+fn a_manager_feed_is_for_a_local_claude_code_launch_only() {
+    let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(
+        r#"{"role":"baseline","baseline_conversation":"4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f","state_dir":"/var/lib/ah/feed/c"}"#,
+    )
+    .expect("spec");
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), false, false).is_ok());
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, None, true, true).is_ok());
+    assert!(manager_feed_launch_check(AgentSoftware::Codex, None, false, false).is_ok());
+    for other in [
+        AgentSoftware::Codex,
+        AgentSoftware::Acp,
+        AgentSoftware::Goose,
+    ] {
+        let error =
+            manager_feed_launch_check(other, Some(&spec), false, false).expect_err("refused");
+        assert!(error.to_string().contains("Claude Code"), "{error}");
+    }
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), true, false).is_err());
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), false, true).is_err());
 }

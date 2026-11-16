@@ -40,9 +40,10 @@ Doubles, and why each is justified:
   starts its --acp-agent-cmd for a connection with its own environment, in
   the adapter's own process group (crates/ah-agents/src/agent_init.rs,
   spawn_and_initialize), and SIGTERM ends it at once without signalling
-  that group: it installs no handler (agent_process_group.rs, "A daemon
-  that hosts ACP agents (the access point ...) does not install the signal
-  handling"). `acp server --endpoint` relays stdio to that socket and, like
+  that group, as a released ah up to 0.6.17 does. A current access point
+  retires its adapters on SIGTERM (agent-harbor specs/ACP.md, "Adapter
+  Process Lifetime"); the stand-in keeps the older behaviour, the case in
+  which the script relies on the adapter alone. `acp server --endpoint` relays stdio to that socket and, like
   the real one (crates/ah-cli/src/acp.rs, forward_uds_with_io), does not
   end when its input closes. Each records its argv, its pid and its
   parent's, and the access point the telemetry variables each adapter was
@@ -171,8 +172,9 @@ if argv[:2] == ["agent", "access-point"]:
     if not LISTEN:
         sys.exit(2)
     # No SIGTERM or SIGINT handler and no retirement of the adapters'
-    # process groups, as in the real access point: a signal ends this process
-    # at once, and an adapter ends only when its standard input closes.
+    # process groups, as in a released access point up to ah 0.6.17: a signal
+    # ends this process at once, and an adapter ends only when its standard
+    # input closes.
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     server = socket.socket(socket.AF_UNIX)
     server.bind(argv[argv.index("--acp-uds") + 1])

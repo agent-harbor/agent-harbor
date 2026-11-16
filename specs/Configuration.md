@@ -1641,6 +1641,13 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- ☐ Proposed: `manager.account`: **ENV** `AH_MANAGER_ACCOUNT`. The account every launch of
+  the Manager's sessions names, as `--account` names one: the provider's prompt cache is per
+  account, so a Manager whose sessions share a cached prefix (a proxy-fed baseline and its
+  forks) must run them all on one
+  ([Manager-Agent.md → the proxy-fed baseline host](Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22)).
+  Default: none. Each launch then relies on the proxy keeping a continuation on its
+  conversation's account.
 - **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
   With neither key set and no installed `default-agents` entry there is no Manager session, and
   the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is
@@ -1758,8 +1765,8 @@ leader_suffix = ""      # optional word required after the name; default empty
   `NoManagerName` (MN-Q14, decided 2026-11-04 by Zahary Karadjov). It is written
   by the onboarding step, by Settings → Voice, by hand, or, in the user scope,
   by `ah onboard --manager-name <NAME>` for a script (MN-Q15, decided
-  2026-11-04 by Zahary Karadjov; that it writes the user scope awaits the
-  operator's review).
+  2026-11-04 by Zahary Karadjov; that it writes the user scope was
+  approved 2026-11-15 by Zahary Karadjov).
   No built-in value takes its place: `Harbor` is not a default, and the
   naming step's default selection (MN-Q18, decided 2026-11-03 and 2026-11-06
   by Zahary Karadjov;

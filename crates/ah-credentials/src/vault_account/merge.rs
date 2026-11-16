@@ -16,6 +16,7 @@
 //! | lifecycle (`state`, `retired_at`, `merged_into`) | within a generation (`account.created`) the later state of `active` < `retired` < `removed` wins; a later generation wins over an earlier one |
 //! | descriptive (`aliases`) | the later `descriptive_updated_at` wins, then the lower device id |
 //! | identity | set once: `claims` > `asserted` > `unknown`; two different `claims` values keep the recorded one (a mismatch the caller reports) |
+//! | standing (`account.standing`) | [`crate::standing::merge_standing`]: the later `since`, on an equal `since` the non-`active` state (within a generation; a later generation keeps its own) |
 //! | account entry: derived (`credential`, compatibility `holder`, `primary_credential`) | from the version with the higher revision (a tie: the received one); recomputed by the next writer |
 //! | credential entry: custody (`holder`) | a successor wins (the version whose holder is the other's handover target, or whose `handover_from` is the other's holder); for one holder `held` beats `handover-pending`; else the earlier `since`, then the lower device id; a device's first claim refused by the relay yields to the claim the relay holds ([`first_claim_yields`]) |
 //! | credential entry: fixed fields | from the recorded version |
@@ -143,8 +144,16 @@ pub fn merge_account_entries(
     // for every device over a held or retired entry. The entry stands, and
     // the merged version (pushed or sealed by the caller) overwrites the
     // copy on the relay.
+    // The standing record merges by its own rule (later `since`, then a
+    // non-active state; `crate::standing::merge_standing`) whichever
+    // version the rest of the entry is taken from.
+    let standing = crate::standing::merge_standing(
+        recorded.account.standing.as_ref(),
+        incoming.account.standing.as_ref(),
+    );
     let bumped = |kept: &RegistryVaultPayload| {
         let mut merged = kept.clone();
+        merged.account.standing = standing.clone();
         if let Some(entry) = merged.entry.as_mut() {
             entry.revision = next_revision;
             entry.updated_at = stamp.now;
@@ -302,6 +311,7 @@ pub fn merge_account_entries(
         }
     }
     merged.account.status = AccountStatus::Active;
+    merged.account.standing = standing;
     merged.holder = merged.holder.as_ref().map(HolderRecord::custody_only);
     merged.entry = Some(entry);
     merged
