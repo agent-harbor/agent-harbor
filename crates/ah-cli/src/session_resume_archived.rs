@@ -638,6 +638,7 @@ fn record_writer_fidelity(
     coverage.record_writer_losses(&capability.losses_in(timeline));
     if let Some(writer) = production_writer_fidelity(agent_type) {
         coverage.record_tool_renames(writer.renamed_tools(timeline));
+        coverage.record_dangling_tool_call_handling(writer.dangling_tool_calls);
     }
 }
 

@@ -7,7 +7,7 @@
 //! STEP-0 empirical rationale for targeting the auto-session `session-*.jsonl`
 //! (`ConversationRecord`) rather than the interactive-only named checkpoint.
 
-use crate::session_writer_registry::WriterLoss;
+use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -68,6 +68,9 @@ struct ToolCallRec {
     args: serde_json::Value,
     result: String,
     is_error: bool,
+    /// A dangling call, closed as Gemini CLI records a cancelled one
+    /// ([`GeminiSessionWriter::DANGLING_TOOL_CALLS`]).
+    cancelled: bool,
 }
 
 /// One message destined for a `MessageRecord` line.
@@ -110,6 +113,29 @@ impl GeminiSessionWriter {
         WriterLoss::LlmRequest,
         WriterLoss::TextAfterToolResult,
     ];
+
+    /// The error Gemini CLI records for a tool call its execution was
+    /// cancelled in, when the cancellation is an abort: `createCancelledResult`
+    /// gives the call the status `cancelled` and the result
+    /// `[{"functionResponse":{"id","name","response":{"error":<this>}}}]`
+    /// (gemini-cli 0.40.1, the bundled `ToolExecutor.createCancelledResult`;
+    /// `third-party/gemini-cli/packages/core/src/scheduler/tool-executor.ts`).
+    /// On resume, `convertSessionToClientHistory` sends that result as the
+    /// call's `functionResponse`.
+    pub const CANCELLED_CALL_ERROR: &'static str = "[Operation Cancelled] Operation cancelled.";
+
+    /// How this writer handles a dangling tool call (`ToolResult::no_result`).
+    /// The registry declares no dangling-call behavior for Gemini CLI
+    /// (`NotApplicable`), and Gemini CLI's own form of an interrupted call is
+    /// established by its source, so the writer closes the call in that form:
+    /// status `cancelled` with [`Self::CANCELLED_CALL_ERROR`]. It never writes
+    /// a result the tool did not produce.
+    pub const DANGLING_TOOL_CALLS: DanglingCallHandling =
+        DanglingCallHandling::ClosedAsInterrupted {
+            native_form: "a `cancelled` tool call whose functionResponse error is \"[Operation \
+                      Cancelled] Operation cancelled.\" (gemini-cli 0.40.1 \
+                      ToolExecutor.createCancelledResult)",
+        };
 
     /// Create a new Gemini session writer.
     pub fn new() -> Self {
@@ -202,6 +228,7 @@ impl GeminiSessionWriter {
                         args: args.clone(),
                         result: result.content.clone(),
                         is_error: result.is_error,
+                        cancelled: result.is_no_result(),
                     };
                     ensure_gemini(&mut messages).tool_calls.push(call);
                 }
@@ -255,6 +282,22 @@ impl GeminiSessionWriter {
                     .tool_calls
                     .iter()
                     .map(|call| {
+                        if call.cancelled {
+                            return serde_json::json!({
+                                "id": call.id,
+                                "name": call.name,
+                                "args": call.args,
+                                "result": [{
+                                    "functionResponse": {
+                                        "id": call.id,
+                                        "name": call.name,
+                                        "response": { "error": Self::CANCELLED_CALL_ERROR },
+                                    }
+                                }],
+                                "status": "cancelled",
+                                "timestamp": ts,
+                            });
+                        }
                         serde_json::json!({
                             "id": call.id,
                             "name": call.name,
@@ -343,6 +386,7 @@ impl GeminiSessionWriter {
                             })
                             .unwrap_or_default(),
                         is_error: status.eq_ignore_ascii_case("error"),
+                        cancelled: status.eq_ignore_ascii_case("cancelled"),
                     });
                 }
             }

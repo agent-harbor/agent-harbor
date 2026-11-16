@@ -1214,6 +1214,71 @@ _LS_REMOTE_TIMEOUT_SECONDS = 60
 _ZERO_OID = re.compile(r"^0+$")
 
 
+#: The landing queue's holds (metacraft-dev-guidelines
+#: policies/agents-landing-queue.md §3.9): refs named
+#: ``<prefix><instance>/<started>-<expires>`` in Unix seconds.
+HOLD_PREFIX = "refs/landing/hold/"
+#: A hold counts for at most this long after it started, however often it is renewed.
+HOLD_CAP_SECONDS = 30 * 60
+#: The branch the landing queue holds.
+HELD_BRANCH = "refs/heads/agents"
+
+
+def queue_hold(now: float | None = None) -> str | None:
+    """Why a direct push to ``agents`` must wait for the landing queue, or None.
+
+    While the queue gates, it keeps a hold ref on the remote, renewed every
+    minute and lapsing three minutes after its last renewal, so a queue that
+    died blocks no one; and a hold counts for at most ``HOLD_CAP_SECONDS``.
+    A live hold fails the push before anything is linted, instead of letting
+    it race the queue's gate. Only pushes to ``agents`` are held, and never
+    the holder's own (``AH_LANDING_HOLD_INSTANCE``). A remote that cannot be
+    read, or a hold ref that does not parse, holds nothing.
+    """
+
+    branch = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
+    remote = os.environ.get("PRE_COMMIT_REMOTE_URL") or os.environ.get("PRE_COMMIT_REMOTE_NAME")
+    if branch != HELD_BRANCH or not remote:
+        return None
+    try:
+        listed = subprocess.run(
+            ["git", "ls-remote", "--", remote, f"{HOLD_PREFIX}*"],
+            capture_output=True,
+            timeout=_LS_REMOTE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _log(f"cannot read the landing queue's holds on {remote} -> not held")
+        return None
+    if listed.returncode != 0:
+        return None
+    now = time.time() if now is None else now
+    own = os.environ.get("AH_LANDING_HOLD_INSTANCE")
+    live: list[tuple[float, str]] = []
+    for line in listed.stdout.decode("utf-8", "replace").splitlines():
+        name = line.partition("\t")[2]
+        if not name.startswith(HOLD_PREFIX):
+            continue
+        instance, _, stamps = name.removeprefix(HOLD_PREFIX).rpartition("/")
+        stamp = re.fullmatch(r"([0-9]{1,12})-([0-9]{1,12})", stamps)
+        if stamp is None or instance == own:
+            continue
+        started, expires = stamp.groups()
+        cap = int(started) + HOLD_CAP_SECONDS
+        if now < int(expires) and now < cap:
+            live.append((cap, instance))
+    if not live:
+        return None
+    until, instance = max(live)
+    minutes = max(1, int(-(-(until - now) // 60)))
+    return (
+        f"the landing queue is landing on agents; retry in {minutes} min "
+        f"(by {time.strftime('%H:%M %Z', time.localtime(until))} at the latest).\n"
+        f"Its hold ({instance}) is released as soon as its push finishes. Nothing was linted.\n"
+        "Or push your branch to land through the queue, if it is registered."
+    )
+
+
 def remote_moved() -> str | None:
     """Why the remote will reject this push whatever the hooks find, or None.
 
@@ -1332,7 +1397,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.action == "remote-tip":
         try:
-            reason = remote_moved()
+            reason = queue_hold()
+        except Exception as error:  # noqa: BLE001 - a hold that cannot be read holds nothing
+            _log(f"cannot read the landing queue's holds ({type(error).__name__}: {error}) -> not held")
+            reason = None
+        try:
+            reason = reason or remote_moved()
         except Exception as error:  # noqa: BLE001 - only a push known to be lost is stopped
             _log(f"cannot compare the remote's tip with the pushed range ({type(error).__name__}: {error})")
             return 0
