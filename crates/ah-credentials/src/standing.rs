@@ -1,0 +1,456 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The library API of an account's **standing record**
+//! (`specs/Account-Onboarding.md` § "`ah accounts disable` and
+//! `ah accounts enable`", the standing record; `MAS-AREQ8` of
+//! `specs/Credentials-Management.md`). Every reader and writer of the record
+//! goes through here: the `ah accounts disable|enable` verbs, the REST layer
+//! and the automatic sources of milestone MRP16 alike.
+//!
+//! - [`standing_of`] reads an account's record (`active`, no source, when it
+//!   has none: a registry written before the record existed reads
+//!   unchanged).
+//! - [`set_standing`] and [`clear_standing`] write it into the registry
+//!   entry, idempotently: writing the state and detail the account already
+//!   has changes nothing (no new `since`).
+//! - [`share_standings`] exchanges the registry's records with the hub
+//!   ([`StandingHub`]), which stores them in its database (`MAS-INV29`), and
+//!   merges the hub's answer back. A hub that cannot be reached leaves the
+//!   change applied here and answers [`Sharing::NotYetShared`] (the
+//!   `ah accounts` exit code `3`); every later exchange sends every record
+//!   again, so the change reaches the hub at the next contact.
+//!
+//! The record also travels in the account's vault object
+//! ([`crate::RegistryAccountMeta::standing`]): sealing merges the registry's
+//! record into the object ([`crate::RegistryVaultPayload::absorb_standing`],
+//! [`crate::vault_account::account_with_standing`]), and the view of the
+//! vault merges the object's into the registry
+//! ([`apply_vault_standing`], run by [`crate::vault_account::project`]).
+//! Every one of those sites applies the one rule, [`merge_standing`].
+
+use std::time::Duration;
+
+pub use ah_domain_types::account_standing::{
+    ACCOUNT_STANDINGS_MAX_RECORDS, ACCOUNT_STANDINGS_PATH, AccountStanding, AccountStandingRecord,
+    AccountStandingsExchange, MAX_STANDING_DETAIL_CHARS, StandingSource, StandingState,
+    merge_standing,
+};
+
+use crate::config::CredentialsConfig;
+use crate::error::{Error, Result};
+use crate::storage::{load_registry, save_registry};
+use crate::types::{Account, AccountStatus, AgentSoftware};
+
+/// The account's standing record; the default (`active`, no source) when it
+/// has none.
+pub fn standing_of(account: &Account) -> AccountStanding {
+    account.standing.clone().unwrap_or_default()
+}
+
+/// The account id the hub keys a record by: `<agent>:<name>`, as the
+/// account-limits tables do.
+pub fn standing_account_id(agent: AgentSoftware, name: &str) -> String {
+    ah_account_limits::account_id(agent, name)
+}
+
+/// `detail` as stored: trimmed, at most [`MAX_STANDING_DETAIL_CHARS`]
+/// characters on one line, no control character, and nothing that looks
+/// like a secret (the detail is shown on every surface that shows the
+/// account and is carried to every device and the hub). Empty is allowed
+/// and means no detail.
+///
+/// The secret check is the history masking's detector
+/// ([`crate::secret_patterns::find_assigned_secret_spans`]): the known key
+/// formats, long high-entropy tokens that are not hyphenated phrases, and
+/// `password = …`-style assignments. Detection is best effort; it refuses
+/// what it recognizes and is no licence to paste credentials.
+pub fn normalize_standing_detail(detail: &str) -> Result<String> {
+    let detail = crate::types::one_line_text(
+        detail.trim(),
+        "a standing detail",
+        MAX_STANDING_DETAIL_CHARS,
+    )?;
+    if let Some(span) = crate::secret_patterns::find_assigned_secret_spans(&detail).first() {
+        return Err(Error::Validation(format!(
+            "a standing detail is shown everywhere and must not hold a secret; this one looks \
+             like one ({})",
+            span.detector
+        )));
+    }
+    Ok(detail)
+}
+
+/// A record a source wants written: everything but `since`, which the write
+/// stamps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandingChange {
+    /// The new state.
+    pub state: StandingState,
+    /// The detail (validated by [`normalize_standing_detail`]); empty for
+    /// none.
+    pub detail: String,
+    /// Who sets it.
+    pub source: StandingSource,
+    /// For [`StandingSource::Operator`], `<device>/<os user>`; otherwise
+    /// empty.
+    pub actor: String,
+}
+
+/// What a write did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandingWrite {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The record before the write.
+    pub previous: AccountStanding,
+    /// The record after it (the previous one when nothing changed).
+    pub current: AccountStanding,
+    /// Whether the record changed. A write of the state and detail the
+    /// account already has is a no-op (spec § Idempotent): no new `since`,
+    /// and the caller appends no audit event.
+    pub changed: bool,
+}
+
+/// Write `change` as the standing of the account `(name, agent)` of
+/// `config`'s registry, stamped `now_ms`.
+///
+/// The new record's `since` is `now_ms`, raised to one millisecond after
+/// the record it replaces when the clock reads earlier (a skewed device
+/// clock): a write must win the merge against the record it replaced on
+/// every device, or the device that wrote it would show a state no other
+/// device or the hub keeps.
+///
+/// Refused (the registry unchanged): an unknown account
+/// ([`Error::AccountNotFound`]), a retired one, and a detail
+/// [`normalize_standing_detail`] refuses ([`Error::Validation`]).
+pub async fn set_standing(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+    change: StandingChange,
+    now_ms: i64,
+) -> Result<StandingWrite> {
+    let detail = normalize_standing_detail(&change.detail)?;
+    let mut registry = load_registry(config).await?;
+    let account = registry
+        .accounts
+        .iter_mut()
+        .find(|account| account.name == name && account.agent == agent)
+        .ok_or_else(|| Error::AccountNotFound(format!("{}:{name}", agent.cli_arg())))?;
+    if account.status == AccountStatus::Retired {
+        return Err(Error::Validation(format!(
+            "{}:{name} is retired; a retired account has no standing to change (it comes back \
+             only through a new login)",
+            agent.cli_arg()
+        )));
+    }
+    let account_id = standing_account_id(agent, name);
+    let previous = standing_of(account);
+    if previous.state == change.state && previous.detail == detail {
+        return Ok(StandingWrite {
+            account_id,
+            current: previous.clone(),
+            previous,
+            changed: false,
+        });
+    }
+    let current = AccountStanding {
+        state: change.state,
+        detail,
+        since_ms: now_ms.max(previous.since_ms.saturating_add(1)),
+        source: Some(change.source),
+        actor: change.actor,
+    };
+    account.standing = Some(current.clone());
+    save_registry(config, &registry).await?;
+    Ok(StandingWrite {
+        account_id,
+        previous,
+        current,
+        changed: true,
+    })
+}
+
+/// Put the account `(name, agent)` back to `active`, with no detail, from
+/// `source` (`ah accounts enable`, or an `active` answer from the provider
+/// after `since`). An active account is left alone.
+pub async fn clear_standing(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+    source: StandingSource,
+    actor: String,
+    now_ms: i64,
+) -> Result<StandingWrite> {
+    set_standing(
+        config,
+        name,
+        agent,
+        StandingChange {
+            state: StandingState::Active,
+            detail: String::new(),
+            source,
+            actor,
+        },
+        now_ms,
+    )
+    .await
+}
+
+/// Merge the record a vault object carries into `account` (the registry
+/// side of the vault view, [`crate::vault_account::project`]). Returns
+/// whether the account's record changed.
+pub fn apply_vault_standing(account: &mut Account, vault: Option<&AccountStanding>) -> bool {
+    let merged = merge_standing(account.standing.as_ref(), vault);
+    let changed = merged != account.standing;
+    account.standing = merged;
+    changed
+}
+
+/// Why an exchange with the hub did not happen.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct HubUnavailable(pub String);
+
+/// The hub's side of [`share_standings`]: one exchange, the device's
+/// records in, every record the hub stores after merging them out. The
+/// production transport is [`HttpStandingHub`]; a caller with its own REST
+/// client (and credential renewal) implements it over that.
+#[async_trait::async_trait]
+pub trait StandingHub: Send + Sync {
+    /// `POST /api/v1/account-limits/standings`.
+    async fn exchange(
+        &self,
+        outgoing: &AccountStandingsExchange,
+    ) -> std::result::Result<AccountStandingsExchange, HubUnavailable>;
+}
+
+/// Whether the registry's records reached the hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sharing {
+    /// The hub stored them; `updated` names the accounts whose record the
+    /// hub's answer changed here (`<agent>:<name>`).
+    Shared {
+        /// Accounts whose record changed from the hub's answer.
+        updated: Vec<String>,
+    },
+    /// The hub could not be reached or refused: the records stay applied
+    /// on this device and are sent again at the next exchange. `ah accounts
+    /// disable|enable` exit with `3` on it.
+    NotYetShared {
+        /// Why, without any credential.
+        reason: String,
+    },
+}
+
+/// Exchange every non-default record of `config`'s registry with `hub` and
+/// merge the hub's answer into the registry ([`merge_standing`]). Sending
+/// every record each time is what makes a change made while the hub was
+/// unreachable reach it at the next contact, and what restores a hub whose
+/// database lost a row.
+///
+/// A record the hub answers for an account this registry does not list is
+/// ignored, and so is one whose detail [`normalize_standing_detail`]
+/// refuses (the hub validates what it stores, but the answer is read as
+/// untrusted).
+pub async fn share_standings(config: &CredentialsConfig, hub: &dyn StandingHub) -> Result<Sharing> {
+    let registry = load_registry(config).await?;
+    let records: Vec<AccountStandingRecord> = registry
+        .accounts
+        .iter()
+        .filter_map(|account| {
+            let standing = account.standing.clone().filter(|standing| !standing.is_default())?;
+            Some(AccountStandingRecord {
+                account_id: standing_account_id(account.agent, &account.name),
+                standing,
+            })
+        })
+        .collect();
+    let answer = match hub.exchange(&AccountStandingsExchange { records }).await {
+        Ok(answer) => answer,
+        Err(HubUnavailable(reason)) => return Ok(Sharing::NotYetShared { reason }),
+    };
+    // Read again: a write made during the exchange is merged, not lost.
+    let mut registry = load_registry(config).await?;
+    let mut updated = Vec::new();
+    for record in &answer.records {
+        let storable = normalize_standing_detail(&record.standing.detail)
+            .is_ok_and(|detail| detail == record.standing.detail);
+        if !storable {
+            tracing::warn!(
+                account = %record.account_id,
+                "the hub answered a standing whose detail is not storable; ignored"
+            );
+            continue;
+        }
+        for account in registry.accounts.iter_mut().filter(|account| {
+            standing_account_id(account.agent, &account.name) == record.account_id
+        }) {
+            if apply_vault_standing(account, Some(&record.standing)) {
+                updated.push(record.account_id.clone());
+            }
+        }
+    }
+    if !updated.is_empty() {
+        save_registry(config, &registry).await?;
+    }
+    Ok(Sharing::Shared { updated })
+}
+
+/// How long one exchange with the hub may take.
+pub const HUB_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// [`StandingHub`] over HTTP: `POST {base}/api/v1/account-limits/standings`
+/// with the hub's credential as the `Authorization` header value (`ApiKey
+/// …` or `Bearer …`, as the account-limits sync uses).
+#[derive(Clone)]
+pub struct HttpStandingHub {
+    http: reqwest::Client,
+    url: url::Url,
+    authorization: Option<String>,
+}
+
+impl std::fmt::Debug for HttpStandingHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpStandingHub")
+            .field("url", &self.url.as_str())
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl HttpStandingHub {
+    /// A hub at `base_url` (scheme, host and port; the route is appended),
+    /// authenticated by `authorization`.
+    pub fn new(base_url: &url::Url, authorization: Option<String>) -> Result<Self> {
+        let url = base_url
+            .join(&format!("/api/v1{ACCOUNT_STANDINGS_PATH}"))
+            .map_err(|error| Error::Config(format!("the hub's standing route: {error}")))?;
+        let http = reqwest::Client::builder()
+            .timeout(HUB_EXCHANGE_TIMEOUT)
+            .build()
+            .map_err(|error| Error::Config(format!("an HTTP client for the hub: {error}")))?;
+        Ok(Self {
+            http,
+            url,
+            authorization,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl StandingHub for HttpStandingHub {
+    async fn exchange(
+        &self,
+        outgoing: &AccountStandingsExchange,
+    ) -> std::result::Result<AccountStandingsExchange, HubUnavailable> {
+        let mut request = self.http.post(self.url.clone()).json(outgoing);
+        if let Some(authorization) = &self.authorization {
+            request = request.header(reqwest::header::AUTHORIZATION, authorization);
+        }
+        // The errors name the hub and the status, never the credential.
+        let response = request
+            .send()
+            .await
+            .map_err(|error| HubUnavailable(format!("the hub did not answer ({error})")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(HubUnavailable(format!("the hub answered {status}")));
+        }
+        response
+            .json::<AccountStandingsExchange>()
+            .await
+            .map_err(|error| HubUnavailable(format!("the hub's answer did not parse ({error})")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::TestLog;
+
+    #[test]
+    fn a_detail_is_one_short_secret_free_line() {
+        let log = TestLog::new("standing_detail_validation");
+        assert_eq!(normalize_standing_detail("").unwrap(), "");
+        assert_eq!(
+            normalize_standing_detail("  card expired, owner renews by the 20th ").unwrap(),
+            "card expired, owner renews by the 20th"
+        );
+        let long = "x".repeat(MAX_STANDING_DETAIL_CHARS);
+        assert_eq!(normalize_standing_detail(&long).unwrap(), long);
+        let too_long = "y".repeat(MAX_STANDING_DETAIL_CHARS + 1);
+        let error = normalize_standing_detail(&too_long).unwrap_err().to_string();
+        log.append(&error);
+        assert!(error.contains("at most 500"), "{error}");
+        for bad in ["two\nlines", "tab\there", "bell\u{7}"] {
+            let error = normalize_standing_detail(bad).unwrap_err().to_string();
+            assert!(error.contains("one line"), "{bad:?}: {error}");
+        }
+        // Generated fixtures in the shapes of real keys; none is a secret.
+        for secret in [
+            "key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "use password = hunter2now",
+            "token ghp_0123456789abcdefghijABCDEFGHIJ012345",
+        ] {
+            let error = normalize_standing_detail(secret).unwrap_err().to_string();
+            log.append(&error);
+            assert!(
+                error.contains("must not hold a secret"),
+                "{secret}: {error}"
+            );
+            assert!(
+                !error.contains("hunter2"),
+                "the refusal never echoes the value"
+            );
+        }
+        // Ordinary prose, hyphenated phrases and dates are not secrets.
+        for prose in [
+            "payment method expired",
+            "suspended-by-provider-billing-review-pending-until-2026-11-20",
+            "renew at https://claude.ai/settings/billing",
+        ] {
+            assert_eq!(normalize_standing_detail(prose).unwrap(), prose);
+        }
+    }
+
+    #[test]
+    fn standing_of_an_account_without_a_record_is_active() {
+        let _log = TestLog::new("standing_of_default");
+        let account = Account::new("work".to_string(), AgentSoftware::Claude);
+        let standing = standing_of(&account);
+        assert!(standing.is_active());
+        assert_eq!(standing.source, None);
+        assert!(standing.is_default());
+    }
+
+    #[test]
+    fn applying_a_vault_record_merges_it() {
+        let _log = TestLog::new("standing_apply_vault");
+        let mut account = Account::new("work".to_string(), AgentSoftware::Claude);
+        let suspended = AccountStanding {
+            state: StandingState::Suspended,
+            detail: String::new(),
+            since_ms: 10,
+            source: Some(StandingSource::Fault403),
+            actor: String::new(),
+        };
+        assert!(apply_vault_standing(&mut account, Some(&suspended)));
+        assert_eq!(account.standing.as_ref(), Some(&suspended));
+        // An older active record does not win; applying again is a no-op.
+        let older = AccountStanding {
+            state: StandingState::Active,
+            since_ms: 5,
+            source: Some(StandingSource::Operator),
+            ..AccountStanding::default()
+        };
+        assert!(!apply_vault_standing(&mut account, Some(&older)));
+        assert!(!apply_vault_standing(&mut account, Some(&suspended)));
+        assert!(!apply_vault_standing(&mut account, None));
+        assert_eq!(account.standing.as_ref(), Some(&suspended));
+    }
+}
