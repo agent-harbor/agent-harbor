@@ -143,6 +143,23 @@ use utoipa::OpenApi;
             crate::handlers::health::VersionResponse,
             crate::handlers::health::BuildInfo,
             crate::handlers::remote_view::RemoteViewStatusResponse,
+            // Durable drafts (specs/Durable-Drafts.md). These are the types the
+            // `drafts` tag already declared and the draft handlers already
+            // accept and return, but the SERVED document registered neither
+            // them nor the draft paths -- only the tag. A hosted smoke that
+            // asserts the durable-draft contract against
+            // `/api/v1/openapi.json` therefore read an empty set and could
+            // never pass (agent-harbor/infra#599).
+            //
+            // `ah_rest_api_contract::ApiDoc` registers these too, but that
+            // document is not the one `openapi_spec()` serves; this is.
+            ah_rest_api_contract::DraftAgentConfig,
+            ah_rest_api_contract::DraftCreate,
+            ah_rest_api_contract::DraftDeliveryConfig,
+            ah_rest_api_contract::DraftRepoConfig,
+            ah_rest_api_contract::DraftRuntimeConfig,
+            ah_rest_api_contract::DraftTask,
+            ah_rest_api_contract::DraftUpdate,
             ah_rest_api_contract::ExtraInfo,
             ah_rest_api_contract::ExtraMcpServerInfo,
             ah_rest_api_contract::ExtraCredentialInfo,
