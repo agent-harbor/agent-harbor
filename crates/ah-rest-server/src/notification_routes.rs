@@ -169,6 +169,34 @@ fn calling_user_id(
     })
 }
 
+/// The [`NotificationRouter`](ah_notification_routing::NotificationRouter)
+/// that in-process publishers send through for `org_id`: the router a test or
+/// embedder injected ([`AppState::suggestion_notifier`]), else one built over
+/// the wired notification store, resolver and awaiters. `None` when no
+/// notification store is wired (the OSS default on PostgreSQL), so the
+/// publisher can say why nothing was pushed.
+pub(crate) fn in_process_router(
+    state: &AppState,
+    org_id: &str,
+) -> Option<std::sync::Arc<dyn ah_notification_routing::NotificationRouter>> {
+    if let Some(router) = state.suggestion_notifier.clone() {
+        return Some(router);
+    }
+    let (store, resolver) = (
+        state.notification_routes.clone()?,
+        state.notification_resolver.clone()?,
+    );
+    Some(std::sync::Arc::new(
+        ah_notification_routing::BasicNotificationRouter::with_resolver_and_awaiters(
+            store,
+            state.notification_sinks.clone(),
+            resolver,
+            state.notification_awaiters.clone(),
+            org_id.to_string(),
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

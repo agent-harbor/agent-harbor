@@ -1456,6 +1456,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyCredentialRotated(_) => "proxy_credential_rotated",
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
         SessionEvent::SpendWarning(_) => "spend_warning",
+        SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
+        SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -1591,6 +1593,20 @@ fn event_label(event: &SessionEvent) -> String {
             String::from_utf8_lossy(&event.window),
             event.soft_warn_percent,
             event.limit
+        ),
+        SessionEvent::BudgetCircuitBreakerTripped(event) => format!(
+            "Paused by budget: {} {} limit {} reached (spent {})",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            event.limit,
+            event.spent
+        ),
+        SessionEvent::BudgetOverrideApproved(event) => format!(
+            "Budget approved: {} {} +{} (new limit {})",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            event.delta,
+            event.new_limit
         ),
         SessionEvent::DispatcherRestarted(event) => {
             format!("Dispatcher restarted (seq {})", event.restart_seq)
@@ -2229,7 +2245,8 @@ fn legacy_status_tie_rank(status: &SessionStatus) -> u8 {
         SessionStatus::Provisioning => 1,
         SessionStatus::Running => 2,
         SessionStatus::Pausing => 3,
-        SessionStatus::Paused => 4,
+        // A budget pause is a pause: the two never tie in practice.
+        SessionStatus::Paused | SessionStatus::PausedByBudget => 4,
         SessionStatus::Resuming => 5,
         SessionStatus::Stopping => 6,
         SessionStatus::Interrupted => 7,

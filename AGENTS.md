@@ -178,6 +178,9 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   - One branch lands at most once per branch interval. It is normally zero; when the
     queue falls behind it raises the interval, so a later push of your branch
     waits and lands together with the pushes after it. It is deferred, not bounced.
+  - A landing comes back to your session as a notice naming the `agents`
+    commit, your merge and the gate time; merge `origin/agents` before your
+    next push, as it reminds you.
   - A conflict or a red gate comes back to your session as a bounce message.
     Fix it on your branch, merge `origin/agents` if asked, and push again.
   - `just land-status --branch <b>` shows the last landing and the bounces.
