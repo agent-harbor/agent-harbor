@@ -8092,6 +8092,7 @@ fn emit_shield_decision(
             bytes,
             known,
             backstop,
+            department,
             degraded,
         } => {
             if !known.is_empty() {
@@ -8116,6 +8117,27 @@ fn emit_shield_decision(
                     }
                 }
             }
+            // Department patterns (M7f): one `SecretShielded` event per
+            // pattern, named by its static, value-free `pattern:<name>` id
+            // (`specs/Outbound-Secret-Shielding.md` § Security and audit), never
+            // by the token or the value.
+            for (pattern, occurrences) in department.by_pattern() {
+                let event = SecretShieldedEvent {
+                    session_id: session_id.to_string(),
+                    secret_name: pattern.event_id().to_string(),
+                    occurrences,
+                    direction: ShieldDirection::Request,
+                };
+                if let Some(tx) = context.event_tx.as_ref() {
+                    let _ = crate::notification_socket::send_shielding_event(
+                        tx,
+                        event.to_notification(),
+                    );
+                }
+                if let Some(tx) = context.shield_event_tx.as_ref() {
+                    let _ = tx.send(event);
+                }
+            }
             if degraded {
                 // `on` mode forwarded a body it could not fully scan. Surface a
                 // `SecretShieldDegraded` event so the recorder marks the session
@@ -8135,6 +8157,7 @@ fn emit_shield_decision(
                 known_occurrences = known.total_occurrences(),
                 backstop_hits = backstop.hits.len(),
                 backstop_occurrences = backstop.total_occurrences(),
+                department_occurrences = department.total(),
                 degraded,
                 "secret-shielding: scanned outbound inference request"
             );

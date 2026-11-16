@@ -29,6 +29,7 @@
 
 use std::path::{Path, PathBuf};
 
+use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
 use ah_domain_types::{McpServerConfig, McpTransportType};
 
 use crate::schema::ExtraManifest;
@@ -216,16 +217,25 @@ pub fn connector_servers<'m>(
 ///
 /// `connectors` maps each connector Extension to the names of its declared MCP
 /// servers ([`connector_servers`]). A listed server in `servers` is rewritten to
-/// run `<ah> extensions connector-gateway --extension <ext> [--session <id>] --
-/// <its command> <its args>`, keeping its environment. The session id, when the
-/// launch has one, is what every proposal the gateway holds is bound to: the
-/// server takes the proposal's workspace from its record of that session, so no
-/// workspace is passed. A server that is not a connector's is left alone.
+/// run `<ah> extensions connector-gateway --extension <ext> [--session <id>]
+/// [--session-trust-class third-party-no-store] -- <its command> <its args>`,
+/// keeping its environment. The session id, when the launch has one, is what
+/// every proposal the gateway holds is bound to: the server takes the
+/// proposal's workspace from its record of that session, so no workspace is
+/// passed. A server that is not a connector's is left alone.
+///
+/// `grant` is the launch's third-party grant marker. Under a grant the gateway
+/// is told the session is `third-party-no-store`, where it refuses a tool call
+/// whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there;
+/// Department SaaS Connectors M7f). Only the strict spelling is ever emitted,
+/// so the flag can make the gateway's class stricter and never weaker; the
+/// gateway also reads the marker from its own environment as a floor.
 pub fn wrap_connector_servers(
     servers: &mut [McpServerConfig],
     connectors: &[(String, Vec<String>)],
     ah_executable: &Path,
     session: Option<&str>,
+    grant: ThirdPartyGrantPresence,
 ) -> Result<(), GatewayLaunchError> {
     for server in servers.iter_mut() {
         let Some((extension, _)) = connectors
@@ -241,6 +251,12 @@ pub fn wrap_connector_servers(
                 args.extend(["--extension".to_string(), extension.clone()]);
                 if let Some(session) = session {
                     args.extend(["--session".to_string(), session.to_string()]);
+                }
+                if grant == ThirdPartyGrantPresence::Present {
+                    args.extend([
+                        "--session-trust-class".to_string(),
+                        SessionTrustClass::THIRD_PARTY_NO_STORE_ID.to_string(),
+                    ]);
                 }
                 args.extend(["--".to_string(), command.clone()]);
                 args.extend(server.args.take().unwrap_or_default());
@@ -301,6 +317,7 @@ mod tests {
             &connectors,
             Path::new("/opt/ah"),
             Some("session-7"),
+            ThirdPartyGrantPresence::Absent,
         )
         .unwrap();
         assert_eq!(servers[0].command.as_deref(), Some("/opt/ah"));
@@ -330,6 +347,33 @@ mod tests {
             "a server that is not a connector's is untouched"
         );
         assert!(servers[1].command.is_none());
+
+        // Under a third-party grant the gateway is told the strict class (and
+        // never the trusted spelling without one, above).
+        let mut servers = vec![server(
+            "stripe",
+            McpTransportType::Stdio,
+            Some("ah-mcp-connector"),
+        )];
+        wrap_connector_servers(
+            &mut servers,
+            &connectors,
+            Path::new("/opt/ah"),
+            Some("session-7"),
+            ThirdPartyGrantPresence::Present,
+        )
+        .unwrap();
+        let args = servers[0].args.as_deref().unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--session-trust-class", "third-party-no-store"]),
+            "{args:?}"
+        );
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert!(
+            args.iter().position(|arg| arg == "--session-trust-class").unwrap() < separator,
+            "the class is the gateway's option, not the server's argument: {args:?}"
+        );
     }
 
     #[test]
@@ -341,8 +385,14 @@ mod tests {
             server("stripe", McpTransportType::Stdio, None),
         ] {
             let mut servers = vec![bad];
-            let err = wrap_connector_servers(&mut servers, &connectors, Path::new("/opt/ah"), None)
-                .expect_err("not proxyable");
+            let err = wrap_connector_servers(
+                &mut servers,
+                &connectors,
+                Path::new("/opt/ah"),
+                None,
+                ThirdPartyGrantPresence::Absent,
+            )
+            .expect_err("not proxyable");
             assert_eq!(
                 err,
                 GatewayLaunchError::UnproxiableServer {
