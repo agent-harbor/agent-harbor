@@ -532,6 +532,14 @@ jobs:
     # The release channel, only after release-ref-check passed (see there).
     env:
       AH_BUILD_CHANNEL: release
+      # One compiler at a time. The arm64 guests have 4 vCPUs and ~12 GiB of
+      # RAM; the release Rust build peaks at 15.7 GiB with four rustc at once
+      # (the ah-cli library alone needs 10.1 GiB), so the kernel OOM killer
+      # took `rustc` (signal 9) or `nix` (exit 137) in release dry run
+      # 43771904139. Serialised, the peak is ~10 GiB. Larger guests (infra#2349)
+      # would make this unnecessary; remove it when they are the norm.
+      CARGO_BUILD_JOBS: '1'
+      AH_NIX_ARGS: '--max-jobs 1 --cores 1'
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -780,6 +788,21 @@ jobs:
     # The release channel, only after release-ref-check passed (see there).
     env:
       AH_BUILD_CHANNEL: release
+      # One compiler at a time. The arm64 guests have 4 vCPUs and ~12 GiB of
+      # RAM; the release Rust build peaks at 15.7 GiB with four rustc at once
+      # (the ah-cli library alone needs 10.1 GiB), so the kernel OOM killer
+      # took `rustc` (signal 9) or `nix` (exit 137) in release dry run
+      # 43771904139. Serialised, the peak is ~10 GiB. Larger guests (infra#2349)
+      # would make this unnecessary; remove it when they are the norm.
+      CARGO_BUILD_JOBS: '1'
+      AH_NIX_ARGS: '--max-jobs 1 --cores 1'
+      # Even one compiler at a time is not enough: with the release profile's
+      # codegen-units = 1 the single rustc of ah_rest_server was killed (signal
+      # 9) on the ~12 GiB guest (dry run 43873969697). Sixteen units shrink
+      # each LLVM module; the Windows jobs build with 16 too. The Nix builds of
+      # the Docker and portable jobs get the same through
+      # nix/workspace-rust-platform.nix.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -1000,6 +1023,14 @@ jobs:
     # The release channel, only after release-ref-check passed (see there).
     env:
       AH_BUILD_CHANNEL: release
+      # One compiler at a time. The arm64 guests have 4 vCPUs and ~12 GiB of
+      # RAM; the release Rust build peaks at 15.7 GiB with four rustc at once
+      # (the ah-cli library alone needs 10.1 GiB), so the kernel OOM killer
+      # took `rustc` (signal 9) or `nix` (exit 137) in release dry run
+      # 43771904139. Serialised, the peak is ~10 GiB. Larger guests (infra#2349)
+      # would make this unnecessary; remove it when they are the norm.
+      CARGO_BUILD_JOBS: '1'
+      AH_NIX_ARGS: '--max-jobs 1 --cores 1'
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
