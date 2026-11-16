@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0",
+  "protocol": "1.1",
   "interfaces": {
     "ci.provider": "1",
     "forge.provider": "1"
@@ -10,7 +10,7 @@
     "activity-feed",
     "slot"
   ],
-  "schema_sha256": "89d850243e4a2b06f36c86cef254ce7f1c074f66a3132f3bb822d4665b556345",
+  "schema_sha256": "a985c64b21152251b7f7fad72a8a0687759803999ec66632a18a05686139176c",
   "goldens": {
     "contribution_event": "c3734747daef7d633244600d6a110abc7cbfd5b98f646bfab7d4b99301474df1",
     "contribution_open": "03e76e3df063be47cb1be7f321d5293a9be24225cdcbebfe0b71fb14973ef11f",
@@ -20,6 +20,8 @@
     "panel_tui_frame": "5987f97a3df3c425b86357958d032a6a147e821e264486e5ebded7acb96f5d3c",
     "panel_web_frame": "1f0bee8b05a885f8c9bf40cb6ba716d5302fdb592ceb3821ab83c417e3abf028",
     "panel_web_frame_2": "147a75170d4bd497ed84d3f395d51c91cf24be7c01e44cc5193fc24528b41514",
-    "panels_register": "04aa78923008a622ed0c9234a00783dcaacae4cc6e54ee5c6cda965238f41f11"
+    "panel_web_frame_span": "097ebf19d8de5cf87c0e2bc3a86313ef379df4384e79236f5238d9b7088c3086",
+    "panels_register": "04aa78923008a622ed0c9234a00783dcaacae4cc6e54ee5c6cda965238f41f11",
+    "panels_register_span": "9483db67eb9e06cc88bc5a55126a4d96b742381a99dd077b03252e51885cdb92"
   }
 }

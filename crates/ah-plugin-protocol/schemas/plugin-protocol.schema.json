@@ -127,7 +127,8 @@
         "id": { "type": "string" },
         "title": { "type": "string" },
         "minSize": { "$ref": "#/$defs/Size" },
-        "scope": { "$ref": "#/$defs/TenancyScope" }
+        "scope": { "$ref": "#/$defs/TenancyScope" },
+        "span": { "$ref": "#/$defs/PanelSpan" }
       },
       "additionalProperties": true
     },
@@ -164,9 +165,13 @@
         "contributionId": { "type": "string" },
         "viewer": { "type": "string" },
         "html": { "type": "string" },
-        "morph": { "type": "string", "enum": ["outer", "inner"] }
+        "morph": { "type": "string", "enum": ["outer", "inner"] },
+        "span": { "$ref": "#/$defs/PanelSpan" }
       },
       "additionalProperties": true
+    },
+    "PanelSpan": {
+      "description": "Panel placement hint (protocol 1.1, optional). On a panel declaration (contributes.panels[] or panels/register) and on that panel's panel/web/frame, which the host copies it into: \"row\" asks the WebUI Analytics screen for the whole row of its plugin-panel grid; the TUI ignores it. Any other value, including a non-string, is ignored by consumers and never rejected, so this definition places no constraint on the value and a later minor can add values."
     },
     "PanelTuiFrameParams": {
       "type": "object",

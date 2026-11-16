@@ -24,7 +24,7 @@ import { schema } from '../src/protocol.js';
 describe('X6 conformance harness', () => {
   it('frozen v1 constants are pinned', () => {
     expect(CONTRACT_MAJOR).toBe(1);
-    expect(CONTRACT_MINOR).toBe(0);
+    expect(CONTRACT_MINOR).toBe(1);
     expect(FROZEN_EXTENSION_POINTS).toEqual(['panel', 'inbox-item', 'activity-feed', 'slot']);
     expect(FROZEN_SERVICE_INTERFACES).toEqual([
       ['forge.provider', 1],

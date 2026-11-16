@@ -82,6 +82,14 @@ pub struct PanelWebFrameParams {
     pub html: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub morph: Option<String>,
+    /// The contribution's placement hint (protocol 1.1), copied by the host from
+    /// the panel declaration: `"row"` asks the WebUI for the whole row of its
+    /// plugin-panel grid. Kept as raw JSON rather than a string or an enum so a
+    /// value from a newer minor (a column count, say) is carried, not rejected:
+    /// a typed field would fail the whole frame's deserialization on it. Only
+    /// the browser interprets it; the TUI never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -466,8 +474,11 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands.
-pub const PROTOCOL_MINOR: u32 = 0;
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands. Minor 1 is
+/// the additive minor of the 2026-11-11 additions (`specs/Plugin-Framework.md`
+/// § Plugin Protocol): the optional `span` on `panels[]` and `panel/web/frame`
+/// first, then plugin options and `plugin/options` as they land.
+pub const PROTOCOL_MINOR: u32 = 1;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {
@@ -507,10 +518,7 @@ impl Negotiation {
 /// separately by [`HelloParams::extra`] — they are preserved, never rejected.
 pub fn negotiate(peer: &str) -> Negotiation {
     match parse_version(peer) {
-        // `min` is the correct general rule (agree on the lower of peer/host minor).
-        // Clippy flags it as a no-op only because `PROTOCOL_MINOR` is currently 0;
-        // the moment the host minor advances this must stay a `min`, not a constant.
-        #[allow(clippy::unnecessary_min_or_max)]
+        // Agree on the lower of the peer's and this build's minor.
         Some((major, minor)) if major == PROTOCOL_MAJOR => Negotiation::Agreed {
             major,
             minor: minor.min(PROTOCOL_MINOR),

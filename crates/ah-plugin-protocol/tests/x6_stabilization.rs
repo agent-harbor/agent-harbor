@@ -1,7 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! X6 — Stabilize v1 Contracts. The three verification tests:
+//! X6 — Stabilize v1 Contracts. The three verification tests, plus the check
+//! that protocol 1.1 (the 2026-11-11 additions, PMON-M2) is an additive minor
+//! of the 1.0 freeze:
 //!
 //! - the v1 protocol/extension-point/service contracts are versioned, frozen,
 //!   and carry a documented back-compat guarantee;
@@ -15,8 +17,8 @@ use ah_plugin_protocol::capabilities::{
 };
 use ah_plugin_protocol::conformance::{
     self, BreakKind, CONTRACT_MAJOR, CONTRACT_MINOR, Compatibility, FROZEN_EXTENSION_POINTS,
-    FROZEN_SERVICE_INTERFACES, MockHost, MockPlugin, V1_BACKCOMPAT_GUARANTEE, check_compatibility,
-    compute_baseline, recorded_baseline, run_conformance,
+    FROZEN_SERVICE_INTERFACES, FrozenBaseline, MockHost, MockPlugin, V1_BACKCOMPAT_GUARANTEE,
+    check_compatibility, compute_baseline, recorded_baseline, run_conformance,
 };
 use ah_plugin_protocol::marketplace::{
     HostContract, InstallError, commit_install, disable, plan_install,
@@ -34,7 +36,7 @@ use std::path::PathBuf;
 fn test_v1_contracts_frozen_and_documented() {
     // --- Versioned: the frozen v1 version constants exist and agree everywhere.
     assert_eq!(PROTOCOL_MAJOR, 1, "protocol frozen at major 1");
-    assert_eq!(PROTOCOL_MINOR, 0, "protocol frozen at minor 0");
+    assert_eq!(PROTOCOL_MINOR, 1, "protocol at the additive minor 1");
     assert_eq!(CONTRACT_MAJOR, PROTOCOL_MAJOR);
     assert_eq!(CONTRACT_MINOR, PROTOCOL_MINOR);
 
@@ -61,7 +63,7 @@ fn test_v1_contracts_frozen_and_documented() {
          intended and back-compatible it still requires a deliberate re-freeze \
          (BLESS_GOLDENS=1) and a review"
     );
-    assert_eq!(recorded.protocol, "1.0");
+    assert_eq!(recorded.protocol, "1.1");
     assert_eq!(recorded.extension_points.len(), 4);
     assert_eq!(recorded.schema_sha256.len(), 64);
     assert!(
@@ -102,6 +104,107 @@ fn test_v1_contracts_frozen_and_documented() {
 
 fn spec_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/Plugin-Framework.md")
+}
+
+fn v1_baseline_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/v1-baseline")
+}
+
+// ===========================================================================
+// 1b. Protocol 1.1 is an additive minor of the 1.0 freeze.
+// ===========================================================================
+
+/// The 1.0 freeze is kept beside the current baseline: its fingerprint file
+/// (`contract-v1.0.json`, the baseline as recorded before the 1.1 re-freeze)
+/// and its schema text (`plugin-protocol-1.0.schema.json`). The schema copy is
+/// checked against the 1.0 fingerprint, so it is the frozen 1.0 schema and not
+/// a hand-made one, and the current contract is then classified against it.
+#[test]
+fn test_minor_1_1_is_additive_over_the_1_0_freeze() {
+    let dir = v1_baseline_dir();
+    let frozen_1_0: FrozenBaseline = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("contract-v1.0.json")).expect("read the 1.0 baseline"),
+    )
+    .expect("parse the 1.0 baseline");
+    assert_eq!(frozen_1_0.protocol, "1.0");
+    let schema_1_0_text = std::fs::read_to_string(dir.join("plugin-protocol-1.0.schema.json"))
+        .expect("read the 1.0 schema");
+    assert_eq!(
+        conformance::sha256_hex(schema_1_0_text.as_bytes()),
+        frozen_1_0.schema_sha256,
+        "the kept 1.0 schema is the one the 1.0 baseline pinned"
+    );
+    let schema_1_0: serde_json::Value =
+        serde_json::from_str(&schema_1_0_text).expect("parse the 1.0 schema");
+
+    // Every 1.0 golden packet is still in the tree, byte for byte: a minor adds
+    // packets, it never edits a frozen one.
+    let current = compute_baseline();
+    for (name, hash) in &frozen_1_0.goldens {
+        assert_eq!(
+            current.goldens.get(name),
+            Some(hash),
+            "frozen 1.0 golden `{name}` changed or disappeared"
+        );
+    }
+    let all_goldens = conformance::load_goldens();
+    let goldens_1_0 = all_goldens
+        .iter()
+        .filter(|(name, _)| frozen_1_0.goldens.contains_key(*name))
+        .map(|(name, packet)| (name.clone(), packet.clone()))
+        .collect();
+
+    // The conformance kit classifies the current contract as additive.
+    let verdict = check_compatibility(&schema_1_0, &goldens_1_0, &schema::schema_value());
+    assert_eq!(
+        verdict,
+        Compatibility::Compatible,
+        "protocol 1.1 must be additive over 1.0: {:?}",
+        verdict.changes()
+    );
+
+    // The 1.1 goldens for `span` validate against the current schema, and a 1.0
+    // host accepts them too: to it `span` is an unknown field, preserved and
+    // ignored (one grid cell), never a rejection.
+    let new_goldens: Vec<(String, serde_json::Value)> = all_goldens
+        .into_iter()
+        .filter(|(name, _)| !frozen_1_0.goldens.contains_key(name))
+        .collect();
+    let new_names: Vec<&str> = new_goldens.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        new_names,
+        ["panel_web_frame_span", "panels_register_span"],
+        "the 1.1 goldens"
+    );
+    for (name, packet) in &new_goldens {
+        let span = if name == "panel_web_frame_span" {
+            &packet["params"]["span"]
+        } else {
+            &packet["params"]["panel"]["span"]
+        };
+        assert_eq!(span, "row", "golden `{name}` carries span \"row\"");
+    }
+    let plugin = MockPlugin::from_packets(new_goldens);
+    let at_1_1 = run_conformance(&plugin, &MockHost::at_v1());
+    assert!(at_1_1.passed(), "1.1 goldens: {:?}", at_1_1.failures);
+    let at_1_0 = run_conformance(&plugin, &MockHost::from_schema(&schema_1_0));
+    assert!(at_1_0.passed(), "a 1.0 host: {:?}", at_1_0.failures);
+
+    // An unknown span value is not a schema error either (ignored, never
+    // rejected), while the frame's own required fields still are.
+    let host = MockHost::at_v1();
+    for span in [json!("column"), json!(2), json!(null), json!({ "cols": 2 })] {
+        let frame = json!({
+            "method": "panel/web/frame",
+            "params": { "contributionId": "p:panel", "html": "<div></div>", "span": span }
+        });
+        assert!(host.accepts(&frame).is_ok(), "span {span} must be accepted");
+    }
+    let no_html = json!({
+        "method": "panel/web/frame",
+        "params": { "contributionId": "p:panel", "span": "row" }
+    });
+    assert!(host.accepts(&no_html).is_err(), "html stays required");
 }
 
 // ===========================================================================

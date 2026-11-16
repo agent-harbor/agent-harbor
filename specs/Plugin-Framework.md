@@ -890,8 +890,9 @@ The host defines four kinds. They share the frame/compositing model and differ i
   degrades it like a built-in widget
   ([Session-Viewer-Status-Bar.md § Contributed widgets](Session-Viewer-Status-Bar.md#contributed-widgets)).
   The method and the manifest's `location` field are an additive minor of the
-  frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): protocol
-  `1.1`, with a deliberate re-freeze of the baseline.
+  frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): the protocol
+  minor after the one in effect when it lands (`1.2`, since `1.1` is the
+  2026-11-11 additions' minor), with a deliberate re-freeze of the baseline.
 
 **Targeting is explicit.** Because each extension point declares its tier, a
 plugin's **manifest makes plain what it targets** — and a plugin that contributes
@@ -902,9 +903,9 @@ surfaces each extension's targets and tier so install-time expectations are legi
 
 ### Panel placement hint (`span`)
 
-☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ1](#pf-areq1)). A
-`panel` declaration, in `contributes.panels[]` and in `registerPanel(panel)`
-alike, takes an optional `span` beside `minSize`:
+✓ Implemented 2026-11-12 (specified 2026-11-11, operator decision; serves
+[PF-AREQ1](#pf-areq1)). A `panel` declaration, in `contributes.panels[]` and
+in `registerPanel(panel)` alike, takes an optional `span` beside `minSize`:
 
 | `span`          | WebUI Analytics screen                                                | TUI Analytics band |
 | --------------- | --------------------------------------------------------------------- | ------------------ |
@@ -1361,18 +1362,19 @@ Core → Host
   service/result        { requestId, value | error }
 ```
 
-☐ The 2026-11-11 additions ([PF-AREQ1](#pf-areq1) to [PF-AREQ3](#pf-areq3)) are
-one **additive minor** of the frozen v1 contract
-([V1 Contract Freeze](#v1-contract-freeze)): the optional `span` on
-`panels[]` and `panel/web/frame`, the optional `options` in the manifest and in
-the enablement projection, and the new `plugin/options` notification. No
-existing field is removed, retyped or made required, and `contribution/resize`
-and `contribution/open` are unchanged (only now sent with the real TUI box).
-It is the protocol minor after the one in effect when they land (`1.2` after
-the slot method's `1.1`, or `1.1` if they land first), with a deliberate
-re-freeze of the baseline. A host or core of an older minor ignores `span` (one
-grid cell), passes no options (the plugin finds no `ctx.options` and shows
-its unconfigured state) and drops `plugin/options` as an unknown method.
+🚧 Protocol `1.1` is in effect with `span` (2026-11-12); options and
+`plugin/options` are not yet built. The 2026-11-11 additions
+([PF-AREQ1](#pf-areq1) to [PF-AREQ3](#pf-areq3)) are one **additive minor** of
+the frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): the
+optional `span` on `panels[]` and `panel/web/frame`, the optional `options` in
+the manifest and in the enablement projection, and the new `plugin/options`
+notification. No existing field is removed, retyped or made required, and
+`contribution/resize` and `contribution/open` are unchanged (only now sent with
+the real TUI box). It is protocol `1.1` (taken before the slot method, which
+takes the next minor), with a deliberate re-freeze of the baseline as
+each part lands. A host or core of an older minor ignores `span` (one grid
+cell), passes no options (the plugin finds no `ctx.options` and shows its
+unconfigured state) and drops `plugin/options` as an unknown method.
 
 ## CI Custom Metrics Scheme
 

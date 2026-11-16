@@ -673,6 +673,7 @@ mod tests {
             viewer: Some("viewer-1".to_string()),
             html: "<section><h3>Repository Stats</h3><p>Hello, Panel!</p></section>".to_string(),
             morph: Some("outer".to_string()),
+            span: None,
             extra: Default::default(),
         }
     }
@@ -688,6 +689,39 @@ mod tests {
         let payload: WebFramePayload = serde_json::from_str(&event.data).unwrap();
         assert_eq!(payload.contribution_id, "repo-stats:repo-overview");
         assert!(payload.html.contains("Hello, Panel!"));
+    }
+
+    /// The SSE relay carries a frame's placement hint to the browser (PF-AREQ1).
+    /// The frame is parsed from the host's NDJSON params as the supervisor parses
+    /// it, so the field survives the whole server path: a known value, a value a
+    /// newer minor might send (a number must not fail the frame's parse), and a
+    /// frame with none, whose payload then has no `span` key.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn push_web_frame_relays_span_to_subscribers() {
+        let hub = PluginFrameHub::new();
+        let mut rx = hub.subscribe("t1");
+        for span in [
+            Some(serde_json::json!("row")),
+            Some(serde_json::json!(2)),
+            None,
+        ] {
+            let mut params = serde_json::json!({
+                "contributionId": "promotion-monitor:promotions",
+                "viewer": "fixed-viewer",
+                "html": "<div class=\"ahpm\"></div>",
+                "morph": "outer",
+            });
+            if let Some(span) = &span {
+                params["span"] = span.clone();
+            }
+            let frame: PanelWebFrameParams =
+                serde_json::from_value(params).expect("host frame parses");
+            assert!(hub.push_web_frame(&["t1".to_string()], &frame));
+            let event: SseEvent = rx.try_recv().expect("frame delivered");
+            let data: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+            assert_eq!(data.get("span"), span.as_ref(), "payload: {}", event.data);
+        }
     }
 
     #[test]
