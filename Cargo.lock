@@ -2793,6 +2793,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-identifiers"
+version = "0.6.17"
+dependencies = [
+ "ah-identifiers",
+ "ahash",
+]
+
+[[package]]
 name = "ah-identity-provider"
 version = "0.6.17"
 dependencies = [
@@ -3635,6 +3643,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-hang-diag",
+ "ah-identifiers",
  "ah-ipc",
  "ah-otel",
  "ah-passthrough-protocol",
