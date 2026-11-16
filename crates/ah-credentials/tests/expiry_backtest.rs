@@ -107,7 +107,7 @@
 //! and (c) is met (EWS6 Notes of 2026-11-16, which name the cause). A red test
 //! on `agents` would fail every developer's package gate, and weakening it or
 //! marking it `#[ignore]` would hide the miss. So it lives on the branch
-//! `ews6-areq7-verification`, one commit on top of this file; its thresholds
+//! `ews6-areq7-verification`: this commit adds it to the file. Its thresholds
 //! are the operator's. Until it passes, the grid test asserts what this
 //! recording shows whatever the thresholds: every run replays it, the
 //! boost-neutral run reproduces the recorded load spread, the boost does not
@@ -496,6 +496,58 @@ fn assert_backtest_sane(m: &Measures, backtest: &Backtest, log: &Path) {
     );
 }
 
+/// EWS6 verification (SEL-T-522): with the shipped defaults (`N` 2 days, `τ`
+/// 1 day, the dominant `B`) the backtest meets the four measures of
+/// `MAS-AREQ7`, and with the boost neutral it does not meet (a) and (d) (the
+/// falsifying direction: the measures discriminate). Both runs are in the
+/// fleet's configuration ([`fleet`]: the cap of 25, the admission stage on,
+/// interactive openings, the proxy host's reading cadence).
+#[test]
+fn test_expiry_backtest_meets_the_areq7_measures() {
+    let backtest = load_backtest();
+    let mut shipped = measure_with(
+        &backtest,
+        "shipped (N 2 d, tau 1 d)",
+        &fleet(PolicyWeights::default(), LaunchClass::Interactive),
+    );
+    let mut neutral = measure_with(
+        &backtest,
+        "boost neutral",
+        &fleet(boost_neutral(), LaunchClass::Interactive),
+    );
+    shipped.vs_neutral = Some(shipped.unspent / neutral.unspent);
+    neutral.vs_neutral = Some(1.0);
+    let mut text = header(&backtest);
+    let _ = writeln!(text, "{}", neutral.row());
+    let _ = writeln!(text, "{}", shipped.row());
+    let log = write_log("ews6-backtest", &text);
+    assert_backtest_sane(&shipped, &backtest, &log);
+    assert_backtest_sane(&neutral, &backtest, &log);
+
+    let [a, b, c, d] = neutral.meets();
+    assert!(
+        !(a && d),
+        "the boost-neutral run meets (a) and (d), so the measures do not discriminate: {}; log {}",
+        neutral.row(),
+        log.display()
+    );
+    let _ = (b, c);
+
+    let [a, b, c, d] = shipped.meets();
+    let missed: Vec<&str> = [(a, "(a)"), (b, "(b)"), (c, "(c)"), (d, "(d)")]
+        .into_iter()
+        .filter(|(ok, _)| !ok)
+        .map(|(_, name)| name)
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "the shipped defaults miss MAS-AREQ7 measure(s) {}: {}; log {}",
+        missed.join(", "),
+        shipped.row(),
+        log.display()
+    );
+}
+
 /// `X14`: the grid of `N` in {1, 2, 3} days and `τ` in {0.5, 1, 2} days, and
 /// the boost neutral, in three configurations: at the shipped cap of 2 and
 /// with the cap lifted, both without the admission stage (the 2026-11-15
@@ -505,8 +557,8 @@ fn assert_backtest_sane(m: &Measures, backtest: &Backtest, log: &Path) {
 /// only, with a 5-hour reading given to the accounts that have none. Reported to
 /// the log (the table goes into the milestone file). The `MAS-AREQ7`
 /// thresholds for the shipped defaults are asserted by the verification test
-/// on the branch `ews6-areq7-verification` (module documentation). This test
-/// asserts what holds on this recording whatever the thresholds:
+/// (module documentation). This test asserts what holds on this recording
+/// whatever the thresholds:
 ///
 /// * every run replays the whole recording (all arrivals bound, all 47
 ///   completed windows ended) and computes measures (a), (c) and (d);
