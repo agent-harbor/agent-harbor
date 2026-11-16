@@ -14,7 +14,9 @@ pub mod account_limits;
 pub mod account_limits_facts;
 pub mod acp;
 pub mod acp_bridge;
+pub mod acp_bridge_terminals;
 pub mod admission;
+mod spawn_audit;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
 // trait-based surface.
@@ -25,14 +27,18 @@ pub mod ahr_events;
 pub mod ask_service;
 pub mod auth;
 pub mod auto_snapshot;
+pub mod badge_forge_webhook;
 pub mod binding_ledger;
 pub mod blocking_question_bridge;
+pub mod bootstrap_token;
 pub mod bot_supervisor;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
 pub mod branch_resource_intent;
 pub mod branch_resume;
 pub mod browser_handoffs;
+pub mod browser_hosts;
+pub mod browser_network;
 pub mod budget;
 pub mod cache_warmth;
 pub(crate) mod campaign_telemetry;
@@ -40,8 +46,10 @@ pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
+pub mod compute_orders;
 pub mod config;
 pub mod connected_servers;
+pub mod context_asks;
 pub mod contract_preparation;
 pub mod conversation_dispatch;
 pub mod conversation_export;
@@ -54,10 +62,12 @@ pub mod data_access;
 pub mod data_auth;
 pub mod dependencies;
 pub mod devcontainer_image_launcher;
+pub mod direct_sessions;
 pub mod domain_approvals;
 pub mod durable_session_inspection;
 pub mod editor_retarget;
 pub mod email_agent_threads;
+pub mod email_correspondence;
 pub mod email_first_message;
 pub mod email_inbound;
 pub mod endpoint_brokers;
@@ -81,6 +91,8 @@ pub mod gitlab_inbound;
 pub mod grantee_resolver;
 pub mod group_attention;
 pub mod handlers;
+pub mod handoff_hosts;
+pub mod handoff_view_proxy;
 pub mod history_sync;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
@@ -96,6 +108,8 @@ pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
 pub mod manager_channel_handler;
+pub mod manager_fresh_spawn;
+pub mod manager_proxy_fed;
 pub mod manager_session;
 pub mod matrix_inbound;
 pub mod middleware;
@@ -147,7 +161,7 @@ pub mod server;
 pub mod service_activator;
 pub mod services;
 pub mod session_credentials;
-pub(crate) mod session_deletion;
+pub mod session_deletion;
 pub mod session_delivery;
 pub mod session_git;
 pub mod session_handles;
@@ -159,6 +173,7 @@ pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
+pub(crate) mod spend_dispatch;
 pub mod starting_point_image_launcher;
 pub mod startup_reconciliation;
 pub mod state;
@@ -186,6 +201,7 @@ pub mod task_socket;
 /// Public telemetry badges (badge M2): materializing a user's badge rollup
 /// per 5-minute bucket over the per-user deduplicated ledger, its default-off
 /// gate, and the settings save that invalidates it.
+pub mod telemetry_badge_svg;
 pub mod telemetry_badges;
 pub mod terminal_logs;
 /// The screen snapshot an attaching terminal follower is painted from.
@@ -201,6 +217,7 @@ mod test_env;
 pub mod test_harness;
 pub mod tray_metrics;
 pub mod upgrade_marks;
+pub mod usage_summary;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the

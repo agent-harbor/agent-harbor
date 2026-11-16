@@ -32,13 +32,14 @@ pub mod branch;
 pub mod branch_context;
 pub mod breakage_reports_cmd;
 pub mod browser;
+pub mod browser_captcha;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
 pub mod browser_handoff;
-pub mod browser_handoff_daemon;
 pub(crate) mod browser_host;
 pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
+pub mod browser_session;
 pub mod bundle;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
@@ -62,6 +63,7 @@ pub mod detach;
 pub(crate) mod display_session;
 pub mod editor;
 pub mod editor_mux;
+pub mod email_threads_cmd;
 pub mod enroll;
 pub mod exec_cmd;
 pub mod execution_profile_cmd;
@@ -897,6 +899,17 @@ CONFIGURATION:
     /// was sent (rejected, expired, withdrawn or suppressed; the reason is
     /// printed). A reply to the message reaches this session.
     SendEmail(agent::send_email::SendEmailArgs),
+    /// Read and keep the record of the email threads you conduct.
+    ///
+    /// Lists your threads (whose turn, new replies, the next follow-up), sets a
+    /// follow-up (a one-shot task that prepares a reminder when it passes with
+    /// no reply), records what a reply says, and closes a thread with its
+    /// outcome.
+    #[command(name = "email-thread")]
+    EmailThread {
+        #[command(subcommand)]
+        command: email_threads_cmd::ThreadsCommand,
+    },
     /// Request runtime access to a network domain via the egress broker.
     ///
     /// Grants (does not perform) egress to a domain: blocks until a human

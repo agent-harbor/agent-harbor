@@ -285,6 +285,12 @@ OPTIONS (fleet QUIC service)
                               so executors reconnect as soon as a
                               server is listening again
                               (Self-Hosted-Fleet.md §3.3).
+                              SIGHUP stops it as SIGTERM does. On any
+                              stop it retires the process groups of
+                              the ACP adapters its access point
+                              started, and they end within 4 s if the
+                              server is killed (ACP.md § Adapter
+                              Process Lifetime).
   --fleet-name <NAME>         Fleet name reported in inventory responses.
   --fleet-config <PATH>       YAML/JSON file with follower definitions
                               used for inventory resolution.
@@ -397,7 +403,12 @@ OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
                               (default: platform-specific).
   --acp-agent-cmd <CMD>       Launch an external ACP-capable agent
-                              process (repeatable, shell-split).
+                              process (repeatable, shell-split). Its
+                              processes are pooled per account and
+                              retired after 600 s with no session
+                              (AH_ACCESS_POINT_ADAPTER_IDLE_TIMEOUT_SECS)
+                              and on every stop of the server (ACP.md
+                              § Adapter Process Lifetime).
   --acp-standard-agents <BOOL>
                               Auto-discover well-known ACP agents
                               (`opencode-local`, `goose`) on PATH and
@@ -669,6 +680,68 @@ minted only through the owner's control socket on that machine. It is a web
 session of method `login-link` (WebUI-PRD WSIGN-AREQ3): persisted, and
 browser-length (WSIGN-AREQ4). Check:
 `login_url_names_a_reachable_host` and `ui_login_session_reaches_the_dashboard`.
+
+### ah server bootstrap-token
+
+```text
+ah server bootstrap-token [--init [--tls-ca-fingerprint <HEX>]]
+                          [--state-dir <PATH>] [--runtime-dir <PATH>]
+```
+
+DESCRIPTION
+
+The one-time token with which a freshly booted self-hosted hub is claimed by
+its owner ([One-Click-Cloud-Launchers.md](../One-Click-Cloud-Launchers.md)
+§ "Initial Admin Bootstrap Token"). It runs on the hub, as the account that owns
+the hub's state directory.
+
+Without `--init` it prints the pending token, and only the token, to standard
+output: `ssh <host> sudo ah server bootstrap-token`. It reads the plaintext
+from `<runtime-dir>/initial-token` (tmpfs, `0600`), so it needs that file's
+owner or root. It exits non-zero, with a message naming the remedy, when no
+token is pending (the hub was never initialised, or was already claimed).
+
+With `--init` it is the first-boot step (`ah-hub-first-boot.service`):
+
+1. It creates the hub's durable identity under `<state-dir>/identity/` when
+   absent: the executor SVID CA (`ca.crt`, `ca.key`) and the token-signing key
+   (`token.key`), all `0600` in a `0700` directory. Existing material is loaded
+   to prove it is valid and is never replaced, because replacing the CA would
+   invalidate every enrolled executor.
+2. It generates a 256-bit single-use secret, formatted
+   `bootstrap_v1_<43 base62 characters>`, with `_fp_<sha256>` appended when
+   `--tls-ca-fingerprint` is given.
+3. It writes the SHA-256 of the secret (the fingerprint suffix is not part of
+   the secret) to `<state-dir>/bootstrap/bootstrap-token.hash` (`0600`) and the
+   plaintext token to `<runtime-dir>/initial-token`. The plaintext is never
+   written to the data volume.
+
+`--init` prints no secret: a first-boot unit's output reaches the journal and
+the cloud provider's console log. It is idempotent: while a token is pending
+and its plaintext exists, a re-run changes nothing and says so. When the
+plaintext is gone (tmpfs is empty after a reboot) a new token replaces the old
+verifier, since nothing else ever held the plaintext. On a hub that has been
+claimed it fails and changes nothing; the recourse is deliberate: remove
+`bootstrap/redeemed.marker` and `api-keys/owner.hash`.
+
+The hub serves the redemption (`POST /api/v1/auth/bootstrap-token/redeem`) when
+it is started with `AH_HUB_STATE_DIR` naming the same state directory. A hub
+with that variable requires API-key authentication from its first start, before
+any key exists, and accepts the owner key the redemption mints from the moment
+it is minted, without a restart. The client side is
+[`ah login --bootstrap-token`](login.md#claiming-a-new-hub).
+
+OPTIONS
+
+- `--init`: Generate the identity (when absent) and a new token, instead of
+  printing the pending one.
+- `--state-dir <PATH>`: The hub state directory, the persistent data volume.
+  Default `$AH_HUB_STATE_DIR`, else `/var/lib/ah`.
+- `--runtime-dir <PATH>`: The tmpfs directory holding the plaintext token.
+  Default `$AH_BOOTSTRAP_RUNTIME_DIR`, else `/run/ah-bootstrap`.
+- `--tls-ca-fingerprint <HEX>`: With `--init`, the SHA-256 (64 hex characters)
+  of the hub's internal TLS root, appended to the token so the client can pin
+  it (`tls_mode = "internal-ca"`, One-Click-Cloud-Launchers.md M2).
 
 ### ah server autostart / ah server remote-tasks
 
@@ -2499,7 +2572,11 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
     agent receives it twice. On macOS, where the origin of a terminal's signal
     is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
-    `SIGHUP` are forwarded.
+    `SIGHUP` are forwarded. (Darwin 25 was measured delivering a `kill(2)`,
+    the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
+    `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
+    `^C` or closed the terminal; so the sender is read whatever `si_code`
+    says, and only the supervisor's pid tells anything.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes

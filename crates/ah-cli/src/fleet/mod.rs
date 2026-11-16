@@ -19,7 +19,11 @@
 //!   loop;
 //! * every `auto` row with no matching session must be disconnected and have
 //!   its identity material wiped;
-//! * every `operator` row is left exactly as it is, in both directions.
+//! * every `operator` row is left exactly as it is, in both directions;
+//! * of two `auto` rows that hold one hub executor (two sessions for one hub
+//!   under two URLs), only the one with the newest issuance is live; the other
+//!   is parked — kept, never minted for, never connected — with a diagnostic
+//!   naming the sign-in to remove ([`duplicate_auto_rows`]).
 //!
 //! The pass is deliberately idempotent and mint-averse: a mint only happens
 //! when the row has no usable SVID on disk, which is first enrollment and
@@ -34,6 +38,8 @@
 //! daemon, which may stop or be restarted at any time — so the row carries
 //! [`EnrollmentEntry::last_error`] and `ah login status` reads it back off
 //! disk.
+
+pub mod declared;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,6 +84,11 @@ pub struct FleetContext {
     /// row and removes every auto row, so the machine stays signed in and able
     /// to reach the fleet while contributing no capacity.
     pub accept_remote_tasks: bool,
+    /// The `[servers.<name>] enroll = true` declarations of the merged
+    /// configuration (Self-Hosted-Fleet.md §3.2.1). Their rows are wanted
+    /// whether or not a session exists; only the daemon's context
+    /// ([`FleetContext::for_daemon`]) may exchange their keys for sessions.
+    pub declared: declared::DeclaredEnrollments,
 }
 
 impl FleetContext {
@@ -89,7 +100,43 @@ impl FleetContext {
     pub fn for_host(config: &crate::config::ConfigResult) -> Result<Self> {
         let credentials_dir = crate::login::credentials_dir(config)
             .context("resolve credentials dir for fleet reconciliation")?;
-        Self::for_resolved(&config.resolved_json, &credentials_dir)
+        let mut ctx = Self::for_resolved(&config.resolved_json, &credentials_dir)?;
+        ctx.declared = declared::DeclaredEnrollments::from_config(config);
+        Ok(ctx)
+    }
+
+    /// [`FleetContext::for_host`] for the per-user daemon: the one context
+    /// that signs in for a declared enrollment by exchanging its API key.
+    pub fn for_daemon(config: &crate::config::ConfigResult) -> Result<Self> {
+        let credentials_dir = crate::login::credentials_dir(config)
+            .context("resolve credentials dir for fleet reconciliation")?;
+        let mut ctx = Self::for_resolved(&config.resolved_json, &credentials_dir)?;
+        ctx.declared =
+            declared::DeclaredEnrollments::from_config(config).with_exchange(credentials_dir);
+        Ok(ctx)
+    }
+
+    /// Re-read `daemon.accept-remote-tasks` and the declarations from the
+    /// host configuration, keeping everything process-scoped (the state
+    /// directory, the session path, the exchange state). A configuration that
+    /// cannot be loaded leaves the context as it was.
+    pub fn refresh_from_host_config(&mut self) {
+        match crate::config::load_host_config() {
+            Ok(config) => self.refresh_from_config(&config),
+            Err(err) => warn!(
+                component = "ah-fleet-reconcile",
+                error = %format!("{err:#}"),
+                "could not re-read the host configuration; reconciling with the values this \
+                 daemon already holds"
+            ),
+        }
+    }
+
+    /// [`FleetContext::refresh_from_host_config`] against a loaded configuration.
+    pub fn refresh_from_config(&mut self, config: &crate::config::ConfigResult) {
+        self.accept_remote_tasks = accept_remote_tasks_from_resolved(&config.resolved_json);
+        self.declared =
+            declared::DeclaredEnrollments::from_config(config).refreshed_from(&self.declared);
     }
 
     /// [`FleetContext::for_host`]'s body, taking the merged configuration
@@ -114,6 +161,7 @@ impl FleetContext {
             paths,
             session_path: SessionStore::path_in(credentials_dir),
             accept_remote_tasks: accept_remote_tasks_from_resolved(resolved_json),
+            declared: declared::DeclaredEnrollments::default(),
         })
     }
 }
@@ -166,10 +214,26 @@ pub struct ReconcileSummary {
     pub minted: Vec<String>,
     /// Auto rows torn down (their session is gone, or remote tasks are off).
     pub removed: Vec<String>,
+    /// Auto rows kept but parked: another auto row holds the same hub executor
+    /// and a newer issuance of its identity, so this one neither mints nor
+    /// connects ([`duplicate_auto_rows`]). Each carries the reason as its
+    /// `last_error`.
+    #[serde(default)]
+    pub parked: Vec<String>,
     /// Rows left alone because a human owns them (§2.4.4).
     pub operator_rows_untouched: Vec<String>,
     /// Per-row failures. Recorded on the row; never fatal.
     pub failures: Vec<ReconcileFailure>,
+    /// Servers whose enrollment the configuration declares
+    /// (`[servers.<name>] enroll = true`, Self-Hosted-Fleet.md §3.2.1). The
+    /// declaration keeps them signed in and enrolled; `ah logout` reads this
+    /// to say so.
+    #[serde(default)]
+    pub declared: Vec<String>,
+    /// Declared servers this pass signed in to by exchanging their API key.
+    /// Empty on a steady-state start, like [`Self::minted`].
+    #[serde(default)]
+    pub signed_in: Vec<String>,
 }
 
 impl ReconcileSummary {
@@ -261,10 +325,22 @@ fn identity_material_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
 /// SVID first and any intermediates after it, which is also the order rustls
 /// requires of a client certificate chain (RFC 8446 §4.4.2).
 pub(crate) fn svid_not_after(cert_path: &std::path::Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    svid_validity(cert_path).map(|(_, not_after)| not_after)
+}
+
+/// `(not_before, not_after)` of the leaf certificate in a PEM file, under the
+/// same rules as [`svid_not_after`].
+fn svid_validity(
+    cert_path: &std::path::Path,
+) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
     let raw = std::fs::read(cert_path).ok()?;
     let (_rest, pem) = x509_parser::pem::parse_x509_pem(&raw).ok()?;
     let cert = pem.parse_x509().ok()?;
-    chrono::DateTime::from_timestamp(cert.validity().not_after.timestamp(), 0)
+    let validity = cert.validity();
+    Some((
+        chrono::DateTime::from_timestamp(validity.not_before.timestamp(), 0)?,
+        chrono::DateTime::from_timestamp(validity.not_after.timestamp(), 0)?,
+    ))
 }
 
 /// Whether a row can be handed to the connection pool at all.
@@ -318,6 +394,13 @@ fn staged_capability_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
     }
 }
 
+/// Whether a pass would mint for `name`: no usable SVID and no redeemable
+/// capability staged (§2.4.2 step 4). The declared-enrollment step asks this
+/// before it decides whether the session needs a fresh token.
+pub(crate) fn needs_mint(paths: &EnrollmentPaths, name: &str) -> bool {
+    !identity_material_is_usable(paths, name) && !staged_capability_is_usable(paths, name)
+}
+
 /// Run one reconciliation pass and persist the result.
 ///
 /// Returns the summary **and** the registry as saved, so the caller can bring
@@ -341,13 +424,21 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
     let mut registry = EnrollmentRegistry::load_or_default(&registry_path)
         .with_context(|| format!("load {}", registry_path.display()))?;
 
-    let store = SessionStore::load(&ctx.session_path)
-        .with_context(|| format!("load platform session store {}", ctx.session_path.display()))?;
-
     let mut summary = ReconcileSummary {
         accept_remote_tasks: ctx.accept_remote_tasks,
+        declared: ctx.declared.entries.iter().map(|decl| decl.url.clone()).collect(),
         ..ReconcileSummary::default()
     };
+
+    // --- Declared enrollments: sign in first (Self-Hosted-Fleet.md §3.2.1) --
+    //
+    // Before the store is read, so a session this step stores is the one the
+    // rest of the pass sees. Mint-averse: a declared server that has a session
+    // and a usable SVID is not touched.
+    let declared_failures = sign_in_declared(ctx, &registry, &mut summary).await;
+
+    let store = SessionStore::load(&ctx.session_path)
+        .with_context(|| format!("load platform session store {}", ctx.session_path.display()))?;
 
     // --- Desired auto rows -------------------------------------------------
     //
@@ -361,10 +452,10 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
         Vec::new()
     };
 
-    let mut desired_names: Vec<String> = Vec::with_capacity(sessions.len());
+    let mut desired: Vec<(String, &SessionEntry)> = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let name = match derive_name_from_server(&session.server) {
-            Ok(name) => name,
+        match derive_name_from_server(&session.server) {
+            Ok(name) => desired.push((name, session)),
             Err(err) => {
                 warn!(
                     component = "ah-fleet-reconcile",
@@ -372,17 +463,64 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
                     error = %format!("{err:#}"),
                     "platform session names a server this host cannot turn into an enrollment name; skipping"
                 );
-                continue;
             }
-        };
-        desired_names.push(name.clone());
+        }
+    }
 
+    let mut desired_names: Vec<String> = desired.iter().map(|(name, _)| name.clone()).collect();
+
+    // --- Rows that duplicate another row's executor ------------------------
+    //
+    // Decided before any mint: minting for a duplicate is what supersedes the
+    // live row's SVID (see `duplicate_auto_rows`). Only auto rows that stay
+    // desired count here: those with a session and those a declaration keeps
+    // without one (the declared block below). A row the user signed out of
+    // (removed below) cannot count as the live holder of an executor and park
+    // the row that should replace it, and a declared row running on its own
+    // SVID is not superseded by a mint for its duplicate. The check after the
+    // mints sees every row.
+    let declared_names: Vec<String> = if ctx.accept_remote_tasks {
+        ctx.declared
+            .entries
+            .iter()
+            .filter_map(|decl| derive_name_from_server(&decl.url).ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let parked = {
+        let mut staying = registry.clone();
+        staying.enrollments.retain(|row| {
+            !row.is_daemon_owned()
+                || desired_names.contains(&row.name)
+                || declared_names.contains(&row.name)
+        });
+        duplicate_auto_rows(&ctx.paths, &staying)
+    };
+
+    for (name, session) in desired {
         // §2.4.4: the daemon has no authority over a row a human asserted.
         // This is checked before anything else so no branch below can reach an
         // operator row by accident.
         if registry.get(&name).is_some_and(|row| !row.is_daemon_owned()) {
             summary.operator_rows_untouched.push(name.clone());
             continue;
+        }
+
+        if let Some(keeper) = parked.get(&name) {
+            park_duplicate(ctx, &mut registry, &name, keeper);
+            summary.parked.push(name);
+            continue;
+        }
+
+        // A declared server whose sign-in failed this pass: the stored
+        // session is the one that just failed, so minting with it would only
+        // replace the real reason with a 401.
+        if let Some(error) = declared_failures.get(&session.server) {
+            if needs_mint(&ctx.paths, &name) {
+                record_declared_failure(&mut registry, &mut summary, &name, &session.server, error);
+                continue;
+            }
         }
 
         match ensure_auto_row(ctx, &mut registry, &name, session).await {
@@ -401,12 +539,79 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
                     "automatic fleet enrollment failed; recorded on the row and not escalated"
                 );
                 record_failure(&mut registry, &name, &session.server, &error);
+                if ctx.declared.find(&session.server).is_some() {
+                    ctx.declared.note_failure(&session.server);
+                }
                 summary.failures.push(ReconcileFailure {
                     name,
                     server: session.server.clone(),
                     error,
                 });
             }
+        }
+    }
+
+    // --- Declared enrollments with no session -----------------------------
+    //
+    // The declaration wants the row even without a session: the sign-in above
+    // failed, or this pass may not sign in (`ah logout` runs one in-process).
+    // A row with usable identity keeps running on it; one without carries the
+    // reason, so `ah login status` explains the machine that is not enrolled.
+    if ctx.accept_remote_tasks {
+        for decl in &ctx.declared.entries {
+            if store.find_for_url(&decl.url).is_some() {
+                continue;
+            }
+            let Ok(name) = derive_name_from_server(&decl.url) else {
+                continue;
+            };
+            if desired_names.contains(&name) {
+                continue;
+            }
+            desired_names.push(name.clone());
+            if registry.get(&name).is_some_and(|row| !row.is_daemon_owned()) {
+                summary.operator_rows_untouched.push(name);
+                continue;
+            }
+            if let Some(error) = declared_failures.get(&decl.url) {
+                record_declared_failure(&mut registry, &mut summary, &name, &decl.url, error);
+            } else if needs_mint(&ctx.paths, &name) {
+                let error = format!(
+                    "server '{}': waiting for the per-user daemon to sign in with the declared \
+                     API key",
+                    decl.catalog_name
+                );
+                record_declared_failure(&mut registry, &mut summary, &name, &decl.url, &error);
+            } else if registry.get(&name).is_some() {
+                summary.enrolled.push(name);
+            }
+        }
+        // An entry that sets `enroll` but cannot be honoured: the diagnostic
+        // goes on the row of the server it names, so it is not lost in a log.
+        for error in &ctx.declared.errors {
+            warn!(
+                component = "ah-fleet-reconcile",
+                error = %error.message,
+                "a declared fleet enrollment is misconfigured"
+            );
+            let Some(url) = error.url.as_deref() else {
+                summary.failures.push(ReconcileFailure {
+                    name: String::new(),
+                    server: String::new(),
+                    error: error.message.clone(),
+                });
+                continue;
+            };
+            let Ok(name) = derive_name_from_server(url) else {
+                continue;
+            };
+            if registry.get(&name).is_some_and(|row| !row.is_daemon_owned()) {
+                continue;
+            }
+            if !desired_names.contains(&name) {
+                desired_names.push(name.clone());
+            }
+            record_declared_failure(&mut registry, &mut summary, &name, url, &error.message);
         }
     }
 
@@ -428,6 +633,20 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
         summary.removed.push(name);
     }
 
+    // A mint above can create a duplicate the first check could not see: a
+    // second sign-in to a hub this host is already enrolled with learns the
+    // executor it shares with the existing row only from the mint's answer.
+    // The minted row holds the newest issuance, so the older row is parked now,
+    // before the pool is handed both.
+    for (name, keeper) in duplicate_auto_rows(&ctx.paths, &registry) {
+        if parked.contains_key(&name) {
+            continue;
+        }
+        park_duplicate(ctx, &mut registry, &name, &keeper);
+        summary.enrolled.retain(|enrolled| enrolled != &name);
+        summary.parked.push(name);
+    }
+
     // Record every operator row we were aware of, not just the ones that
     // happened to collide with a session, so the summary can be asserted
     // against directly.
@@ -440,12 +659,69 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
     summary.enrolled.sort();
     summary.minted.sort();
     summary.removed.sort();
+    summary.parked.sort();
 
     registry
         .save_atomic(&registry_path)
         .with_context(|| format!("save {}", registry_path.display()))?;
 
     Ok((summary, registry))
+}
+
+/// Sign in for every declared enrollment that needs it (Self-Hosted-Fleet.md
+/// §3.2.1), returning the failures by server URL.
+///
+/// Runs only with exchange authority (the per-user daemon) and only while
+/// `daemon.accept-remote-tasks` lets the machine contribute. A server an
+/// operator row owns is skipped: the daemon has no authority there (§2.4.4).
+async fn sign_in_declared(
+    ctx: &FleetContext,
+    registry: &EnrollmentRegistry,
+    summary: &mut ReconcileSummary,
+) -> std::collections::BTreeMap<String, String> {
+    let mut failures = std::collections::BTreeMap::new();
+    if !ctx.accept_remote_tasks || !ctx.declared.exchanges() {
+        return failures;
+    }
+    for decl in &ctx.declared.entries {
+        let Ok(name) = derive_name_from_server(&decl.url) else {
+            continue;
+        };
+        if registry.get(&name).is_some_and(|row| !row.is_daemon_owned()) {
+            continue;
+        }
+        let needs_token = needs_mint(&ctx.paths, &name);
+        match ctx.declared.ensure_session(decl, &ctx.session_path, needs_token).await {
+            Ok(true) => summary.signed_in.push(decl.url.clone()),
+            Ok(false) => {}
+            Err(error) => {
+                warn!(
+                    component = "ah-fleet-reconcile",
+                    server = %decl.url,
+                    error = %error,
+                    "declared fleet enrollment could not sign in; recorded on the row"
+                );
+                failures.insert(decl.url.clone(), error);
+            }
+        }
+    }
+    failures
+}
+
+/// Record a declared enrollment's failure on its row and in the summary.
+fn record_declared_failure(
+    registry: &mut EnrollmentRegistry,
+    summary: &mut ReconcileSummary,
+    name: &str,
+    server: &str,
+    error: &str,
+) {
+    record_failure(registry, name, server, error);
+    summary.failures.push(ReconcileFailure {
+        name: name.to_string(),
+        server: server.to_string(),
+        error: ah_rest_api_contract::redaction::redact_secrets(error),
+    });
 }
 
 /// Outcome of bringing one auto row in line.
@@ -612,6 +888,201 @@ fn record_failure(registry: &mut EnrollmentRegistry, name: &str, server: &str, e
     let mut row = auto_row_skeleton(name, server);
     row.last_error = Some(error);
     registry.upsert(row);
+}
+
+/// The hub-side executor an auto row stands for: the executor id the hub
+/// derived for this device (the redeemed or staged `bootstrap.json`'s
+/// `vm_id`, Executor-Enrollment.md §3.7) at the fleet gateway it dials.
+///
+/// This is what two rows must not share. The hub keys executors by
+/// `(organization, device)` (§2.4.1: "the mint is keyed by the stable
+/// `device_id`"), not by the URL a session used, so two sessions for one hub
+/// under two URLs (a renamed host, an IP and a name) mint the **same**
+/// executor. Each holder's mint or renewal then supersedes the other's serial
+/// (Identity-Lifetimes.md §2 rule 4), and both connecting fight over the one
+/// gateway lease. The executor id is tenant-scoped, so two organizations on
+/// one hub do not collide; the fleet URL keeps two hubs apart that would derive
+/// the same id (two single-user hubs share the fixed owner organization).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HubExecutor {
+    fleet_url: String,
+    executor_id: String,
+}
+
+fn hub_executor(paths: &EnrollmentPaths, row: &EnrollmentEntry) -> Option<HubExecutor> {
+    let fleet_url = row.fleet_url.as_deref()?.trim().trim_end_matches('/');
+    if fleet_url.is_empty() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(bootstrap_source_path(paths, &row.name)).ok()?;
+    let payload: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let executor_id = payload.get("vm_id")?.as_str()?.trim();
+    if executor_id.is_empty() {
+        return None;
+    }
+    Some(HubExecutor {
+        fleet_url: fleet_url.to_ascii_lowercase(),
+        executor_id: executor_id.to_string(),
+    })
+}
+
+/// How recent the issuance a row holds is, for choosing which of two
+/// duplicates stays live. Ordered: a row with nothing loses to one with an
+/// SVID, an older SVID to a newer one, and every SVID to a capability staged
+/// and not yet redeemed, which is about to become the newest issuance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum IssuanceRank {
+    Nothing,
+    Issued(chrono::DateTime<chrono::Utc>),
+    Pending,
+}
+
+fn issuance_rank(paths: &EnrollmentPaths, name: &str) -> IssuanceRank {
+    if staged_capability_is_usable(paths, name) {
+        return IssuanceRank::Pending;
+    }
+    match svid_validity(&identity_dir(paths, name).join("cert.pem")) {
+        Some((not_before, _)) => IssuanceRank::Issued(not_before),
+        None => IssuanceRank::Nothing,
+    }
+}
+
+/// The auto rows that duplicate another auto row's [`HubExecutor`], each
+/// mapped to the row that stays live.
+///
+/// The row holding the newest issuance stays ([`IssuanceRank`]; ties go to the
+/// first name in order, so the choice is stable). Identity-Lifetimes.md §2
+/// rule 4 is why: only the newest issuance can be renewed once expired, so it
+/// is the only holder that can stay enrolled without a mint, and a mint for any
+/// other holder would supersede it in turn.
+///
+/// Stateless by design: it is recomputed from the registry and the files beside
+/// it on every pass, so nothing records the decision and nothing can drift from
+/// it. It stays stable because a parked row is never minted for, renewed or
+/// redeemed ([`park_duplicate`] also withdraws any capability it had staged), so
+/// its rank never rises, while the live row's only rises. When the live row
+/// goes (`ah logout` for its URL), the parked row is no longer a duplicate and
+/// enrolls as any other row does.
+///
+/// Operator rows are not considered: the daemon has no authority over them
+/// (§2.4.4).
+fn duplicate_auto_rows(
+    paths: &EnrollmentPaths,
+    registry: &EnrollmentRegistry,
+) -> std::collections::BTreeMap<String, String> {
+    let mut by_executor: std::collections::BTreeMap<HubExecutor, Vec<(IssuanceRank, &str)>> =
+        std::collections::BTreeMap::new();
+    for row in registry.enrollments.iter().filter(|row| row.is_daemon_owned()) {
+        if let Some(executor) = hub_executor(paths, row) {
+            by_executor
+                .entry(executor)
+                .or_default()
+                .push((issuance_rank(paths, &row.name), row.name.as_str()));
+        }
+    }
+    let mut parked = std::collections::BTreeMap::new();
+    for holders in by_executor.into_values().filter(|holders| holders.len() > 1) {
+        let Some(&(_, keeper)) = holders.iter().max_by(|(rank_a, name_a), (rank_b, name_b)| {
+            rank_a.cmp(rank_b).then_with(|| name_b.cmp(name_a))
+        }) else {
+            continue;
+        };
+        for &(_, name) in &holders {
+            if name != keeper {
+                parked.insert(name.to_string(), keeper.to_string());
+            }
+        }
+    }
+    parked
+}
+
+/// Park `name`, a duplicate of `keeper` ([`duplicate_auto_rows`]): keep the row
+/// and its identity, mint nothing, withdraw any capability it staged, and say
+/// why on the row so `ah login status` shows it.
+///
+/// The row is kept rather than removed because its platform session still
+/// exists: removing it would only have the next pass recreate and mint it.
+/// The session is the user's to end, so the diagnostic names the command.
+fn park_duplicate(ctx: &FleetContext, registry: &mut EnrollmentRegistry, name: &str, keeper: &str) {
+    if let Err(err) = withdraw_staged_capability(&ctx.paths, name) {
+        warn!(
+            component = "ah-fleet-reconcile",
+            enrollment = %name,
+            error = %format!("{err:#}"),
+            "could not withdraw the capability a parked duplicate enrollment staged"
+        );
+    }
+    let keeper_server =
+        registry.get(keeper).map(|row| row.remote_server.clone()).unwrap_or_default();
+    let Some(row) = registry.get_mut(name).filter(|row| row.is_daemon_owned()) else {
+        return;
+    };
+    let executor = hub_executor(&ctx.paths, row)
+        .map(|executor| {
+            format!(
+                "executor {} at {}",
+                executor.executor_id, executor.fleet_url
+            )
+        })
+        .unwrap_or_else(|| "the same executor".to_string());
+    // A declared row signs in again after a logout (Self-Hosted-Fleet.md
+    // §3.2.1), so for it the remedy is the declaration or the other sign-in.
+    let declared = ctx
+        .declared
+        .entries
+        .iter()
+        .any(|decl| derive_name_from_server(&decl.url).is_ok_and(|declared| declared == name));
+    let remedy = if declared {
+        format!(
+            "This server is declared for enrollment, so signing out of it does not last: \
+             remove its `enroll` declaration, or sign out of the other with \
+             `ah logout --server {keeper_server}`."
+        )
+    } else {
+        format!(
+            "Remove the stale sign-in with `ah logout --server {}`.",
+            row.remote_server
+        )
+    };
+    let error = format!(
+        "parked: duplicate of enrollment '{keeper}' ({keeper_server}); both sign-ins reach \
+         {executor}, and only the newest issuance of an executor's identity can stay \
+         connected. This enrollment neither mints nor connects while '{keeper}' exists. \
+         {remedy}"
+    );
+    if row.last_error.as_deref() != Some(error.as_str()) {
+        warn!(
+            component = "ah-fleet-reconcile",
+            enrollment = %name,
+            duplicate_of = %keeper,
+            "parked an automatic enrollment that duplicates another one's executor"
+        );
+    }
+    row.last_error = Some(error);
+}
+
+/// Remove the unredeemed bootstrap token from `name`'s staged payload, keeping
+/// the executor it names.
+///
+/// A parked row must not outrank the live one later: an unredeemed capability
+/// ranks as the newest issuance ([`IssuanceRank::Pending`]). The token is
+/// single-use and expires within fifteen minutes on the server, so dropping it
+/// costs nothing; the `vm_id` stays because it is what identifies the row as a
+/// duplicate.
+fn withdraw_staged_capability(paths: &EnrollmentPaths, name: &str) -> Result<()> {
+    let path = bootstrap_source_path(paths, name);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    let Some(object) = payload.as_object_mut() else {
+        return Ok(());
+    };
+    if object.remove("enrollment").is_none() {
+        return Ok(());
+    }
+    write_bootstrap_payload(&paths.per_enrollment_dir(name), &path, &payload)
 }
 
 /// Delete everything this host holds for a removed auto enrollment.
@@ -790,8 +1261,6 @@ fn stage_bootstrap_payload(
     executor_id: &str,
     token: &str,
 ) -> Result<PathBuf> {
-    use std::io::Write as _;
-
     let dir = ctx.paths.per_enrollment_dir(name);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
@@ -802,11 +1271,24 @@ fn stage_bootstrap_payload(
     }
 
     let path = bootstrap_source_path(&ctx.paths, name);
-    let tmp = dir.join(format!(".bootstrap.json.{}.tmp", uuid::Uuid::new_v4()));
     let payload = serde_json::json!({
         "vm_id": executor_id,
         "enrollment": { "token": token },
     });
+    write_bootstrap_payload(&dir, &path, &payload)?;
+    Ok(path)
+}
+
+/// Write `payload` to `path` (inside `dir`) as mode 0600, through a temp file
+/// and a rename, so a racing connector never sees a partial payload.
+fn write_bootstrap_payload(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let tmp = dir.join(format!(".bootstrap.json.{}.tmp", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -815,13 +1297,13 @@ fn stage_bootstrap_payload(
         options.mode(0o600);
     }
     let mut file = options.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-    serde_json::to_writer(&mut file, &payload).context("serialize the bootstrap payload")?;
+    serde_json::to_writer(&mut file, payload).context("serialize the bootstrap payload")?;
     file.write_all(b"\n").context("finish the bootstrap payload")?;
     file.sync_all().context("sync the bootstrap payload")?;
     drop(file);
-    std::fs::rename(&tmp, &path)
+    std::fs::rename(&tmp, path)
         .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
-    Ok(path)
+    Ok(())
 }
 
 /// The auto rows a reconciled registry wants connection loops for.
@@ -829,8 +1311,14 @@ fn stage_bootstrap_payload(
 /// Operator rows are excluded because the per-user daemon does not own them:
 /// they belong to `ah server enrollment-agent`, the §2.3 per-host multiplexer
 /// an operator installs. Rows with no identity material are excluded because
-/// they exist only to carry a diagnostic.
+/// they exist only to carry a diagnostic, and rows parked as duplicates of
+/// another row's executor ([`duplicate_auto_rows`]) because running them is the
+/// lease ping-pong parking exists to stop.
 fn connectable_auto_rows(ctx: &FleetContext, registry: &EnrollmentRegistry) -> EnrollmentRegistry {
+    // Recomputed rather than passed in from the pass: it is a pure function of
+    // the registry and the files beside it, which the pass has just saved, and
+    // this keeps "parked rows are never run" true of every caller.
+    let parked = duplicate_auto_rows(&ctx.paths, registry);
     EnrollmentRegistry {
         version: registry.version,
         // The pool's `default` slot selects which enrollment an untagged local
@@ -842,7 +1330,11 @@ fn connectable_auto_rows(ctx: &FleetContext, registry: &EnrollmentRegistry) -> E
         enrollments: registry
             .enrollments
             .iter()
-            .filter(|row| row.is_daemon_owned() && row_is_connectable(&ctx.paths, row))
+            .filter(|row| {
+                row.is_daemon_owned()
+                    && row_is_connectable(&ctx.paths, row)
+                    && !parked.contains_key(&row.name)
+            })
             .cloned()
             .collect(),
     }
@@ -1004,6 +1496,35 @@ async fn remint_auto_enrollment(
         return Err(RemintRefusal::Transient(anyhow::anyhow!(
             "enrollment '{name}' is operator-owned; the daemon must not re-mint its identity"
         )));
+    }
+    // A parked duplicate must not mint: its new SVID would supersede the live
+    // row's. The pool stops running a row once a pass parks it, so this only
+    // closes the window between a pass and the pool's reload.
+    if let Some(keeper) = duplicate_auto_rows(&ctx.paths, &registry).get(name) {
+        return Err(RemintRefusal::Transient(anyhow::anyhow!(
+            "enrollment '{name}' duplicates '{keeper}', which holds the same executor; \
+             it is parked and will not re-mint"
+        )));
+    }
+
+    // A declared enrollment signs in again when it has to (Self-Hosted-Fleet.md
+    // §3.2.1): this is about to mint, so the session must hold a usable token.
+    // A failure here is left to the mint below to report, with the session
+    // that is there.
+    if let Some(decl) = ctx
+        .declared
+        .entries
+        .iter()
+        .find(|decl| derive_name_from_server(&decl.url).is_ok_and(|derived| derived == name))
+    {
+        if let Err(error) = ctx.declared.ensure_session(decl, &ctx.session_path, true).await {
+            warn!(
+                component = "ah-fleet-reconcile",
+                enrollment = %name,
+                error = %error,
+                "declared fleet enrollment could not sign in before its re-mint"
+            );
+        }
     }
 
     let store = SessionStore::load(&ctx.session_path)

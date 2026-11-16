@@ -105,7 +105,15 @@ COMMON OPTIONS
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
                            Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
-  --account <NAME>        Credential account for authentication. With
+  --account <NAME>        Credential account for authentication: its name,
+                           or the `<agent>:<name>` label `ah accounts list`
+                           prints, which names only that agent's account, so
+                           it must be the launched agent's (a held Codex or
+                           grok login serves OpenCode and Goose only through
+                           a remote LLM proxy, by its bare name). Another
+                           agent's label, a credential
+                           selector or an invalid name is refused before the
+                           launch does anything, saying why. With
                            `--home-isolation host` it is projected without
                            writing the caller's HOME. Without it, a host-home
                            launch picks an active stored account by the
@@ -459,8 +467,10 @@ The viewer is the agent's terminal first
   [ah-agent-record.md §6.0.5](../ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
   among them `Enter` (it confirms the agent's dialogs and submits its prompt),
   the arrows, `Tab`, `Ctrl+C`, `?`, the function keys and pasted text. The
-  leader followed by `?` opens a command palette listing every Agent Harbor
-  command; the leader twice writes one leader (0x1E) to the agent.
+  leader followed by `h` (or `?`) opens a command palette listing every Agent
+  Harbor command; the mnemonic followers `c`, `$`, `a` and `t` open the context
+  breakdown, the cost and account popups and switch to the AH TUI; the leader
+  twice writes one leader (0x1E) to the agent.
 - **`Esc` is always the agent's** while the agent runs, every press, so the
   agent's own `Esc` behaviour applies: interrupt a turn, close a dialog or a
   startup review, and Claude Code's and Codex's own double-`Esc` gestures.

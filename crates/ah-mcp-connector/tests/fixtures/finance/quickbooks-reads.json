@@ -1,0 +1,126 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/account#query-an-account",
+    "method": "GET",
+    "path": "/v3/company/9130357766900456/query?query=select%20%2A%20from%20Account%20STARTPOSITION%201%20MAXRESULTS%202&minorversion=75",
+    "body": {
+      "QueryResponse": {
+        "Account": [
+          {"Id": "35", "SyncToken": "0", "Name": "Checking", "FullyQualifiedName": "Checking", "AcctNum": "1010", "Active": true,
+           "Classification": "Asset", "AccountType": "Bank", "AccountSubType": "Checking", "CurrentBalance": 1201.0,
+           "CurrencyRef": {"value": "USD", "name": "United States Dollar"}},
+          {"Id": "7", "SyncToken": "0", "Name": "Advertising", "FullyQualifiedName": "Advertising", "Active": true,
+           "Classification": "Expense", "AccountType": "Expense", "AccountSubType": "AdvertisingPromotional", "CurrentBalance": 0,
+           "CurrencyRef": {"value": "USD", "name": "United States Dollar"}}
+        ],
+        "startPosition": 1,
+        "maxResults": 2
+      },
+      "time": "2026-11-01T09:00:00.000-07:00"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/bill#query-a-bill",
+    "method": "GET",
+    "path": "/v3/company/9130357766900456/query?query=select%20%2A%20from%20Bill%20STARTPOSITION%201%20MAXRESULTS%20100&minorversion=75",
+    "body": {
+      "QueryResponse": {
+        "Bill": [
+          {"Id": "146", "SyncToken": "2", "DocNumber": "56789", "TxnDate": "2026-10-02", "DueDate": "2026-11-01",
+           "VendorRef": {"value": "56", "name": "Bob's Burger Joint"}, "CurrencyRef": {"value": "USD", "name": "United States Dollar"},
+           "TotalAmt": 200.0, "Balance": 200.0,
+           "Line": [
+             {"Id": "1", "LineNum": 1, "Amount": 200.0, "Description": "Catering", "DetailType": "AccountBasedExpenseLineDetail",
+              "AccountBasedExpenseLineDetail": {"AccountRef": {"value": "29", "name": "Uncategorized Expense"}, "BillableStatus": "NotBillable"}}
+           ]}
+        ],
+        "startPosition": 1,
+        "maxResults": 1
+      },
+      "time": "2026-11-01T09:00:00.000-07:00"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/report-entities/balancesheet",
+    "method": "GET",
+    "path": "/v3/company/9130357766900456/reports/BalanceSheet?end_date=2026-10-31&minorversion=75",
+    "body": {
+      "Header": {"Time": "2026-11-01T09:00:00-07:00", "ReportName": "BalanceSheet", "ReportBasis": "Accrual",
+                 "StartPeriod": "2026-01-01", "EndPeriod": "2026-10-31", "SummarizeColumnsBy": "Total", "Currency": "USD"},
+      "Columns": {"Column": [{"ColTitle": "", "ColType": "Account"}, {"ColTitle": "Total", "ColType": "Money"}]},
+      "Rows": {"Row": [
+        {"type": "Section", "group": "TotalAssets",
+         "Header": {"ColData": [{"value": "ASSETS"}, {"value": ""}]},
+         "Rows": {"Row": [
+           {"type": "Section", "group": "BankAccounts",
+            "Header": {"ColData": [{"value": "Bank Accounts"}, {"value": ""}]},
+            "Rows": {"Row": [{"type": "Data", "ColData": [{"value": "Checking", "id": "35"}, {"value": "1201.00"}]}]},
+            "Summary": {"ColData": [{"value": "Total Bank Accounts"}, {"value": "1201.00"}]}}
+         ]},
+         "Summary": {"ColData": [{"value": "TOTAL ASSETS"}, {"value": "1201.00"}]}},
+        {"type": "Section", "group": "TotalLiabilitiesAndEquity",
+         "Header": {"ColData": [{"value": "LIABILITIES AND EQUITY"}, {"value": ""}]},
+         "Rows": {"Row": [{"type": "Data", "ColData": [{"value": "Retained Earnings", "id": "2"}, {"value": "1201.00"}]}]},
+         "Summary": {"ColData": [{"value": "TOTAL LIABILITIES AND EQUITY"}, {"value": "1201.00"}]}}
+      ]}
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/report-entities/profitandloss",
+    "method": "GET",
+    "path": "/v3/company/9130357766900456/reports/ProfitAndLoss?start_date=2026-10-01&end_date=2026-10-31&accounting_method=Accrual&minorversion=75",
+    "body": {
+      "Header": {"ReportName": "ProfitAndLoss", "ReportBasis": "Accrual", "StartPeriod": "2026-10-01", "EndPeriod": "2026-10-31", "Currency": "USD"},
+      "Columns": {"Column": [{"ColTitle": "", "ColType": "Account"}, {"ColTitle": "Total", "ColType": "Money"}]},
+      "Rows": {"Row": [
+        {"type": "Section", "group": "Income",
+         "Header": {"ColData": [{"value": "Income"}, {"value": ""}]},
+         "Rows": {"Row": [{"type": "Data", "ColData": [{"value": "Services", "id": "1"}, {"value": "4500.00"}]}]},
+         "Summary": {"ColData": [{"value": "Total Income"}, {"value": "4500.00"}]}},
+        {"type": "Section", "group": "NetIncome", "Summary": {"ColData": [{"value": "Net Income"}, {"value": "4300.00"}]}}
+      ]}
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/report-entities/generalledger",
+    "method": "GET",
+    "path": "/v3/company/9130357766900456/reports/GeneralLedger?start_date=2026-10-01&end_date=2026-10-31&minorversion=75",
+    "body": {
+      "Header": {"ReportName": "GeneralLedger", "ReportBasis": "Accrual", "StartPeriod": "2026-10-01", "EndPeriod": "2026-10-31", "Currency": "USD"},
+      "Columns": {"Column": [
+        {"ColTitle": "Date", "ColType": "tx_date"}, {"ColTitle": "Transaction Type", "ColType": "txn_type"},
+        {"ColTitle": "No.", "ColType": "doc_num"}, {"ColTitle": "Amount", "ColType": "subt_nat_amount"}
+      ]},
+      "Rows": {"Row": [
+        {"type": "Section",
+         "Header": {"ColData": [{"value": "Checking", "id": "35"}, {"value": ""}, {"value": ""}, {"value": ""}]},
+         "Rows": {"Row": [
+           {"type": "Data", "ColData": [{"value": "2026-10-02"}, {"value": "Deposit", "id": "155"}, {"value": ""}, {"value": "4500.00"}]},
+           {"type": "Data", "ColData": [{"value": "2026-10-05"}, {"value": "Expense", "id": "160"}, {"value": "1003"}, {"value": "-200.00"}]}
+         ]},
+         "Summary": {"ColData": [{"value": "Total for Checking"}, {"value": ""}, {"value": ""}, {"value": "4300.00"}]}}
+      ]}
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.intuit.com/app/developer/qbo/docs/api/accounting/report-entities/trialbalance",
+    "method": "GET",
+    "path": "/v3/company/9130357766900456/reports/TrialBalance?start_date=2026-10-01&end_date=2026-10-31&minorversion=75",
+    "body": {
+      "Header": {"ReportName": "TrialBalance", "ReportBasis": "Accrual", "StartPeriod": "2026-10-01", "EndPeriod": "2026-10-31", "Currency": "USD"},
+      "Columns": {"Column": [{"ColTitle": "", "ColType": "Account"}, {"ColTitle": "Debit", "ColType": "Money"}, {"ColTitle": "Credit", "ColType": "Money"}]},
+      "Rows": {"Row": [
+        {"type": "Data", "ColData": [{"value": "Checking", "id": "35"}, {"value": "4300.00"}, {"value": ""}]},
+        {"type": "Data", "ColData": [{"value": "Services", "id": "1"}, {"value": ""}, {"value": "4500.00"}]},
+        {"type": "Data", "ColData": [{"value": "Meals", "id": "13"}, {"value": "200.00"}, {"value": ""}]},
+        {"type": "Section", "group": "GrandTotal", "Summary": {"ColData": [{"value": "TOTAL"}, {"value": "4500.00"}, {"value": "4500.00"}]}}
+      ]}
+    }
+  }
+]

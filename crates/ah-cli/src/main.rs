@@ -178,6 +178,12 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
     ah_plugin_host::reaper::main_if_requested();
+    // The group watchdog of an ACP access point's adapter (`specs/ACP.md`
+    // § "Adapter Process Lifetime"): like the reaper above, a private re-exec
+    // of this executable that serves with raw system calls and never returns,
+    // so it too precedes threads, arguments, configuration and the runtime.
+    #[cfg(unix)]
+    ah_agents::agent_process_group::watchdog::main_if_requested();
     // This process ends when a daemon it runs returns: its shutdown watchdog
     // covers the runtime teardown too.
     ah_cli::daemon::this_process_exits_after_the_daemon();
@@ -207,6 +213,9 @@ fn main() -> Result<()> {
         report_command_supervisor_exit(&exit);
         std::process::exit(exit.code);
     }
+    // Before anything is started and while this is the only thread: nothing this
+    // process starts may inherit what the server handed it.
+    ah_proc_contain::launch_secrets::take_at_process_start();
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
     // installed. Dispatched before the runtime, Clap, configuration and
@@ -800,6 +809,13 @@ async fn run() -> Result<()> {
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
                 let mut args = *args.clone();
+                // `--agent` named on the command line is the agent that runs;
+                // only a defaulted one lets `--account` decide it.
+                args.launch_affinity.agent_pinned = matches
+                    .subcommand_matches("agent")
+                    .and_then(|agent| agent.subcommand_matches("start"))
+                    .and_then(|start| start.value_source("agent"))
+                    .is_some_and(|source| source != clap::parser::ValueSource::DefaultValue);
                 // Apply global --non-interactive flag
                 if cli.non_interactive {
                     args.non_interactive = true;
@@ -870,6 +886,26 @@ async fn run() -> Result<()> {
                 // below is built from them, so they are applied first. (The
                 // recorder applies them again: idempotent.)
                 ah_tui::runner_adopt::apply(&mut args)?;
+                // A runner that adopted a detached launch's session is the
+                // runner that ends it, so it settles the launch (the report,
+                // `session.finished`, the row) when its agent ends, and owns
+                // the run directory from now on: the launch that started the
+                // session settled nothing when its runner handed over
+                // (`specs/Live-Upgrades.md` § Stop and resume, step 3).
+                let settlement = if args.adoption.adopted.is_some() {
+                    let unit = args
+                        .agent_software
+                        .as_deref()
+                        .and_then(|value| value.parse::<ah_domain_types::AgentSoftware>().ok())
+                        .map_or("agent", |agent| agent.cli_arg());
+                    ah_cli::detach::LaunchSettlement::for_this_process(unit, None).await
+                } else {
+                    None
+                };
+                if let Some(settlement) = &settlement {
+                    args.terminal_status = Some(settlement.recorder_status());
+                    settlement.own_run_directory();
+                }
                 args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
                     args.session_id.as_deref(),
                     args.no_monitoring,
@@ -902,6 +938,7 @@ async fn run() -> Result<()> {
                     }
                 }
                 args.resume_launch = Some(ah_cli::resume_launch::resume_args);
+                args.launch_sandbox = Some(ah_cli::resume_launch::launch_sandbox);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail
@@ -927,6 +964,9 @@ async fn run() -> Result<()> {
                 if let Some(export) = &otel_export {
                     export.finish().await;
                 }
+                if let Some(settlement) = settlement {
+                    settlement.settle(&result).await;
+                }
                 result
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
@@ -938,6 +978,16 @@ async fn run() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::EmailThread { command } => {
+                let sdk = ah_cli::email_threads_cmd::SdkHttp::from_env()?;
+                ah_cli::email_threads_cmd::run(
+                    command.clone(),
+                    ah_cli::email_threads_cmd::Transport::Sdk(&sdk),
+                    cli.json,
+                )
+                .await?;
+                Ok(())
+            }
             AgentCommands::SendEmail(args) => {
                 // Sent = 0; nothing sent (rejected, expired, withdrawn,
                 // suppressed) = 2 with the reason printed; any failure = 1.
@@ -1134,7 +1184,15 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::lint::run(args, &repo_root).await
+            // Schemas resolve through the same ah-lib chain as every other
+            // command (`--ah-lib`, `--ah-lib-overlay`, configuration), and
+            // journal entries are found under the configured journal dirs.
+            let context = ah_cli::lint::LintContext::new(
+                &repo_root,
+                ah_lib.clone(),
+                &ah_cli::lint::configured_journal_dirs(&config_result.config),
+            );
+            ah_cli::lint::run_with_context(args, &repo_root, &context).await
         }
         Some(Commands::Manager(ref args)) => {
             let workspace_root =

@@ -3,10 +3,21 @@
 
 //! The registry data and its fail-closed lookups.
 //!
-//! Every `AgentSoftware` variant has exactly one entry per backend it is
+//! Every `AgentSoftware` variant is classified for each backend it is
 //! reachable through (`specs/Agent-Session-Supervision.md` §6, "Baseline agent
-//! families"). In this phase no entry is `Supported`: each needs a real
-//! interrupted/resumed scenario first (§13), which later phases attach.
+//! families"). A software × backend pair may hold several entries, one per
+//! tested version range: a range asserts every field of its entry for every
+//! version in it, so a version measured separately gets its own entry rather
+//! than a wider range. The ranges of one pair never overlap, so a probed
+//! version selects at most one entry (SS-7). The pair's first entry is its
+//! *classification*: the entry a lookup without a probed version names (the
+//! revision a refused admission records, the native resume recipe, the AHR
+//! import declaration), and the coverage test requires every entry of a pair
+//! to agree with it on what such lookups read.
+//!
+//! An entry is `Supported` only when a real interrupted/resumed scenario names
+//! it as evidence (§13): the native resume history matrix
+//! (`test_session_supervision_native_resume_history_matrix`).
 //!
 //! Each entry's `sources` names the code and spec it was read from. Where a
 //! source does not state a value, the entry says `Undeclared` with the reason
@@ -37,9 +48,79 @@ use crate::recipe::{
 const ACP_SESSION_LOAD: &str =
     "https://agentclientprotocol.com/protocol/session-setup#loading-sessions";
 
-/// The reason every entry is unproven in this phase.
+/// Why an entry no real scenario covers is unproven. The text is part of
+/// every such entry's revision digest, so it stays as recorded.
 const UNPROVEN_NO_SCENARIO: &str = "no real interrupted/resumed scenario has proven this entry \
      (Agent-Session-Supervision.md §13); evidence arrives with the native resume history matrix";
+
+/// The test that proves a native entry: a real binary of the entry's version
+/// resumes the exact id of a session Agent Harbor imported through the
+/// production writer, launched by the entry's recipe, and its first
+/// mocked-LLM request carries the recorded history
+/// (`tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs`).
+pub const NATIVE_RESUME_HISTORY_MATRIX: &str =
+    "test_session_supervision_native_resume_history_matrix";
+
+/// What the native resume history matrix proves of an entry it supports, as
+/// the entry's source.
+const NATIVE_RESUME_HISTORY_MATRIX_SOURCE: &str = "tests/e2e-tests/acp-client-runs-scenario \
+     resume_from_ahr_matrix.rs test_session_supervision_native_resume_history_matrix (the real \
+     binary resumes the exact imported id through this recipe; the first mocked-LLM request \
+     carries the history)";
+
+/// Why a lab-measured live-upgrade field is undeclared for a version the lab
+/// did not measure.
+const NOT_MEASURED_ON_THIS_VERSION: &str =
+    "measured in the lab on another version only; unmeasured on this one";
+
+/// The disposition of an entry the native resume history matrix proves.
+fn supported_by_native_resume_history_matrix() -> TestDisposition {
+    TestDisposition::Supported {
+        evidence_test: s(NATIVE_RESUME_HISTORY_MATRIX),
+    }
+}
+
+/// A native entry for exactly the dev-shell `version` of an agent, derived
+/// from the agent's classification `entry`: the same identity, recipe,
+/// probe, AHR import and code-stated fields, which the native resume history
+/// matrix proves on that version (its `disposition`). A field the
+/// classification took from a lab measurement of another version is the
+/// caller's to undeclare. The entry is revision 1 of its own key.
+fn version_entry(
+    mut entry: RecoveryCapability,
+    version: &str,
+    disposition: TestDisposition,
+) -> RecoveryCapability {
+    entry.key.versions = VersionRange::tested(version, version);
+    entry.revision = 1;
+    entry.disposition = disposition;
+    entry.sources.push(s(NATIVE_RESUME_HISTORY_MATRIX_SOURCE));
+    entry
+}
+
+/// What the native resume history matrix proves of a native-id entry it
+/// supports, as the entry's source: no AHR import exists for the agent, so
+/// the cell resumes a session the real agent itself created.
+const NATIVE_ID_RESUME_MATRIX_SOURCE: &str = "tests/e2e-tests/acp-client-runs-scenario \
+     resume_from_ahr_matrix.rs test_session_supervision_native_resume_history_matrix, \
+     native-id cell (the real binary resumes, through this recipe, the exact recorded id of a \
+     session it created against the mocked LLM, beside a decoy session; the first resumed \
+     request carries the prior turn)";
+
+/// A native entry for exactly the dev-shell `version` of an agent Agent
+/// Harbor writes no session for ([`Registry::native_id_resume_software`]):
+/// [`version_entry`] with the native-id cell as its source instead of the
+/// AHR-import one.
+fn native_id_version_entry(
+    entry: RecoveryCapability,
+    version: &str,
+    disposition: TestDisposition,
+) -> RecoveryCapability {
+    let mut entry = version_entry(entry, version, disposition);
+    entry.sources.pop();
+    entry.sources.push(s(NATIVE_ID_RESUME_MATRIX_SOURCE));
+    entry
+}
 
 /// Why no entry declares platforms yet.
 const NO_PLATFORM_EVIDENCE: &str = "no platform-scoped recovery evidence has been recorded";
@@ -114,6 +195,43 @@ pub enum Refusal {
     /// `refused:<refusal>`), so the launch was never promised supervision
     /// and recovery does not promise it afterwards (SS-7, SS-8).
     SelectionRefusedAtAdmission { selection: String },
+    /// The entry is no remote or attach-only strategy (SS-9: an Amp server
+    /// thread, an ACP adapter, a GUI or a cloud entry), so the remote
+    /// recovery decision does not apply to it.
+    NotRemoteStrategy { key: String },
+    /// The recorded identity is of another kind than the entry's durable
+    /// identity, so it cannot name the entry's remote thread, session or job.
+    RemoteIdentityKindMismatch {
+        key: String,
+        expected: IdentityKind,
+        recorded: IdentityKind,
+    },
+    /// The authoritative remote state has no thread, session or job with the
+    /// recorded identity. Nothing is created in its place (SS-9).
+    RemoteIdentityNotFound { key: String, id: String },
+    /// The recorded thread, session or job is terminal at the provider, so
+    /// there is nothing to attach to or continue.
+    RemoteStateTerminal { key: String, id: String },
+    /// The authoritative remote state does not name exactly the recorded
+    /// identity: several candidates match, or the provider reports another
+    /// id than the recorded one.
+    RemoteStateAmbiguous {
+        key: String,
+        id: String,
+        detail: String,
+    },
+    /// The provider cannot report the state of the recorded identity.
+    RemoteQueryUnsupported { key: String, reason: String },
+    /// The query of the authoritative remote state failed.
+    RemoteQueryFailed { key: String, reason: String },
+    /// The recorded thread or session awaits input, but the entry is not
+    /// `Supported` for continuing it (or is attach-only), so recovery does
+    /// not continue it.
+    RemoteContinuationUnsupported {
+        key: String,
+        id: String,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -176,6 +294,39 @@ impl std::fmt::Display for Refusal {
                 f,
                 "the launch recorded its capability selection as {selection:?}, so it was never \
                  promised supervision"
+            ),
+            Self::NotRemoteStrategy { key } => {
+                write!(f, "{key} is no remote or attach-only recovery strategy")
+            }
+            Self::RemoteIdentityKindMismatch {
+                key,
+                expected,
+                recorded,
+            } => write!(
+                f,
+                "the recorded identity is a {recorded:?}, but {key} is identified by a {expected:?}"
+            ),
+            Self::RemoteIdentityNotFound { key, id } => write!(
+                f,
+                "the provider of {key} has no {id:?}; recovery creates nothing in its place"
+            ),
+            Self::RemoteStateTerminal { key, id } => {
+                write!(f, "{id:?} of {key} is terminal at the provider")
+            }
+            Self::RemoteStateAmbiguous { key, id, detail } => write!(
+                f,
+                "the remote state of {key} does not name exactly {id:?}: {detail}"
+            ),
+            Self::RemoteQueryUnsupported { key, reason } => write!(
+                f,
+                "the provider of {key} cannot report the recorded state: {reason}"
+            ),
+            Self::RemoteQueryFailed { key, reason } => {
+                write!(f, "the remote state query of {key} failed: {reason}")
+            }
+            Self::RemoteContinuationUnsupported { key, id, reason } => write!(
+                f,
+                "{id:?} of {key} awaits input, but recovery does not continue it: {reason}"
             ),
         }
     }
@@ -269,31 +420,62 @@ impl Registry {
         &self.entries
     }
 
-    /// The backends `software` is classified for.
+    /// The backends `software` is classified for, each once, in registry
+    /// order.
     pub fn backends_of(&self, software: AgentSoftware) -> Vec<Backend> {
+        let mut backends = Vec::new();
+        for entry in self.entries.iter().filter(|entry| entry.key.software == software) {
+            if !backends.contains(&entry.key.backend) {
+                backends.push(entry.key.backend);
+            }
+        }
+        backends
+    }
+
+    /// Every entry of canonical `software` through `backend`, one per tested
+    /// version range, the classification first. Empty when the pair is not
+    /// classified.
+    pub fn entries_of(
+        &self,
+        software: AgentSoftware,
+        backend: Backend,
+    ) -> Vec<&RecoveryCapability> {
         self.entries
             .iter()
-            .filter(|entry| entry.key.software == software)
-            .map(|entry| entry.key.backend)
+            .filter(|entry| entry.key.software == software && entry.key.backend == backend)
             .collect()
     }
 
-    /// The single entry for canonical `software` through `backend`.
+    /// The classification of canonical `software` through `backend`: the
+    /// pair's first entry (see the module documentation). A lookup that has
+    /// a probed version selects by it instead ([`Self::select_software`],
+    /// [`Self::entry_for_version`]).
     pub fn classification(
         &self,
         software: AgentSoftware,
         backend: Backend,
     ) -> Result<&RecoveryCapability, Refusal> {
-        let mut matching = self
-            .entries
-            .iter()
-            .filter(|entry| entry.key.software == software && entry.key.backend == backend);
-        match (matching.next(), matching.next()) {
-            (Some(entry), None) => Ok(entry),
-            // A duplicate is a registry bug the coverage test rejects; refuse
-            // rather than pick one.
-            _ => Err(Refusal::UnsupportedBackend { software, backend }),
+        self.entries_of(software, backend)
+            .into_iter()
+            .next()
+            .ok_or(Refusal::UnsupportedBackend { software, backend })
+    }
+
+    /// The entry of canonical `software` through `backend` whose tested
+    /// range contains `version`, as selection by probe finds it, without the
+    /// probe's own checks. Refused as selection refuses: the pair is not
+    /// classified, declares no tested range, or no range holds `version`.
+    pub fn entry_for_version(
+        &self,
+        software: AgentSoftware,
+        backend: Backend,
+        version: &semver::Version,
+    ) -> Result<&RecoveryCapability, Refusal> {
+        let entries = self.entries_of(software, backend);
+        if entries.is_empty() {
+            return Err(Refusal::UnsupportedBackend { software, backend });
         }
+        entry_in_range(&entries, version)
     }
 
     /// The entry for a software *name* (any canonical alias or REST wire
@@ -315,17 +497,22 @@ impl Registry {
         backend: Backend,
         probe: &ProbeOutcome,
     ) -> Result<Selection<'_>, Refusal> {
-        select_entry(self.classify_name(name, backend)?, probe)
+        self.select_software(canonical_software(name)?, backend, probe)
     }
 
-    /// [`Self::select`] for canonical `software`, as admission has it.
+    /// [`Self::select`] for canonical `software`, as admission has it: the
+    /// entry of the pair whose tested range holds the probed version.
     pub fn select_software(
         &self,
         software: AgentSoftware,
         backend: Backend,
         probe: &ProbeOutcome,
     ) -> Result<Selection<'_>, Refusal> {
-        select_entry(self.classification(software, backend)?, probe)
+        let entries = self.entries_of(software, backend);
+        if entries.is_empty() {
+            return Err(Refusal::UnsupportedBackend { software, backend });
+        }
+        select_among(&entries, probe)
     }
 
     /// What must be probed before `software` through `backend` can be
@@ -333,37 +520,44 @@ impl Registry {
     /// can never be selected whatever a probe returns, so it is refused here
     /// and nothing is run (§6: a probe must succeed before supervision is
     /// promised; an undeclared range matches no version).
+    ///
+    /// With several entries the pair is planned when any entry declares a
+    /// probe and a tested range; the coverage test requires the entries with
+    /// a tested range to declare the same probe, so the plan is theirs.
     pub fn probe_plan(
         &self,
         software: AgentSoftware,
         backend: Backend,
     ) -> Result<&ProbeSpec, Refusal> {
-        let capability = self.classification(software, backend)?;
-        let key = capability.key.to_string();
-        if let ProbeSpec::Undeclared { reason } = &capability.probe {
-            return Err(Refusal::ProbeUndeclared {
-                key,
-                reason: reason.clone(),
-            });
-        }
-        if matches!(capability.key.versions, VersionRange::Undeclared) {
-            return Err(Refusal::NoTestedVersionRange { key });
-        }
-        Ok(&capability.probe)
+        let entries = self.entries_of(software, backend);
+        let first = entries.first().ok_or(Refusal::UnsupportedBackend { software, backend })?;
+        let probed = probed_entries(&entries).ok_or_else(|| Refusal::ProbeUndeclared {
+            key: first.key.to_string(),
+            reason: undeclared_probe_reason(first),
+        })?;
+        probed
+            .iter()
+            .find(|entry| matches!(entry.key.versions, VersionRange::Tested { .. }))
+            .map(|entry| &entry.probe)
+            .ok_or_else(|| Refusal::NoTestedVersionRange {
+                key: probed[0].key.to_string(),
+            })
     }
 
     /// Re-resolve a recorded capability revision at recovery (§6, §4 step
-    /// 10). The entry for `software` through `backend` is the registry's
-    /// current one. Recovery proceeds only when
+    /// 10). The current entries of `software` through `backend` are the
+    /// registry's. Recovery proceeds only when
     ///
-    /// - `recorded_revision` is the current entry's revision, or
-    ///   `migrations` lists exactly the pair (recorded, current): pairs are
-    ///   not chained, so every accepted step is a stated one; and
-    /// - the fresh `probe` selects the current entry, exactly as admission
-    ///   does (succeeded, valid digest, version inside the tested range).
+    /// - `recorded_revision` is the current revision of one of them, or
+    ///   `migrations` lists exactly the pair (recorded, that entry's
+    ///   current revision): pairs are not chained, so every accepted step is
+    ///   a stated one; and
+    /// - the fresh `probe` selects that same entry, exactly as admission
+    ///   does (succeeded, valid digest, version inside its tested range). A
+    ///   version in another entry's range is outside the recorded one's.
     ///
-    /// Anything else is a [`Refusal`]; nothing falls back to the current
-    /// entry on its own.
+    /// Anything else is a [`Refusal`]; nothing falls back to another entry
+    /// on its own.
     pub fn select_for_recovery<'a>(
         &'a self,
         software: AgentSoftware,
@@ -372,19 +566,31 @@ impl Registry {
         probe: &ProbeOutcome,
         migrations: &[CompatibleMigration<'_>],
     ) -> Result<RecoverySelection<'a>, Refusal> {
-        let capability = self.classification(software, backend)?;
-        let current = capability.revision_id();
-        let migrated = if recorded_revision == current {
-            false
-        } else if migrations
-            .iter()
-            .any(|migration| migration.from == recorded_revision && migration.to == current)
-        {
-            true
-        } else {
+        let entries = self.entries_of(software, backend);
+        if entries.is_empty() {
+            return Err(Refusal::UnsupportedBackend { software, backend });
+        }
+        let current = entries.iter().map(|entry| (entry, entry.revision_id()));
+        let mut migrated = false;
+        let mut target = None;
+        for (entry, revision) in current.clone() {
+            if revision == recorded_revision {
+                target = Some(*entry);
+                break;
+            }
+            if migrations
+                .iter()
+                .any(|migration| migration.from == recorded_revision && migration.to == revision)
+            {
+                target = Some(*entry);
+                migrated = true;
+                break;
+            }
+        }
+        let Some(capability) = target else {
             return Err(Refusal::RevisionNotMigrated {
                 recorded: recorded_revision.to_string(),
-                current,
+                current: current.map(|(_, revision)| revision).collect::<Vec<_>>().join(", "),
             });
         };
         Ok(RecoverySelection {
@@ -460,6 +666,30 @@ impl Registry {
             .collect()
     }
 
+    /// The software whose own sessions are resumed by their recorded native
+    /// id, with no session Agent Harbor writes: the native CLI resumes by a
+    /// launch recipe ([`Self::native_resume`]), Agent Harbor has no session
+    /// writer for it (no AHR import, so [`Self::seeded_resume`] refuses it),
+    /// and the session's state is not held only by the vendor's server (a
+    /// remote thread is queried first, `specs/Agent-Session-Supervision.md`
+    /// SS-9). In `AgentSoftware::all()` order: the native-id cells of the
+    /// native resume history matrix, each of which proves the resume of a
+    /// session the agent itself created.
+    pub fn native_id_resume_software(&self) -> Vec<AgentSoftware> {
+        AgentSoftware::all()
+            .iter()
+            .copied()
+            .filter(|software| {
+                self.native_resume(*software).is_ok_and(|resume| {
+                    resume.capability.is_some_and(|capability| {
+                        capability.ahr_import.is_none()
+                            && capability.state_authority != StateAuthority::Remote
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Decide a supervised launch for a selection: only a `Supported` entry
     /// is admitted; otherwise the entry's incompatibility policy either
     /// refuses or offers explicit best-effort.
@@ -514,13 +744,68 @@ fn select_entry<'a>(
     capability: &'a RecoveryCapability,
     probe: &ProbeOutcome,
 ) -> Result<Selection<'a>, Refusal> {
-    let key = capability.key.to_string();
-    if let ProbeSpec::Undeclared { reason } = &capability.probe {
-        return Err(Refusal::ProbeUndeclared {
-            key,
-            reason: reason.clone(),
+    select_among(&[capability], probe)
+}
+
+/// The entries of `entries` that declare a probe, or `None` when none does.
+fn probed_entries<'a>(entries: &[&'a RecoveryCapability]) -> Option<Vec<&'a RecoveryCapability>> {
+    let probed: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|entry| !matches!(entry.probe, ProbeSpec::Undeclared { .. }))
+        .collect();
+    (!probed.is_empty()).then_some(probed)
+}
+
+/// Why `entry` declares no probe (its own reason).
+fn undeclared_probe_reason(entry: &RecoveryCapability) -> String {
+    match &entry.probe {
+        ProbeSpec::Undeclared { reason } => reason.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The entry of `entries` (one software × backend pair) whose tested range
+/// holds `version`. None does: no entry declares a tested range, or the
+/// version is outside every declared one (the refusal names them all).
+fn entry_in_range<'a>(
+    entries: &[&'a RecoveryCapability],
+    version: &semver::Version,
+) -> Result<&'a RecoveryCapability, Refusal> {
+    let tested: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|entry| matches!(entry.key.versions, VersionRange::Tested { .. }))
+        .collect();
+    if tested.is_empty() {
+        return Err(Refusal::NoTestedVersionRange {
+            key: entries.first().map(|entry| entry.key.to_string()).unwrap_or_default(),
         });
     }
+    tested
+        .iter()
+        .copied()
+        .find(|entry| entry.key.versions.contains(version))
+        .ok_or_else(|| Refusal::VersionOutsideRange {
+            key: tested.iter().map(|entry| entry.key.to_string()).collect::<Vec<_>>().join(", "),
+            version: version.to_string(),
+        })
+}
+
+/// Select among the entries of one software × backend pair for a probe
+/// outcome: some entry must declare a probe, the probe must have succeeded
+/// and name a valid executable digest, and its version must be inside the
+/// tested range of an entry that declares a probe. The ranges of a pair do
+/// not overlap (the coverage test), so at most one entry holds the version.
+fn select_among<'a>(
+    entries: &[&'a RecoveryCapability],
+    probe: &ProbeOutcome,
+) -> Result<Selection<'a>, Refusal> {
+    let first = entries.first().expect("a classified pair has an entry");
+    let probed = probed_entries(entries).ok_or_else(|| Refusal::ProbeUndeclared {
+        key: first.key.to_string(),
+        reason: undeclared_probe_reason(first),
+    })?;
     let (version_output, executable_digest) = match probe {
         ProbeOutcome::Failed { reason } => {
             return Err(Refusal::ProbeFailed {
@@ -537,25 +822,30 @@ fn select_entry<'a>(
             digest: executable_digest.clone(),
         });
     }
-    let version =
-        parse_agent_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
-            output: version_output.clone(),
-        })?;
-    match &capability.key.versions {
-        VersionRange::Undeclared => return Err(Refusal::NoTestedVersionRange { key }),
-        range if !range.contains(&version) => {
-            return Err(Refusal::VersionOutsideRange {
-                key,
-                version: version.to_string(),
-            });
-        }
-        _ => {}
-    }
+    let version = probe_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
+        output: version_output.clone(),
+    })?;
+    let capability = entry_in_range(&probed, &version)?;
     Ok(Selection {
         capability,
         version,
         executable_digest: executable_digest.clone(),
         revision_id: capability.revision_id(),
+    })
+}
+
+/// The version a probe's output reports: `parse_agent_version` of the
+/// output, or, when it reads none, of the output with one full stop that
+/// ends a token removed. A version can end a sentence: GitHub Copilot CLI
+/// 1.0.40 answers `--version` with `GitHub Copilot CLI 1.0.40.`. Only one
+/// stop is removed, so `1.0.40..` and `1.0.` stay unreadable.
+fn probe_version(output: &str) -> Option<semver::Version> {
+    parse_agent_version(output).or_else(|| {
+        let stripped: Vec<&str> = output
+            .split_whitespace()
+            .map(|token| token.strip_suffix('.').unwrap_or(token))
+            .collect();
+        parse_agent_version(&stripped.join(" "))
     })
 }
 
@@ -818,25 +1108,35 @@ fn build_entries() -> Vec<RecoveryCapability> {
         claude_native(),
         acp_entry(AgentSoftware::Claude, "claude-code-acp"),
         codex_native(),
+        codex_native_0_154_0(),
         acp_entry(AgentSoftware::Codex, "codex-acp"),
         codex_app_server(),
         copilot_native(),
+        copilot_native_1_0_40(),
         gemini_native(),
+        gemini_native_0_40_1(),
         opencode_native(),
+        opencode_native_1_14_31(),
         acp_entry(AgentSoftware::Opencode, "opencode acp"),
         qwen_native(),
+        qwen_native_0_23_4(),
         cursor_cli_native(),
+        cursor_cli_native_2026_9_28(),
         gui_entry(
             AgentSoftware::Cursor,
             "specs/3rd-Party-Agents/Cursor.md (GUI; no resume operation stated)",
         ),
         goose_native(),
+        goose_native_1_50_1(),
         acp_entry(AgentSoftware::Goose, "goose acp"),
         grok_native(),
+        grok_native_0_2_82(),
         acp_entry(AgentSoftware::Grok, "grok agent stdio"),
         amp_native(),
         muse_native(),
+        muse_native_1_4_14(),
         antigravity_cli_native(),
+        antigravity_cli_native_1_2_3(),
         gui_entry(
             AgentSoftware::Antigravity,
             "specs/3rd-Party-Agents/AntiGravity.md § Session continuation (GUI conversations \
@@ -855,7 +1155,8 @@ fn claude_native() -> RecoveryCapability {
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
     // r2 (2026-11-13, NI-M5): the live-upgrade declaration's sub-agent report
     // is the task ledger, no longer the PreToolUse / SubagentStop hooks.
-    // `set_ahr_import` below bumps it to r3 (2026-11-13, M2 P3).
+    // `set_ahr_import` below bumps it to r3 (2026-11-13, M2 P3), and the
+    // promotion to Supported at its end to r4 (2026-11-14, M2 P5).
     entry.revision = 2;
     entry.key.versions = VersionRange::tested("2.1.312", "2.1.312");
     entry.identity = DurableIdentity {
@@ -940,7 +1241,10 @@ fn claude_native() -> RecoveryCapability {
         quirks: declared(
             "an auto-backgrounded task reported ended while its relay keeper ran on (verified)",
         ),
-        tested_versions: declared("2.1.312 (lab measurements); no automated test yet"),
+        tested_versions: declared(
+            "2.1.312 (lab measurements; native resume by \
+             test_session_supervision_native_resume_history_matrix)",
+        ),
     };
     entry.probe = version_probe("claude");
     set_ahr_import(
@@ -958,7 +1262,10 @@ fn claude_native() -> RecoveryCapability {
         s(
             "specs/3rd-Party-Agents/Claude-Code.md § Session continuation, § Live-upgrade declaration",
         ),
+        s(NATIVE_RESUME_HISTORY_MATRIX_SOURCE),
     ];
+    entry.revision += 1;
+    entry.disposition = supported_by_native_resume_history_matrix();
     entry
 }
 
@@ -1055,6 +1362,29 @@ fn codex_native() -> RecoveryCapability {
     entry
 }
 
+/// Codex 0.154.0, the dev shell's: the 0.165.0 entry's identity, recipe and
+/// code-stated declarations, which the native resume history matrix proves
+/// on 0.154.0. The live-upgrade fields the lab measured on 0.165.0, and the
+/// wake evidence, are not measured on 0.154.0.
+fn codex_native_0_154_0() -> RecoveryCapability {
+    let mut entry = version_entry(
+        codex_native(),
+        "0.154.0",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 0.165.0 only; unmeasured on 0.154.0");
+    let declaration = &mut entry.live_upgrade;
+    declaration.idle_prompt = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.quirks = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions = declared(
+        "codex-cli 0.154.0 (native resume by test_session_supervision_native_resume_history_matrix)",
+    );
+    entry
+}
+
 fn codex_app_server() -> RecoveryCapability {
     let mut entry = base(
         AgentSoftware::Codex,
@@ -1113,6 +1443,19 @@ fn copilot_native() -> RecoveryCapability {
         s("specs/3rd-Party-Agents/GitHub-Copilot-CLI.md (`copilot --resume session-id`)"),
     ];
     entry
+}
+
+/// Copilot CLI 1.0.40, the dev shell's: native-id resume only (operator
+/// decision 2026-11-15, `specs/Agent-Session-Supervision.md` SS-9). The
+/// classification's recipe, `copilot --resume <id>`, measured on 1.0.40 and
+/// proven by the native-id cell of the native resume history matrix
+/// (2026-11-15).
+fn copilot_native_1_0_40() -> RecoveryCapability {
+    native_id_version_entry(
+        copilot_native(),
+        "1.0.40",
+        supported_by_native_resume_history_matrix(),
+    )
 }
 
 fn gemini_native() -> RecoveryCapability {
@@ -1174,6 +1517,17 @@ fn gemini_native() -> RecoveryCapability {
         ),
     };
     entry
+}
+
+/// Gemini CLI 0.40.1, the dev shell's: the classification's identity and
+/// `--resume <id>` recipe, which the native resume history matrix proves on
+/// 0.40.1. The agent's spec carries no live-upgrade declaration.
+fn gemini_native_0_40_1() -> RecoveryCapability {
+    version_entry(
+        gemini_native(),
+        "0.40.1",
+        supported_by_native_resume_history_matrix(),
+    )
 }
 
 fn opencode_native() -> RecoveryCapability {
@@ -1247,6 +1601,27 @@ fn opencode_native() -> RecoveryCapability {
     entry
 }
 
+/// OpenCode 1.14.31, the dev shell's: the 1.19.4 entry's identity, recipe
+/// and code-stated declarations, which the native resume history matrix
+/// proves on 1.14.31. The live-upgrade fields the lab measured on 1.19.4,
+/// and the wake evidence, are not measured on 1.14.31.
+fn opencode_native_1_14_31() -> RecoveryCapability {
+    let mut entry = version_entry(
+        opencode_native(),
+        "1.14.31",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 1.19.4 only; unmeasured on 1.14.31");
+    let declaration = &mut entry.live_upgrade;
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions = declared(
+        "1.14.31 (native resume by test_session_supervision_native_resume_history_matrix)",
+    );
+    entry
+}
+
 fn qwen_native() -> RecoveryCapability {
     let software = AgentSoftware::Qwen;
     let mut entry = base(
@@ -1276,24 +1651,36 @@ fn qwen_native() -> RecoveryCapability {
     };
     entry.prompt_transport = PromptTransport::TerminalInput;
     entry.probe = version_probe("qwen");
+    // `set_ahr_import` below made r1 into r2 (2026-11-13, M2 P3). M2 P5
+    // (2026-11-14) made the resume spelling a sourced fact (Qwen-Code.md) and
+    // lifted the Blocked disposition, so the entry starts at 2 and is r3.
+    entry.revision = 2;
     set_ahr_import(
         &mut entry,
         AhrImportMode::StructuredContext,
-        Declared::undeclared("no Qwen Code spec states its compaction behaviour"),
+        Declared::undeclared("specs/3rd-Party-Agents/Qwen-Code.md states no compaction behaviour"),
     );
     entry.sources = vec![
         s("ah-core session_forker.rs AgentLaunchConfig::to_cli_args (Qwen: `-r <id>`)"),
-        s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("ah-agents qwen.rs launcher (--model, --approval-mode)"),
-    ];
-    entry.disposition = TestDisposition::Blocked {
-        reason: s(
-            "the resume spellings disagree (session_forker.rs `-r <id>`, resume_launch.rs \
-                   `--resume <id>`) and no Qwen Code agent spec under specs/3rd-Party-Agents/ \
-                   states either; the entry keeps the forker's spelling until a spec decides",
+        s(
+            "specs/3rd-Party-Agents/Qwen-Code.md § Session continuation (`-r, --resume <id>` is \
+           one option, qwen 0.23.4 --help)",
         ),
-    };
+    ];
     entry
+}
+
+/// Qwen Code 0.23.4, the dev shell's: the classification's identity and
+/// `-r <id>` recipe, which the native resume history matrix proves on
+/// 0.23.4. `qwen --help` of 0.23.4 states `-r, --resume` as one option
+/// (specs/3rd-Party-Agents/Qwen-Code.md § Session continuation).
+fn qwen_native_0_23_4() -> RecoveryCapability {
+    version_entry(
+        qwen_native(),
+        "0.23.4",
+        supported_by_native_resume_history_matrix(),
+    )
 }
 
 fn cursor_cli_native() -> RecoveryCapability {
@@ -1326,6 +1713,24 @@ fn cursor_cli_native() -> RecoveryCapability {
         s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("specs/3rd-Party-Agents/Cursor-CLI.md (`cursor-agent --resume <chatId>`)"),
     ];
+    entry
+}
+
+/// Cursor Agent CLI 2026.09.28 (`2026.09.28-64d2043`, read as 2026.9.28),
+/// the dev shell's: native-id resume only (operator decision 2026-11-15,
+/// SS-9). The classification's recipe, `cursor-agent --resume <id>`, proven
+/// by the native-id cell of the native resume history matrix once the mocked
+/// Cursor endpoint serves the conversation state Cursor's protocol carries
+/// (M2 P7, 2026-11-15). r1 (M2 P6) was the same entry, `Unproven` until the
+/// cell passed; a launch that probed 2026.9.28 recorded it, so r1 migrates
+/// to r2 by an explicit pair.
+fn cursor_cli_native_2026_9_28() -> RecoveryCapability {
+    let mut entry = native_id_version_entry(
+        cursor_cli_native(),
+        "2026.9.28",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.revision = 2;
     entry
 }
 
@@ -1390,6 +1795,18 @@ fn goose_native() -> RecoveryCapability {
     entry
 }
 
+/// goose 1.50.1, the dev shell's: the classification's identity and
+/// `session --resume --session-id <id>` recipe, which the native resume
+/// history matrix proves on 1.50.1. The agent's spec carries no
+/// live-upgrade declaration.
+fn goose_native_1_50_1() -> RecoveryCapability {
+    version_entry(
+        goose_native(),
+        "1.50.1",
+        supported_by_native_resume_history_matrix(),
+    )
+}
+
 fn grok_native() -> RecoveryCapability {
     let software = AgentSoftware::Grok;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
@@ -1446,10 +1863,15 @@ fn grok_native() -> RecoveryCapability {
         tested_versions: declared("1.0.70 (lab)"),
     };
     entry.probe = version_probe("grok");
-    // ah-agents ahr_import.rs offers it only with the `grok-build` feature.
+    // `set_ahr_import` below made r1 into r2 (2026-11-13, M2 P3). M2 P7
+    // (2026-11-15) made the import `native`: it installs the session in
+    // `$GROK_HOME` (operator decision, provisional; §7.3), so the entry
+    // starts at 2 and is r3. ah-agents ahr_import.rs offers the import only
+    // with the `grok-build` feature.
+    entry.revision = 2;
     set_ahr_import(
         &mut entry,
-        AhrImportMode::StructuredContext,
+        AhrImportMode::Native,
         declared(
             "compacts manually and automatically: /compact, with compaction_checkpoints/ (specs/3rd-Party-Agents/Grok-Build.md § Checkpointing)",
         ),
@@ -1461,6 +1883,28 @@ fn grok_native() -> RecoveryCapability {
             "specs/3rd-Party-Agents/Grok-Build.md § Session continuation, § Live-upgrade declaration",
         ),
     ];
+    entry
+}
+
+/// Grok Build 0.2.82 (`grok 0.2.82 (6d0b07d2de)`), the dev shell's: the
+/// classification's identity, `--resume <id>` recipe and native AHR import,
+/// which the native resume history matrix proves on 0.2.82 (the production
+/// import installs the session in `$GROK_HOME`, and the real binary resumes
+/// it). What the lab measured on 1.0.70 only (the wake evidence and the
+/// live-upgrade re-arm and resume behaviour) is not measured on 0.2.82.
+fn grok_native_0_2_82() -> RecoveryCapability {
+    let mut entry = version_entry(
+        grok_native(),
+        "0.2.82",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 1.0.70 only; unmeasured on 0.2.82");
+    let declaration = &mut entry.live_upgrade;
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions =
+        declared("0.2.82 (native resume by test_session_supervision_native_resume_history_matrix)");
     entry
 }
 
@@ -1571,6 +2015,28 @@ fn muse_native() -> RecoveryCapability {
     entry
 }
 
+/// Muse Code 1.4.14 (`Muse Code 1.4.14 (1.4.14-R7309.1)`), the dev shell's:
+/// native-id resume only (no AHR import, §7.3). The classification's recipe,
+/// `muse … resume <id>` (the TUI, which takes the prompt from the terminal),
+/// measured on 1.4.14 and proven by the native-id cell of the native resume
+/// history matrix (2026-11-15). The agent's spec carries no live-upgrade
+/// declaration. The dev shell does not pin Muse Code, so the cell ran the
+/// host profile's binary; the entry's sources say so.
+fn muse_native_1_4_14() -> RecoveryCapability {
+    let mut entry = native_id_version_entry(
+        muse_native(),
+        "1.4.14",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.sources.push(s(
+        "binary provenance: the agent-harbor dev shell pins no Muse Code; the native-id cell \
+         ran the first `muse` on PATH, Muse Code 1.4.14 (1.4.14-R7309.1) from the host user's \
+         Nix profile (issues/2026-11-16-muse-code-is-not-in-the-dev-shell-so-the-resume-matrix-\
+         runs-whatever-muse-the-host-has.org)",
+    ));
+    entry
+}
+
 fn antigravity_cli_native() -> RecoveryCapability {
     let software = AgentSoftware::AntiGravity;
     let mut entry = base(
@@ -1646,6 +2112,34 @@ fn antigravity_cli_native() -> RecoveryCapability {
     entry
 }
 
+/// AntiGravity CLI 1.2.3 (`agy --version` prints `1.2.3`), the dev shell's:
+/// native-id resume only (agy resumes only its own `conversations/<id>.db`,
+/// so there is no AHR import, §7.3). The classification's recipe,
+/// `agy --conversation=<id>`, measured on 1.2.3 and proven by the native-id
+/// cell of the native resume history matrix (2026-11-15). What the lab
+/// measured on 1.3.5 only (the wake evidence, and the live-upgrade quit,
+/// watcher classes, re-arm, resume behaviour and quirks) is not measured on
+/// 1.2.3.
+fn antigravity_cli_native_1_2_3() -> RecoveryCapability {
+    let mut entry = native_id_version_entry(
+        antigravity_cli_native(),
+        "1.2.3",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 1.3.5 only; unmeasured on 1.2.3");
+    let declaration = &mut entry.live_upgrade;
+    declaration.quit = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.watcher_classes = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.quirks = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions = declared(
+        "1.2.3 (native-id resume by test_session_supervision_native_resume_history_matrix)",
+    );
+    entry
+}
+
 /// Recipes for test agents. They are not registry entries: no production
 /// lookup ([`Registry::native_resume`], [`canonical_software`]) returns them,
 /// and they carry no [`RecoveryCapability`], so they can never admit a
@@ -1688,6 +2182,67 @@ pub mod test_only {
             capability: None,
             id_format,
             recipe,
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe_version_tests {
+    use super::*;
+
+    fn probe(output: &str) -> ProbeOutcome {
+        ProbeOutcome::Succeeded {
+            version_output: output.to_string(),
+            executable_digest: format!("sha256:{}", "a".repeat(64)),
+        }
+    }
+
+    /// A version that ends a sentence is read without its full stop, and
+    /// only one stop is removed.
+    #[test]
+    fn a_sentence_final_version_is_read() {
+        assert_eq!(
+            probe_version("GitHub Copilot CLI 1.0.40.\nRun 'copilot update' to check for updates."),
+            Some(semver::Version::new(1, 0, 40))
+        );
+        assert_eq!(
+            probe_version("codex-cli 0.154.0"),
+            Some(semver::Version::new(0, 154, 0))
+        );
+        assert_eq!(probe_version("GitHub Copilot CLI 1.0.40.."), None);
+        assert_eq!(probe_version("GitHub Copilot CLI 1.0."), None);
+        assert_eq!(probe_version("1.0"), None);
+    }
+
+    /// Copilot CLI 1.0.40's real `--version` banner selects its entry; a
+    /// malformed one is refused as unreadable.
+    #[test]
+    fn copilot_banner_selects_its_entry() {
+        let registry = registry();
+        let selection = registry
+            .select_software(
+                AgentSoftware::Copilot,
+                Backend::NativeCli,
+                &probe("GitHub Copilot CLI 1.0.40.\nRun 'copilot update' to check for updates."),
+            )
+            .expect("the 1.0.40 banner selects");
+        assert_eq!(selection.version, semver::Version::new(1, 0, 40));
+        assert_eq!(
+            selection.capability.key.versions,
+            VersionRange::tested("1.0.40", "1.0.40")
+        );
+        for unreadable in ["GitHub Copilot CLI 1.0.40..", "GitHub Copilot CLI 1.0"] {
+            assert!(
+                matches!(
+                    registry.select_software(
+                        AgentSoftware::Copilot,
+                        Backend::NativeCli,
+                        &probe(unreadable)
+                    ),
+                    Err(Refusal::VersionUnreadable { .. })
+                ),
+                "{unreadable}"
+            );
         }
     }
 }

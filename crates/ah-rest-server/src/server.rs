@@ -245,7 +245,16 @@ fn spawn_scheduled_tasks_runner(
     let system_task_handler: std::sync::Arc<
         dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
     > = std::sync::Arc::new(
-        crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+        crate::scheduled_task_system_handlers::ChainedSystemTaskHandler::new(vec![
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+            ),
+            // A tracked email thread's follow-up prepares its reminder
+            // in process (EML-AREQ3).
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::EmailFollowUpHandler::new(state.clone()),
+            ),
+        ]),
     );
     // WA5: every target is dispatched in process — a `Task` target
     // through admission (the occurrence as its caller and
@@ -451,6 +460,11 @@ impl Server {
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
         // when the server was given a Manager LLM.
+        // Its Manager makes a fresh session per evaluation when the server is
+        // told where they are made from (`crate::manager_fresh_spawn`).
+        if let Err(error) = crate::manager_fresh_spawn::install(&state).await {
+            state.config.manager_evaluation.refuse(format!("{error:#}"));
+        }
         if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
             dependency_tasks.push(
                 task_names::MANAGER_EVALUATION_SCHEDULER,
@@ -1443,28 +1457,39 @@ impl Server {
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
             )
-            // Browser handoffs an agent session raises through the daemon
-            // (BRW-AREQ2; the notification store is hidden in its sandbox).
-            // Session capability token only (`crate::data_auth`).
+            // A session's browser, run by the daemon outside the session's
+            // sandbox, and the measurements of its handoffs (BRW-AREQ2).
+            // Session capability token only (`crate::data_auth`); a session
+            // cannot raise a handoff (`crate::browser_handoffs`).
+            .route("/browser-handoffs", get(crate::browser_handoffs::list))
             .route(
-                "/browser-handoffs",
-                post(crate::browser_handoffs::raise).get(crate::browser_handoffs::list),
+                "/browser-runs",
+                post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
+                    crate::browser_hosts::MAX_RUN_REQUEST_BYTES,
+                )),
             )
             .route(
-                "/browser-handoffs/:id",
-                get(crate::browser_handoffs::status),
+                "/browser-instances",
+                post(crate::browser_hosts::create_instance)
+                    .get(crate::browser_hosts::list_instances),
             )
             .route(
-                "/browser-handoffs/:id/remote-view-answer",
-                post(crate::browser_handoffs::remote_view_answer),
+                "/browser-instances/:profile",
+                delete(crate::browser_hosts::kill_instance),
+            )
+            // A launch narrows its session's browser network below the
+            // stored request (`crate::browser_network`); never widens it.
+            .route("/browser-network", post(crate::browser_network::narrow))
+            // The person opens a handoff's live page through the daemon,
+            // behind their UI credential, from wherever they reach it
+            // (`crate::handoff_view_proxy`).
+            .route(
+                "/notifications/:id/remote-view",
+                get(crate::handoff_view_proxy::page),
             )
             .route(
-                "/browser-handoffs/:id/measurements",
-                put(crate::browser_handoffs::measurements).layer(DefaultBodyLimit::max(64 * 1024)),
-            )
-            .route(
-                "/browser-handoffs/:id/end",
-                post(crate::browser_handoffs::end),
+                "/notifications/:id/remote-view/ws",
+                get(crate::handoff_view_proxy::socket),
             )
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
@@ -1485,6 +1510,16 @@ impl Server {
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
             )
+            // A prepared compute order (FBAL-AREQ9): an acquisition review's
+            // recommendation as an approval request needing spend.approve.
+            .route(
+                "/compute-orders",
+                post(handlers::compute_orders::create_compute_order),
+            )
+            .route(
+                "/compute-orders/:id",
+                get(handlers::compute_orders::get_compute_order),
+            )
             // The first message an agent sends from an agent mailbox to a new
             // address (EML-AREQ2): waits on an approval request, sent once it
             // is approved; and the addresses a bounce or complaint suppressed.
@@ -1499,6 +1534,30 @@ impl Server {
             .route(
                 "/email/outbound/:id/deliver",
                 post(handlers::email_outbound::deliver_first_email),
+            )
+            // The record of each thread an agent conducts: whose turn, the
+            // replies (new until recorded) and the follow-up (EML-AREQ3).
+            .route(
+                "/email/threads",
+                get(handlers::email_threads::list_email_threads),
+            )
+            .route(
+                "/email/threads/:id",
+                get(handlers::email_threads::get_email_thread)
+                    .patch(handlers::email_threads::update_email_thread),
+            )
+            .route(
+                "/email/threads/:id/follow-up",
+                put(handlers::email_threads::put_email_thread_follow_up)
+                    .delete(handlers::email_threads::delete_email_thread_follow_up),
+            )
+            .route(
+                "/email/threads/:id/replies/:message_id/record",
+                post(handlers::email_threads::record_email_thread_reply),
+            )
+            .route(
+                "/email/threads/:id/close",
+                post(handlers::email_threads::close_email_thread),
             )
             .route(
                 "/email/suppressions",
@@ -1952,9 +2011,18 @@ impl Server {
                 "/sessions/:id/events",
                 get(handlers::sessions::stream_session_events),
             )
+            // The session's usage summary and its own stream, never part of
+            // the event stream (`usage_summary_routes`).
+            .merge(usage_summary_routes())
             .route(
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
+            )
+            // LRC-AREQ4: the context breakdown of the session's last main
+            // request, computed on demand where its plaintext is.
+            .route(
+                "/sessions/:id/context-breakdown",
+                get(handlers::context_breakdown::get_context_breakdown),
             )
             // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
             .route(
@@ -2694,7 +2762,14 @@ impl Server {
                     // `hub.mode=subscribe&hub.challenge=<token>&hub.verify_token=<configured>`
                     // and expects the bare challenge string in the
                     // response body.  All other networks 405 on GET.
-                    .get(handlers::chat_webhook::handle_webhook_verification),
+                    .get(handlers::chat_webhook::handle_webhook_verification)
+                    // The body cap every network's delivery is read under
+                    // (axum's default, stated so it is reviewed here): the
+                    // forge merge confirmation of the telemetry badges reads
+                    // GitHub and GitLab deliveries through this route.
+                    .layer(DefaultBodyLimit::max(
+                        handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                    )),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
@@ -2981,6 +3056,9 @@ impl Server {
             // User preferences
             .route("/user/preferences", get(handlers::user::get_preferences))
             .route("/user/preferences", put(handlers::user::update_preferences))
+            // Public Telemetry Badges M4: the JSON badge (public) and the
+            // settings endpoints (`telemetry_badge_routes`).
+            .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
 
@@ -3049,6 +3127,14 @@ impl Server {
                     post(handlers::api_key_session::api_key_session),
                 )
                 .route("/auth/token", post(handlers::api_key_session::token_grant))
+                // One-Click-Cloud-Launchers.md: the first-boot owner claim. It
+                // authenticates by the single-use bootstrap token in its body
+                // (tenant-exempt) and answers 404 when the hub has no
+                // bootstrap state configured.
+                .route(
+                    "/auth/bootstrap-token/redeem",
+                    post(handlers::bootstrap_token::redeem),
+                )
                 // SDS5: the WebUI's one-time login exchange. Only redeems a
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
@@ -3221,6 +3307,12 @@ impl Server {
 
         // Combine all routes
         let mut router = Router::new()
+            // Public Telemetry Badges M4: the SVG badge sits outside `/api`
+            // (`handlers::badges`; tenant-exempt, it needs no credential).
+            .route(
+                "/badges/users/:handle/telemetry.svg",
+                get(handlers::badges::get_badge_svg),
+            )
             .nest("/api/v1", api_routes)
             .nest("/api", onboard_routes)
             .merge(matrix_appservice_routes)
@@ -3797,6 +3889,33 @@ impl Server {
     /// [`crate::side_effects`].
     pub fn side_effects(&self) -> std::sync::Arc<crate::side_effects::SideEffectCounters> {
         self.pending_state.side_effects.clone()
+    }
+
+    /// The pool the instance's badge stores run on
+    /// ([`crate::state::AppState::badge_store_pool`]): on the real-hosted
+    /// plane, the badge service's own pool.
+    pub fn badge_store_pool(&self) -> sqlx::AnyPool {
+        self.pending_state.badge_store_pool().clone()
+    }
+
+    /// Write the badge ledger for `session_id`'s attribution `events`
+    /// received in `org_id`'s tenant context, as the recording routes do at
+    /// ingest ([`crate::telemetry_badges::record_session_attribution`]): the
+    /// owner is read through the instance's request database and the ledger
+    /// written on [`Self::badge_store_pool`].
+    pub async fn record_session_badge_attribution(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        events: &[ah_rest_api_contract::SessionEvent],
+    ) -> anyhow::Result<crate::telemetry_badges::BadgeIngestOutcome> {
+        crate::telemetry_badges::record_session_attribution(
+            crate::telemetry_badges::BadgeIngest::of(&self.pending_state),
+            org_id,
+            session_id,
+            events,
+        )
+        .await
     }
 }
 
@@ -4464,6 +4583,26 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
+/// Summary): the one-shot read and its own SSE stream, which is never part of
+/// the session event stream. Built in a function of its own, like
+/// [`llm_proxy_routes`], so its router temporaries do not enlarge
+/// `build_app`'s frame, which debug builds keep close to a test thread's
+/// stack size (two server tests that start a server from their body overflow
+/// a 2 MiB thread when these routes are chained inline).
+#[inline(never)]
+fn usage_summary_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/usage-summary",
+            get(handlers::usage_summary::get_usage_summary),
+        )
+        .route(
+            "/sessions/:id/usage-summary/stream",
+            get(handlers::usage_summary::stream_usage_summary),
+        )
+}
+
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
 /// milestone M3): device tokens, device revocation, the proxy service token,
 /// introspection and the CA fingerprint report. Mounted on the open server
@@ -4509,6 +4648,45 @@ fn llm_proxy_routes() -> Router<AppState> {
         // LRC-AREQ1: the remote proxy's usage records, forwarded on the
         // sessions' event streams.
         .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
+        // LRC-AREQ4: how the hub reaches the proxy that holds a session's
+        // request bodies. The proxy polls for asks and answers them.
+        .route(
+            "/llm-proxy/context-requests",
+            get(handlers::context_breakdown::get_context_requests),
+        )
+        .route(
+            "/llm-proxy/context-requests/:id",
+            post(handlers::context_breakdown::post_context_answer)
+                // An answer is at most 256 KiB (plus its envelope).
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
+                )),
+        )
+}
+
+/// The telemetry badge routes, relative to `/api/v1`
+/// (`specs/Public-Telemetry-Badges.md` § "HTTP Endpoints & Caching
+/// Contract", badge milestone M4): the public JSON badge, the signed-in
+/// user's settings and the organization opt-out (`handlers::badges`). Served
+/// on every plane; on the real-hosted one the badge stores run on the badge
+/// service pool. Built in a function of its own, like [`llm_proxy_routes`],
+/// to keep its router temporaries out of `build_app`'s frame.
+#[inline(never)]
+fn telemetry_badge_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/users/:handle/telemetry-badge.json",
+            get(handlers::badges::get_badge_json),
+        )
+        .route(
+            "/user/telemetry-badge-config",
+            get(handlers::badges::get_badge_config).put(handlers::badges::put_badge_config),
+        )
+        .route(
+            "/org/telemetry-badge-settings",
+            get(handlers::badges::get_org_badge_settings)
+                .put(handlers::badges::put_org_badge_settings),
+        )
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`
@@ -4535,6 +4713,14 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/sync/windows",
             get(handlers::account_limits::sync_account_limit_windows),
+        )
+        // The exchange of account standing records (Account-Onboarding.md
+        // § Synchronised, milestone ASC2). `standings` names no account (an
+        // account id always holds `:`), so the static route and the
+        // `{account_id}` pattern never overlap.
+        .route(
+            "/account-limits/standings",
+            post(handlers::account_standings::exchange_account_standings),
         )
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the

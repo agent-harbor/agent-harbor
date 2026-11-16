@@ -172,12 +172,15 @@ async fn lock_issuance_on(conn: &mut sqlx::AnyConnection, key: String) -> Result
             .execute(&mut *conn)
             .await?;
     } else {
-        sqlx::query("UPDATE issued_svids SET revoked_at = revoked_at WHERE 1 = 0")
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(SQLITE_ISSUANCE_WRITER_LOCK).execute(&mut *conn).await?;
     }
     Ok(())
 }
+
+/// A write that changes nothing: on SQLite, the statement that takes the
+/// database's writer for an issuance transaction.
+const SQLITE_ISSUANCE_WRITER_LOCK: &str =
+    "UPDATE issued_svids SET revoked_at = revoked_at WHERE 1 = 0";
 
 /// Every `issued_svids` column, in the order [`issued_svid_from_row`] reads
 /// them.
@@ -419,6 +422,26 @@ impl<'a> IssuedSvidStore<'a> {
         .await
     }
 
+    /// Take SQLite's writer for an issuance transaction that reads before it
+    /// can name the identity to lock ([`Self::lock_identity_on`] needs the
+    /// executor id the issuance row holds). It must be the transaction's
+    /// first statement: a deferred SQLite transaction that read first cannot
+    /// be promoted to a writer while another connection writes, and fails at
+    /// once with `SQLITE_BUSY` (or `SQLITE_BUSY_SNAPSHOT` after that write
+    /// commits), which `busy_timeout` does not wait out (State-Persistence.md
+    /// "Concurrency and Locking"). Taken first, it waits for the writer on
+    /// `busy_timeout`.
+    ///
+    /// On PostgreSQL it does nothing: the identity's advisory lock taken after
+    /// the first read, and the read again under it, serialize the issuance
+    /// under READ COMMITTED.
+    pub async fn lock_writer_on(conn: &mut sqlx::AnyConnection) -> Result<()> {
+        if !conn_is_postgres(conn) {
+            sqlx::query(SQLITE_ISSUANCE_WRITER_LOCK).execute(&mut *conn).await?;
+        }
+        Ok(())
+    }
+
     /// [`Self::lock_identity_on`] for every SVID bound to `tenant`'s session
     /// `session_id`: a session-scoped renewal and the teardown that revokes the
     /// session's identities take it, so a renewal never lands after the
@@ -635,6 +658,36 @@ impl<'a> IssuedSvidStore<'a> {
 
         row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
+
+    /// When `tenant` first issued an SVID to its executor `vm_id` (Unix
+    /// seconds), revoked, expired or not: the instant the machine enrolled in
+    /// that organization. Rows are never deleted, and a rotation or a renewal
+    /// adds a later row, so a machine that reconnects or renews keeps its
+    /// first instant. `None`: the organization never issued that executor an
+    /// SVID. A prepared compute order is verified only by a machine that
+    /// enrolled after a person approved it (FBAL-AREQ9,
+    /// `ah_rest_server::compute_orders`).
+    pub async fn first_issued_at_for_tenant_and_vm(
+        &self,
+        tenant: &str,
+        vm_id: &str,
+    ) -> Result<Option<i64>> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT issued_at
+            FROM issued_svids
+            WHERE tenant = ? AND vm_id = ?
+            ORDER BY issued_at ASC
+            LIMIT 1
+            "#,
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(tenant).bind(vm_id).fetch_optional(self.pool).await?;
+        row.map(|row| row.try_get::<i64, _>("issued_at").map_err(Error::Database))
+            .transpose()
+    }
+
     /// Revoke every unrevoked SVID of `tenant` bound to the session
     /// `session_id` (Executor-Enrollment §3.1.1: a per-session VM's identity
     /// lives no longer than its session). On a caller-owned connection,
@@ -1200,6 +1253,50 @@ mod tests {
 
         let second = store.redeem("vm-1", "tok", 500_001).await.expect("redeem");
         assert_eq!(second, PickupRedeemOutcome::AlreadyConsumed);
+    }
+
+    /// The first issuance of an executor in an organization is its enrollment
+    /// instant: a later rotation, a revocation of the first row and another
+    /// organization's issuance under the same id do not move it.
+    #[tokio::test]
+    async fn first_issuance_is_the_earliest_row_of_that_tenant_and_vm() {
+        let db = open_db().await;
+        let store = IssuedSvidStore::new(db.pool());
+        let row = |serial: &str, tenant: &str, issued_at: i64| IssuedSvidRow {
+            serial_hex: serial.to_string(),
+            tenant: tenant.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: "vm-1".to_string(),
+            spiffe_id: "spiffe://example.test/ah/executor/vm-1".to_string(),
+            issued_at,
+            expires_at: issued_at + 3_600,
+            revoked_at: None,
+            session: None,
+            managed: None,
+        };
+        assert_eq!(
+            store.first_issued_at_for_tenant_and_vm("org-a", "vm-1").await.unwrap(),
+            None,
+            "never issued"
+        );
+        store.record_issued(&row("aa01", "org-a", 2_000)).await.unwrap();
+        store.record_issued(&row("aa02", "org-a", 5_000)).await.unwrap();
+        store.record_issued(&row("bb01", "org-b", 1_000)).await.unwrap();
+        store.revoke_by_serial("aa01", 3_000).await.unwrap();
+        assert_eq!(
+            store.first_issued_at_for_tenant_and_vm("org-a", "vm-1").await.unwrap(),
+            Some(2_000)
+        );
+        assert_eq!(
+            store.first_issued_at_for_tenant_and_vm("org-b", "vm-1").await.unwrap(),
+            Some(1_000)
+        );
+        assert_eq!(
+            store.first_issued_at_for_tenant_and_vm("org-a", "vm-2").await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

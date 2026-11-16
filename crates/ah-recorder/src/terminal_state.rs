@@ -585,10 +585,34 @@ impl MouseEncodingModes {
     }
 }
 
+/// How many lines the live recorder holds above the screen: the cap of
+/// `specs/ah-agent-record.md` section 7.7, which replays of a recording that
+/// must number lines as the live recorder did use too.
+///
+/// It bounds the recorder's memory. A held line costs a few kilobytes at a
+/// wide terminal (the parser keeps every cell with its attributes), so a
+/// session that prints for hours holds tens of megabytes here rather than
+/// growing toward the gigabytes a cap of a million lines allowed. Older output
+/// stays in the recording, where replay reads all of it.
+pub const LIVE_SCROLLBACK_LINES: usize = 10_000;
+
+/// How many lines a replay of a finished recording holds above the screen when
+/// it shows or prints the recording's output: the replay viewer,
+/// `ah agent replay --fast`, branch points and terminal logs.
+///
+/// The live recorder holds only the last [`LIVE_SCROLLBACK_LINES`] lines, and
+/// the recording keeps all of them; these replays are where the older output is
+/// read. They run on demand and end when their output is produced, so they can
+/// afford the larger cap. Absolute line numbers do not depend on the cap
+/// (`specs/ah-agent-record.md` section 7.7), so a moment has the same line here
+/// as in the live recorder.
+pub const REPLAY_SCROLLBACK_LINES: usize = 1_000_000;
+
 impl TerminalState {
-    /// Create a new TerminalState with the given dimensions
+    /// Create a new TerminalState with the given dimensions, holding
+    /// [`LIVE_SCROLLBACK_LINES`] lines above the screen.
     pub fn new(rows: u16, cols: u16) -> Self {
-        TerminalState::new_with_scrollback(rows, cols, 1_000_000)
+        TerminalState::new_with_scrollback(rows, cols, LIVE_SCROLLBACK_LINES)
     }
 
     /// Create a new TerminalState with the given dimensions and scrollback
@@ -2884,6 +2908,14 @@ impl TerminalState {
     /// (Live-Upgrades.md § Generic signals).
     pub fn visible_text(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    /// [`Self::visible_text`] together with the same text with every dim cell
+    /// blank, read at one look ([`crate::screen_snapshot::ScreenText`]): what
+    /// the draft reader needs to tell typed text from a dim suggestion
+    /// (Live-Upgrades.md § Safe checkpoint, "Capture").
+    pub fn visible_texts(&self) -> crate::screen_snapshot::ScreenText {
+        crate::screen_snapshot::ScreenText::of(self.parser.screen())
     }
 
     /// Get the underlying vt100 parser (for advanced operations)

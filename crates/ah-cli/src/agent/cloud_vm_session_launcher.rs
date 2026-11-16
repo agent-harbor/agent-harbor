@@ -1335,7 +1335,7 @@ impl CloudOrchestrator for AsyncSafeCloudOrchestratorDrop {
     }
 }
 
-pub(crate) fn async_safe_cloud_orchestrator<T>(orchestrator: T) -> Arc<dyn CloudOrchestrator>
+pub fn async_safe_cloud_orchestrator<T>(orchestrator: T) -> Arc<dyn CloudOrchestrator>
 where
     T: CloudOrchestrator + Send + Sync + 'static,
 {
@@ -1376,6 +1376,41 @@ pub(crate) fn configured_nomad_addr() -> Option<String> {
     std::env::var("NOMAD_ADDR").ok().filter(|addr| !addr.trim().is_empty())
 }
 
+/// The AWS adapter's configuration: the `[cloud.aws]` launch parameters from
+/// the host's own configuration layers (system, user, environment; never a
+/// workspace's, since they decide what a launch costs and where it runs), and
+/// `AWS_EC2_ENDPOINT`, which points the adapter at a mock EC2 (Moto in the
+/// SC15 mock-cloud lane; unset in production, where the regional endpoint is
+/// computed from the region). A `[cloud.aws]` that does not parse is an
+/// error naming the key, never a launch with a parameter silently dropped.
+pub fn aws_ec2_config_from_host() -> anyhow::Result<ah_cloud_vm::aws::AwsEc2Config> {
+    let host = crate::config::load_host_config()
+        .map(|c| c.resolved_json)
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "host configuration did not load; [cloud.aws] reads as unset");
+            serde_json::Value::Null
+        });
+    aws_ec2_config_from(
+        host.pointer("/cloud/aws").unwrap_or(&serde_json::Value::Null),
+        std::env::var("AWS_EC2_ENDPOINT").ok(),
+    )
+}
+
+/// [`aws_ec2_config_from_host`] over an explicit `[cloud.aws]` table and
+/// endpoint override.
+pub fn aws_ec2_config_from(
+    table: &serde_json::Value,
+    endpoint: Option<String>,
+) -> anyhow::Result<ah_cloud_vm::aws::AwsEc2Config> {
+    let launch = ah_cloud_vm::aws::AwsLaunchOptions::from_config_table(table)
+        .map_err(|e| anyhow::anyhow!("invalid AWS launch configuration: {e}"))?;
+    Ok(ah_cloud_vm::aws::AwsEc2Config {
+        endpoint_override: endpoint.filter(|ep| !ep.trim().is_empty()),
+        launch,
+        ..ah_cloud_vm::aws::AwsEc2Config::default()
+    })
+}
+
 /// Construct the [`CloudOrchestrator`] for a cloud orchestrator id from
 /// the deployment's environment, mirroring
 /// `agent::start::Args::create_vm_orchestrator`'s cloud arm. The `*_ENDPOINT`
@@ -1389,13 +1424,8 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
     let orch: Arc<dyn CloudOrchestrator> = match id {
         "aws-ec2" => {
             use ah_cloud_vm::aws::AwsEc2Orchestrator;
-            let o = match var("AWS_EC2_ENDPOINT") {
-                Ok(ep) if !ep.is_empty() => {
-                    AwsEc2Orchestrator::from_default_chain_with_endpoint(ep)
-                }
-                _ => AwsEc2Orchestrator::from_default_chain(),
-            }
-            .map_err(|e| anyhow::anyhow!("AWS EC2 orchestrator failed to initialize: {e}"))?;
+            let o = AwsEc2Orchestrator::from_default_chain_with_config(aws_ec2_config_from_host()?)
+                .map_err(|e| anyhow::anyhow!("AWS EC2 orchestrator failed to initialize: {e}"))?;
             async_safe_cloud_orchestrator(o)
         }
         "gcp-compute" => {
@@ -1544,6 +1574,28 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
     Ok(orch)
 }
 
+/// Resolves a cloud orchestrator id to its adapter.
+pub type CloudOrchestratorResolver =
+    Arc<dyn Fn(&str) -> anyhow::Result<Arc<dyn CloudOrchestrator>> + Send + Sync>;
+
+/// The orchestrator ids whose guests call back over the public internet, so
+/// their launches derive the guest's server and fleet URLs from
+/// `cloud.public-address` and carry the derived server TLS pin
+/// ([`crate::agent::cloud_callbacks`]). NSP9 brings the AWS adapter there; the
+/// other public-cloud adapters join when their own adapter work does
+/// (`specs/Cloud-VM-Adapters.md` § "The in-tree AWS EC2 adapter").
+pub const PUBLIC_CALLBACK_ORCHESTRATOR_IDS: &[&str] = &["aws-ec2"];
+
+/// Where a daemon cloud launcher's callback settings come from.
+#[derive(Clone)]
+enum CallbackSettingsSource {
+    /// The host configuration, read per launch, with the fleet listener's
+    /// certificate.
+    Host(crate::agent::cloud_callbacks::ServerLeafCertificate),
+    /// Fixed settings (tests and embedders that hold their own).
+    Fixed(crate::agent::cloud_callbacks::CloudCallbackSettings),
+}
+
 /// Daemon-installed cloud launcher: resolves the right
 /// [`CloudOrchestrator`] for `spec.vm_orchestrator` from the environment
 /// at launch time and delegates to a [`CloudVmSessionLauncher`]. The
@@ -1553,6 +1605,8 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
 pub struct DaemonCloudVmSessionLauncher {
     pool: AnyPool,
     identity: LeaseIdentity,
+    callbacks: CallbackSettingsSource,
+    resolver: CloudOrchestratorResolver,
     /// **M7**: the deployment's multi-cloud placement fleet + budget signal.
     /// When non-empty, every per-launch [`CloudVmSessionLauncher`] is built via
     /// [`CloudVmSessionLauncher::with_placement`] so [`PlacementPolicy`] runs in
@@ -1584,7 +1638,54 @@ impl DaemonCloudVmSessionLauncher {
             pool,
             identity,
             fleet,
+            callbacks: CallbackSettingsSource::Host(Default::default()),
+            resolver: Arc::new(resolve_cloud_orchestrator),
         })
+    }
+
+    /// The daemon's launcher: placement fleet from the environment, callback
+    /// settings from the host configuration, and the guests' server TLS pin
+    /// derived from `server_leaf`, the certificate this process's fleet
+    /// listener serves.
+    pub fn with_server_leaf(
+        pool: AnyPool,
+        identity: LeaseIdentity,
+        server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            identity,
+            fleet: PlacementFleetConfig::from_env(),
+            callbacks: CallbackSettingsSource::Host(server_leaf),
+            resolver: Arc::new(resolve_cloud_orchestrator),
+        })
+    }
+
+    /// A launcher with fixed callback settings and its own orchestrator
+    /// resolver (no placement fleet), for callers that hold both.
+    pub fn with_settings(
+        pool: AnyPool,
+        identity: LeaseIdentity,
+        callbacks: crate::agent::cloud_callbacks::CloudCallbackSettings,
+        resolver: CloudOrchestratorResolver,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            identity,
+            fleet: PlacementFleetConfig::default(),
+            callbacks: CallbackSettingsSource::Fixed(callbacks),
+            resolver,
+        })
+    }
+
+    /// The callback settings for the next launch.
+    fn callback_settings(&self) -> crate::agent::cloud_callbacks::CloudCallbackSettings {
+        match &self.callbacks {
+            CallbackSettingsSource::Host(leaf) => {
+                crate::agent::cloud_callbacks::CloudCallbackSettings::from_host(leaf.clone())
+            }
+            CallbackSettingsSource::Fixed(settings) => settings.clone(),
+        }
     }
 }
 
@@ -1605,16 +1706,16 @@ impl DaemonCloudVmSessionLauncher {
             ));
         }
         let orchestrator_id = spec.vm_orchestrator.clone();
-        let orchestrator =
-            tokio::task::spawn_blocking(move || resolve_cloud_orchestrator(&orchestrator_id))
-                .await
-                .map_err(|e| format!("cloud orchestrator resolver task failed: {e}"))?
-                .map_err(|e| {
-                    format!(
-                        "resolving cloud orchestrator '{}': {e}",
-                        spec.vm_orchestrator
-                    )
-                })?;
+        let resolver = self.resolver.clone();
+        let orchestrator = tokio::task::spawn_blocking(move || resolver(&orchestrator_id))
+            .await
+            .map_err(|e| format!("cloud orchestrator resolver task failed: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "resolving cloud orchestrator '{}': {e}",
+                    spec.vm_orchestrator
+                )
+            })?;
         // M7: when the deployment configured a multi-cloud placement fleet,
         // build the per-launch launcher via `with_placement` so the
         // `PlacementPolicy` actually runs in production (the `compute_placement`
@@ -1642,7 +1743,23 @@ impl DaemonCloudVmSessionLauncher {
 
 #[async_trait]
 impl VmSessionLauncher for DaemonCloudVmSessionLauncher {
+    /// A public-cloud launch first derives its guest's callback URLs and
+    /// server TLS pin ([`crate::agent::cloud_callbacks::derive_cloud_callbacks`]);
+    /// a launch it refuses never reaches the outbox, so nothing is created.
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        if PUBLIC_CALLBACK_ORCHESTRATOR_IDS.contains(&spec.vm_orchestrator.as_str()) {
+            let derived = crate::agent::cloud_callbacks::derive_cloud_callbacks(
+                spec,
+                &self.callback_settings(),
+            )?;
+            info!(
+                vm_id = %derived.vm_name,
+                server_url = %derived.server_url,
+                fleet_url = ?derived.fleet_url,
+                "cloud launch: guest callbacks derived from the configured public address"
+            );
+            return self.launcher_for(&derived).await?.launch(&derived).await;
+        }
         self.launcher_for(spec).await?.launch(spec).await
     }
 

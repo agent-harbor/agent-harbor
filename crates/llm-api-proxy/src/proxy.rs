@@ -8726,6 +8726,30 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(error["limit"], 0.3);
         assert_eq!(error["spent"], 0.4);
         assert_eq!(error["sessionId"], SESSION);
+        // The structured body carries exactly these fields: a missing or an
+        // extra field is a wire-contract change, not a detail.
+        let mut keys: Vec<&str> = error
+            .as_object()
+            .expect("the error is a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "campaignId",
+                "code",
+                "limit",
+                "message",
+                "scope",
+                "sessionId",
+                "spent",
+                "type",
+                "unit",
+                "window"
+            ]
+        );
 
         // The ledger holds exactly turn 1, at its exact microdollar cost.
         let store = ah_local_db::SpendLedgerStore::new(database.pool());

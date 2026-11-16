@@ -1470,7 +1470,7 @@ pub fn init_with(
         // A bare init: the marker and nothing else.
         let marker = template::plan_marker(&root, args.name.as_deref())?;
         if !args.dry_run {
-            template::write_marker(&root, &marker)?;
+            template::write_marker(&root, &marker, template::Anchor::CreateIfMissing)?;
         }
         let verb = match (&marker, args.dry_run) {
             (template::MarkerPlan::Create { .. }, true) => "Would create",
@@ -1504,7 +1504,13 @@ pub fn init_with(
         credentials: probe,
         pins,
     };
-    let (plan, report) = template::plan_and_apply(&context, &root, &request, args.dry_run)?;
+    let (plan, report) = template::plan_and_apply(
+        &context,
+        &root,
+        &request,
+        args.dry_run,
+        template::Anchor::CreateIfMissing,
+    )?;
     if args.json {
         writeln!(
             out,
@@ -2987,11 +2993,28 @@ mod tests {
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         )
         .unwrap();
+        // Every connector a built-in template recommends is built in since
+        // M6, so an installed template recommends one no store holds
+        // (`acme-clm-legal`).
+        let template = store_root.path().join("acme-legal-desk");
+        std::fs::create_dir_all(&template).unwrap();
+        std::fs::write(
+            template.join("extension.toml"),
+            "name = \"acme-legal-desk\"\nversion = \"1.0.0\"\ndescription = \"legal desk\"\n\
+             categories = [\"workspace-template\"]\n\n[workspace_template]\n\
+             autonomy_mode = \"department-owner\"\n\
+             recommended_connectors = [\"stripe-finance\", \"acme-clm-legal\"]\n\n\
+             [[workspace_template.roles]]\nid = \"legal_owner\"\ntitle = \"Legal owner\"\n\
+             department = \"legal\"\ngrants = [\"legal.approve\"]\n\n\
+             [workspace_template.escalation]\ndefault = [\"legal_owner\"]\n\
+             \"legal.approve\" = [\"legal_owner\"]\n",
+        )
+        .unwrap();
         let store = template_store(vec![store_root.path().to_path_buf()]);
 
         let dir = tempfile::tempdir().unwrap();
-        let args = init_args("solo-full-company", |a| {
-            a.with = vec!["stripe-finance".into(), "mercury-brex-treasury".into()];
+        let args = init_args("acme-legal-desk", |a| {
+            a.with = vec!["stripe-finance".into(), "acme-clm-legal".into()];
         });
         let output =
             run_init_with(&args, dir.path(), &store, &Provenance::default()).expect("init");
@@ -3001,7 +3024,7 @@ mod tests {
             Some(true)
         );
         assert!(
-            config["extensions"].get("mercury-brex-treasury").is_none(),
+            config["extensions"].get("acme-clm-legal").is_none(),
             "an uninstalled connector is not enabled"
         );
         let recorded: Vec<&str> = at(&config, &["workspace_template", "connectors"])
@@ -3010,13 +3033,13 @@ mod tests {
             .iter()
             .filter_map(toml::Value::as_str)
             .collect();
-        assert_eq!(recorded, ["mercury-brex-treasury", "stripe-finance"]);
+        assert_eq!(recorded, ["acme-clm-legal", "stripe-finance"]);
         assert!(
             output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
         assert!(
-            output.contains("connector 'mercury-brex-treasury' is not installed"),
+            output.contains("connector 'acme-clm-legal' is not installed"),
             "{output}"
         );
 
@@ -3058,10 +3081,12 @@ mod tests {
              [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         );
+        // `netsuite-accounting` is a connector no store holds (the packaged
+        // finance connectors are built in, so they would resolve).
         install(
             "finance-suite",
             "categories = [\"department-preset\"]\n\
-             depends_on = [\"stripe-finance\", \"quickbooks-accounting\"]\n",
+             depends_on = [\"stripe-finance\", \"netsuite-accounting\"]\n",
         );
         let store = template_store(vec![store_root.path().to_path_buf()]);
 
@@ -3074,7 +3099,7 @@ mod tests {
             .expect_err("a preset with an uninstalled member");
         let message = format!("{error:#}");
         assert!(
-            message.contains("'finance-suite' depends on 'quickbooks-accounting'"),
+            message.contains("'finance-suite' depends on 'netsuite-accounting'"),
             "{message}"
         );
         assert!(message.contains("known Extensions:"), "{message}");
@@ -3083,7 +3108,7 @@ mod tests {
         // Install the missing member: the whole stack is enabled, and the
         // credentials of the connectors in it are reported.
         install(
-            "quickbooks-accounting",
+            "netsuite-accounting",
             "categories = [\"saas-connector\"]\n\n[connector_policy]\ndepartment = \"finance\"\nallowed_egress_hosts = [\"quickbooks.api.intuit.com\"]\nread_only_tools = [\"quickbooks.accounts.list\"]\n",
         );
         let dir = tempfile::tempdir().unwrap();
@@ -3093,7 +3118,7 @@ mod tests {
         for name in [
             "finance-suite",
             "stripe-finance",
-            "quickbooks-accounting",
+            "netsuite-accounting",
             "accounting-operations",
         ] {
             assert_eq!(

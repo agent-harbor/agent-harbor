@@ -5,10 +5,13 @@
 //! (`specs/Manager-Agent.md` § The seed, § Verifying the cached prefix,
 //! method 1, and § Zero-Compaction Rolling Session Restart).
 //!
-//! Each test keeps a real workspace root repository on disk, reads its
-//! Manager context with `ah_manager_agent::seed_source`, renders the seed
-//! with `ah_manager_agent::seed`, and spawns a fresh **Claude Code** session
-//! per event, given the seed, the standing state and the event. What the
+//! Each test keeps a real workspace root repository on disk and builds each
+//! spawn as the server hands it to a mechanism
+//! (`ah_manager_agent::spawn::ManagerContextSource`): the seed, then the
+//! event part with the standing state, the uncommitted work and the event,
+//! whose prompt starts with the shared role prompt as an evaluation prompt
+//! does. It spawns a fresh **Claude Code** session per event, given that
+//! whole prompt. What the
 //! tests assert is what the agent actually sent, off the proxy's request
 //! log: never the cache-read tokens, which a scenario file supplies itself
 //! and which therefore prove nothing about a provider's cache. Only the
@@ -16,10 +19,11 @@
 //!
 //! The session is given its seed as its first prompt, the simplest way to
 //! make one ("a fresh session given the seed"). The properties checked are
-//! the ones every mechanism must produce, whichever the operator picks for
-//! the production `ManagerSessionHost`: the agent's own part of the prefix
-//! (its system prompt and tools) is the same on every spawn; the seed in the
-//! request is the rendered seed, byte for byte; a spawn's seed starts with
+//! the ones every mechanism must produce, whichever is built for an agent
+//! (the mechanism is chosen per agent): the agent's own part of the prefix
+//! (its system prompt and tools) is the same on every spawn; the seed and
+//! the event part in the request are the ones built, byte for byte, the
+//! event part without the role prompt the seed holds; a spawn's seed starts with
 //! the previous spawn's and differs only by what was appended; uncommitted
 //! work travels after the seed and moves into it only when committed; and a
 //! rolling restart starts the seed over from the planned baseline. A mechanism that
@@ -50,10 +54,9 @@ use acp_client_runs_scenario::agent_fork_harness::{
 };
 use acp_client_runs_scenario::agent_types::AgentType as HarnessAgent;
 use ah_config_types::manager::ManagerContextConfig;
-use ah_manager_agent::seed::{
-    JournalItem, JournalWindow, Seed, build_seed, estimate_tokens, render_uncommitted,
-};
+use ah_manager_agent::seed::{JournalItem, JournalWindow, Seed, estimate_tokens};
 use ah_manager_agent::seed_source::read_seed_source;
+use ah_manager_agent::spawn::{ManagerContextSource, ManagerSpawn};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
@@ -129,14 +132,23 @@ impl Workspace {
         Ok(())
     }
 
-    /// The seed, and the uncommitted work the event part carries after it.
-    fn seed(&self, window: JournalWindow) -> Result<(Seed, String)> {
-        let source = read_seed_source(
-            &self.root,
-            &ManagerContextConfig::default(),
-            ROLE_PROMPT.to_string(),
+    /// Spawn `n` as the server builds it: the standing state is rewritten
+    /// first, as a Manager rewrites it in place, and the event's prompt
+    /// starts with the shared role prompt, as an evaluation prompt does.
+    fn spawn(&self, window: JournalWindow, n: usize) -> Result<ManagerSpawn> {
+        self.write(
+            &format!("{JOURNAL}/standing-state.org"),
+            &format!("* Spawn {n}: nothing urgent\n"),
         )?;
-        Ok((build_seed(&source, window), render_uncommitted(&source)))
+        let source = ManagerContextSource {
+            root: self.root.clone(),
+            context: ManagerContextConfig::default(),
+            role_prompt: ROLE_PROMPT.into(),
+            window,
+        };
+        Ok(source.spawn(&format!(
+            "{ROLE_PROMPT}\n\nMANAGER-EVENT-{n}: decide what to do next."
+        ))?)
     }
 }
 
@@ -154,21 +166,11 @@ struct Sent {
     rest: String,
 }
 
-/// Spawn a fresh session for event `n` with `seed`, then the event part
-/// (the standing state, the `uncommitted` work and the event), and return
-/// what its request carried.
-async fn spawn(
-    run: &ForkRun,
-    claude: &ClaudeCli,
-    n: usize,
-    seed: &Seed,
-    uncommitted: &str,
-) -> Result<Sent> {
+/// Spawn a fresh session for event `n` given `spawn`'s whole prompt, and
+/// return what its request carried, checked to be `spawn` byte for byte.
+async fn spawn(run: &ForkRun, claude: &ClaudeCli, n: usize, spawn: &ManagerSpawn) -> Result<Sent> {
     let marker = format!("MANAGER-EVENT-{n}:");
-    let prompt = format!(
-        "{}# Standing state\n\nspawn {n}\n\n{uncommitted}{marker} decide what to do next.",
-        seed.text
-    );
+    let prompt = spawn.prompt();
     let session = uuid::Uuid::new_v4().to_string();
     let answer = claude.turn(&session, true, &prompt).await?;
     ensure!(
@@ -181,7 +183,32 @@ async fn spawn(
         .rev()
         .find(|request| request.text().contains(&marker) && is_turn(request))
         .with_context(|| format!("no captured request carries {marker}"))?;
-    split_at_seed(request)
+    let sent = split_at_seed(request)?;
+    ensure!(
+        sent.seed == spawn.seed.text,
+        "spawn {n} sent a seed other than the built one:\n--- sent\n{}\n--- built\n{}",
+        sent.seed,
+        spawn.seed.text
+    );
+    ensure!(
+        sent.rest == spawn.event_part,
+        "spawn {n} sent an event part other than the built one:\n--- sent\n{}\n--- built\n{}",
+        sent.rest,
+        spawn.event_part
+    );
+    ensure!(
+        sent.rest.starts_with(&format!(
+            "# Standing state\n\n* Spawn {n}: nothing urgent\n"
+        )),
+        "spawn {n}'s event part does not start with its standing state:\n{}",
+        sent.rest
+    );
+    ensure!(
+        !sent.rest.contains(ROLE_PROMPT),
+        "spawn {n} repeated the role prompt after the seed:\n{}",
+        sent.rest
+    );
+    Ok(sent)
 }
 
 /// Whether `request` is a conversation turn on the Manager's model, not a
@@ -258,8 +285,7 @@ async fn e2e_spawns_share_the_seed_prefix_and_differ_only_by_what_was_appended()
     // Spawn 1: the context as committed, one entry.
     workspace.entry(1)?;
     workspace.commit("entry 1")?;
-    let (seed_1, _) = workspace.seed(window)?;
-    let sent_1 = spawn(&run, &claude, 1, &seed_1, "").await?;
+    let sent_1 = spawn(&run, &claude, 1, &workspace.spawn(window, 1)?).await?;
 
     // Spawn 2: an uncommitted entry and an edit to the Workspace Index,
     // which travel after the seed and leave it as spawn 1's.
@@ -268,8 +294,7 @@ async fn e2e_spawns_share_the_seed_prefix_and_differ_only_by_what_was_appended()
         ".ah/workspace-index.md",
         "- agent-harbor: the product\n- infra\n",
     )?;
-    let (seed_2, uncommitted) = workspace.seed(window)?;
-    let sent_2 = spawn(&run, &claude, 2, &seed_2, &uncommitted).await?;
+    let sent_2 = spawn(&run, &claude, 2, &workspace.spawn(window, 2)?).await?;
     ensure!(
         sent_2.seed == sent_1.seed,
         "uncommitted work moved the seed"
@@ -283,25 +308,13 @@ async fn e2e_spawns_share_the_seed_prefix_and_differ_only_by_what_was_appended()
 
     // Spawn 3: both committed, so both are in the seed.
     workspace.commit("entry 2, index")?;
-    let (seed_3, uncommitted) = workspace.seed(window)?;
+    let spawn_3 = workspace.spawn(window, 3)?;
     ensure!(
-        uncommitted.is_empty(),
-        "committed work stayed uncommitted: {uncommitted}"
+        !spawn_3.event_part.contains("# Uncommitted Manager context"),
+        "committed work stayed uncommitted: {}",
+        spawn_3.event_part
     );
-    let sent_3 = spawn(&run, &claude, 3, &seed_3, "").await?;
-
-    for (n, (sent, seed)) in [(&sent_1, &seed_1), (&sent_2, &seed_2), (&sent_3, &seed_3)]
-        .into_iter()
-        .enumerate()
-    {
-        ensure!(
-            sent.seed == seed.text,
-            "spawn {} sent a seed other than the rendered one:\n--- sent\n{}\n--- rendered\n{}",
-            n + 1,
-            sent.seed,
-            seed.text
-        );
-    }
+    let sent_3 = spawn(&run, &claude, 3, &spawn_3).await?;
     for (n, (earlier, later)) in [(&sent_1, &sent_2), (&sent_2, &sent_3)].into_iter().enumerate() {
         let n = n + 1;
         ensure!(
@@ -356,7 +369,7 @@ async fn e2e_spawns_share_the_seed_prefix_and_differ_only_by_what_was_appended()
         from += at + part.len();
     }
     ensure!(
-        !sent_3.seed.contains("Nothing urgent"),
+        !sent_3.seed.contains("nothing urgent"),
         "the standing state is in the seed"
     );
     run.finish().await
@@ -377,12 +390,9 @@ async fn e2e_a_rolling_restart_starts_the_seed_over_from_the_planned_baseline() 
             workspace.write(".ah/workspace-index.md", "- agent-harbor\n- folded\n")?;
         }
         workspace.commit(&format!("entry {n}"))?;
-        let (seed, _) = workspace.seed(window)?;
-        let sent = spawn(&run, &claude, n, &seed, "").await?;
-        ensure!(
-            sent.seed == seed.text,
-            "spawn {n} sent a seed other than the rendered one"
-        );
+        let built = workspace.spawn(window, n)?;
+        let sent = spawn(&run, &claude, n, &built).await?;
+        let seed = built.seed;
         if let Some((last_seed, last_sent)) = &previous {
             ensure!(
                 sent.before_seed == last_sent.before_seed,
@@ -477,4 +487,126 @@ fn check_restart(workspace: &Workspace, seed: &Seed, sent: &Sent, n: usize) -> R
         "a folded delta stayed at {n}"
     );
     Ok(())
+}
+
+/// Technique G (`specs/Manager-Agent.md` § G. Proxy prefix normalization),
+/// against the scenario mock: Claude Code's first request of a session ends
+/// with a `system`-role environment message, which its process fork carries
+/// in another form (2.1.322: a plain string instead of a list of text blocks),
+/// so the fork's prefix leaves the baseline's first request at that point.
+/// The TEST-ONLY normalizer of the proxy
+/// (`llm_api_proxy::manager_prefix_norm_poc`) puts the first request's form
+/// back, after which the baseline's first request is, part for part, a prefix
+/// of the fork's.
+///
+/// The normalizer is applied to the requests the agent really sent, as the
+/// proxy would apply it before forwarding. The mock's answers do not depend on
+/// those bytes, so the result is the request the provider would see. Whether
+/// the provider then reads its cache is measured live only
+/// (`scripts/measure_manager_fork_live.py --normalize`).
+///
+/// Runs with the crate's TEST-ONLY `manager-feed-poc` feature. The dev
+/// shell's Claude Code (2.1.300) has no first-request system message, and the
+/// test then checks that G leaves its fork alone; `AH_TEST_CLAUDE` names
+/// 2.1.322, the version whose re-encoding G restores.
+///
+/// @tag e2e
+#[cfg(feature = "manager-feed-poc")]
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_g_restores_the_first_requests_environment_in_a_claude_fork() -> Result<()> {
+    use ah_agents::agent_fork::matrix::compare_fork_prefix;
+    use llm_api_proxy::manager_prefix_norm_poc::{CLAUDE_FIRST_REQUEST_SYSTEM, Normalizer};
+    let (run, claude) = start("mgr-g-claude").await?;
+    let result = async {
+        let session = uuid::Uuid::new_v4().to_string();
+        let seed = "# Manager seed\n\nJournal entry 1: the build host is healthy.\n\n\
+                    MANAGER-EVENT-1: acknowledge the journal.";
+        let answer = claude.turn(&session, true, seed).await?;
+        ensure!(
+            answer.contains("MANAGER-DECISION-1"),
+            "baseline answered {answer:?}"
+        );
+        let question = "MANAGER-EVENT-2: what does the journal say?";
+        let fork = claude
+            .fork_spec(
+                &session,
+                acp_client_runs_scenario::agent_fork_harness::PARENT_KEY,
+                question,
+                None,
+            )
+            .run()
+            .await?;
+        ensure!(
+            fork.answer.contains("MANAGER-DECISION-2"),
+            "fork answered {:?}",
+            fork.answer
+        );
+
+        let captured = run.captured()?;
+        let first = captured
+            .iter()
+            .find(|request| is_turn(request) && request.text().contains("MANAGER-EVENT-1:"))
+            .context("no captured baseline request")?;
+        let forked = captured
+            .iter()
+            .find(|request| is_turn(request) && request.text().contains("MANAGER-EVENT-2:"))
+            .context("no captured fork request")?;
+        let format = first.format();
+        let trailing_system =
+            first.body.get("messages").and_then(Value::as_array).map_or(0, |messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .take_while(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                    .count()
+            });
+        let raw = compare_fork_prefix(format, &first.body, &answer, question, &forked.body);
+        if trailing_system == 0 {
+            // Claude Code before 2.1.322 (the dev shell's 2.1.300) puts its
+            // environment in the first user message, which a fork replays
+            // unchanged: the prefix already holds and G must change nothing.
+            let mut normalizer = Normalizer::default();
+            let mut first_body = first.body.clone();
+            let mut fork_body = forked.body.clone();
+            let recorded = normalizer.normalize(&mut first_body);
+            let rewritten = normalizer.normalize(&mut fork_body);
+            ensure!(
+                raw.parent_prefix_reproduced && !recorded.changed() && !rewritten.changed(),
+                "without a first-request system message the fork keeps the prefix and G changes \
+                 nothing: {raw:#?} {recorded:?} {rewritten:?}"
+            );
+            return Ok(());
+        }
+        ensure!(
+            !raw.parent_prefix_reproduced,
+            "without G the fork leaves the first request's prefix: {raw:#?}"
+        );
+
+        let mut normalizer = Normalizer::default();
+        let mut first_body = first.body.clone();
+        let mut fork_body = forked.body.clone();
+        let recorded = normalizer.normalize(&mut first_body);
+        ensure!(recorded.recorded == [CLAUDE_FIRST_REQUEST_SYSTEM] && !recorded.changed());
+        let rewritten = normalizer.normalize(&mut fork_body);
+        ensure!(
+            rewritten.rewrote == [CLAUDE_FIRST_REQUEST_SYSTEM],
+            "{rewritten:?}"
+        );
+        let normalized = compare_fork_prefix(format, &first_body, &answer, question, &fork_body);
+        ensure!(
+            normalized.parent_prefix_reproduced
+                && normalized.carries_parent_response
+                && normalized.ends_with_question,
+            "with G the baseline's first request is a prefix of the fork's: {normalized:#?}"
+        );
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => run.finish().await,
+        Err(error) => {
+            let kept = run.keep().await;
+            Err(error.context(format!("run directory kept at {}", kept.display())))
+        }
+    }
 }

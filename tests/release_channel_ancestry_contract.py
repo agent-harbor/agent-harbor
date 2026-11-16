@@ -19,6 +19,21 @@ checkout is clean:
   the `agents`-only commit. Negative control: a commit on `stable` passes with
   both lists. It also fails for a dirty checkout, a shallow clone and an
   unfetched release ref, so missing data never reads as "on a release ref";
+* the check job's checkout is deterministic on a persistent self-hosted
+  runner (`release_check_ignores_stale_submodule_worktrees`). actions/checkout
+  without `submodules:` cleans and resets the superproject only, so a
+  workspace reused from an earlier job keeps that job's submodule worktrees at
+  whatever commits it left them, and `--require-clean` then reports
+  ` M platform` for a submodule this job never checked out (release dry run
+  43763516415 on agent-harbor-001;
+  issues/2026-11-16-the-release-ref-check-fails-on-a-persistent-runner-whose-workspace-keeps-another-jobs-submodule-worktrees.org).
+  Every step between the checkout and the ancestry step is EXECUTED, exactly
+  as the workflow writes it, in a checkout whose submodule worktree an earlier
+  "job" left at a non-pinned commit with untracked files in it, after the
+  superproject-only clean and reset actions/checkout performs: the job must
+  pass. Negative controls: a modified superproject file and a moved gitlink
+  in the superproject's index still fail, so the normalisation does not hide
+  a changed submodule pin of the commit being released;
 * the tracked `release-refs.toml` is the interim list, and the script's
   strict reader agrees with a real TOML parser on it, and refuses malformed
   files;
@@ -58,6 +73,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 SCRIPT_PATH = "scripts/check-release-ref-ancestry.sh"
+# Run by the check job right after its checkout: it removes the submodule
+# worktrees an earlier job left in a reused workspace.
+NORMALISE_PATH = "scripts/deinit-unrequested-submodules.sh"
 REFS_PATH = "release-refs.toml"
 
 CHECK_JOB = "release-ref-check"
@@ -152,6 +170,31 @@ def ancestry_step_script(workflow: dict[str, Any]) -> str:
         "the ancestry step must run after the checkout",
     )
     return script
+
+
+def check_job_steps(workflow: dict[str, Any]) -> list[str]:
+    """The `run:` of every step from the check job's checkout up to and
+    including its ancestry step, in order: what a run executes against the
+    checkout before the verdict. Each must be a `run:` step."""
+    check = (workflow.get("jobs") or {})[CHECK_JOB]
+    steps = check.get("steps") or []
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    submodules = (checkout.get("with") or {}).get("submodules", "false")
+    require(
+        submodules == "false",
+        f"`{CHECK_JOB}`'s checkout must not check out submodules (it needs "
+        f"neither them nor their token), found `submodules: {submodules}`",
+    )
+    start = steps.index(checkout) + 1
+    end = next(i for i, s in enumerate(steps) if SCRIPT_PATH in str(s.get("run", "")))
+    between = steps[start : end + 1]
+    for step in between:
+        require(
+            "run" in step and "uses" not in step and "if" not in step,
+            f"`{CHECK_JOB}`: every step between the checkout and the ancestry step "
+            f"must be an unconditional `run:` step, found {step}",
+        )
+    return [str(step["run"]) for step in between]
 
 
 def check_job_graph(workflow: dict[str, Any]) -> None:
@@ -316,6 +359,133 @@ def check_ancestry_step(script: str, script_text: str) -> None:
             # An unfetched release ref fails instead of being skipped.
             git(checkout, "update-ref", "-d", "refs/remotes/origin/dev")
             expect(run_step(script, checkout, repos.base), False, f"{label}: unfetched ref")
+
+
+def git_file(cwd: Path, *args: str) -> str:
+    """git with the file transport allowed for submodules, which git 2.38.1+
+    refuses by default (CVE-2022-39253); only the test's local fixtures use it."""
+    return git(cwd, "-c", "protocol.file.allow=always", *args)
+
+
+def run_job_steps(scripts: list[str], checkout: Path, commit: str) -> subprocess.CompletedProcess[str]:
+    """Run `scripts` in order in `checkout`, as the runner runs the job's
+    steps (each with `bash -e -o pipefail`), stopping at the first failure."""
+    result: subprocess.CompletedProcess[str] | None = None
+    for index, script in enumerate(scripts):
+        step = checkout.parent / f"{checkout.name}-job-step-{index}.sh"
+        step.write_text(script, encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(step)],
+            cwd=checkout,
+            env={**os.environ, **GIT_ENV, "GITHUB_SHA": commit},
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if result.returncode != 0:
+            break
+    require(result is not None, "no job steps to run")
+    return result
+
+
+def reuse_workspace(checkout: Path, commit: str) -> None:
+    """What actions/checkout@v5 does to an existing workspace (its
+    git-directory-helper `prepareExistingDirectory` and the checkout that
+    follows, https://github.com/actions/checkout/blob/v5/src/git-directory-helper.ts):
+    `git clean -ffdx` and `git reset --hard HEAD` in the superproject only,
+    then a forced detached checkout of the commit. Submodule worktrees are not
+    touched without `submodules:`."""
+    git(checkout, "clean", "-ffdx")
+    git(checkout, "reset", "--hard", "HEAD")
+    git(checkout, "checkout", "--quiet", "--force", "--detach", commit)
+
+
+def check_stale_submodule_worktree(job_scripts: list[str], files: dict[str, str]) -> None:
+    """The check job passes in a workspace an earlier job left with a
+    submodule worktree at another commit, and still fails for a dirty
+    superproject or a moved gitlink."""
+    with tempfile.TemporaryDirectory(prefix="release-ancestry-submodule-") as tmp_name:
+        tmp = Path(tmp_name)
+        sub_seed = tmp / "sub-seed"
+        sub_seed.mkdir()
+        git(sub_seed, "init", "--quiet", "--initial-branch=main")
+        (sub_seed / "a.txt").write_text("pinned\n", encoding="utf-8")
+        git(sub_seed, "add", "-A")
+        git(sub_seed, "commit", "--quiet", "-m", "pinned")
+        pinned = git(sub_seed, "rev-parse", "HEAD")
+        (sub_seed / "a.txt").write_text("newer\n", encoding="utf-8")
+        git(sub_seed, "commit", "--quiet", "-am", "newer")
+        newer = git(sub_seed, "rev-parse", "HEAD")
+        sub_origin = tmp / "sub.git"
+        git(tmp, "clone", "--quiet", "--bare", str(sub_seed), str(sub_origin))
+
+        seed = tmp / "seed"
+        seed.mkdir()
+        git(seed, "init", "--quiet", "--initial-branch=stable")
+        for path, text in files.items():
+            target = seed / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+            if path.endswith(".sh"):
+                target.chmod(0o755)
+        (seed / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+        git_file(seed, "submodule", "add", "--quiet", sub_origin.as_uri(), "platform")
+        git(seed / "platform", "checkout", "--quiet", pinned)
+        git(seed, "add", "-A")
+        git(seed, "commit", "--quiet", "-m", "base with a submodule")
+        base = git(seed, "rev-parse", "HEAD")
+        git(seed, "branch", "dev")
+        git(seed, "branch", "agents")
+        origin = tmp / "origin.git"
+        git(tmp, "clone", "--quiet", "--bare", str(seed), str(origin))
+
+        def fresh(name: str) -> Path:
+            path = tmp / name
+            git(tmp, "clone", "--quiet", "--no-local", origin.as_uri(), str(path))
+            return path
+
+        def stale(name: str) -> Path:
+            """A workspace an earlier recursive-checkout job left with the
+            submodule at a non-pinned commit and with untracked files in it,
+            reused by this job's checkout."""
+            path = fresh(name)
+            git_file(path, "submodule", "update", "--quiet", "--init")
+            git(path / "platform", "checkout", "--quiet", newer)
+            (path / "platform" / "left-by-an-earlier-job.txt").write_text("x\n", encoding="utf-8")
+            reuse_workspace(path, base)
+            return path
+
+        def normalise(path: Path) -> None:
+            """Run the steps before the ancestry step, if there are any: a
+            workflow without them (a mutation) must still reach the negative
+            controls below and be judged by them."""
+            if job_scripts[:-1]:
+                run_job_steps(job_scripts[:-1], path, base)
+
+        # A workspace never used before: the case that always passed.
+        expect(run_job_steps(job_scripts, fresh("fresh"), base), True, "fresh checkout")
+
+        # The failure of dry run 43763516415: a reused workspace whose
+        # submodule worktree is at another commit.
+        expect(
+            run_job_steps(job_scripts, stale("stale"), base),
+            True,
+            "reused workspace with a stale submodule worktree",
+        )
+
+        # Negative control: a modified superproject file still fails.
+        dirty = stale("dirty")
+        normalise(dirty)
+        (dirty / "tracked.txt").write_text("changed\n", encoding="utf-8")
+        expect(run_job_steps(job_scripts[-1:], dirty, base), False, "dirty superproject file")
+
+        # Negative control: a gitlink moved in the superproject's index (a
+        # changed pin of the release commit) still fails.
+        moved = stale("moved")
+        normalise(moved)
+        git(moved, "update-index", "--cacheinfo", f"160000,{newer},platform")
+        expect(run_job_steps(job_scripts[-1:], moved, base), False, "moved submodule pin")
 
 
 # --------------------------------------------------------------------------
@@ -485,6 +655,26 @@ def release_workflow_checks_ancestry_against_release_refs(
     check_ancestry_step(step, script_text)
 
 
+def release_check_ignores_stale_submodule_worktrees(
+    workflow_text: str, script_text: str, normalise_text: str | None
+) -> None:
+    workflow = load(workflow_text)
+    ancestry_step_script(workflow)
+    job_scripts = check_job_steps(workflow)
+    files = {SCRIPT_PATH: script_text, REFS_PATH: refs_file_text(INTERIM_REFS)}
+    if normalise_text is not None:
+        files[NORMALISE_PATH] = normalise_text
+    # Executed first, so that a workflow without the normalisation fails the
+    # way the runner did, not on the shape check below.
+    check_stale_submodule_worktree(job_scripts, files)
+    require(
+        any(NORMALISE_PATH in script for script in job_scripts[:-1]),
+        f"`{CHECK_JOB}` must run {NORMALISE_PATH} after its checkout and before the "
+        "ancestry step: a persistent runner's reused workspace keeps an earlier "
+        "job's submodule worktrees, which the clean-tree check reports",
+    )
+
+
 def mutation_suite(workflow_text: str, script_text: str) -> int:
     """Prove the contract rejects each regression it exists to catch."""
 
@@ -520,8 +710,8 @@ def mutation_suite(workflow_text: str, script_text: str) -> int:
         "check-shallow-checkout": mutate(
             workflow_text,
             "          fetch-depth: 0\n          persist-credentials: false\n\n"
-            "      - name: Check release ref ancestry",
-            "          persist-credentials: false\n\n      - name: Check release ref ancestry",
+            "      # On a persistent runner",
+            "          persist-credentials: false\n\n      # On a persistent runner",
         ),
         "check-swallowed": mutate(
             workflow_text, check_line, check_line.replace('"\n', '" || true\n')
@@ -564,15 +754,65 @@ def mutation_suite(workflow_text: str, script_text: str) -> int:
     return len(cases)
 
 
+def stale_submodule_mutations(workflow_text: str, script_text: str, normalise_text: str) -> int:
+    """Each regression `release_check_ignores_stale_submodule_worktrees`
+    exists to catch must be rejected."""
+    normalise_step = (
+        "      - name: Drop submodule worktrees left by earlier jobs\n"
+        f"        run: {NORMALISE_PATH}\n"
+    )
+    require(normalise_step in workflow_text, "mutation source missing: the normalisation step")
+    # The command line itself, not its mention in the header comment.
+    deinit = "\ngit submodule deinit --all --force\n"
+    require(deinit in normalise_text, f"mutation source missing: {deinit!r}")
+    weakened = script_text.replace("--ignore-submodules=none", "--ignore-submodules=all", 1)
+    require(weakened != script_text, "mutation source missing: --ignore-submodules=none")
+    without_step = workflow_text.replace(normalise_step, "", 1)
+    cases = {
+        # The step is gone: the run of 43763516415.
+        "no-normalisation-step": (without_step, script_text, normalise_text),
+        # The step runs but neither deinitializes nor checks what is left.
+        "normalisation-is-a-no-op": (workflow_text, script_text, "#!/usr/bin/env bash\ntrue\n"),
+        # The step deinitializes nothing, and only its own guard notices.
+        "normalisation-skips-deinit": (
+            workflow_text, script_text, normalise_text.replace(deinit, "\ntrue\n", 1)
+        ),
+        # The clean check ignores submodules instead of the job normalising
+        # them, which also hides a moved pin of the release commit.
+        "check-ignores-submodules-instead": (without_step, weakened, normalise_text),
+        # The same weakening alongside the normalisation.
+        "check-ignores-submodules": (workflow_text, weakened, normalise_text),
+    }
+    survivors = []
+    for name, (workflow, script, normalise) in cases.items():
+        try:
+            release_check_ignores_stale_submodule_worktrees(workflow, script, normalise)
+        except ContractError:
+            continue
+        survivors.append(name)
+    require(not survivors, f"negative mutation(s) were accepted: {survivors}")
+    return len(cases)
+
+
 def main() -> int:
     require(shutil.which("git") is not None, "git is required")
     workflow_text = WORKFLOW.read_text(encoding="utf-8")
     script_text = (ROOT / SCRIPT_PATH).read_text(encoding="utf-8")
+    normalise_file = ROOT / NORMALISE_PATH
+    normalise_text = normalise_file.read_text(encoding="utf-8") if normalise_file.exists() else None
     release_workflow_checks_ancestry_against_release_refs(workflow_text, script_text)
     check_refs_file(ROOT / SCRIPT_PATH)
     rejected = mutation_suite(workflow_text, script_text)
     print(
         "release_workflow_checks_ancestry_against_release_refs: passed; "
+        f"{rejected} negative mutations rejected"
+    )
+    release_check_ignores_stale_submodule_worktrees(workflow_text, script_text, normalise_text)
+    require(normalise_text is not None, f"{NORMALISE_PATH} does not exist")
+    assert normalise_text is not None
+    rejected = stale_submodule_mutations(workflow_text, script_text, normalise_text)
+    print(
+        "release_check_ignores_stale_submodule_worktrees: passed; "
         f"{rejected} negative mutations rejected"
     )
     workflows = workflow_texts()

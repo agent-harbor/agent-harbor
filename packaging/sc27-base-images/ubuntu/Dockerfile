@@ -78,53 +78,23 @@ RUN set -eux; \
         curl -fsSL "${INSTALLER_URL}" | bash -s -- --native --yes ;; \
     esac
 
-# Create the SC27-pinned UIDs/groups: ah-enroll (602) and agent (605).
-# The .deb may install these already (depending on packaging policy);
-# we run idempotently here so the image is consistent regardless of
-# what the package post-install hook did.
-RUN set -eux; \
-    if ! getent group ah-enroll >/dev/null; then groupadd -g 602 ah-enroll; fi; \
-    if ! id ah-enroll >/dev/null 2>&1; then \
-        useradd -u 602 -g 602 -d /var/lib/ah -s /usr/sbin/nologin --no-create-home ah-enroll; \
-    fi; \
-    if ! getent group ah-enroll-admin  >/dev/null; then groupadd ah-enroll-admin; fi; \
-    if ! getent group ah-enroll-client >/dev/null; then groupadd ah-enroll-client; fi; \
-    usermod -a -G ah-enroll-admin,ah-enroll-client ah-enroll; \
-    if ! getent group agent >/dev/null; then groupadd -g 605 agent; fi; \
-    if ! id agent >/dev/null 2>&1; then \
-        useradd -u 605 -g 605 -d /home/agent -m -s /bin/bash agent; \
-    fi; \
-    install -d -m 0700 -o ah-enroll -g ah-enroll /var/lib/ah; \
-    install -d -m 0700 -o ah-enroll -g ah-enroll /var/lib/ah/enrollment-daemon
-
-# Let the ah-enrollment-daemon service account run only the internal
-# drop-privs helper as root; that helper immediately switches to the
-# unprivileged agent user before executing codex/claude/etc.
-RUN { \
-        echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTHARBORFS_INTERPOSE_SOCKET AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'; \
-        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah --log-file /dev/null server drop-privs-exec *'; \
-        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *'; \
-    } >/etc/sudoers.d/ah-enroll-agent \
-    && chmod 0440 /etc/sudoers.d/ah-enroll-agent
-
-# Drop in the AH systemd units. We ship our own copies here rather
-# than relying on the .deb's units, so the same image works whether
-# the package's post-install ran systemctl daemon-reload or not.
-# SC31 adds `agentharborfs-daemon.service` for the in-VM AgentHarborFS daemon
-# (closes the SC30 in-VM AgentHarborFS gap).
-COPY ah-server-enrollment-agent.service /etc/systemd/system/
-COPY ah-bootstrap-from-carrier.service /etc/systemd/system/
-COPY agentharborfs-daemon.service /etc/systemd/system/
-
-# Enable the long-lived enrollment-agent unit + the first-boot
-# bootstrap oneshot + the SC31 in-VM AgentHarborFS daemon. The bootstrap
-# oneshot has a ConditionPathExists guard so rebooted containers do
-# not redo bootstrap work; agentharborfs-daemon orders Before= the
-# enrollment-agent so the socket exists by the time
-# InVmLocalServices::execute_agent runs.
-RUN systemctl enable ah-server-enrollment-agent.service \
-        ah-bootstrap-from-carrier.service \
-        agentharborfs-daemon.service
+# The session services: the SC27-pinned ah-enroll (602) and agent (605)
+# accounts, the sudoers bridge ExecuteAgent uses, and the AH systemd units
+# (the enrollment agent, the first-boot bootstrap oneshot and, per SC31, the
+# in-VM AgentHarborFS daemon), installed and enabled. The same script
+# provisions the AWS session base AMI (infra/packer/aws-session-base.pkr.hcl),
+# so the two cannot drift apart. The bootstrap oneshot has a
+# ConditionPathExists guard so rebooted containers do not redo bootstrap
+# work; agentharborfs-daemon orders Before= the enrollment agent so its
+# socket exists by the time InVmLocalServices::execute_agent runs.
+COPY install-ah-session-services.sh \
+     ah-server-enrollment-agent.service \
+     ah-bootstrap-from-carrier.service \
+     agentharborfs-daemon.service \
+     /tmp/ah-session-services/
+RUN AH_INSTALL_AGENTHARBORFS_UNIT=1 \
+        bash /tmp/ah-session-services/install-ah-session-services.sh /tmp/ah-session-services \
+    && rm -rf /tmp/ah-session-services
 
 # Some environments (Incus, kubernetes) launch this image as a
 # container with PID 1 = systemd. Others (docker run) use bash.

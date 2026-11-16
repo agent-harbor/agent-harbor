@@ -42,7 +42,10 @@ It fails (exit 1, one line per problem) unless:
   can state that the bench ran through ah's account selection. An export
   that names no route predates the record and is not checked for it;
 - the markdown next to the JSON has the validity section and a summary row
-  per case, and the README links it.
+  per case, and the README links it. Table rows are compared cell by cell
+  (markdown_rows), so the padding the repository's prettier hook adds to a
+  committed export's tables does not matter, as in check_turn_results and
+  check_stt_prompt_results.
 It prints the first useful event per case, late against early.
 
 With --host-mode m1-mini (the benches run on m1-mini under its everyday
@@ -313,25 +316,41 @@ def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
     return problems
 
 
+def markdown_rows(text: str) -> list[tuple[str, ...]]:
+    """Every markdown table row in `text` as a tuple of its cells, each
+    stripped. The bench writes `| a | b |`; a formatter such as prettier (the
+    repository's pre-commit hook, https://prettier.io/docs/en/rationale.html)
+    pads each cell to its column's width when the export is committed, which
+    changes the spacing but not the cells."""
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("|") and line.endswith("|") and len(line) > 1:
+            rows.append(tuple(cell.strip() for cell in line[1:-1].split("|")))
+    return rows
+
+
 def check_markdown(doc: dict, md: Path, readme: Path, host_mode: str = "m4") -> list[str]:
     if not md.exists():
         return [f"{md.name}: missing"]
     text = md.read_text()
+    rows = markdown_rows(text)
     out = []
     if host_mode == "m1-mini":
         if guard.EVERYDAY_LABEL not in " ".join(text.split()):
             out.append(f"{md.name}: does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
         for r in doc.get("runs") or []:
             sb = brain_bench.fmt((r.get("server_before") or {}).get("loadavg", [None])[0])
-            row = next((ln for ln in text.splitlines() if ln.startswith(f"| {r.get('name')} |")), None)
-            if row is None or f"| {r['load_before']['loadavg'][0]:.2f} / " not in row or f"| {sb} / " not in row:
+            row = next((cells for cells in rows if cells and cells[0] == r.get("name")), None)
+            if (row is None or not any(c.startswith(f"{r['load_before']['loadavg'][0]:.2f} / ") for c in row)
+                    or not any(c.startswith(f"{sb} / ") for c in row)):
                 out.append(f"{md.name}: no row for {r.get('name')} with both hosts' load")
     if "## Validity" not in text:
         out.append(f"{md.name}: no validity section")
     if doc.get("brain_route") == brain_bench.AH_ACP_ROUTE and brain_bench.route_line(doc) not in text:
         out.append(f"{md.name}: does not name the brain route ({brain_bench.AH_ACP_ROUTE})")
     for row in brain_bench.table_rows(doc):
-        if row not in text:
+        if markdown_rows(row)[0] not in rows:
             out.append(f"{md.name}: summary row missing: {row}")
     if not readme.exists() or md.name not in readme.read_text():
         out.append(f"{readme.name}: does not link {md.name}")

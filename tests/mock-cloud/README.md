@@ -9,7 +9,7 @@ APIs that run as **ordinary host processes**:
 
 - **AWS** → [Moto](https://docs.getmoto.org) (a stateful EC2 simulator),
   so `DescribeImages`→`RunInstances` and the UserData round-trip are
-  exercised realistically. Seeded with a tagged `ah-name` AMI.
+  exercised realistically. Seeded with an AMI carrying the `ah-name`, `ah-arch`, `ah-channel` and `ah-version` tags the launcher selects by.
 - **everything else** → wiremock instances seeded from the per-cloud
   mapping corpus in `mappings/<cloud>/`.
 

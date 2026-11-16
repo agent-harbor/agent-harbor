@@ -45,6 +45,12 @@ pub enum Scope {
     BuiltIn,
     /// `/etc/agent-harbor/config.toml` (machine defaults; the lowest file layer).
     System,
+    /// The invoking account's **managed** file: `AH_MANAGED_CONFIG`, else
+    /// `/etc/agent-harbor/users/<account>.toml` (`crate::paths::managed_config_path`).
+    /// Written by a deployment tool (NixOS, Home Manager) for one account,
+    /// never by `ah`; just above System and below every other layer, so the
+    /// user's own file and everything above it still override it.
+    Managed,
     /// Database **organization** layer — the broadest database tier, just above
     /// System and below the team tier. Higher pin-trust: an org pin binds the
     /// team tier.
@@ -85,6 +91,7 @@ impl Scope {
     pub const ALL: &'static [Scope] = &[
         Scope::BuiltIn,
         Scope::System,
+        Scope::Managed,
         Scope::DbOrg,
         Scope::DbTeam,
         Scope::WorkspaceFile,
@@ -166,8 +173,10 @@ impl Scope {
             // cloned. The workspace file is untrusted until its loaded layer
             // proves it is the enrolled revision (see above).
             Scope::Repo | Scope::RepoUser | Scope::WorkspaceFile => Tier::Untrusted,
-            // The invoking user's own per-invocation input.
-            Scope::Env | Scope::CliConfig | Scope::Flags => Tier::InvokingUser,
+            // The invoking user's own per-invocation input. The managed file
+            // is here too: an environment variable can name it, so it can be
+            // no more trusted than the environment that chose it.
+            Scope::Managed | Scope::Env | Scope::CliConfig | Scope::Flags => Tier::InvokingUser,
         }
     }
 
@@ -179,6 +188,7 @@ impl Scope {
         match self {
             Scope::BuiltIn => "built-in",
             Scope::System => "system",
+            Scope::Managed => "managed",
             Scope::DbOrg => "db-org",
             Scope::DbTeam => "db-team",
             Scope::WorkspaceFile => "workspace-file",
@@ -225,6 +235,7 @@ mod scope_tier_tests {
                 | Scope::RepoUser => true,
                 Scope::BuiltIn
                 | Scope::System
+                | Scope::Managed
                 | Scope::DbOrg
                 | Scope::DbTeam
                 | Scope::User
@@ -267,6 +278,9 @@ mod scope_tier_tests {
             // layers assembled from the `ah-local-db` fragments store, and the
             // user's own config file.
             (Scope::System, Tier::Configured),
+            // A deployment tool's per-account file, which an environment
+            // variable may name: no more trusted than that environment.
+            (Scope::Managed, Tier::InvokingUser),
             (Scope::DbOrg, Tier::Configured),
             (Scope::DbTeam, Tier::Configured),
             // The workspace file's BASE tier. Its loaded layer may raise it, but
@@ -286,10 +300,10 @@ mod scope_tier_tests {
             (Scope::CliConfig, Tier::InvokingUser),
             (Scope::Flags, Tier::InvokingUser),
         ];
-        // `Configuration.md` lists thirteen layers. A fourteenth variant fails
+        // `Configuration.md` lists fourteen layers. A fifteenth variant fails
         // this count, and fails `trust_tier`'s wildcard-free `match` at compile
         // time.
-        assert_eq!(expected.len(), 13);
+        assert_eq!(expected.len(), 14);
         // `Scope::ALL` lists exactly these variants, in precedence order.
         let mut listed: Vec<Scope> = expected.iter().map(|(scope, _)| *scope).collect();
         listed.sort();
@@ -306,7 +320,7 @@ mod scope_tier_tests {
             );
         }
         // Enumerated rather than counted, so a variant moving between tiers fails
-        // by name: seven configured, three untrusted, three invoking-user.
+        // by name: seven configured, three untrusted, four invoking-user.
         let by_tier = |want: Tier| {
             expected
                 .iter()
@@ -325,6 +339,7 @@ mod scope_tier_tests {
         assert_eq!(
             by_tier(Tier::InvokingUser),
             vec![
+                "Managed".to_string(),
                 "Env".to_string(),
                 "CliConfig".to_string(),
                 "Flags".to_string()

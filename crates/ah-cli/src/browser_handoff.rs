@@ -13,11 +13,13 @@
 //! [`HandoffBroker`] here turns that request into a notification published
 //! through Notification Routing (`specs/Notification-Routing.md`), carrying
 //! the remote view's URL in `payload.extras.visual_handoff_url`, pauses the
-//! browser instance's idle reaper, and waits for the person's answer. Outside
-//! an agent session it publishes into the local daemon's notification store
-//! and waits there; inside one (`AH_SESSION_TOKEN`), where a sandbox hides
-//! that store, it asks the daemon on the session listener
-//! ([`crate::browser_handoff_daemon`]). The person answers
+//! browser instance's idle reaper, and waits for the person's answer. It
+//! publishes into the local daemon's notification store and waits there. An
+//! agent session never runs this broker: inside one (`AH_SESSION_TOKEN`),
+//! where a sandbox hides that store, `ah browser` sends its script to the
+//! daemon, whose browser host (an unsandboxed `ah browser`,
+//! [`crate::browser_session`]) brokers the handoff here, with the real
+//! remote view and the session named in the request. The person answers
 //! either from the inbox (`POST /api/v1/notifications/{id}/respond`) or with
 //! the remote view's Done / Decline buttons, which the host forwards as
 //! `handoffEvent` notifications and this broker records as the response. The
@@ -34,18 +36,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_automation_sessions::{EntityKind, ProcessRef, Registry, read_process_info};
-use ah_notification_routing::session_handoff::{
-    RaiseSessionHandoff, RemoteViewAnswer, RemoteViewChoice, SessionHandoffStatus,
-    remote_view_press_proof,
-};
 use ah_notification_routing::{
     AttentionKind, BasicNotificationRouter, ContentFormat, NotificationRecipient,
     NotificationStore, RequestHumanAttentionOpts, ResponsePayload, RouterError, SessionTtlGuard,
     SinkRegistry, Urgency, WebUiInboxSink,
 };
-use zeroize::Zeroizing;
 
-use crate::browser_handoff_daemon::DaemonHandoffClient;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -59,7 +55,10 @@ pub(crate) const HANDOFF_EVENT: &str = "handoffEvent";
 pub(crate) const HANDOFF_OUTCOME: &str = "handoffOutcome";
 /// What `sessionEvalScript` tells the host this process can answer, so a
 /// script under an older `ah` fails at once instead of waiting forever.
-pub(crate) const HOST_REQUESTS_CAPABILITY: &[&str] = &[HOST_REQUEST_HUMAN_ATTENTION];
+pub(crate) const HOST_REQUESTS_CAPABILITY: &[&str] = &[
+    HOST_REQUEST_HUMAN_ATTENTION,
+    crate::browser_captcha::HOST_REQUEST_SOLVE_CAPTCHA,
+];
 
 /// `payload.extras` key holding a handoff's measurements.
 pub(crate) const HANDOFF_EXTRAS_KEY: &str =
@@ -341,7 +340,7 @@ impl HandoffParams {
 }
 
 /// The page's host and its URL without query or fragment.
-fn page_site(page_url: Option<&str>) -> (String, String) {
+pub(crate) fn page_site(page_url: Option<&str>) -> (String, String) {
     let Some(parsed) = page_url.and_then(|raw| url::Url::parse(raw).ok()) else {
         return (String::new(), String::new());
     };
@@ -408,46 +407,26 @@ impl SessionTtlGuard for InstanceIdleGuard {
     }
 }
 
-/// The instance's idle reaper, paused for as long as this lives: it resumes
-/// on every exit path, also when the waiting task is aborted at the end of
-/// the run.
-struct PausedReaper(InstanceIdleGuard);
-
-impl PausedReaper {
-    fn new(instance_id: &str) -> Self {
-        let guard = InstanceIdleGuard::new(instance_id);
-        guard.pause_idle_reaper();
-        Self(guard)
-    }
-}
-
-impl Drop for PausedReaper {
-    fn drop(&mut self) {
-        self.0.resume_idle_reaper();
-    }
-}
-
 /// Where a handoff is raised and followed.
 #[derive(Debug, Clone)]
 pub(crate) enum HandoffChannel {
-    /// Outside an agent session: the local daemon's notification store, in
-    /// this database.
+    /// The local daemon's notification store, in this database.
     Store(PathBuf),
-    /// Inside one: the daemon's handoff routes on the session listener, with
-    /// the session's capability token (the store is hidden in a sandbox).
-    Daemon(DaemonHandoffClient),
 }
 
 impl HandoffChannel {
-    /// The channel of this process's environment: the daemon inside a session
-    /// (`AH_SESSION_TOKEN` with `AH_DAEMON_SESSION_URL`), the store
-    /// (`AH_DAEMON_DB_PATH`/`AH_HOME`) otherwise. A session token without a
-    /// listener is an error: a session never falls back to the store.
+    /// The channel of this process's environment: the store
+    /// (`AH_DAEMON_DB_PATH`/`AH_HOME`). Inside an agent session (a session
+    /// token) there is none: the daemon's browser host brokers the session's
+    /// handoffs, and a session never opens the store.
     pub fn from_env() -> Result<Self> {
-        match crate::history_cmd::client::session_credentials_from_env()? {
-            Some((base, token)) => Ok(Self::Daemon(DaemonHandoffClient::new(&base, token)?)),
-            None => Ok(Self::Store(handoff_database_path()?)),
+        if crate::history_cmd::client::session_credentials_from_env()?.is_some() {
+            bail!(
+                "inside an agent session the daemon's browser host raises handoffs; this \
+                 process does not open the notification store"
+            );
         }
+        Ok(Self::Store(handoff_database_path()?))
     }
 }
 
@@ -457,10 +436,18 @@ pub(crate) struct HandoffContext {
     pub instance_id: String,
     pub profile: String,
     pub channel: HandoffChannel,
-    /// The organization of a store-raised handoff (a daemon-raised one is
-    /// raised in the session's).
+    /// The organization the handoff is raised in.
     pub org_id: String,
     pub agent_session_id: Option<String>,
+    /// The agent session this run of the daemon's browser host serves
+    /// (`AH_SESSION_ID` in a daemon-hosted run, which the daemon sets): its
+    /// handoffs name it (`raised_by_session`) and are bounded per session
+    /// (`ah_notification_routing::session_handoff::check_session_handoff_quota`).
+    /// `None` for a person's `ah browser` at the terminal.
+    pub raised_for_session: Option<String>,
+    /// The profile's site modes, for `ah.solveCaptcha`
+    /// (`crate::browser_captcha`): `None` gives no site to a solver.
+    pub site_policy: Option<agent_browser_profiles::SitePolicy>,
 }
 
 impl HandoffContext {
@@ -468,16 +455,51 @@ impl HandoffContext {
     /// environment ([`HandoffChannel::from_env`], `AH_TENANT_ID`,
     /// `AH_SESSION_ID`).
     pub fn from_env(instance_id: &str, profile: &str) -> Result<Self> {
+        let agent_session_id = std::env::var(crate::session_progress::ENV_SESSION_ID)
+            .ok()
+            .filter(|id| !id.trim().is_empty());
         Ok(Self {
             instance_id: instance_id.to_string(),
             profile: profile.to_string(),
             channel: HandoffChannel::from_env()?,
             org_id: handoff_org_id(),
-            agent_session_id: std::env::var(crate::session_progress::ENV_SESSION_ID)
-                .ok()
-                .filter(|id| !id.trim().is_empty()),
+            raised_for_session: agent_session_id
+                .clone()
+                .filter(|_| crate::browser::daemon_hosted_run()),
+            agent_session_id,
+            site_policy: None,
         })
     }
+
+    /// This context with the profile's site modes.
+    pub fn with_site_policy(mut self, policy: agent_browser_profiles::SitePolicy) -> Self {
+        self.site_policy = Some(policy);
+        self
+    }
+}
+
+/// The daemon's attestation key of this helper (`ah browser internal-run`):
+/// its id and 32-byte key, from `AH_BROWSER_HANDOFF_HOST_ID` /
+/// `AH_BROWSER_HANDOFF_HOST_KEY` (`ah_rest_server::handoff_hosts`). Read
+/// once, and taken out of this process's environment at the first call, so
+/// no process this helper starts (its Electron host, the script's renderer)
+/// inherits the key. `None` outside a daemon-hosted run, or when the
+/// variables are malformed.
+pub(crate) fn daemon_host_attestation_key() -> Option<&'static (String, zeroize::Zeroizing<Vec<u8>>)>
+{
+    use ah_rest_server::handoff_hosts::{HELPER_ID_ENV, HELPER_KEY_ENV};
+    static KEY: std::sync::OnceLock<Option<(String, zeroize::Zeroizing<Vec<u8>>)>> =
+        std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let id = std::env::var(HELPER_ID_ENV).ok();
+        let key = std::env::var(HELPER_KEY_ENV).ok().map(zeroize::Zeroizing::new);
+        std::env::remove_var(HELPER_ID_ENV);
+        std::env::remove_var(HELPER_KEY_ENV);
+        let id = id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let key = hex::decode(key?.as_str()).ok().filter(|key| key.len() == 32)?;
+        Some((id, zeroize::Zeroizing::new(key)))
+    })
+    .as_ref()
 }
 
 /// The notification store's database: the local daemon's.
@@ -517,11 +539,6 @@ struct Handoff {
     expect_response: bool,
     record: HandoffRecord,
     notification_id: Option<uuid::Uuid>,
-    /// The remote view's URL (the handoff's secret), kept to prove a press
-    /// relayed from the view to the daemon.
-    view_url: Option<Zeroizing<String>>,
-    /// The broker key the daemon answered a daemon-raised handoff with.
-    broker_key: Option<Zeroizing<String>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -531,6 +548,8 @@ struct BrokerState {
     /// JSON-RPC responses for the host, in order.
     ready: Vec<Value>,
     finalized: bool,
+    /// The `ah.solveCaptcha` decisions under way, stopped at the run's end.
+    captcha_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl BrokerState {
@@ -586,6 +605,9 @@ impl HandoffBroker {
     /// unknown method or invalid parameters), or `None` when the answer will
     /// come from [`Self::take_responses`] once the person is done.
     pub fn on_host_request(&self, id: Value, method: &str, params: Value) -> Option<Value> {
+        if method == crate::browser_captcha::HOST_REQUEST_SOLVE_CAPTCHA {
+            return self.on_solve_captcha(id, params);
+        }
         if method != HOST_REQUEST_HUMAN_ATTENTION {
             return Some(rpc_error(
                 id,
@@ -645,8 +667,6 @@ impl HandoffBroker {
                 expect_response: params.expect_response,
                 record: record.clone(),
                 notification_id: None,
-                view_url: params.visual_handoff_url.clone().map(Zeroizing::new),
-                broker_key: None,
                 task: None,
             });
         }
@@ -667,6 +687,58 @@ impl HandoffBroker {
                     Some("HANDOFF_UNAVAILABLE"),
                 ))
             }
+        }
+    }
+
+    /// `ah.solveCaptcha`: decide, off the Electron worker thread, whether a
+    /// solver provider solves the captcha (`crate::browser_captcha`), and
+    /// answer the host with the solution or the reason it goes to the
+    /// person. A run that ends first drops the decision (the spend ledger
+    /// keeps a reservation made, erring on spending less).
+    fn on_solve_captcha(&self, id: Value, params: Value) -> Option<Value> {
+        if self.lock().finalized {
+            return Some(rpc_error(
+                id,
+                -32602,
+                "ah.solveCaptcha: the run is over",
+                Some("INVALID_ARGUMENT"),
+            ));
+        }
+        let HandoffChannel::Store(database) = &self.context.channel;
+        let context = self.context.clone();
+        let database = database.clone();
+        let state = self.state.clone();
+        let rpc_id = id.clone();
+        let spawned = self.spawn(async move {
+            let provider = tokio::task::spawn_blocking(crate::browser_captcha::configured_provider)
+                .await
+                .unwrap_or_else(|error| Err(format!("loading the configuration: {error}")));
+            let captcha = crate::browser_captcha::CaptchaContext {
+                session_id: context.raised_for_session.clone(),
+                org_id: context.org_id.clone(),
+                database,
+                site_policy: context.site_policy.clone(),
+                provider,
+            };
+            let decision = crate::browser_captcha::decide(&captcha, &params).await;
+            let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.finalized {
+                state.ready.push(rpc_result(rpc_id, decision.to_json()));
+            }
+        });
+        match spawned {
+            Ok(task) => {
+                self.lock().captcha_tasks.push(task);
+                None
+            }
+            Err(error) => Some(rpc_result(
+                id,
+                crate::browser_captcha::CaptchaDecision::HandOff {
+                    reason: crate::browser_captcha::HandOffReason::ProviderUnavailable,
+                    message: format!("{error:#}"),
+                }
+                .to_json(),
+            )),
         }
     }
 
@@ -763,6 +835,9 @@ impl HandoffBroker {
                 return state.handoffs.iter().map(|h| h.record.clone()).collect();
             }
             state.finalized = true;
+            for task in state.captcha_tasks.drain(..) {
+                task.abort();
+            }
             let now = Utc::now();
             let mut pending = Vec::new();
             for handoff in &mut state.handoffs {
@@ -795,7 +870,7 @@ impl HandoffBroker {
             for (id, record) in all {
                 if let Some(id) = id {
                     parts.persist(id, &record).await;
-                    parts.scrub_secret(id, pending.contains(&id)).await;
+                    parts.scrub_secret(id).await;
                 }
             }
             let _ = done_tx.send(());
@@ -839,9 +914,7 @@ struct BrokerParts {
 impl BrokerParts {
     /// The notification store of a store-raised handoff.
     async fn store(&self) -> Result<Arc<NotificationStore>> {
-        let HandoffChannel::Store(database) = &self.context.channel else {
-            bail!("inside a session the notification store is reached only through the daemon");
-        };
+        let HandoffChannel::Store(database) = &self.context.channel;
         let database = database.clone();
         self.store
             .get_or_try_init(|| async move { open_store(&database).await })
@@ -849,86 +922,37 @@ impl BrokerParts {
             .cloned()
     }
 
-    /// The daemon client and the broker key of daemon-raised handoff `id`.
-    fn daemon_and_key(&self, id: uuid::Uuid) -> Option<(&DaemonHandoffClient, Zeroizing<String>)> {
-        let HandoffChannel::Daemon(client) = &self.context.channel else {
-            return None;
-        };
-        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key = state
-            .handoffs
-            .iter()
-            .find(|h| h.notification_id == Some(id))
-            .and_then(|h| h.broker_key.clone())?;
-        Some((client, key))
-    }
-
-    /// The remote view's URL of handoff `id`.
-    fn view_url(&self, id: uuid::Uuid) -> Option<Zeroizing<String>> {
-        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .handoffs
-            .iter()
-            .find(|h| h.notification_id == Some(id))
-            .and_then(|h| h.view_url.clone())
-    }
-
     /// Record the remote view's Done / Decline as the person's answer.
     async fn record_remote_view_press(&self, id: uuid::Uuid, choice: &'static str) -> Result<()> {
-        match &self.context.channel {
-            HandoffChannel::Store(_) => {
-                let store = self.store().await?;
-                ah_notification_routing::record_person_answer(
-                    &store,
-                    &self.registry(&store),
-                    &self.context.org_id,
-                    id,
-                    ResponsePayload::Selection {
-                        choice_id: choice.to_string(),
-                    },
-                    ah_notification_routing::PersonAnswerVia::RemoteView,
-                    "remote_view",
-                )
-                .await?;
-                Ok(())
-            }
-            HandoffChannel::Daemon(_) => {
-                let (client, key) = self
-                    .daemon_and_key(id)
-                    .ok_or_else(|| anyhow!("the handoff was not raised through the daemon"))?;
-                let url = self.view_url(id).ok_or_else(|| anyhow!("the handoff has no view"))?;
-                let answer = RemoteViewAnswer {
-                    choice: if choice == "done" {
-                        RemoteViewChoice::Done
-                    } else {
-                        RemoteViewChoice::Decline
-                    },
-                    press_proof: remote_view_press_proof(id, url.as_str()),
-                };
-                client.remote_view_answer(id, key.as_str(), &answer).await
-            }
-        }
+        let store = self.store().await?;
+        ah_notification_routing::record_person_answer(
+            &store,
+            &self.registry(&store),
+            &self.context.org_id,
+            id,
+            ResponsePayload::Selection {
+                choice_id: choice.to_string(),
+            },
+            ah_notification_routing::PersonAnswerVia::RemoteView,
+            "remote_view",
+        )
+        .await?;
+        Ok(())
     }
 
     /// Withdraw open handoff `id` and its inbox item.
     async fn withdraw(&self, id: uuid::Uuid) {
-        let result = match &self.context.channel {
-            HandoffChannel::Store(_) => match self.store().await {
-                Ok(store) => ah_notification_routing::retract_open_notification(
-                    &store,
-                    &self.registry(&store),
-                    &self.context.org_id,
-                    id,
-                )
-                .await
-                .map(|_| ())
-                .map_err(anyhow::Error::from),
-                Err(error) => Err(error),
-            },
-            HandoffChannel::Daemon(_) => match self.daemon_and_key(id) {
-                Some((client, key)) => client.end(id, key.as_str(), true).await.map(|_| ()),
-                None => Ok(()),
-            },
+        let result = match self.store().await {
+            Ok(store) => ah_notification_routing::retract_open_notification(
+                &store,
+                &self.registry(&store),
+                &self.context.org_id,
+                id,
+            )
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from),
+            Err(error) => Err(error),
         };
         if let Err(error) = result {
             tracing::warn!(%id, error = %format!("{error:#}"), "could not withdraw the handoff request");
@@ -942,25 +966,17 @@ impl BrokerParts {
     }
 
     async fn persist(&self, id: uuid::Uuid, record: &HandoffRecord) {
-        let result = match &self.context.channel {
-            HandoffChannel::Store(_) => match self.store().await {
-                Ok(store) => store
-                    .set_payload_extra(
-                        &self.context.org_id,
-                        id,
-                        HANDOFF_EXTRAS_KEY,
-                        record.to_json(),
-                    )
-                    .await
-                    .map_err(anyhow::Error::from),
-                Err(error) => Err(error),
-            },
-            HandoffChannel::Daemon(_) => match self.daemon_and_key(id) {
-                Some((client, key)) => {
-                    client.measurements(id, key.as_str(), &record.to_json()).await
-                }
-                None => Ok(()),
-            },
+        let result = match self.store().await {
+            Ok(store) => store
+                .set_payload_extra(
+                    &self.context.org_id,
+                    id,
+                    HANDOFF_EXTRAS_KEY,
+                    record.to_json(),
+                )
+                .await
+                .map_err(anyhow::Error::from),
+            Err(error) => Err(error),
         };
         if let Err(error) = result {
             tracing::warn!(%id, error = %format!("{error:#}"), "could not record the handoff's measurements");
@@ -968,25 +984,17 @@ impl BrokerParts {
     }
 
     /// The handoff is over: its view is closed, so its URL (the secret the
-    /// person's answer is bound to) leaves the store. `withdrawn`: a
-    /// daemon-raised handoff already ended with its withdrawal.
-    async fn scrub_secret(&self, id: uuid::Uuid, withdrawn: bool) {
-        let result = match &self.context.channel {
-            HandoffChannel::Store(_) => match self.store().await {
-                Ok(store) => ah_notification_routing::scrub_person_answer_secret(
-                    &store,
-                    &self.context.org_id,
-                    id,
-                )
-                .await
-                .map_err(anyhow::Error::from),
-                Err(error) => Err(error),
-            },
-            HandoffChannel::Daemon(_) if withdrawn => Ok(()),
-            HandoffChannel::Daemon(_) => match self.daemon_and_key(id) {
-                Some((client, key)) => client.end(id, key.as_str(), false).await.map(|_| ()),
-                None => Ok(()),
-            },
+    /// person's answer is bound to) leaves the store.
+    async fn scrub_secret(&self, id: uuid::Uuid) {
+        let result = match self.store().await {
+            Ok(store) => ah_notification_routing::scrub_person_answer_secret(
+                &store,
+                &self.context.org_id,
+                id,
+            )
+            .await
+            .map_err(anyhow::Error::from),
+            Err(error) => Err(error),
         };
         if let Err(error) = result {
             tracing::warn!(%id, error = %format!("{error:#}"), "could not remove the handoff's view URL from the request");
@@ -1061,9 +1069,15 @@ impl BrokerParts {
         };
         if let Some(id) = notification_id {
             self.persist(id, &record).await;
-            self.scrub_secret(id, false).await;
+            self.scrub_secret(id).await;
         }
-        let reply = match outcome.rejection_code() {
+        // A raise the session's bound refused is its own code, so a script
+        // can tell it from an inbox that is not there.
+        let rejection_code = match &result {
+            Err(HandoffWaitError::RateLimited(_)) => Some("HANDOFF_RATE_LIMITED"),
+            _ => outcome.rejection_code(),
+        };
+        let reply = match rejection_code {
             None => rpc_result(
                 rpc_id,
                 json!({
@@ -1079,6 +1093,9 @@ impl BrokerParts {
                     (_, HandoffOutcome::Timeout) => {
                         "nobody took the handoff before it expired".to_string()
                     }
+                    (Err(error @ HandoffWaitError::RateLimited(_)), _) => {
+                        format!("the handoff was not raised: {error}")
+                    }
                     (Err(error), _) => format!("the handoff ended: {error}"),
                     (Ok(_), _) => "the handoff ended".to_string(),
                 };
@@ -1091,97 +1108,71 @@ impl BrokerParts {
         state.ready.push(reply);
     }
 
-    async fn raise_and_wait(
+    /// Check the session's handoff bound and hold it until the caller's
+    /// request is in the store: an exclusive advisory lock (`flock`/
+    /// `LockFileEx`, through `fs2`) on a file beside the store, shared by
+    /// every helper the daemon runs for any session, so two runs of one
+    /// session cannot both pass the check before either inserts. Refused
+    /// raises are audited (`ah_audit` event `handoff_rate_limited`).
+    async fn reserve_session_handoff(
         &self,
-        params: &HandoffParams,
-        initial: HandoffRecord,
-    ) -> std::result::Result<ah_notification_routing::ResolvedNotification, HandoffWaitError> {
-        match &self.context.channel {
-            HandoffChannel::Store(_) => self.raise_and_wait_in_store(params, initial).await,
-            HandoffChannel::Daemon(client) => {
-                self.raise_and_wait_through_daemon(client, params, initial).await
+        store: &Arc<NotificationStore>,
+        session: &str,
+    ) -> std::result::Result<std::fs::File, HandoffWaitError> {
+        use ah_notification_routing::session_handoff::{
+            SessionHandoffQuotaError, check_session_handoff_quota,
+        };
+        let HandoffChannel::Store(database) = &self.context.channel;
+        let lock_path = database
+            .parent()
+            .map(|dir| dir.join(SESSION_HANDOFF_LOCK_FILE))
+            .unwrap_or_else(|| PathBuf::from(SESSION_HANDOFF_LOCK_FILE));
+        let lock = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .with_context(|| format!("opening {}", lock_path.display()))?;
+            fs2::FileExt::lock_exclusive(&file)
+                .with_context(|| format!("locking {}", lock_path.display()))?;
+            Ok(file)
+        })
+        .await
+        .map_err(|error| HandoffWaitError::Store(anyhow!("the handoff lock task failed: {error}")))?
+        .map_err(HandoffWaitError::Store)?;
+        match check_session_handoff_quota(store, &self.context.org_id, session, Utc::now()).await {
+            Ok(()) => Ok(lock),
+            Err(SessionHandoffQuotaError::Exceeded(exceeded)) => {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "handoff_rate_limited",
+                    session_id = %session,
+                    profile = %self.context.profile,
+                    reason = %exceeded,
+                    "a session's handoff request was refused: its bound is reached"
+                );
+                Err(HandoffWaitError::RateLimited(exceeded))
             }
+            Err(SessionHandoffQuotaError::Router(error)) => Err(HandoffWaitError::Router(error)),
         }
     }
 
-    /// Record that handoff `params.handoff_id` was published as `id` (with
-    /// `broker_key`, when the daemon raised it), and return its record.
-    fn note_published(
-        &self,
-        handoff_id: &str,
-        id: uuid::Uuid,
-        broker_key: Option<Zeroizing<String>>,
-    ) -> Option<HandoffRecord> {
+    /// Record that handoff `handoff_id` was published as `id`, and return
+    /// its record.
+    fn note_published(&self, handoff_id: &str, id: uuid::Uuid) -> Option<HandoffRecord> {
         self.with_handoff(handoff_id, |handoff| {
             handoff.notification_id = Some(id);
-            handoff.broker_key = broker_key;
             handoff.record.notification_id = Some(id.to_string());
             handoff.record.clone()
         })
     }
 
-    /// Raise the handoff through the daemon (inside a session) and wait for
-    /// its answer there.
-    async fn raise_and_wait_through_daemon(
-        &self,
-        client: &DaemonHandoffClient,
-        params: &HandoffParams,
-        initial: HandoffRecord,
-    ) -> std::result::Result<ah_notification_routing::ResolvedNotification, HandoffWaitError> {
-        let request = RaiseSessionHandoff {
-            instance_id: self.context.instance_id.clone(),
-            profile: self.context.profile.clone(),
-            kind: params.kind.as_extras_str().to_string(),
-            title: params.title.clone(),
-            body: params.body.clone(),
-            body_format: params.body_format,
-            urgency: params.urgency,
-            expect_response: params.expect_response,
-            response_schema: params.response_schema.clone(),
-            expires_in_secs: params.expires_in_secs,
-            visual_handoff_url: params.visual_handoff_url.clone().unwrap_or_default(),
-            measurements: initial.to_json(),
-        };
-        let _paused = PausedReaper::new(&self.context.instance_id);
-        async {
-            let raised = client.raise(&request).await.map_err(HandoffWaitError::Store)?;
-            let id = raised.notification_id;
-            let key = Zeroizing::new(raised.broker_key);
-            if let Some(record) = self.note_published(&params.handoff_id, id, Some(key.clone())) {
-                // The record now names its notification.
-                self.persist(id, &record).await;
-            }
-            loop {
-                match client.status(id, key.as_str()).await.map_err(HandoffWaitError::Store)? {
-                    SessionHandoffStatus::Pending => continue,
-                    SessionHandoffStatus::Answered {
-                        notification,
-                        response,
-                        responded_via_sink,
-                        responded_at,
-                    } => {
-                        return Ok(ah_notification_routing::ResolvedNotification {
-                            notification: *notification,
-                            response,
-                            responded_via_sink,
-                            responded_at,
-                        });
-                    }
-                    SessionHandoffStatus::Timeout => {
-                        return Err(HandoffWaitError::Router(RouterError::Timeout(id)));
-                    }
-                    SessionHandoffStatus::Cancelled { reason } => {
-                        return Err(HandoffWaitError::Router(RouterError::Cancelled(reason)));
-                    }
-                }
-            }
-        }
-        .await
-    }
-
-    /// Raise the handoff in the notification store (outside a session) and
-    /// wait for its answer there.
-    async fn raise_and_wait_in_store(
+    /// Raise the handoff in the notification store and wait for its answer
+    /// there. A run of the daemon's browser host for an agent session names
+    /// the session in the request (`raised_by_session`) from the insert that
+    /// creates it, so the session can list it.
+    async fn raise_and_wait(
         &self,
         params: &HandoffParams,
         initial: HandoffRecord,
@@ -1211,15 +1202,52 @@ impl BrokerParts {
         let guard = InstanceIdleGuard::new(&self.context.instance_id);
         let parts = self.clone();
         let handoff_id = params.handoff_id.clone();
-        ah_notification_routing::request_human_attention_via_store(
+        // A session's handoffs are bounded (open at once and per hour), the
+        // check serialized with the insert across the session's helpers; the
+        // reservation is released once the request is in the store.
+        let reservation = match self.context.raised_for_session.as_deref() {
+            Some(session) => Some(self.reserve_session_handoff(&store, session).await?),
+            None => None,
+        };
+        let mut extras = serde_json::Map::new();
+        if let Some(session) = self.context.raised_for_session.as_deref() {
+            extras.insert(
+                ah_notification_routing::session_handoff::RAISED_BY_SESSION_EXTRAS_KEY.to_string(),
+                Value::String(session.to_string()),
+            );
+            // Binds the request to this helper, which the daemon started:
+            // its proxy of the view forwards only for a request whose
+            // attestation verifies against a helper it is running
+            // (`ah_rest_server::handoff_hosts`).
+            if let (Some((id, key)), Some(view)) = (
+                daemon_host_attestation_key(),
+                params.visual_handoff_url.as_deref(),
+            ) {
+                extras.insert(
+                    ah_notification_routing::session_handoff::RAISED_BY_HOST_EXTRAS_KEY.to_string(),
+                    serde_json::json!({
+                        "id": id,
+                        "mac": ah_notification_routing::session_handoff::host_attestation(
+                            key,
+                            &self.context.org_id,
+                            session,
+                            view,
+                        ),
+                    }),
+                );
+            }
+        }
+        ah_notification_routing::request_human_attention_via_store_with_extras(
             &router,
             handoff_recipient(&self.context.org_id),
             opts,
+            extras,
             Some(&guard),
             STORE_POLL_INTERVAL,
             move |notification| {
+                drop(reservation);
                 let id = notification.id;
-                let record = parts.note_published(&handoff_id, id, None);
+                let record = parts.note_published(&handoff_id, id);
                 let record = record.unwrap_or(initial);
                 // The measurements are in the request from the start; the
                 // wait below does not block on this write.
@@ -1235,6 +1263,9 @@ impl BrokerParts {
 enum HandoffWaitError {
     #[error("{0:#}")]
     Store(anyhow::Error),
+    /// The session's handoff bound was reached; nothing was raised.
+    #[error(transparent)]
+    RateLimited(ah_notification_routing::session_handoff::SessionHandoffQuotaExceeded),
     #[error(transparent)]
     Router(RouterError),
     #[error(
@@ -1242,6 +1273,10 @@ enum HandoffWaitError {
     )]
     NotThePerson(ah_notification_routing::PersonAnswerError),
 }
+
+/// The lock file, beside the notification store, that serializes a session's
+/// handoff bound check with its insert ([`BrokerParts::reserve_session_handoff`]).
+const SESSION_HANDOFF_LOCK_FILE: &str = "browser-handoff-quota.lock";
 
 /// The path segment of a remote view's URL that precedes its token
 /// (`http://127.0.0.1:<port>/handoff/<64 hex>`, `remote-view.ts`).
@@ -1311,23 +1346,21 @@ pub(crate) struct HandoffQuery {
     pub limit: u32,
 }
 
-/// The recorded handoffs, newest first, through this process's channel
-/// ([`HandoffChannel::from_env`]): inside a session, the handoffs the session
-/// raised, from the daemon; outside one, every handoff in the store.
+/// The recorded handoffs, newest first: inside a session, the handoffs the
+/// daemon's browser host raised for the session, from the daemon; outside
+/// one, every handoff in the store.
 pub(crate) async fn load_handoffs_from_env(query: &HandoffQuery) -> Result<Vec<HandoffRecord>> {
-    match HandoffChannel::from_env()? {
-        HandoffChannel::Store(database) => load_handoffs(&database, &handoff_org_id(), query).await,
-        HandoffChannel::Daemon(client) => {
-            let site = query.site.as_deref().map(|s| s.trim_end_matches('.').to_ascii_lowercase());
-            Ok(client
-                .list(query.since, query.limit)
-                .await?
-                .into_iter()
-                .filter_map(|value| serde_json::from_value::<HandoffRecord>(value).ok())
-                .filter(|record| site.as_deref().is_none_or(|site| record.site == site))
-                .collect())
-        }
-    }
+    let Some(client) = crate::browser_session::SessionBrowserClient::from_env()? else {
+        return load_handoffs(&handoff_database_path()?, &handoff_org_id(), query).await;
+    };
+    let site = query.site.as_deref().map(|s| s.trim_end_matches('.').to_ascii_lowercase());
+    Ok(client
+        .list_handoffs(query.since, query.limit)
+        .await?
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<HandoffRecord>(value).ok())
+        .filter(|record| site.as_deref().is_none_or(|site| record.site == site))
+        .collect())
 }
 
 /// The recorded handoffs, newest first, read from the notification store at
@@ -1345,10 +1378,18 @@ pub(crate) async fn load_handoffs(
         since: query.since,
         until: None,
         state: None,
+        open_only: false,
         kind: Some(ah_notification_routing::NotificationKindMatcher::AnyOf(
             ah_notification_routing::session_handoff::HANDOFF_KINDS.to_vec(),
         )),
-        limit: Some(query.limit),
+        // The site is a `payload.extras` key the store cannot select on, so
+        // read a wider page of handoff rows and apply `limit` after the site
+        // filter: otherwise newer handoffs of other sites would use it up.
+        limit: Some(if query.site.is_some() {
+            ah_notification_routing::session_handoff::MAX_LIST_SCAN_ROWS.max(query.limit)
+        } else {
+            query.limit
+        }),
     };
     let notifications = store
         .list_notifications(org_id, &handoff_recipient(org_id), &filters)
@@ -1362,6 +1403,7 @@ pub(crate) async fn load_handoffs(
             serde_json::from_value::<HandoffRecord>(value).ok()
         })
         .filter(|record| site.as_deref().is_none_or(|site| record.site == site))
+        .take(usize::try_from(query.limit).unwrap_or(usize::MAX))
         .collect())
 }
 
@@ -1486,6 +1528,8 @@ mod tests {
             channel: HandoffChannel::Store(tmp.path().join("daemon.sqlite")),
             org_id: "org-test".to_string(),
             agent_session_id: None,
+            raised_for_session: None,
+            site_policy: None,
         }
     }
 
@@ -1987,5 +2031,206 @@ mod tests {
             params(json!({ "handoffId": "hra-2" })),
         );
         assert!(late.is_some());
+    }
+
+    /// A row in the store addressed as a handoff is: to the `operator` role,
+    /// with `extras` as given.
+    async fn insert_row(
+        store: &NotificationStore,
+        kind: ah_notification_routing::NotificationKind,
+        extras: Value,
+    ) -> ah_notification_routing::Notification {
+        store
+            .create_notification(
+                "org-test",
+                &ah_notification_routing::NewNotification {
+                    recipient: handoff_recipient("org-test"),
+                    kind,
+                    urgency: Urgency::High,
+                    source: ah_notification_routing::NotificationSource::Infrastructure {
+                        component: "tests".to_string(),
+                    },
+                    trust: ah_notification_routing::Trust::Substrate,
+                    payload: ah_notification_routing::NotificationPayload {
+                        title: "row".to_string(),
+                        body: None,
+                        body_format: ContentFormat::Text,
+                        attachments: vec![],
+                        extras,
+                    },
+                    expect_response: true,
+                    response_schema: None,
+                    expires_at: None,
+                    correlation_id: None,
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .expect("insert")
+    }
+
+    fn stored_record(handoff_id: &str, site: &str) -> Value {
+        let mut record = record_at(Utc::now());
+        record.handoff_id = handoff_id.to_string();
+        record.site = site.to_string();
+        json!({ HANDOFF_EXTRAS_KEY: record.to_json() })
+    }
+
+    /// Regression: `ah browser handoffs list` read `limit` rows of the role
+    /// and only then kept the handoff kinds and the `--site`, so newer
+    /// notifications of other kinds, or other sites' handoffs, hid the ones
+    /// asked for.
+    #[test]
+    fn handoff_listing_applies_its_limit_after_the_kind_and_site_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let database = tmp.path().join("daemon.sqlite");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let store = open_store(&database).await.unwrap();
+            insert_row(
+                &store,
+                ah_notification_routing::NotificationKind::AutomationCaptcha,
+                stored_record("hra-a", "a.localhost"),
+            )
+            .await;
+            for n in 0..3 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                insert_row(
+                    &store,
+                    ah_notification_routing::NotificationKind::AutomationCaptcha,
+                    stored_record(&format!("hra-b{n}"), "b.localhost"),
+                )
+                .await;
+            }
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                insert_row(
+                    &store,
+                    ah_notification_routing::NotificationKind::TaskCompletion,
+                    json!({}),
+                )
+                .await;
+            }
+        });
+        let list = |site: Option<&str>, limit: u32| {
+            rt.block_on(load_handoffs(
+                &database,
+                "org-test",
+                &HandoffQuery {
+                    site: site.map(str::to_string),
+                    since: None,
+                    limit,
+                },
+            ))
+            .expect("load")
+            .into_iter()
+            .map(|record| record.handoff_id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(list(None, 2), vec!["hra-b2", "hra-b1"]);
+        assert_eq!(list(Some("a.localhost"), 1), vec!["hra-a"]);
+        assert_eq!(list(Some("b.localhost"), 2), vec!["hra-b2", "hra-b1"]);
+    }
+
+    /// A session cannot flood the person's inbox: past its bound of open
+    /// handoffs the broker raises nothing, the script's call rejects with
+    /// `HANDOFF_RATE_LIMITED` and a message naming the bound, and the run
+    /// records the refused handoff as failed.
+    #[test]
+    fn a_sessions_handoffs_past_its_bound_are_refused_and_not_raised() {
+        use ah_notification_routing::session_handoff::{
+            MAX_OPEN_HANDOFFS_PER_SESSION, RAISED_BY_SESSION_EXTRAS_KEY,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let database = tmp.path().join("daemon.sqlite");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let store = open_store(&database).await.unwrap();
+            for n in 0..MAX_OPEN_HANDOFFS_PER_SESSION {
+                let mut extras = stored_record(&format!("old-{n}"), "a.localhost");
+                extras[RAISED_BY_SESSION_EXTRAS_KEY] = json!("session-1");
+                insert_row(
+                    &store,
+                    ah_notification_routing::NotificationKind::AutomationCaptcha,
+                    extras,
+                )
+                .await;
+            }
+        });
+        let count_rows = || {
+            rt.block_on(async {
+                let store = open_store(&database).await.unwrap();
+                store
+                    .list_notifications(
+                        "org-test",
+                        &handoff_recipient("org-test"),
+                        &ah_notification_routing::ListNotificationsFilters::default(),
+                    )
+                    .await
+                    .unwrap()
+                    .len()
+            })
+        };
+        assert_eq!(count_rows(), MAX_OPEN_HANDOFFS_PER_SESSION);
+
+        let mut session_context = context(&tmp);
+        session_context.agent_session_id = Some("session-1".to_string());
+        session_context.raised_for_session = Some("session-1".to_string());
+        let broker = HandoffBroker::new(session_context);
+        assert!(
+            broker
+                .on_host_request(json!(9), HOST_REQUEST_HUMAN_ATTENTION, params(json!({})))
+                .is_none()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let replies = loop {
+            let replies = broker.take_responses();
+            if !replies.is_empty() {
+                break replies;
+            }
+            assert!(std::time::Instant::now() < deadline, "no reply");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(replies[0]["id"], 9);
+        assert_eq!(
+            replies[0]["error"]["data"]["code"], "HANDOFF_RATE_LIMITED",
+            "{}",
+            replies[0]
+        );
+        let message = replies[0]["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("not raised") && message.contains("open handoff requests"),
+            "{message}"
+        );
+        assert_eq!(
+            count_rows(),
+            MAX_OPEN_HANDOFFS_PER_SESSION,
+            "a refused handoff must not reach the inbox"
+        );
+        let records = broker.finalize(true);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, HandoffOutcome::Failed);
+        assert_eq!(records[0].completed, Some(false));
+
+        // Another session of the same daemon is not bounded by this one's.
+        let mut other = context(&tmp);
+        other.agent_session_id = Some("session-2".to_string());
+        other.raised_for_session = Some("session-2".to_string());
+        let broker = HandoffBroker::new(other);
+        assert!(
+            broker
+                .on_host_request(json!(10), HOST_REQUEST_HUMAN_ATTENTION, params(json!({})))
+                .is_none()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while broker.lock().handoffs[0].notification_id.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session-2's handoff was not raised"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let records = broker.finalize(true);
+        assert_eq!(records[0].outcome, HandoffOutcome::Cancelled);
     }
 }

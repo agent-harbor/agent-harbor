@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 completed 2026-11-14: the operator (2026-11-12, relayed by fm-mgr) dropped Active Proxy transaction spans, credential rotation and snapshot ids on ah.command_exec spans from its verification and confirmed that M5 owns ah.campaign; each dropped item is kept by an open issue naming the trace check its fix must add (issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org, waiting on Active-Proxy M5; issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org, which needs a human decision between per-session context in the base-URL proxy and rotation in the transparent capture; issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org; the launcher defect behind the last one was fixed by 06e0339e7 and its issue closed in 73ccf53f6). Next: implement M7, the interim milestone added 2026-11-14 for the recorder CPU/I-O sampler the operator approved on 2026-11-12 (status planned; issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org). M6 (the export settings honoured only from trusted layers) is completed.
+  :next_steps: None in this plan: every milestone (M0-M7) is completed; M7 completed 2026-11-14 (the recorder's session CPU/I-O sampler, Linux). What remains of the specification is tracked outside it by open issues: issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org (waits on Active-Proxy M5), issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org (needs a human decision between per-session context in the base-URL proxy and rotation in the transparent capture) and issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org.
   :last_updated: 2026-11-14
-  :current_milestone: M7
-  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL). M3 done (OTLP metrics in ah-otel; ah.session / ah.turn / ah.command_exec spans from both the foreground and the headless passthrough recorder, with pre/post snapshot association and the snapshot service's reclaimable bytes; the recorder's current turn delivered to the proxy over the notification socket; ah-analytics bridge exporting ah.prevented_halts.count, gen_ai.client.token.usage, ah.llm.cost.usd and ah.anti_halting.recoveries; the CPU/I-O metric bridge is ready but has no production sampler, whose owner no spec names — recorded as an issue for a human decision); M4 done (turnkey Langfuse / Datadog / Grafana / Honeycomb presets with credentials from env or secret files, vendor attribute aliases through the shield and Grafana trace exemplars; ah telemetry status [--json] over per-process exporter status files and ah telemetry test-export with a canary; backpressure verified against blackholed and 503 collectors for the proxy and the recorder; [telemetry.otel] loaded from layered configuration and handed to every launched process as AH_TELEMETRY_OTEL, with exporters installed and flushed in the daemon, both recorders and the proxies, and launcher-known session attributes from the REST executor and the loop driver as AH_TELEMETRY_SESSION). M5 done (GET /api/v1/telemetry/otel/status and POST /api/v1/telemetry/otel/test-export, host-administrator only, over the shared ah_otel status document and self-test; the WebUI Settings → Telemetry health view; the ah.campaign root span emitted by the REST executor when a campaign root ends, through the root session's own table; the end-to-end Manager -> Implementer + Reviewer campaign verified at an OTLP collector through the real server, recorders and transparent capture, and a passthrough-recorder defect that dropped absorbed-overload prevented halts fixed; the operator confirmed on 2026-11-12 that M5 owns ah.campaign). M6 done (the [telemetry.otel] export settings — endpoint, preset, protocol, credential references, headers_env, tenant_id, dataset — honoured only from trusted layers, content switches narrow-only, applied by the configuration loader for every reader; a repository may still switch export on or off). Dropped from M5 by operator decision (2026-11-12, relayed by fm-mgr) and kept by open issues: the Active Proxy transaction span in a production trace (waits on Active-Proxy M5), credential rotation in a REST session's trace, and snapshot ids on a REST session's command spans. M7 planned (the recorder samples a session's CPU and I/O for ah.session.cpu.utilization and ah.session.io.bytes; approved 2026-11-12, not yet implemented). Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
+  :current_milestone: M7 (completed)
+  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL). M3 done (OTLP metrics in ah-otel; ah.session / ah.turn / ah.command_exec spans from both the foreground and the headless passthrough recorder, with pre/post snapshot association and the snapshot service's reclaimable bytes; the recorder's current turn delivered to the proxy over the notification socket; ah-analytics bridge exporting ah.prevented_halts.count, gen_ai.client.token.usage, ah.llm.cost.usd and ah.anti_halting.recoveries; the CPU/I-O metric bridge, whose producer M7 added); M4 done (turnkey Langfuse / Datadog / Grafana / Honeycomb presets with credentials from env or secret files, vendor attribute aliases through the shield and Grafana trace exemplars; ah telemetry status [--json] over per-process exporter status files and ah telemetry test-export with a canary; backpressure verified against blackholed and 503 collectors for the proxy and the recorder; [telemetry.otel] loaded from layered configuration and handed to every launched process as AH_TELEMETRY_OTEL, with exporters installed and flushed in the daemon, both recorders and the proxies, and launcher-known session attributes from the REST executor and the loop driver as AH_TELEMETRY_SESSION). M5 done (GET /api/v1/telemetry/otel/status and POST /api/v1/telemetry/otel/test-export, host-administrator only, over the shared ah_otel status document and self-test; the WebUI Settings → Telemetry health view; the ah.campaign root span emitted by the REST executor when a campaign root ends, through the root session's own table; the end-to-end Manager -> Implementer + Reviewer campaign verified at an OTLP collector through the real server, recorders and transparent capture, and a passthrough-recorder defect that dropped absorbed-overload prevented halts fixed; the operator confirmed on 2026-11-12 that M5 owns ah.campaign). M6 done (the [telemetry.otel] export settings — endpoint, preset, protocol, credential references, headers_env, tenant_id, dataset — honoured only from trusted layers, content switches narrow-only, applied by the configuration loader for every reader; a repository may still switch export on or off). Dropped from M5 by operator decision (2026-11-12, relayed by fm-mgr) and kept by open issues: the Active Proxy transaction span in a production trace (waits on Active-Proxy M5), credential rotation in a REST session's trace, and snapshot ids on a REST session's command spans. M7 done (the recorder — foreground and headless passthrough — samples its agent's process tree once a second while the session exports, bounded and off its event loops, for ah.session.cpu.utilization and ah.session.io.bytes, read and write apart, tmpfs writes included, each tmpfs file counted once per session; Linux only, macOS and Windows export neither metric). Campaign complete. Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
   :END:
 
 * Introduction
@@ -318,7 +318,7 @@
       bytes land on the commands they close. The headless passthrough recorder
       declines snapshot-service notifications (its snapshots come from its own
       snapshot-moment channel, which carries no usage), so its command spans never
-      carry =ah.snapshot.reclaimable_bytes=. Snapshot names in the bridge are now
+      carry =ah.snapshot.reclaimable_bytes= (tracked by =issues/2026-11-16-a-rest-launched-sessions-command-spans-never-carry-reclaimable-snapshot-bytes.org=). Snapshot names in the bridge are now
       strings (=CommandSnapshotAssociation= ids). Tests:
       =event_fusion::otel_verification::snapshot_service_usage_reaches_the_command_span_over_recorder_ipc=,
       =ipc::tests::snapshot_taken_carries_usage_and_legacy_snapshots_still_parse=,
@@ -344,8 +344,8 @@
       "CPU-time vs. I/O-wait ratio per process" points at the anti-halting progress
       sampler ("no additional probing"), which samples only a command suspected of
       stalling, and =ah_analytics::cpu_io= has no production caller either. Recorded,
-      with a proposal, for a human decision:
-      =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org=.
+      with a proposal, for a human decision; the operator chose the recorder
+      (2026-11-12) and M7 implemented it and closed the issue.
     - Command-line secrets: =recorder_telemetry_shield= adds its own match for
       environment-variable assignments (an upper-case =NAME_TOKEN==, =NAME_SECRET==,
       =NAME_API_KEY== … value; numbers, booleans and =$= expansions are not secrets)
@@ -571,7 +571,8 @@
     - Known limitations: the loop driver's coordinator, reviewer and supervisor
       launches carry no =AH_TELEMETRY_SESSION= (only its implementation sessions,
       role =implementer=); a foreground =ah <agent>= started from a shell exports
-      only the recorder's own attributes; status files are pruned (24 h) only when
+      only the recorder's own attributes (tracked by =issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org= and
+      =issues/2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org=); status files are pruned (24 h) only when
       =ah telemetry status= reads the directory. At M4 a repository's
       =.agents/config.toml= still configured export for its own sessions —
       endpoint, content switches and the =*_env= / =*_file= / =headers_env=
@@ -736,7 +737,7 @@
       =[telemetry.otel]= table (one cached exporter per distinct table, component
       =ah-server=), never the daemon's host table; nothing for a root without an
       enabled valid table. The loop driver emits none (it propagates no trace
-      context and runs no exporter). A root still running when the daemon stops
+      context and runs no exporter; tracked by =issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org=). A root still running when the daemon stops
       is not emitted by the next daemon.
     - End-to-end verification (=crates/ah-rest-server/tests/verification.rs=):
       the real server and executor, =POST /api/v1/tasks= for a Manager
@@ -762,7 +763,8 @@
       and loop driver get =AH_SDK_TOKEN= / =AH_SDK_BASE_URL=), so the test
       mints the Manager's with =manager_sdk_environment_for_session_launch=
       once the task exists and hands it over in a file the command sources
-      (=M5_SDK_ENV=). Residual egress gap: the capture's local MITM tunnels a
+      (=M5_SDK_ENV=; the missing product path is tracked by
+      =issues/2026-11-16-no-product-path-gives-a-rest-launched-agent-session-sdk-access.org=). Residual egress gap: the capture's local MITM tunnels a
       =CONNECT= to a host it has no route for, so a host outside the test's
       list would be reached by Codex. Asserted: one
       trace (the Manager-derived =trace_id=); =ah.campaign= root ->
@@ -1044,7 +1046,7 @@
 
 ** M7: Recorder samples session CPU and I/O
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
@@ -1057,32 +1059,33 @@
    (=ah_recorder::RecorderTelemetry::observe_resource_window= ->
    =ah_analytics::SessionMetricsBridge::observe_resource_window=, over two
    cumulative =ah_analytics::ResourceSample=s), but no production code calls
-   it, so =ah.session.cpu.utilization= and =ah.session.io.bytes= are never
-   exported. Not started.
+   it, so =ah.session.cpu.utilization= and =ah.session.io.bytes= were never
+   exported. Implemented 2026-11-14 (Linux; macOS and Windows sample nothing,
+   as the spec now states).
 
 *** Deliverables
-    - [ ] Specify the sampler in =specs/OpenTelemetry-Observability-Export.md= (§ "OpenTelemetry Metrics", replacing "No production sampler feeds windows to the bridge", and the recorder entry of § "Exporter Lifecycle") and amend =specs/Session-Analytics.md= § "CPU-time vs. I/O-wait ratio per process", whose "no additional probing" the recorder's sampling contradicts: who samples (the recorder), what (the agent's process tree, cumulative CPU time and file bytes read and written), at which interval, what happens to a process that exits between samples, what a platform without a sampler exports (nothing, never a false zero), and that the sampler runs only while the session exports telemetry.
-    - [ ] The recorder — =ah agent record= in the foreground and the headless passthrough recorder (=crates/ah-tui/src/record.rs=) — periodically samples the agent's process tree with the platform progress sampler (=ah_hang_diag::progress=; on Linux =/proc/<pid>/stat= utime + stime and =/proc/<pid>/io= =read_bytes= / =write_bytes=, plus =progress::linux::TmpfsWriteTracker= bytes so tmpfs and ramfs writes count). The sampler is bounded and non-blocking: it runs off the PTY and event loops, walks a capped number of processes per sample, skips a tick that overruns rather than queueing it, and never delays the agent, the recorder's output or its shutdown.
-    - [ ] Each window (two consecutive cumulative samples) is fed to =RecorderTelemetry::observe_resource_window=, so the session's =ah.session.cpu.utilization= gauge (=ah.session_id=, =ah.role=, =ah.sandbox_type=) and =ah.session.io.bytes= counter (=ah.session_id=, =ah.io.direction= =read= / =write=) reach the OTLP collector through the existing bridge and telemetry shield; no new metric path.
-    - [ ] With telemetry export off, no sampler starts.
-    - [ ] Close (delete) =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org=.
+    - [X] Specify the sampler in =specs/OpenTelemetry-Observability-Export.md= (§ "OpenTelemetry Metrics", replacing "No production sampler feeds windows to the bridge", and the recorder entry of § "Exporter Lifecycle") and amend =specs/Session-Analytics.md= § "CPU-time vs. I/O-wait ratio per process", whose "no additional probing" the recorder's sampling contradicts: who samples (the recorder), what (the agent's process tree, cumulative CPU time and file bytes read and written), at which interval, what happens to a process that exits between samples, what a platform without a sampler exports (nothing, never a false zero), and that the sampler runs only while the session exports telemetry.
+    - [X] The recorder — =ah agent record= in the foreground and the headless passthrough recorder (=crates/ah-tui/src/record.rs=) — periodically samples the agent's process tree with the platform progress sampler (=ah_hang_diag::progress=; on Linux =/proc/<pid>/stat= utime + stime and =/proc/<pid>/io= =read_bytes= / =write_bytes=, plus tmpfs and ramfs writes, counted per file once per session from =progress::linux::TmpfsFileScan=). The sampler is bounded and non-blocking: it runs off the PTY and event loops, walks a capped number of processes per sample, skips a tick that overruns rather than queueing it, and never delays the agent, the recorder's output or its shutdown.
+    - [X] Each window (two consecutive cumulative samples) is fed to =RecorderTelemetry::observe_resource_window=, so the session's =ah.session.cpu.utilization= gauge (=ah.session_id=, =ah.role=, =ah.sandbox_type=) and =ah.session.io.bytes= counter (=ah.session_id=, =ah.io.direction= =read= / =write=) reach the OTLP collector through the existing bridge and telemetry shield; no new metric path.
+    - [X] With telemetry export off, no sampler starts.
+    - [X] Close (delete) =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org=.
 
 *** Spec Changes
     - spec: specs/OpenTelemetry-Observability-Export.md
       sections: OpenTelemetry Metrics; Exporter Lifecycle
-      summary: The recorder (foreground and headless passthrough) samples its agent's process tree while the session exports telemetry, bounded and off its event loops, and feeds each window to the ah.session.cpu.utilization and ah.session.io.bytes bridge; the metrics gain a producer. Placeholder until M7 writes the text.
-      commits: pending
+      summary: New subsection "The session resource sampler" under OpenTelemetry Metrics, replacing "No production sampler feeds windows to the bridge" - both recorders (foreground, headless passthrough, the direct launchers' in-process one) sample the recorded process's tree only while the session exports (RecorderTelemetry::exports), never a remote command-exec recording; per process /proc/<pid>/stat utime+stime+cutime+cstime, /proc/<pid>/io read_bytes/write_bytes (IoSampler); tmpfs write bytes added to write, defined per file as the growth of the tmpfs/ramfs files the session holds open for writing, whoever writes them (a file is held at a tick when TmpfsFileScan finds a listed process holding it on a descriptor open for writing, identified by (st_dev, st_ino); its content extent is its size, capped on tmpfs by its allocation; the quantity is the sum over files and over consecutive ticks at which a file is held of the rise of its content extent, nothing for a fall, so shared descriptors and nested redirects count once, appenders sum, anything that allocates content counts - write, mapped stores and read faults of unwritten pages, fallocate - while an ftruncate extension on tmpfs does not, reads through a descriptor and seeks add nothing, a rewrite after a truncation counts; the extent at the first tick that finds a file held is its baseline; content made while no tick finds the file held is not part of it; a file no tick finds held leaves the table, its bytes kept; at most 16 384 descriptors and 250 ms per tick, 4096 descriptors and 50 ms per process, the table bounded by the descriptor cap; tmpfs never in write_bytes, so no overlap); one sample per second on fixed ticks on a thread of its own, at most 256 processes per sample (truncation counted), the /proc scan fallback at most 65 536 entries, overrun ticks skipped, never queued; each sample a consistent snapshot (list, check unlisted tracked processes, read stat then io, verify every listed process still exists with its start time, zombies counting, X not), a torn sample (a process vanished or replaced, a failed read) discarded and retried at the next tick, at most 4 in a row (the 5th torn one, and the last sample, taken with vanished processes left out), tmpfs bytes read outside the snapshot on every tick (a written extent belongs to the file, which no reap moves, so it cannot count twice); a reaped process counted on in its reaper's counters with the sum level across the reap, an orphan keeps what it was seen to use, tmpfs bytes once counted stay; totals advance over a mark that is the sum after a clean sample and the highest sum since the last clean one otherwise, so they never decrease, never count any use twice, and their CPU time and /proc bytes never exceed the current members' use plus the last observed use of processes that left alive, and their tmpfs bytes are the quantity defined, each file counted once; the Guarantee lists the CPU and /proc undercounts (use lost to automatic reaping, work of processes that left alive, processes beyond the cap); the last window at session end on every exit path, waiting at most 2 s; Linux only, macOS and Windows export neither metric. The Exporter Lifecycle recorder entry names the sampler; the Status block records M7 and the campaign complete.
+      commits: b91229e255
       approval: approved 2026-11-12 by the operator (relayed by fm-mgr)
     - spec: specs/Session-Analytics.md
       sections: CPU-time vs. I/O-wait ratio per process
-      summary: The data source for a session's CPU time and I/O bytes becomes the recorder's continuous sampling of the agent's process tree, which is additional probing beside the on-demand anti-halting sampler; the "no additional probing" cadence statement is amended accordingly. Placeholder until M7 writes the text.
-      commits: pending
+      summary: Data source names two samplers - the on-demand per-command anti-halting sampler and the recorder's continuous session resource sampler (the agent's whole tree, CPU with reaped children, /proc bytes plus tmpfs writes counted per file once per session, while the session exports, Linux), additional probing approved by the operator on 2026-11-12; its session-wide windows feed the two OpenTelemetry metrics, not the per-process ratio. Cadence: the anti-halting sampler at its interval while a command is suspected stuck, the session sampler once a second; "no additional probing" removed.
+      commits: b91229e255
       approval: approved 2026-11-12 by the operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: passthrough_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector
       description: The headless passthrough recorder (execute_with_passthrough_api) runs a real child shell that spawns a grandchild which burns CPU for a bounded time, writes a file of known size on a disk-backed directory and reads it back; with an exporter configured, the in-process OTLP collector receives ah.session.cpu.utilization > 0 and ah.session.io.bytes with ah.io.direction=write and read, each carrying the session's ah.session_id.
-      status: pending
+      status: passing
       file: crates/ah-tui/src/record/passthrough_otel_tests.rs
       vacuity_guard: The write counter's sum is at least the file size the grandchild wrote (the work is in the grandchild, so a sampler that reads only the direct child fails), and the gauge is received from more than one window.
       negative_control: A second session whose child only sleeps exports a cpu utilization well below the busy session's and no write bytes beyond the shell's own.
@@ -1090,7 +1093,7 @@
       allowed_mocks: In-process OTLP collector only; real child processes, real filesystem, real /proc.
     - test_name: foreground_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector
       description: The same CPU and file-IO workload under the foreground ah agent record exports non-zero ah.session.cpu.utilization and read and write ah.session.io.bytes at the in-process OTLP collector.
-      status: pending
+      status: passing
       file: crates/ah-tui/src/record.rs
       vacuity_guard: As above: write bytes at least the written file's size, cpu utilization > 0.
       negative_control: The recorder's terminal output equals the child's, so the sampler did not interfere with the PTY loop.
@@ -1098,33 +1101,229 @@
       allowed_mocks: In-process OTLP collector only.
     - test_name: recorder_with_telemetry_off_starts_no_resource_sampler
       description: A recorder run with telemetry export off starts no sampler and reads no /proc entry for its agent's tree, and the same workload exports nothing.
-      status: pending
+      status: passing
       file: crates/ah-tui/src/record/passthrough_otel_tests.rs
       vacuity_guard: The same run with export on reports a started sampler and at least one sample, so the probe the test reads is live.
       negative_control: This is the negative control of the two tests above.
       falsifying_mutation: Starting the sampler unconditionally fails the test.
       allowed_mocks: None.
     - test_name: resource_sampler_is_bounded_and_never_blocks_the_recorder
-      description: A unit test beside the sampler (proposed home crates/ah-recorder/src/resource_sampler.rs; the file is named here once it exists). The sampler caps the processes it reads per sample, skips an overrunning tick instead of queueing it, counts a process that exited between samples no further, and stops promptly when the recorder ends.
-      status: pending
+      description: A unit test beside the sampler (crates/ah-recorder/src/resource_sampler.rs, its tests in resource_sampler_tests.rs). The sampler caps the processes it reads per sample, skips an overrunning tick instead of queueing it, counts a process that exited between samples no further, and stops promptly when the recorder ends.
+      status: passing
+      file: crates/ah-recorder/src/resource_sampler_tests.rs
       vacuity_guard: A tree wider than the cap is sampled up to the cap and the truncation is reported, and an injected slow read overruns at least one tick.
       negative_control: A tree within the cap is sampled completely and no tick is skipped.
       falsifying_mutation: Removing the cap, or queueing overrun ticks, fails the test.
       allowed_mocks: A slow-read hook on the per-process reader, to make an overrun deterministic; the process tree is real.
+    - test_name: a_child_reaped_during_the_listing_is_not_counted_twice
+      description: Unit tests beside the sampler (crates/ah-recorder/src/resource_sampler_tests.rs, the "Consistent snapshots" section), driving the production Sampling and Accumulator tick by tick over a scripted process table, so that a reap during a sample is never counted twice. This test is the review's case 1 (the child is reaped after the root is listed and before the root's children are); its companions, with the same harness: a_child_reaped_after_its_parent_was_read_tears_the_sample, a_child_reaped_before_its_parent_was_read_tears_the_sample (the review's case 2), a_reap_between_two_consistent_samples_keeps_the_sum_level (including a zombie whose io reads zero), torn_samples_are_discarded_four_times_in_a_row_then_taken_without_double_counting (both reap orders in a forced sample, and the last sample), a_drop_behind_the_cap_is_repaid_before_the_totals_move_again, use_that_leaves_the_session_holds_the_totals_once_and_later_growth_counts. Each asserts the exact CPU, read and write totals after every tick: a reaped child's use is counted once, and the sum is level across a reap.
+      status: passing
+      file: crates/ah-recorder/src/resource_sampler_tests.rs
+      vacuity_guard: Each scenario asserts the reap actually moved the child's use (the totals after it carry the child's post-sample work, 512 vs 510 µs, 8000 vs 7000 bytes), and the torn cases assert discarded_samples / forced_samples, so the scripted event did land inside the sample.
+      negative_control: a_reap_between_two_consistent_samples_keeps_the_sum_level and use_that_leaves_the_session_holds_the_totals_once_and_later_growth_counts discard nothing and force nothing, and the totals still grow by exactly the new use.
+      falsifying_mutation: Restoring the old behaviour fails them. Taking torn samples while a failed read keeps its stale counters fails case 2 (1010 µs / 14000 bytes vs 510 / 7000), and the two torn-sample tests. Taking torn samples while ignoring drops (the mark always reset to the sum) fails the reap-after-read case (1012 µs / 14000 bytes vs 512 / 7000) and the cap case (130 vs 100 µs), and also case 2 and the forced test. Counting a released process's last counts on fails case 1 (1012 / 14000 vs 512 / 7000), the reap case (1014 / 15000 vs 512 / 8000), the two torn-sample cases, the cap case, and the real-tree bounded test.
+      allowed_mocks: ScriptedReader, a process table behind the ProcessReader seam that runs scripted reaps at chosen points inside one sample (justified in the test module header: the defect is a reap between two particular reads, microseconds wide, which real processes cannot hit on demand).
     - test_name: linux_resource_sampler_counts_tmpfs_writes
-      description: Beside the sampler, as above. On Linux a grandchild writing a file of known size under a tmpfs directory is charged those bytes in ah.session.io.bytes (write), which /proc/<pid>/io write_bytes alone never charges.
-      status: pending
-      vacuity_guard: /proc/<pid>/io write_bytes for the same process is asserted not to account for the written size, so the bytes come from TmpfsWriteTracker.
+      description: Beside the sampler, as above. On Linux the root's child opens a file under a tmpfs directory, is sampled with it empty, then writes exactly 1 MiB through it; the session is charged exactly those bytes (tmpfs_write_bytes == 1 MiB) in ah.session.io.bytes (write), which /proc/<pid>/io write_bytes alone never charges, with at most 64 KiB of other (/proc) writes.
+      status: passing
+      file: crates/ah-recorder/src/resource_sampler_tests.rs
+      vacuity_guard: /proc/<pid>/io write_bytes for the writer is asserted not to account for the written size, so the bytes come from the tmpfs file scan; the file's size is asserted to be 1 MiB; the test writes only after the sampler reported the file (tmpfs_files >= 1), so the baseline is the empty file.
       negative_control: A process that writes nothing to tmpfs is charged no tmpfs bytes.
-      falsifying_mutation: Dropping the TmpfsWriteTracker count from ResourceSample::write_bytes fails the test.
+      falsifying_mutation: Dropping the tmpfs count from ResourceSample::write_bytes fails the test.
       allowed_mocks: None.
+    - test_name: a_tmpfs_file_shared_by_parent_and_child_is_counted_once
+      description: The review's probe, beside the sampler. The root holds exec 3> on a tmpfs file (/dev/shm, or another writable tmpfs mount; the test skips, saying so, only when the host has none); its child inherits the descriptor, is sampled holding it, and writes exactly N = 1 MiB through it. The session's tmpfs_write_bytes is exactly N, not 2N, the tmpfs table holds one file, and the other write bytes are at most 64 KiB. Companions, with the same harness and the same exact assertions - a_tmpfs_file_redirected_at_two_ancestor_levels_is_counted_once (exec > file in the root, two nested shells inheriting fd 1, the innermost writing 512 KiB: charged 512 KiB once), reads_through_a_read_write_tmpfs_descriptor_are_not_counted (exec 3<> on a 256 KiB file, a child reading all of it through fd 3: charged 0), two_appenders_to_one_tmpfs_file_add_up (a 12 345-byte file the root holds with >>, two subshells appending 256 KiB and 768 KiB + 7 through their own >> descriptions: charged exactly the 1 MiB + 7 they appended, not the prefill) - and the scripted a_tmpfs_file_held_through_many_descriptors_counts_once_and_survives_a_reap and a_tmpfs_file_truncated_and_rewritten_counts_the_rewrite_and_never_the_shrink.
+      status: passing
+      file: crates/ah-recorder/src/resource_sampler_tests.rs
+      vacuity_guard: Before the sampler stops, the root's and the child's fd 3 are both at position N (one shared open file description, the condition under which a per-descriptor or per-process count is 2N) and the file's size is N; the nested case asserts at least three tree processes hold the file on fd 1; the read case asserts the shared position moved 256 KiB through a descriptor open for writing on a tracked file (tmpfs_files == 1); the appenders case asserts three holders and the file's size prefill + A + B.
+      negative_control: reads_through_a_read_write_tmpfs_descriptor_are_not_counted charges 0 for a tracked file read end to end through a read-write descriptor.
+      falsifying_mutation: Keying the per-tick tmpfs table by descriptor (pid, fd, file) instead of by file fails the shared, nested and appenders tests (2N or more); keying it by process (pid, file) fails them too.
+      allowed_mocks: None for the real-/proc tests (real /bin/sh trees, a real tmpfs file, real /proc); the two scripted companions use ScriptedReader as the consistency tests do.
 
 *** Implementation Details
-    Not started. Inputs: the issue above (its "Proposed" direction and its
-    tmpfs caveat); M3's bridge and =ResourceSample=; =specs/Session-Analytics.md=
-    § "CPU-time vs. I/O-wait ratio per process"; the metrics table and
-    "How the attributes are computed" in
-    =specs/OpenTelemetry-Observability-Export.md=. The sampler's module path
-    (=crates/ah-recorder/src/resource_sampler.rs=) is the proposed home and may
-    change with the spec text; the two sampler-level Verification entries
-    gain their =file= when it exists.
+    Implemented 2026-11-14. Closes (deletes)
+    =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org=
+    with its first option, as the operator decided on 2026-11-12.
+
+    On 2026-11-15 the operator accepted the session tmpfs write-bytes
+    definition as specified (the growth of the tmpfs files the session holds
+    open for writing, whoever writes them, allocation by =fallocate= or a
+    mapped read included, each file counted once), and decided that the
+    per-process CPU/I-O ratio stays with Session Analytics as the open issue
+    =issues/2026-11-14-the-per-process-cpu-io-ratio-has-no-production-caller.org=,
+    outside this plan.
+
+    - Sampler: =ah_recorder::resource_sampler::ResourceSampler=, a thread of
+      its own (=ah-resource-sampler=) per recording, started by
+      =ResourceSampler::for_session(&RecorderTelemetry, root_pid)= only when
+      =RecorderTelemetry::exports()= (the bridge has an exporter) and only on
+      Linux; =None= otherwise, with no thread and no =/proc= read. Interval
+      1 s (=SAMPLE_INTERVAL=) on fixed ticks via =mpsc::Receiver::recv_timeout=
+      (also the stop signal); an overrun skips the ticks it covered
+      (=SamplerReport::skipped_ticks=). At most 256 processes per sample
+      (=MAX_PROCESSES_PER_SAMPLE=), breadth-first, truncation counted; the
+      =/proc= scan fallback (this host's kernel has no =children= lists) at
+      most 65 536 entries. =stop()= / =Drop= take the last sample, emit the
+      last window, and wait at most 2 s (=STOP_TIMEOUT=).
+    - Reader: =LinuxProcessReader= reuses =ah_proc_inspect='s =/proc/<pid>/stat=
+      parser (which gained =cutime= / =cstime=,
+      =total_cpu_ticks_with_reaped_children= and a public
+      =clock_ticks_per_sec=) and =ah_hang_diag::progress::linux::IoSampler=;
+      tmpfs files come from =ah_hang_diag::progress::linux::TmpfsFileScan=, a
+      scan added beside =TmpfsWriteTracker= (whose behaviour for hang
+      diagnosis is unchanged) that reuses its =fdinfo= / =mountinfo=
+      detection; no second sampler. CPU (read after the listing,
+      not from it) includes the waited-for
+      children's time because the kernel moves a reaped child's time and
+      =/proc= bytes into its parent (=wait(2)=), so a member that exits and is
+      reaped by a member leaves the session total unchanged.
+      One sample is a consistent snapshot (list; check unlisted tracked
+      processes before any read; read a fresh =stat= for the listing's start
+      time, then =io=; verify every listed process still exists, zombies
+      counting and =X= not; =Presence=). A torn sample is discarded
+      (=SamplerReport::discarded_samples=), at most
+      =MAX_CONSECUTIVE_DISCARDS= (4) in a row; the next torn one, and the
+      last at =stop=, are taken (=forced_samples=) with vanished processes
+      left out. tmpfs bytes are read after verification on every tick
+      (=TmpfsGrowth=), per file: =read_tmpfs= returns one =TmpfsFile=
+      (pid, fd, dev, ino, content extent) per writable tmpfs descriptor of
+      the members, under one budget (=MAX_TMPFS_FDS_PER_SAMPLE= 16 384
+      descriptors, =TMPFS_SAMPLE_BUDGET= 250 ms, and the scan's own 4096 /
+      50 ms per process; mount tables read once per mount namespace);
+      =TmpfsGrowth= collapses them to one extent per (dev, ino), adds each
+      file's rise over its last extent (nothing for a first sighting or a
+      fall) and keeps only the files seen on that tick. The content extent
+      (=OpenTmpfsFile::content_extent=) is the size capped on tmpfs by
+      =st_blocks= × 512, so an =ftruncate= extension allocates nothing and
+      adds nothing, while whatever allocates pages does (=write=, mapped
+      stores and read faults of unwritten pages, =fallocate=: review
+      round 3 measured 8 MiB for an 8 MiB =fallocate= and 16 MiB for
+      reading 16 MiB of holes through a mapping, and 45 056 bytes for 11
+      one-byte writes into 11 holes). Review round 3 also found growth by a
+      process outside the tree of a file a member holds charged to the
+      session; both are now the definition of the quantity in the spec
+      (the session's tmpfs write bytes are the growth of the tmpfs files it
+      holds open for writing, whoever writes them, each file once), not an
+      exception to its Guarantee. Round 2 of review found the earlier per-pid
+      sum of =TmpfsWriteTracker= position advances charged a file shared by
+      a parent and child once per holder (2 MiB for a 1 MiB write); a file's
+      extent belongs to no process and no reap moves it, so reading it
+      outside the snapshot cannot count it twice. =Accumulator=
+      keeps per-identity (pid, start) counters, never below the last counts
+      while the process exists; a released process is dropped (its use is
+      in its reaper's), one alive outside the tree is retired with its last
+      counts, an unreached one keeps them. The totals advance over a mark:
+      the sum after a clean sample, the highest sum since the last clean
+      one otherwise.
+    - Wiring (=crates/ah-tui/src/record.rs=): the passthrough recorder starts
+      the sampler right after =PassthroughRecorder::start= for
+      =recorder.child_pid()= (none for a remote command-exec recording) and
+      stops it right after =recorder.run()= returns; the foreground recorder
+      starts it after the PTY spawn for =recorder.child_pid()= (the command
+      supervisor) and stops it before =telemetry.finish()=. Both stop it
+      through =spawn_blocking=; on any early return the sampler (declared
+      after the bridge's finisher) drops first, so its last window precedes
+      the session span.
+    - Tests: the sampler's real-tree tests (the bounded test, the tmpfs
+      test and the four tmpfs-file tests: shared descriptor, nested
+      redirect, read-write reads, two appenders) run real =/bin/sh= trees
+      against the real =/proc= and a real tmpfs file (=/dev/shm=, or another
+      writable tmpfs mount; skipped, with a notice, only on a host with
+      none), each writing only after the sampler reported the file, and
+      asserting exact tmpfs bytes; the only stand-in is =SlowReader= (the allowed slow-read hook,
+      sleeping inside chosen reads of the production reader). The
+      snapshot-consistency tests use =ScriptedReader=, a process table with
+      scripted reaps inside a sample. The three
+      recorder tests use the in-process OTLP collector only; the busy
+      workload's grandchild burns CPU (=timeout 2= of a busy loop), writes
+      4 MiB with =fsync= under the target directory (disk-backed; the system
+      temporary directory may be tmpfs) and reads it back, and the agent
+      exits without reaping it. The read direction is asserted present, not
+      positive: a just-written file is read from the page cache (ZFS ARC
+      here), which =read_bytes= does not charge. The foreground test's
+      binary serves the command-supervisor re-exec with the production
+      =command_supervisor::run_if_requested= (a =ctor=, as =ah='s =main=
+      does), because the foreground recorder re-executes =/proc/self/exe=.
+      =ah-recorder='s =test-support= feature exposes
+      =resource_sampler::test_support::started_for(pid)=, which the
+      telemetry-off test reads.
+    - Falsifying mutations, each applied by hand, the named tests run, and
+      the file restored and checked with =cmp=: no cap
+      (=max = usize::MAX=) fails the bounded test (7 processes read, cap 3);
+      queueing overrun ticks (skip branch disabled) fails it (samples
+      0.7 ms apart; the gap assertion now precedes the skipped-tick count);
+      dropping the tmpfs count from =write_bytes= fails the tmpfs test (8
+      bytes vs 1 MiB); never starting the sampler on the
+      passthrough path fails the passthrough test (no cpu point); starting
+      it only on the passthrough path (the foreground start disabled) fails
+      the foreground test (no cpu point) while the passthrough test, run
+      beside it, passes; starting it unconditionally (the =exports()= check
+      removed) fails the telemetry-off test (a sampler started for the
+      telemetry-off agent). Snapshot consistency, after the review found
+      the first accumulator double counting a reap during a sample:
+      three mutations of =resource_sampler.rs=, each applied by script, the
+      =resource_sampler= tests run (12, all passing unmutated), and the file
+      restored and checked with =cmp=. (1) Torn samples taken, and a failed
+      read keeping its stale counters: 3 of 12 fail, case 2 at 1010 µs /
+      14000 bytes vs 510 / 7000. (2) Torn samples taken, and drops ignored
+      (the mark always reset to the sum): 4 of 12 fail, the reap-after-read
+      case at 1012 / 14000 vs 512 / 7000 and the cap case at 130 vs 100 µs.
+      (3) A released process keeping its last counts: 6 of 12 fail, case 1
+      at 1012 / 14000 vs 512 / 7000, the reap case at 1014 / 15000 vs
+      512 / 8000, and the real-tree bounded test. tmpfs counted per file,
+      after review round 2 found a file shared by a parent and child
+      charged once per holder: two mutations of the =TmpfsGrowth= key, each
+      applied by script under a restore trap, the =resource_sampler= tests
+      run (18, all passing unmutated), and the file restored and checked
+      with =cmp=. (a) Keyed per descriptor (pid, fd, file): 5 of 18 fail -
+      the shared-file probe at 2 MiB vs 1 MiB, the nested redirect at
+      1.5 MiB vs 512 KiB, the appenders at 5 242 915 vs 1 048 583, the read
+      case (2 table entries vs 1) and the scripted many-descriptors case.
+      (b) Keyed per process (pid, file): the same 5 fail - 2 MiB vs 1 MiB,
+      1.5 MiB vs 512 KiB, 3 145 749 vs 1 048 583, 2 entries vs 1, and the
+      scripted case.
+    - Spec amendments: =specs/OpenTelemetry-Observability-Export.md= (new
+      "The session resource sampler" subsection under OpenTelemetry Metrics,
+      the recorder entry of Exporter Lifecycle, Status) and
+      =specs/Session-Analytics.md= (CPU-time vs. I/O-wait ratio per process:
+      Data source, Cadence), as the Spec Changes entries say.
+    - Platform scope: Linux only. The macOS progress sampler
+      (=MacosProgressSampler=) has CPU and combined I/O bytes but no
+      process-tree walk and no read/write split, which =ah.session.io.bytes=
+      needs per =ah.io.direction=, so the spec scopes the sampler to Linux:
+      macOS and Windows sessions export neither metric (tracked by
+      =issues/2026-11-16-the-session-resource-sampler-runs-only-on-linux.org=).
+
+*** Key Source Files
+    - =crates/ah-recorder/src/resource_sampler.rs= — the session resource sampler, its Linux reader and accumulator
+    - =crates/ah-recorder/src/resource_sampler_tests.rs= — the sampler's verification against real process trees, and its snapshot consistency over a scripted process table
+    - =crates/ah-recorder/src/telemetry.rs= — =RecorderTelemetry::exports=; =observe_resource_window= now has its producer
+    - =crates/ah-proc-inspect/src/linux/procfs/stat.rs= — =cutime= / =cstime=, =clock_ticks_per_sec=
+    - =crates/ah-hang-diag/src/progress/linux/tmpfs_writes.rs= — =TmpfsFileScan= / =OpenTmpfsFile=: the tmpfs and ramfs files a process holds open for writing, by (dev, ino), with size and allocation, under a budget shared across processes (=TmpfsWriteTracker= unchanged)
+    - =crates/ah-tui/src/record.rs= — the sampler on both recorder paths; the foreground test
+    - =crates/ah-tui/src/record/passthrough_otel_tests.rs= — the passthrough and telemetry-off tests and the shared workload
+
+** M8: Vendor credentials stop at the exporters
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :requires: os.linux
+   :END:
+
+   The vendor presets' credentials reach every process =ah= launches, the agent
+   included, though only the exporting processes need them
+   (=issues/2026-11-12-an-agent-inherits-the-operators-telemetry-vendor-keys.org=). A
+   server-launched session's agent is the case that matters: codetracer-pm
+   Threat-Model.md C-AH-12. Recorded by HS-M4 unit U4 (review round 9); delivered by
+   HS-M4 unit U7 (codetracer-pm milestones/Self-Healing-Pipeline.milestones.org), which
+   settles the nested =ah= question with this spec.
+
+*** Deliverables
+    - [ ] Decide, in specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle", how a nested =ah= the agent starts exports, if it does, without the agent's environment holding the operator's keys.
+    - [ ] Remove from the agent's environment, at each place =ah= starts it (the direct launch, the =raw-tls-mitm-launch= child, the recorder's child when it is the agent), every variable the effective table names (=*_env=, =headers_env=) and the presets' default variables, after the launching process's exporter has read them.
+
+*** Verification
+    - test_name: test_an_agent_inherits_no_telemetry_vendor_credential
+      description: A session launched with each vendor preset configured, through each launch path, exports its spans (the exporters read the keys), and the agent's environment, read from =/proc=, holds none of the table's variables or the presets' defaults.
+      status: pending
+      falsifying_mutation: The removal at one launch path dropped makes it red for that path.

@@ -635,6 +635,10 @@ glob = { workspace = true }
 ah-proxy-ca-custody = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
+# `ah spec bootstrap-index` honours each repository's Git ignore rules
+# (`.gitignore`, `$GIT_DIR/info/exclude`, `core.excludesFile`) with ripgrep's
+# gitignore matcher; every crate it depends on is already in Cargo.lock.
+ignore = "0.4.25"
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =
 # { keychain = … }` secrets in the OS keystore when a default store is reachable,
 # reusing the same pure `keyring-core` API `ah-vault` uses for its OS-keystore
@@ -649,6 +653,9 @@ keyring-core = "1.0"
 llm-api-proxy = { workspace = true }
 nucleo-matcher = "0.3"
 once_cell = "1.19"
+# `ah lint` evaluates the declarative milestone-file and Manager Journal
+# schemas (ah-lib/specs/*.schema.toml) with the oq engine.
+oq-core = { workspace = true }
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
 # Pinned EXACTLY, not caret. OQ0 measured this crate as the campaign's org
 # implementation and its go/no-go rests on a property of this build: `to_org()`
@@ -689,7 +696,9 @@ sandbox-seccomp = { workspace = true }
 schemars = "0.8"
 scopeguard = "1.2.0"
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value` lets the connector gateway relay each tool object of a filtered
+# `tools/list` answer exactly as the connector wrote it (extras/gateway.rs).
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml = { workspace = true }
 # `security delete-certificate -Z` names a certificate by its SHA-1
 # (`health::proxy_trust::system_trust`).
@@ -774,6 +783,10 @@ ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 # Department SaaS Connectors M3: the gateway and proposal tests drive a local
 # stub MCP server and the connector manifests (`ah_extensions::test_support`).
 ah-extensions = { workspace = true, features = ["test-support"] }
+# `validate_sqlite_cookie_store`'s test drives the importer's source-store check
+# over a WAL-mode store in every side-file state and asserts the profile
+# directory is left untouched.
+ah-foreign-sqlite = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }

@@ -125,7 +125,10 @@ use std::time::{Duration, Instant};
 
 use ah_domain_types::AgentSoftware;
 use ah_notification_routing::{FinishedRun, RunStep, TerminalOutcome};
-use ah_server::spawn::{DetachedOutput, spawn_detached_with_output};
+pub use ah_server::spawn::is_valid_systemd_env_name;
+use ah_server::spawn::{
+    DetachedOutput, spawn_detached_with_output, write_systemd_environment_file,
+};
 use anyhow::{Context as _, Result};
 
 pub use crate::common_agent_flags::{
@@ -768,7 +771,7 @@ pub async fn launch_detached_run_in_user_unit(
     env.push((OsString::from(DETACHED_CHILD_ENV), OsString::from("1")));
     env.extend(child_env);
     let env_file = run_dir.join(RUNNER_ENV_FILE_NAME);
-    write_runner_env_file(&env_file, &env)?;
+    write_systemd_environment_file(&env_file, &env)?;
 
     let mut command = tokio::process::Command::new("systemd-run");
     command
@@ -828,88 +831,6 @@ pub async fn launch_detached_run_in_user_unit(
 /// The runner's environment file name inside the run directory.
 const RUNNER_ENV_FILE_NAME: &str = "runner.env";
 
-/// Write `env` as a systemd `EnvironmentFile`, readable only by this user.
-///
-/// Values are double-quoted with `\` and `"` escaped, which systemd's
-/// environment-file parser reads back exactly. A non-UTF-8 name or value, and a
-/// value with a line break, cannot be written this way and are left out, with a
-/// debug line each.
-fn write_runner_env_file(path: &Path, env: &[(OsString, OsString)]) -> Result<()> {
-    use std::io::Write;
-    let mut body = String::new();
-    for (name, value) in env {
-        if !is_valid_systemd_env_name(name) {
-            tracing::debug!(
-                component = "ah-cli",
-                operation = "detach",
-                variable = %name.to_string_lossy(),
-                "not passing an environment variable systemd cannot set on the runner unit"
-            );
-            continue;
-        }
-        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
-            tracing::debug!(
-                component = "ah-cli",
-                operation = "detach",
-                variable = %name.to_string_lossy(),
-                "not passing a non-UTF-8 environment variable to the runner unit"
-            );
-            continue;
-        };
-        // systemd keeps a `\n` in a quoted value as two characters, so a value
-        // with a line break cannot be written here and is left out.
-        if value.contains(['\n', '\r']) {
-            tracing::debug!(
-                component = "ah-cli",
-                operation = "detach",
-                variable = %name,
-                "not passing an environment variable with a line break to the runner unit"
-            );
-            continue;
-        }
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        body.push_str(&format!("{name}=\"{escaped}\"\n"));
-    }
-    // Remove any file a previous launch left under the same name, so the mode
-    // below applies to the new one.
-    let _ = std::fs::remove_file(path);
-    let mut file = create_owner_only_file(path).with_context(|| {
-        format!(
-            "failed to create the runner's environment file {}",
-            path.display()
-        )
-    })?;
-    file.write_all(body.as_bytes()).with_context(|| {
-        format!(
-            "failed to write the runner's environment file {}",
-            path.display()
-        )
-    })
-}
-
-/// Create `path` exclusively (`O_EXCL`) with mode `0600`, so only this user can
-/// read the secrets the runner's environment carries (`specs/Live-Upgrades.md`
-/// § Who starts the runner, rule 2).
-#[cfg(unix)]
-fn create_owner_only_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
-}
-
-/// Off Unix the file is refused, never written with the directory's inherited
-/// ACL: nothing there would make it readable only by this user, and nothing
-/// reads it. Its only reader is a systemd runner unit, which
-/// [`user_service_manager_available`] never offers off Linux; the Windows
-/// runner is a track of its own (`specs/Live-Upgrades.md` § Windows, LU-W1).
-#[cfg(not(unix))]
-fn create_owner_only_file(_path: &Path) -> std::io::Result<std::fs::File> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "a runner environment file readable only by this user is written only on unix; \
-         the Windows runner is specified separately (specs/Live-Upgrades.md § Windows)",
-    ))
-}
-
 /// Read the unit's main process and wait out the liveness grace. Returns the
 /// main pid once the unit is still active, and claims the run directory for it.
 async fn confirm_user_unit_running(
@@ -943,22 +864,6 @@ async fn stop_user_unit(unit: &str) {
         .arg(format!("{unit}.service"))
         .status()
         .await;
-}
-
-/// Whether `name` is an environment name `systemd-run --setenv` accepts: ASCII
-/// letters, digits and underscores, not starting with a digit
-/// (<https://www.freedesktop.org/software/systemd/man/latest/environment.d.html>).
-#[must_use]
-pub fn is_valid_systemd_env_name(name: &OsString) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The main process of a user unit, read from the user manager.
@@ -2013,6 +1918,20 @@ impl LaunchSettlement {
         self.recorder_status.clone()
     }
 
+    /// Make this process the owner of the launch's run directory: its owner
+    /// marker names this process, not the runner that handed the session over
+    /// (`ah review cleanup` reads a marker that names a dead process as a
+    /// finished run, and would reclaim a live session's workspace).
+    pub fn own_run_directory(&self) {
+        if let Some(run_dir) = self.run_dir.as_deref() {
+            if let Err(error) = write_owner_marker_for_process(run_dir, std::process::id()) {
+                tracing::warn!(
+                    "could not claim the run directory for the adopting runner: {error:#}"
+                );
+            }
+        }
+    }
+
     /// `Some` when this process is the detached child of a [`run_detachable`]
     /// launch, and `None` in every other process — including the launcher
     /// itself and a foreground invocation, which settles through
@@ -2083,6 +2002,18 @@ impl LaunchSettlement {
     /// Settle the session the launcher registered, whichever way the work
     /// ended.
     pub async fn settle(self, result: &Result<()>) {
+        // The recorder's agent ended as a hand-over to a new runner (or a
+        // rollback onto one): the session did not end, and what this
+        // settlement writes (the row's status, the report, `session.finished`,
+        // the release of the run directory) belongs to the runner that ends it
+        // (`specs/Live-Upgrades.md` § Stop and resume, step 3).
+        if self.recorder_status.handed_over() {
+            tracing::info!(
+                session_id = %self.session_id,
+                "the session went on under another runner; this launch settles nothing"
+            );
+            return;
+        }
         let SettledRun {
             outcome,
             failure,
@@ -4068,6 +3999,66 @@ mod tests {
         assert_eq!(status_and_end(&database, session_id).await.0, "completed");
     }
 
+    /// LU-M6 slice 3c: a launch whose recorder handed the session to a new
+    /// runner (an eager agent upgrade, or its rollback) settles nothing: the
+    /// session did not end, and the row keeps running for the runner that
+    /// carries it on. The old runner's exit is `Ok` after a confirmed
+    /// hand-over and `EX_TEMPFAIL` after a rollback; neither writes the row.
+    /// Without the hand-over mark the same settlement ends the row (the
+    /// control case, which is what every other recorder end does).
+    ///
+    /// Real SQLite, read back through a second connection, as the test above.
+    ///
+    /// @tag live-upgrades
+    /// @tag unit
+    /// @spec specs/Live-Upgrades.md#stop-and-resume
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_launch_whose_recorder_handed_the_session_over_settles_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let _database_path =
+            RestoredEnv::set("AH_DAEMON_DB_PATH", &directory.path().join("daemon.sqlite"));
+        let cases: [(&str, bool, Result<()>); 3] = [
+            ("a confirmed hand-over", true, Ok(())),
+            (
+                "a rollback, which ends the old runner EX_TEMPFAIL",
+                true,
+                Err(ah_tui::runner_handover::RunnerExit {
+                    code: ah_tui::runner_handover::EX_TEMPFAIL,
+                    reason: "successor-exited".to_string(),
+                }
+                .into()),
+            ),
+            ("an agent that simply ended", false, Ok(())),
+        ];
+        for (n, (what, handed_over, result)) in cases.into_iter().enumerate() {
+            let session_id = format!("6f1e5b0e-0000-4000-8000-0000000000e{n}");
+            let (sessions, database) = launch_row(&directory, &session_id).await;
+            let settlement = LaunchSettlement {
+                session_id: session_id.clone(),
+                unit: "claude",
+                run_dir: None,
+                started: Instant::now(),
+                sessions: Some(sessions),
+                final_message: None,
+                report_store: None,
+                report_path: None,
+                recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
+            };
+            if handed_over {
+                settlement.recorder_status().mark_handed_over();
+            }
+            settlement.settle(&result).await;
+            let (status, ended, _) = status_and_end(&database, &session_id).await;
+            if handed_over {
+                assert_eq!(status, "running", "{what} leaves the session running");
+                assert!(ended.is_none(), "{what} ends nothing: {ended:?}");
+            } else {
+                assert_eq!(status, "completed", "{what} settles the session");
+            }
+        }
+    }
+
     /// NI-M7 (2): a failure the launch observed itself stays `failed`, even
     /// though the recorder around it reads the non-zero exit that failure
     /// produced as a crash (`interrupted`), and the session row, the stored
@@ -4572,7 +4563,7 @@ mod tests {
             (OsString::from("QUOTED"), OsString::from(r#"x"y\z"#)),
             (OsString::from("1BAD"), OsString::from("left out")),
         ];
-        write_runner_env_file(&path, &env).expect("the environment file");
+        write_systemd_environment_file(&path, &env).expect("the environment file");
 
         let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the environment file is this user's alone");
@@ -4590,7 +4581,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join(RUNNER_ENV_FILE_NAME);
         let env = [(OsString::from("SECRET"), OsString::from("value"))];
-        let error = write_runner_env_file(&path, &env).expect_err("refused off unix");
+        let error = write_systemd_environment_file(&path, &env).expect_err("refused off unix");
         assert!(
             format!("{error:#}").contains("written only on unix"),
             "the refusal says why: {error:#}"

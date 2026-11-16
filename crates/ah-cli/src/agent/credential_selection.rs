@@ -14,10 +14,11 @@
 
 use ah_credentials::config::{ConfiguredAccount, EffectiveRepoLlmPolicy};
 use ah_credentials::{
-    Account, AccountCandidate, AccountLimits, AccountRegistry, AgentSoftware, CredentialsConfig,
-    LimitSnapshotSource, LiveSessionCounts, PolicyWeights, SelectionStrategy, advance_and_save,
-    candidates_with_live_counts, filter_candidates_by_repo_policy, load_rotation_state,
-    select_assignments, select_assignments_with_repo_policy,
+    Account, AccountCandidate, AccountLimits, AccountRegistry, AdmissionInputs, AgentSoftware,
+    CredentialsConfig, LaunchClass, LimitSnapshotSource, LiveSessionCounts, PolicyWeights,
+    SelectionStrategy, SlotAdmission, advance_and_save, candidates_with_live_counts,
+    filter_candidates_by_repo_policy, load_rotation_state, reset_ordering_decided_admitted,
+    select_assignments_admitted_with_repo_policy,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -49,10 +50,27 @@ pub enum SelectionReason {
     /// Surfaces the score relative to the runner-up so the operator can
     /// see how confident the pick was; `runner_up_score` is `None` when
     /// the policy was unanimous (single eligible candidate).
+    ///
+    /// `reset_ordering_decided` is the decision reason of `MAS-AREQ7`: the
+    /// weekly reset ordering (the overdue boost) changed the choice, as the
+    /// proxy host's decision record says for the same fixture
+    /// ([`ah_credentials::reset_ordering_decided`]).
+    ///
+    /// `admission` is how the account passed the five-hour admission stage
+    /// (`MAS-INV1` stage 2): admitted by the gate, or the gate unavailable and
+    /// the shipped cap applied.
     Policy {
         score: f64,
         runner_up_score: Option<f64>,
+        reset_ordering_decided: bool,
+        admission: Option<SlotAdmission>,
     },
+    /// No account passed the five-hour admission gate, and an interactive
+    /// launch is never refused: the account with the lowest gate load was
+    /// chosen (`five_hour_override`, `specs/Credentials-Management.md`
+    /// § Five-hour admission). `admission` carries the overshoot, the shared
+    /// sessions and the eta its warning reports.
+    FiveHourOverride { admission: SlotAdmission },
     /// The scored-policy strategy excluded every candidate (back-off,
     /// concurrency cap, etc.) and we fell back to most-recently-used to
     /// keep the launcher functional. Surfaced as its own reason so
@@ -82,12 +100,36 @@ impl std::fmt::Display for SelectionReason {
             SelectionReason::Policy {
                 score,
                 runner_up_score,
-            } => match runner_up_score {
-                Some(runner) => {
-                    write!(f, "scored-policy (score {score:.2}, runner-up {runner:.2})")
+                reset_ordering_decided,
+                admission,
+            } => {
+                match runner_up_score {
+                    Some(runner) => {
+                        write!(f, "scored-policy (score {score:.2}, runner-up {runner:.2}")?
+                    }
+                    None => write!(f, "scored-policy (score {score:.2}, sole candidate")?,
                 }
-                None => write!(f, "scored-policy (score {score:.2}, sole candidate)"),
-            },
+                if *reset_ordering_decided {
+                    write!(f, ", decided by the weekly reset ordering")?;
+                }
+                match admission {
+                    Some(SlotAdmission::Admitted { load }) => {
+                        write!(f, ", five-hour admission passed at load {load:.2}")?
+                    }
+                    Some(SlotAdmission::Unavailable { why }) => write!(
+                        f,
+                        ", five-hour admission unavailable ({}): the concurrency cap applied",
+                        why.as_str()
+                    )?,
+                    Some(SlotAdmission::Overridden { .. }) | None => {}
+                }
+                write!(f, ")")
+            }
+            SelectionReason::FiveHourOverride { admission } => write!(
+                f,
+                "five_hour_override: {}",
+                admission.warning().unwrap_or_else(|| admission.as_str().to_string())
+            ),
             SelectionReason::PolicyFallbackMostRecentlyUsed => {
                 write!(
                     f,
@@ -101,6 +143,26 @@ impl std::fmt::Display for SelectionReason {
             ),
         }
     }
+}
+
+/// A launch of a non-interactive class that no account admits
+/// (`specs/Credentials-Management.md` § Five-hour admission, "When no account
+/// passes"): the launcher's `Wait { eta, cause }`. The caller (the scheduler)
+/// queues the launch and retries it at `eta`; it is never dropped.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "no {agent} account can take another session without hitting its five-hour limit; \
+     wait until {eta} ({cause})"
+)]
+pub struct AdmissionDeferredError {
+    /// The agent's CLI name.
+    pub agent: String,
+    /// The earliest an account would admit the launch.
+    pub eta: chrono::DateTime<Utc>,
+    /// The account that eta belongs to.
+    pub eta_account: String,
+    /// Why (`five_hour_admission`).
+    pub cause: &'static str,
 }
 
 /// Select an account based on the configured strategy.
@@ -177,6 +239,34 @@ pub async fn select_credential_with_load(
     live_session_counts: &LiveSessionCounts,
     limits: &dyn LimitSnapshotSource,
 ) -> Result<SelectedCredential> {
+    select_credential_with_admission(
+        config,
+        agent,
+        active_accounts,
+        repo_policy,
+        live_session_counts,
+        limits,
+        LaunchClass::Interactive,
+    )
+    .await
+}
+
+/// [`select_credential_with_load`] for a launch of `launch_class`. The scored
+/// strategy runs the five-hour admission stage of the selection library
+/// ([`ah_credentials::select_assignments_admitted_with_repo_policy`], the
+/// entry point the remote proxy host calls too): when no account passes, an
+/// interactive launch proceeds on the lowest-load account
+/// ([`SelectionReason::FiveHourOverride`]) and any other launch fails with
+/// [`AdmissionDeferredError`], the scheduler's `Wait`.
+pub async fn select_credential_with_admission(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    active_accounts: &[Account],
+    repo_policy: Option<&EffectiveRepoLlmPolicy>,
+    live_session_counts: &LiveSessionCounts,
+    limits: &dyn LimitSnapshotSource,
+    launch_class: LaunchClass,
+) -> Result<SelectedCredential> {
     if active_accounts.is_empty() {
         anyhow::bail!("No active accounts available for {:?}", agent);
     }
@@ -189,6 +279,7 @@ pub async fn select_credential_with_load(
                     // Only the policy filter reads these candidates.
                     limits: AccountLimits::default(),
                     concurrent_sessions: 0,
+                    overdue_target_seconds: None,
                 })
                 .collect();
             let filtered = filter_candidates_by_repo_policy(&candidates, policy, agent)?;
@@ -269,6 +360,7 @@ pub async fn select_credential_with_load(
                 repo_policy,
                 live_session_counts,
                 limits,
+                launch_class,
             )
             .await
         }
@@ -304,11 +396,20 @@ fn best_preferred_tier(
 }
 
 /// Select an account via the scored-policy strategy
-/// (`SelectionStrategy::Balanced`). Wraps `selection::select_assignments` with
+/// (`SelectionStrategy::Balanced`). Wraps
+/// [`ah_credentials::select_assignments_admitted_with_repo_policy`] with
 /// `slots_needed=1` and converts the result back into the M9
-/// `SelectedCredential` shape. With a repository policy it calls
-/// `select_assignments_with_repo_policy`, whose `preferred-accounts` tiers
-/// outrank scores.
+/// `SelectedCredential` shape. With a repository policy its
+/// `preferred-accounts` tiers outrank scores.
+///
+/// The five-hour admission stage (`MAS-INV1` stage 2) runs before the scores
+/// and the overdue boost: an account the gate denies is never chosen, except
+/// by the override of an interactive launch nothing admits. Its inputs are the
+/// accounts' usage windows (`limits`) and live counts; the clock is the one
+/// `now` of this call (`MAS-INV7`). A percent-only window is gated in
+/// percentage points (capacity 100); an account whose gate is unavailable is
+/// held to the shipped cap of 2; no closed-state row is kept locally (an
+/// absent row is open).
 ///
 /// Each candidate's `concurrent_sessions` is its live session count from the
 /// daemon session registry (`live_session_counts`, empty when no registry is
@@ -320,26 +421,51 @@ async fn select_via_policy(
     repo_policy: Option<&EffectiveRepoLlmPolicy>,
     live_session_counts: &LiveSessionCounts,
     limits: &dyn LimitSnapshotSource,
+    launch_class: LaunchClass,
 ) -> Result<SelectedCredential> {
-    let weights = PolicyWeights::default();
+    // The operator's overdue-boost settings (`MAS-AREQ7`): `N`, `τ` and `B`
+    // per agent and `N` per account, through the same library the proxy host
+    // uses (`MAS-INV7`). A table that cannot be used fails the launch naming
+    // the key rather than ranking on settings nobody chose.
+    let overdue = config
+        .overdue_boost_settings()
+        .context("Invalid [credentials.selection.overdue-boost] setting")?;
+    let weights = overdue.weights_for(PolicyWeights::default(), agent);
     let rotation = load_rotation_state(config)
         .await
         .context("Failed to load rotation state for scored-policy selection")?;
-    let candidates: Vec<AccountCandidate> =
+    let mut candidates: Vec<AccountCandidate> =
         candidates_with_live_counts(active_accounts, live_session_counts, limits);
+    overdue.apply_to_candidates(&mut candidates);
     let now = Utc::now();
-    let assignments = match repo_policy {
-        Some(policy) => select_assignments_with_repo_policy(
-            &candidates,
-            1,
-            &weights,
-            &rotation,
-            agent,
-            now,
-            policy,
-        )?,
-        None => select_assignments(&candidates, 1, &weights, &rotation, agent, now),
-    };
+    let admission = AdmissionInputs::new(launch_class);
+    let selection = select_assignments_admitted_with_repo_policy(
+        &candidates,
+        1,
+        &weights,
+        &rotation,
+        agent,
+        now,
+        repo_policy,
+        &admission,
+    )?;
+    if let Some(wait) = &selection.deferred {
+        let eta = now + chrono::Duration::milliseconds(wait.retry_after_ms);
+        info!(
+            agent = %agent.cli_arg(),
+            launch_class = launch_class.as_str(),
+            eta = %eta,
+            eta_account = %wait.account_name,
+            "No account passes the five-hour admission gate; the launch waits"
+        );
+        return Err(AdmissionDeferredError {
+            agent: agent.cli_arg().to_string(),
+            eta,
+            eta_account: wait.account_name.clone(),
+            cause: wait.cause,
+        }
+        .into());
+    }
 
     // Re-compute the per-candidate score so we can surface it for
     // observability. (The pure policy function discards the scores after
@@ -355,7 +481,7 @@ async fn select_via_policy(
         .collect();
     scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    if let Some(assignment) = assignments.first() {
+    if let Some(assignment) = selection.assignments.first() {
         let chosen = active_accounts
             .iter()
             .find(|a| a.name == assignment.account_name)
@@ -366,17 +492,54 @@ async fn select_via_policy(
                     assignment.account_name
                 )
             })?;
+        let admitted_as = selection.admissions.first().copied();
+        if let Some(overridden @ SlotAdmission::Overridden { .. }) = admitted_as {
+            warn!(
+                account = %chosen.name,
+                agent = %agent.cli_arg(),
+                warning = %overridden.warning().unwrap_or_default(),
+                "No account passes the five-hour admission gate; launching on the lowest-load \
+                 account (five_hour_override)"
+            );
+            return Ok(SelectedCredential {
+                account: chosen,
+                reason: SelectionReason::FiveHourOverride {
+                    admission: overridden,
+                },
+            });
+        }
         let chosen_score = scores
             .iter()
             .find(|(name, _)| name == &chosen.name)
             .map(|(_, s)| *s)
             .unwrap_or(0.0);
         let runner_up_score = scores.iter().find(|(name, _)| name != &chosen.name).map(|(_, s)| *s);
+        // The reset-ordering question asked of the same admitted selection,
+        // over the candidates and tiers the policy leaves.
+        let (permitted, tiers) = match repo_policy {
+            Some(policy) => {
+                let filtered = filter_candidates_by_repo_policy(&candidates, policy, agent)?;
+                (filtered.candidates, filtered.tiers)
+            }
+            None => (candidates.clone(), Vec::new()),
+        };
+        let reset_ordering_decided = reset_ordering_decided_admitted(
+            &permitted,
+            &weights,
+            &rotation,
+            agent,
+            now,
+            &tiers,
+            &admission,
+            &chosen.name,
+        );
         info!(
             account = %chosen.name,
             agent = %agent.cli_arg(),
             score = chosen_score,
             runner_up = ?runner_up_score,
+            reset_ordering_decided,
+            admission = admitted_as.map_or("none", |a| a.as_str()),
             "Selected account via scored policy"
         );
         return Ok(SelectedCredential {
@@ -384,6 +547,8 @@ async fn select_via_policy(
             reason: SelectionReason::Policy {
                 score: chosen_score,
                 runner_up_score,
+                reset_ordering_decided,
+                admission: admitted_as,
             },
         });
     }
@@ -1003,6 +1168,7 @@ mod tests {
             SelectionReason::Policy {
                 score,
                 runner_up_score,
+                ..
             } => {
                 assert!(score.is_finite(), "score must be finite, got {score}");
                 if let Some(runner) = runner_up_score {
@@ -1665,5 +1831,181 @@ mod tests {
             .expect("the lone account is permitted");
             assert!(matches!(selected.reason, SelectionReason::OnlyAccount));
         }
+    }
+
+    // =========================================================================
+    // EWS8: the five-hour admission stage at the local launcher
+    // =========================================================================
+
+    /// Seed `name`'s rolling 5-hour window with counts (`C-hat` = 1 000
+    /// requests), `used` of them spent, observed now and resetting in
+    /// `reset_in`, and its weekly window 10 % used resetting in
+    /// `weekly_reset_in`.
+    fn seed_admission_windows(
+        limits: &mut InMemoryLimitSnapshots,
+        name: &str,
+        used: u64,
+        reset_in: chrono::Duration,
+        weekly_reset_in: chrono::Duration,
+    ) -> Account {
+        let now = Utc::now();
+        limits.insert(
+            AgentSoftware::Claude,
+            name,
+            WindowKind::Rolling5h,
+            "",
+            RateLimitInfo {
+                requests_limit: Some(1_000),
+                requests_remaining: Some(1_000 - used),
+                reset_at: Some(now + reset_in),
+                window_seconds: Some(5 * 3_600),
+                observed_at: now,
+                ..RateLimitInfo::default()
+            },
+        );
+        limits.insert(
+            AgentSoftware::Claude,
+            name,
+            WindowKind::Weekly,
+            "",
+            RateLimitInfo {
+                usage_percent: Some(10),
+                reset_at: Some(now + weekly_reset_in),
+                window_seconds: Some(604_800),
+                observed_at: now,
+                ..RateLimitInfo::default()
+            },
+        );
+        make_account(name, AgentSoftware::Claude)
+    }
+
+    async fn balanced(temp_dir: &TempDir) -> CredentialsConfig {
+        setup_storage(temp_dir).await;
+        let mut config = make_test_config(temp_dir);
+        config.selection_strategy = SelectionStrategy::Balanced;
+        config
+    }
+
+    /// EWS8 (`MAS-INV1`, `MAS-INV2`, SEL-P-S10 at the local launcher): the
+    /// account with the largest overdue boost is denied by the gate (95 % of
+    /// its 5-hour window spent, 4 hours left, one live session), so the
+    /// launcher picks the admitted one and says so in the reason.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_launcher_never_picks_an_account_the_gate_denies() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = balanced(&temp_dir).await;
+        let mut limits = no_usage();
+        let overdue = seed_admission_windows(
+            &mut limits,
+            "overdue",
+            950,
+            chrono::Duration::hours(4),
+            chrono::Duration::hours(1),
+        );
+        let fresh = seed_admission_windows(
+            &mut limits,
+            "fresh",
+            0,
+            chrono::Duration::hours(4),
+            chrono::Duration::days(6),
+        );
+        let live = LiveSessionCounts::from([("overdue".to_string(), 1)]);
+        let selected = select_credential_with_load(
+            &config,
+            &AgentSoftware::Claude,
+            &[overdue, fresh],
+            None,
+            &live,
+            &limits,
+        )
+        .await
+        .expect("selects");
+        assert_eq!(selected.account.name, "fresh", "{}", selected.reason);
+        assert!(
+            matches!(
+                selected.reason,
+                SelectionReason::Policy {
+                    admission: Some(SlotAdmission::Admitted { .. }),
+                    ..
+                }
+            ),
+            "{:?}",
+            selected.reason
+        );
+        assert!(selected.reason.to_string().contains("five-hour admission passed"));
+    }
+
+    /// EWS8, the no-pass rule at the local launcher (SEL-T-110, W7): when the
+    /// gate denies every account, an interactive launch proceeds on the
+    /// lowest-load account with `five_hour_override` and its warning, and a
+    /// scheduled one gets the scheduler's `Wait` with the eta.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn with_no_admitted_account_interactive_overrides_and_scheduled_waits() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = balanced(&temp_dir).await;
+        let mut limits = no_usage();
+        let accounts = vec![
+            seed_admission_windows(
+                &mut limits,
+                "x",
+                900,
+                chrono::Duration::hours(4),
+                chrono::Duration::days(6),
+            ),
+            seed_admission_windows(
+                &mut limits,
+                "y",
+                980,
+                chrono::Duration::hours(4),
+                chrono::Duration::days(6),
+            ),
+        ];
+        let live = LiveSessionCounts::from([("x".to_string(), 1), ("y".to_string(), 1)]);
+        let selected = select_credential_with_admission(
+            &config,
+            &AgentSoftware::Claude,
+            &accounts,
+            None,
+            &live,
+            &limits,
+            LaunchClass::Interactive,
+        )
+        .await
+        .expect("an interactive launch is never refused");
+        assert_eq!(selected.account.name, "x", "the lowest load");
+        let SelectionReason::FiveHourOverride { admission } = selected.reason else {
+            panic!("not overridden: {:?}", selected.reason);
+        };
+        assert!(matches!(
+            admission,
+            SlotAdmission::Overridden {
+                live_sessions: 1,
+                eta_ms: Some(_),
+                ..
+            }
+        ));
+        assert!(
+            SelectionReason::FiveHourOverride { admission }
+                .to_string()
+                .starts_with("five_hour_override: no account passes")
+        );
+
+        let before = Utc::now();
+        let error = select_credential_with_admission(
+            &config,
+            &AgentSoftware::Claude,
+            &accounts,
+            None,
+            &live,
+            &limits,
+            LaunchClass::Scheduled,
+        )
+        .await
+        .expect_err("a scheduled launch waits");
+        let wait = error.downcast_ref::<AdmissionDeferredError>().expect("a Wait");
+        assert_eq!(wait.cause, "five_hour_admission");
+        assert!(wait.eta > before && wait.eta <= before + chrono::Duration::hours(5));
     }
 }

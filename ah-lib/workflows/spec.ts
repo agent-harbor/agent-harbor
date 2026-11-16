@@ -6,6 +6,9 @@
  * `consolidate` and `status` are the SHARED refinement lifecycle, whose flag
  * surface and loop-script table live in `@agent-harbor/workflow-sdk`
  * (`refinement-cli.ts`) and are the same ones `/research` and `/plan` use.
+ * `bootstrap-index` hands the native Workspace Index generator its
+ * `--workspace` / `--output` (`specs/Spec-Index-Agent.md`
+ * § "ah spec bootstrap-index"); it takes no campaign flags and no domain.
  */
 
 import {
@@ -21,7 +24,10 @@ const specWorkflow = new Workflow({
   description: 'Specification lifecycle command',
 });
 
-specWorkflow.addArgument('action', 'The spec action (new|refine|consolidate|status)');
+specWorkflow.addArgument(
+  'action',
+  'The spec action (new|refine|consolidate|status|bootstrap-index)',
+);
 specWorkflow.addArgument('target', 'Description or bundle glob');
 
 // Generation-only knobs.
@@ -39,6 +45,10 @@ specWorkflow.addOption('--browser-profile <name>', 'Browser profile');
 specWorkflow.addOption('--timeout <sec>', 'Timeout');
 specWorkflow.addOption('--stream', 'Enable streaming');
 specWorkflow.addOption('--no-stream', 'Disable streaming');
+
+// `bootstrap-index` only. Its `--workspace <path>` is the campaign surface's
+// `--workspace` declared below: one option, read by whichever action runs.
+specWorkflow.addOption('--output <path>', 'Workspace Index output file (bootstrap-index)');
 
 // The refinement lifecycle's surface, declared once for all three domains.
 addRefinementCampaignOptions(specWorkflow);
@@ -77,13 +87,20 @@ forwarded.push(domainFlag('spec'));
 
 if (args.target) forwarded.push(String(args.target));
 
-if (action === 'new') {
+if (action === 'bootstrap-index') {
+  // The native generator takes only these two flags, never the campaign
+  // surface or a domain.
+  const bootstrap: string[] = [];
+  if (args.workspace) bootstrap.push(`--workspace=${String(args.workspace)}`);
+  if (args.output) bootstrap.push(`--output=${String(args.output)}`);
+  specWorkflow.emitRunScript('ah-lib/dist/loops/subcommands/spec-bootstrap-index.js', bootstrap);
+} else if (action === 'new') {
   specWorkflow.emitRunScript('ah-lib/dist/loops/rigid/spec-new.js', forwarded);
 } else {
   const script = refinementLoopScript(action ?? '', args);
   if (!script) {
     console.error(
-      `Unknown spec action: ${action ?? '<missing>'} (expected new|refine|consolidate|status)`,
+      `Unknown spec action: ${action ?? '<missing>'} (expected new|refine|consolidate|status|bootstrap-index)`,
     );
     process.exit(1);
   }

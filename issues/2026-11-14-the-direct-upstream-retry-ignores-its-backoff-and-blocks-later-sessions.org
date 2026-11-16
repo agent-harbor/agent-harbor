@@ -1,0 +1,50 @@
+#+TITLE: The direct-upstream uploader retries a refused append on every local event, and a refused session holds back the daemon's later sessions
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: fleet hub log on =macbook-2012= (pin 21), from 13 origin daemons
+  :area: =crates/ah-server/src/direct_upstream.rs= (=run_upload_worker=, =pay_session=)
+  :spec: =specs/Auto-Daemonization.md= § AHR streaming upstream, step 2 ("exponential-backoff retry"); AD-AREQ3
+  :related: [[file:2026-11-14-a-power-loss-zero-filled-tail-makes-a-recording-permanently-unappendable.org]]
+  :END:
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § AHR streaming upstream, step 2: the uploader
+  flushes to the server "using exponential-backoff retry". A session the
+  server keeps refusing costs the server a request per back-off step, and it
+  delays no other session (each session's records "reach the server after the
+  connection is back", AD-AREQ3).
+
+* Observed
+
+  While the hub answered =500= to every append of 13 sessions (see the
+  related issue), each of those sessions was retried every 2 to 4 seconds
+  for more than 30 hours — e.g. session =017765c8=: 13:32:12, :16, :18, :21,
+  :24, :27, :31, ... — about 1,100 refused appends per 14 minutes in total.
+  Each of the 13 sessions came from a different origin device.
+
+* Cause (from reading the code; not reproduced in a test)
+
+  - =run_upload_worker= waits =poll_interval + backoff= before each pass, and
+    the back-off doubles from 500 ms up to =max_backoff= (30 s) after a
+    failed pass. But the wait is a =tokio::select!= between that sleep and
+    =inner.wake.notified()=, and =DirectUpstream::events_written= notifies the
+    wake for every event any live session of the daemon records. On a daemon
+    with a live session the back-off is therefore never served: the next
+    event starts the next pass, which retries the refused session again.
+  - In a pass the worker visits the tracked sessions in id order and
+    =break=s at the first one whose =pay_session= returns =Pass::Retry= (a
+    =5xx= or transport failure of its registration or append). Every session
+    ordered after it is not registered or uploaded in that pass, so a single
+    session the server keeps refusing stops the daemon's upload of all its
+    later sessions to that server.
+
+* Suggested direction
+
+  - Serve the back-off after a failed pass even when woken (wake early only
+    when the back-off is zero), or keep the back-off per session.
+  - On =Pass::Retry= skip that session for the rest of the pass instead of
+    ending the pass (keeping the stop for a connection-level failure).

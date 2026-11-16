@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
 use crate::recorder_control_link::{InboundRoutes, LinkConfig, RecorderControlLink};
@@ -62,6 +62,13 @@ pub struct BridgeConfig {
     /// driver wants delivered to the task manager (`UpgradePrepared`,
     /// `RunnerReplacing`) come from.
     pub upgrade: Option<BridgeUpgrade>,
+    /// Set to `true` when the recorder handed the session over to the next
+    /// runner. The session socket is that runner's now, so the bridge must
+    /// not (re)connect to it: it stops following it — also while it is
+    /// waiting to reach it — and ends the way it does when the recording
+    /// ends, delivering what is queued and closing the link. A stop whose
+    /// sender is dropped without saying `true` never fires.
+    pub stop: watch::Receiver<bool>,
 }
 
 /// The bridge's two ends of the recorder's upgrade driver
@@ -102,15 +109,29 @@ pub async fn run(config: BridgeConfig) {
     ));
     // The driver's frames reach the task manager whether or not the session
     // socket is connected at the moment: the socket is released while a
-    // session is handed over.
+    // session is handed over. When the bridge ends, the forwarder hands the
+    // link what the driver had queued before it stops, so the link's close
+    // delivers it too.
+    let (ending_tx, mut ending) = watch::channel(false);
     let upgrade_forwarder = upgrade_frames.map(|mut frames| {
         let link = Arc::clone(&link);
         tokio::spawn(async move {
-            while let Some(frame) = frames.recv().await {
+            loop {
+                tokio::select! {
+                    biased;
+                    frame = frames.recv() => match frame {
+                        Some(frame) => link.send_frame(frame).await,
+                        None => return,
+                    },
+                    () = stopped(&mut ending) => break,
+                }
+            }
+            while let Ok(frame) = frames.try_recv() {
                 link.send_frame(frame).await;
             }
         })
     });
+    let mut stop = config.stop;
 
     // What has been handed to the link, kept across connections so a
     // reconnect's resent backlog is not forwarded twice.
@@ -128,7 +149,7 @@ pub async fn run(config: BridgeConfig) {
         } else {
             SOCKET_RETRY * 10
         };
-        let Some(stream) = connect_within(&config.session_socket, wait).await else {
+        let Some(stream) = connect_within(&config.session_socket, wait, &mut stop).await else {
             break;
         };
         first = false;
@@ -144,9 +165,11 @@ pub async fn run(config: BridgeConfig) {
         let mut output_ended = false;
 
         let mut connected = write_pending(&mut writer, &mut pending).await;
-        while connected && !output_ended {
+        let mut stopped_here = false;
+        while connected && !output_ended && !stopped_here {
             tokio::select! {
                 _ = &mut output => output_ended = true,
+                () = stopped(&mut stop) => stopped_here = true,
                 Some((_origin, bytes)) = inject_rx.recv() => {
                     pending.push_back(TaskManagerMessage::InjectInput(bytes));
                     connected = write_pending(&mut writer, &mut pending).await;
@@ -170,13 +193,18 @@ pub async fn run(config: BridgeConfig) {
             let _ = output.await;
         }
         drop(writer);
+        if stopped_here {
+            break;
+        }
         // The socket closed: the recording ended, or the recorder dropped
         // this follower for falling behind. Reconnecting tells them apart.
         debug!(session_id = %config.session_id, "session socket closed; reconnecting");
     }
     info!(session_id = %config.session_id, "headless recording ended; closing its control link");
+    // The forwarder ends once it has handed over what is queued; the
+    // recorder bounds how long the whole ending may take.
+    let _ = ending_tx.send(true);
     if let Some(forwarder) = upgrade_forwarder {
-        forwarder.abort();
         let _ = forwarder.await;
     }
     match Arc::try_unwrap(link) {
@@ -296,20 +324,37 @@ async fn write_pending(
     true
 }
 
-/// Connect to `path`, retrying until `wait` has passed.
+/// Connect to `path`, retrying until `wait` has passed; give up at once
+/// when the bridge is stopped.
 async fn connect_within(
     path: &std::path::Path,
     wait: Duration,
+    stop: &mut watch::Receiver<bool>,
 ) -> Option<ah_core::task_manager_ipc::BoxedIpcStream> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
+        if *stop.borrow() {
+            return None;
+        }
         if let Ok(stream) = ah_core::task_manager_ipc::connect(path).await {
             return Some(stream);
         }
         if tokio::time::Instant::now() >= deadline {
             return None;
         }
-        tokio::time::sleep(SOCKET_RETRY).await;
+        tokio::select! {
+            biased;
+            () = stopped(stop) => return None,
+            () = tokio::time::sleep(SOCKET_RETRY) => {}
+        }
+    }
+}
+
+/// Resolve once `stop` reads `true`; never, when its sender is dropped
+/// without having said so.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -358,6 +403,7 @@ mod tests {
             session_socket: session_path.clone(),
             pty_size: (80, 24),
             upgrade: None,
+            stop: watch::channel(false).1,
         }));
 
         // The task manager side: a registration, the floor and the spawn size.
@@ -483,6 +529,7 @@ mod tests {
             session_socket: session_path.clone(),
             pty_size: (80, 24),
             upgrade: None,
+            stop: watch::channel(false).1,
         }));
         let mut control = accept_control(&mut tm).await;
 
@@ -563,6 +610,7 @@ mod tests {
             session_socket: session_path.clone(),
             pty_size: (80, 24),
             upgrade: None,
+            stop: watch::channel(false).1,
         }));
         let mut control = accept_control(&mut tm).await;
         let follower = accept(&mut session).await;
@@ -609,6 +657,7 @@ mod tests {
             session_socket: session_path,
             pty_size: (80, 24),
             upgrade: Some(BridgeUpgrade { requests, frames }),
+            stop: watch::channel(false).1,
         }));
         let mut control = accept_control(&mut tm).await;
 
@@ -630,5 +679,70 @@ mod tests {
         frames_tx.send(answer.clone()).unwrap();
         assert_eq!(next_frame(&mut control).await, fence);
         assert_eq!(next_frame(&mut control).await, answer);
+    }
+
+    /// A runner that handed its session over stops the bridge
+    /// ([`BridgeConfig::stop`]) instead of aborting it. The bridge then never
+    /// connects to the session socket again, although the next runner binds
+    /// it at the same path, and it ends as it does when the recording ends:
+    /// the frame the upgrade driver queued just before the stop still
+    /// reaches the task manager, and the link is closed after it.
+    #[tokio::test]
+    async fn a_stopped_bridge_delivers_what_is_queued_closes_its_link_and_never_reconnects() {
+        use ah_core::task_manager_wire::RunnerReplacingPayload;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tm_path = dir.path().join("tm.sock");
+        let session_path = dir.path().join("sess.sock");
+        let mut tm = ah_core::task_manager_ipc::IpcListener::bind(&tm_path).expect("bind tm");
+        let mut session =
+            ah_core::task_manager_ipc::IpcListener::bind(&session_path).expect("bind session");
+        let (requests, _requested) = mpsc::unbounded_channel();
+        let (frames_tx, frames) = mpsc::unbounded_channel();
+        let (stop_tx, stop) = watch::channel(false);
+        let bridge = tokio::spawn(run(BridgeConfig {
+            task_manager_socket: tm_path.clone(),
+            session_id: "ses-handed-over".into(),
+            session_socket: session_path.clone(),
+            pty_size: (80, 24),
+            upgrade: Some(BridgeUpgrade { requests, frames }),
+            stop,
+        }));
+        let mut control = accept_control(&mut tm).await;
+        let follower = accept(&mut session).await;
+
+        // The hand-over: this runner's recorder releases the session socket,
+        // the driver queues its last frame, the bridge is told to stop, and
+        // the next runner binds the session socket at the same path.
+        drop(follower);
+        drop(session);
+        let _ = std::fs::remove_file(&session_path);
+        let fence =
+            TaskManagerMessage::RunnerReplacing(RunnerReplacingPayload::upgrade(1, "1", "?"));
+        frames_tx.send(fence.clone()).expect("the bridge holds the frames");
+        stop_tx.send(true).expect("the bridge holds the stop");
+        let mut next_session = ah_core::task_manager_ipc::IpcListener::bind(&session_path)
+            .expect("the next runner binds the session socket");
+
+        assert_eq!(next_frame(&mut control).await, fence);
+        let after = tokio::time::timeout(
+            Duration::from_secs(10),
+            TaskManagerMessage::read_from(&mut control),
+        )
+        .await
+        .expect("the stopped bridge closes its link in time");
+        assert!(
+            after.is_err(),
+            "the link closes after the queued frame, got {after:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(10), bridge)
+            .await
+            .expect("the bridge ends once stopped")
+            .expect("join");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), next_session.accept())
+                .await
+                .is_err(),
+            "a stopped bridge must not connect to the next runner's session socket"
+        );
     }
 }

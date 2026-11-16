@@ -67,7 +67,7 @@ use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use launcher_commands_e2e::{resolve_ah_bin, resolve_llm_api_proxy_bin};
+use launcher_commands_e2e::{private_daemon, resolve_ah_bin, resolve_llm_api_proxy_bin};
 
 /// How long mock-agent waits for a turn's pending terminal commands before it
 /// ends the turn anyway (`crates/mock-agent/src/executor.rs`).
@@ -499,17 +499,21 @@ fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted() {
 /// `SIGTERM`; once the recorder has exited nothing of the tree it recorded —
 /// the tool command, the agent, mock-agent, `ah tui acp-client`, `ah agent
 /// start` — is left running; and the row the launch registered reads
-/// `stopped`, at its level, in the daemon database, while the daemon that was
-/// running before the signal is still the one running (no restart, so its
-/// startup sweep cannot be what stopped the row). The launch settles the row
-/// itself: it does not die by the signal (it used to, leaving the row
-/// `running` until a daemon restart), waits for its agent and writes
-/// `stopped` before it exits. It does not forward this `SIGTERM`: the
+/// `interrupted`, at its level, in the daemon database, while the daemon that
+/// was running before the signal is still the one running (no restart, so its
+/// startup sweep cannot be what settled the row). `interrupted`, not
+/// `stopped`: a `SIGTERM` is read as a lost execution (a reboot's or a
+/// logout's, as far as the recorder and the launch can tell) unless a stop was
+/// recorded first, and none was here (`specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 1).
+/// The launch settles the row itself: it does not die by the signal (it used
+/// to, leaving the row `running` until a daemon restart), waits for its agent
+/// and writes the row before it exits. It does not forward this `SIGTERM`: the
 /// recorder's supervisor marks it as sent to every process of the tree, the
 /// agent included (counted by
 /// [`e2e_cli_recorder_wrapped_agent_start_recorder_sigterm_reaches_the_agent_once`];
 /// the launch's forwarding is what
-/// [`e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_stops_its_agent`]
+/// [`e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_settles_interrupted`]
 /// covers).
 ///
 /// The daemon is started beforehand by a completed launch in the same
@@ -592,10 +596,12 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_stops_agent_and_settles_row() {
             .map(|pid| format!("{pid} {}", command_line(*pid)))
             .collect::<Vec<_>>()
     );
+    // Operator decision 1 of 2026-11-12 (see the doc comment).
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "stopped".to_string()),
-        "the row of a launch stopped by a signal is settled stopped, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a launch ended by a SIGTERM nobody recorded a stop for is settled \
+         interrupted, at its level"
     );
     assert_eq!(
         fixture.daemon_pid(),
@@ -616,34 +622,44 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_stops_agent_and_settles_row() {
 /// recorder reports it, [`recorded_exit_code`]), the status the agent's own
 /// death gives, as under `exec`. Without
 /// the forward the launch would kill its agent only after its stop grace
-/// (`SIGKILL`, 137). The row reads `stopped` in the daemon database with the
-/// same daemon running, and nothing of the recorded tree is left.
+/// (`SIGKILL`, 137). The row reads `interrupted` in the daemon database with
+/// the same daemon running, and nothing of the recorded tree is left.
+/// (`interrupted`, not `stopped`: every `SIGTERM` a launch receives is read as
+/// a lost execution unless a stop was recorded first, `specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 1.
+/// The test was named `…_stops_its_agent` while it expected `stopped`.)
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/CLI/server.md#signals-and-exit-status
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[test]
-fn e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_stops_its_agent() {
+fn e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_settles_interrupted() {
     launch_alone_stop_signal_stops_the_agent(
-        "e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_stops_its_agent",
+        "e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_settles_interrupted",
         libc::SIGTERM,
+        "interrupted",
     );
 }
 
-/// [`e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_stops_its_agent`]
+/// [`e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_settles_interrupted`]
 /// with `SIGHUP`: forwarded, the agent dies by it, the launch exits `128 +
-/// SIGHUP`, and the row reads `stopped`.
+/// SIGHUP`, and the row reads `interrupted` (a lost terminal: nobody chose to
+/// stop the session, `specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 1, "`SIGHUP` stays
+/// `interrupted`"). The test was named `…_stops_its_agent` while it expected
+/// `stopped`.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/CLI/server.md#signals-and-exit-status
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[test]
-fn e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_stops_its_agent() {
+fn e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_settles_interrupted() {
     launch_alone_stop_signal_stops_the_agent(
-        "e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_stops_its_agent",
+        "e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_settles_interrupted",
         libc::SIGHUP,
+        "interrupted",
     );
 }
 
@@ -654,15 +670,27 @@ fn e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_stops_its_age
 /// row reads `stopped`. (The launch used to swallow it: the turn carried on to
 /// its end and the row read `completed`.)
 ///
+/// Linux only. On macOS a `kill(2)` and the terminal's Ctrl-C both arrive with
+/// `si_code` 0, so the launch cannot tell a `SIGINT` sent to it alone from
+/// the Ctrl-C its agent received too, and reads every `SIGINT` by the terminal
+/// rule: not forwarded to an agent in its process group
+/// (`specs/CLI/server.md` § Signals and exit status: "On macOS, where the
+/// origin of a terminal's signal is not reported, `SIGINT` follows the
+/// terminal rule", which also records the measurement).
+/// What this asserts, that the launch forwards it, is therefore Linux
+/// behaviour.
+///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/CLI/server.md#signals-and-exit-status
 /// @spec specs/Inbox-Prioritization.md#lifecycle
+#[cfg(target_os = "linux")]
 #[test]
 fn e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_interrupts_its_agent() {
     launch_alone_stop_signal_stops_the_agent(
         "e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_interrupts_its_agent",
         libc::SIGINT,
+        "stopped",
     );
 }
 
@@ -698,7 +726,7 @@ fn e2e_cli_recorder_wrapped_agent_start_ctrl_c_interrupts_its_agent() {
         "`ah tui acp-client` dies by the terminal's SIGINT and the launch exits as it did:\n{}",
         fixture.describe(&stopped)
     );
-    mid.assert_stopped_and_gone(&fixture, &session_id);
+    mid.assert_settled_and_gone(&fixture, &session_id, "stopped");
 }
 
 /// `SIGTERM` to the recorder, counted at the agent: the recorder's command
@@ -708,7 +736,9 @@ fn e2e_cli_recorder_wrapped_agent_start_ctrl_c_interrupts_its_agent() {
 /// (`signal-counting-agent`, the launch's own child) that counts each delivery
 /// and keeps running for a moment after the first, so a second is seen; it
 /// then exits 143, which is the launch's exit status too. The row reads
-/// `stopped` with the same daemon running.
+/// `interrupted` (no stop was recorded before the `SIGTERM`, `specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 1)
+/// with the same daemon running.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
@@ -743,7 +773,8 @@ fn e2e_cli_recorder_wrapped_agent_start_recorder_sigterm_reaches_the_agent_once(
         "the launch exits with the agent's own code:\n{}",
         fixture.describe(&stopped)
     );
-    run.assert_settled(&fixture, "stopped");
+    // Operator decision 1 of 2026-11-12 (see the doc comment).
+    run.assert_settled(&fixture, "interrupted");
 }
 
 /// A Ctrl-C (`SIGINT` to the recorder, typed into the recorded terminal as
@@ -790,10 +821,21 @@ fn e2e_cli_recorder_wrapped_agent_start_ctrl_c_reaches_the_agent_once() {
 /// launch forwards it, since the agent did not get it — and the launch exits
 /// with the agent's own code (3), as under `exec`; the run counts as stopped.
 ///
+/// Linux only. On macOS a `kill(2)` and the terminal's Ctrl-C both arrive with
+/// `si_code` 0, so the launch cannot tell a `SIGINT` sent to it alone from
+/// the Ctrl-C its agent received too, and reads every `SIGINT` by the terminal
+/// rule: not forwarded to an agent in its process group
+/// (`specs/CLI/server.md` § Signals and exit status: "On macOS, where the
+/// origin of a terminal's signal is not reported, `SIGINT` follows the
+/// terminal rule", which also records the measurement).
+/// What this asserts, that the launch forwards it, is therefore Linux
+/// behaviour.
+///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/CLI/server.md#signals-and-exit-status
 /// @spec specs/Inbox-Prioritization.md#lifecycle
+#[cfg(target_os = "linux")]
 #[test]
 fn e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_reaches_the_agent_once() {
     let fixture = Fixture::new(
@@ -827,11 +869,29 @@ fn e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_reaches_the_a
 }
 
 /// An operator's `stopped` is kept: `ah session stop <id>` (the daemon's REST
-/// `stop`) settles the row `stopped` while the launch still runs; a later
-/// `SIGTERM` to `ah agent start` alone reaches the agent once (forwarded), the
-/// launch exits with the agent's code, and the row still reads `stopped`
-/// with the operator's `ended_at` — the launch's own settlement wrote nothing
-/// over it.
+/// `stop`) settles the row `stopped` and asks the session's recorder to stop
+/// (`TaskManagerMessage::Signal` over its task-manager connection), whose
+/// supervisor sends `SIGTERM` to every process of the recorded tree. The agent
+/// receives that `SIGTERM` once (the launch recognises the tree-wide stop and
+/// does not forward its own copy), and the row still reads `stopped` with the
+/// operator's `ended_at`: the launch's own settlement, which reads a `SIGTERM`
+/// as `interrupted`, wrote nothing over it (`specs/Session-Activity-States.md`
+/// § "How an execution ends (operator decisions, 2026-11-12)", decision 1: a
+/// row that reads `stopped` keeps the operator's stop).
+///
+/// The exit status is not asserted. `specs/CLI/server.md` § "Signals and exit
+/// status" has the launch exit with its agent's code (143 here), but the test
+/// sees only the recorder, which reads a stop it was asked for over its
+/// task-manager connection as a requested termination and exits 0 whatever the
+/// launch exited with (`validate_recorded_process_exit` in
+/// `crates/ah-tui/src/record.rs`). No spec says what a recorder exits with
+/// after a stop it was asked for; that gap is recorded in
+/// `issues/2026-11-14-eight-recorder-wrapped-signal-e2e-tests-of-launcher-session-priority-fail.org`.
+///
+/// Before decision 1 the stop did not reach the recorder, so this test sent
+/// the `SIGTERM` to the launch itself after the stop and checked first that
+/// the launch was still running unsignalled; with the stop delivered, that
+/// check only raced the recorder's teardown.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
@@ -854,20 +914,11 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop() {
     assert_eq!(
         (operators.0.as_str(), operators.1.is_some()),
         ("stopped", true),
-        "the operator's stop settled the row while the launch runs: {operators:?}"
-    );
-    assert_eq!(
-        (
-            still_running(&[run.launch_pid, agent.pid()], Duration::ZERO),
-            agent.counts()
-        ),
-        (vec![run.launch_pid, agent.pid()], SignalCounts::default()),
-        "vacuity: the launch and its agent still run, unsignalled, after the operator's stop"
+        "the operator's stop settled the row: {operators:?}"
     );
 
-    // SAFETY: a plain signal to the launch, a process of the tree this test
-    // started.
-    unsafe { libc::kill(run.launch_pid as libc::pid_t, libc::SIGTERM) };
+    // The recorder stops the tree on the operator's stop; nothing else here
+    // signals it.
     let stopped = run.finish(&fixture, &agent);
 
     assert_eq!(
@@ -877,13 +928,8 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop() {
             hup: 0,
             int: 0
         },
-        "the launch forwards a SIGTERM sent to it alone, once\n{}",
-        fixture.describe(&stopped)
-    );
-    assert_eq!(
-        recorded_exit_code(&stopped),
-        Some(143),
-        "the launch exits with the agent's own code:\n{}",
+        "the recorder's tree-wide SIGTERM reaches the agent once: the launch does not \
+         forward its own copy\n{}",
         fixture.describe(&stopped)
     );
     assert_eq!(
@@ -982,11 +1028,16 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrup
 /// no session socket.)
 ///
 /// The launch stops its whole scope with the signal (then `SIGKILL` after a
-/// short grace), settles the row `stopped` and ends by `SIGTERM`, which the
-/// recorder reports as `128 + SIGTERM`. The row reads `stopped`, at its
-/// level, straight from the daemon database while the daemon that ran before
-/// the signal still runs (no restart, so no startup sweep settled it), and
-/// nothing the recorder recorded is left running.
+/// short grace), settles the row and ends by `SIGTERM`, which the recorder
+/// reports as `128 + SIGTERM`. The row reads `interrupted`, at its level,
+/// straight from the daemon database while the daemon that ran before the
+/// signal still runs (no restart, so no startup sweep settled it), and
+/// nothing the recorder recorded is left running. `interrupted`, not
+/// `stopped`: nobody recorded a stop, and a launch cannot tell this `SIGTERM`
+/// from a reboot's or a logout's (`specs/Session-Activity-States.md` § "How
+/// an execution ends (operator decisions, 2026-11-12)", decision 1). It
+/// expected `stopped` until 2026-11-15 (renamed from
+/// `…_sigterm_settles_stopped`).
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
@@ -994,9 +1045,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrup
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[cfg(target_os = "linux")]
 #[test]
-fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped() {
+fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted() {
     let fixture =
-        Fixture::new("e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped");
+        Fixture::new("e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted");
     fixture.configure_default_priority("high");
     let agent = fixture.signal_counting_claude("exit:143");
     let session_id = fixture.fresh_session_id();
@@ -1097,8 +1148,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped() {
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "stopped".to_string()),
-        "the row of a sandboxed launch stopped by a signal is settled stopped, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a sandboxed launch ended by a SIGTERM nobody recorded a stop for is \
+         settled interrupted, at its level"
     );
     assert_eq!(
         fixture.daemon_pid(),
@@ -1108,7 +1160,7 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped() {
     );
 }
 
-/// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped`]
+/// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted`]
 /// with the **relaunched copy** dying by a signal of its own: `SIGKILL` to
 /// the `ah agent start` the launch relaunched into its delegated scope (the
 /// launch itself is not signalled). The launch reads that as a run that
@@ -1230,8 +1282,13 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed
 /// A stop signal that reaches a recorder-wrapped `ah agent start` **before
 /// its agent is spawned** — here while the launch probes `claude --version`
 /// (the stand-in, [`Fixture::signal_counting_claude_with`], sleeps in its
-/// probe), after the launch registered its row — settles the row `stopped`
-/// and ends the launch by that signal (`128 + SIGTERM` as the recorder
+/// probe), after the launch registered its row — settles the row
+/// `interrupted` (a `SIGTERM` nobody recorded a stop for is a lost execution,
+/// `specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 1;
+/// `specs/CLI/server.md` § Signals and exit status: "settles the row as that
+/// signal reads … `interrupted` for a `SIGTERM`") and ends the launch by that
+/// signal (`128 + SIGTERM` as the recorder
 /// reports it), as `SIGTERM` ended the launch before it handled stop signals
 /// at all. The agent is never spawned, the probe is not left running, and
 /// the daemon is the one that ran before (no startup sweep settled the row).
@@ -1244,10 +1301,23 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed
 /// @spec specs/CLI/server.md#signals-and-exit-status
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[test]
-fn e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_stopped() {
+fn e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_interrupted() {
     let fixture = Fixture::new(
-        "e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_stopped",
+        "e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_interrupted",
     );
+    // The daemon is started first, by a completed launch whose environment
+    // names no `claude` stand-in: a daemon inherits the environment of the
+    // process that starts it, and one started by this test's recorder (whose
+    // environment names the stand-in, `AH_CLAUDE_BINARY`) probes
+    // `claude --version` itself while it discovers the installed agents. That
+    // probe, a child of the daemon, would be the one to write `version.pid`
+    // and sleep, instead of the launch's.
+    let warm_id = fixture.fresh_session_id();
+    let warm = fixture.agent_start_argv(&[]);
+    let warm: Vec<&str> = warm.iter().map(String::as_str).collect();
+    let warmed = fixture.recorded(&warm_id, &warm);
+    fixture.assert_ran_without_warning(&warmed);
+
     let agent = fixture.signal_counting_claude_with("exit:143", &["--version-sleep-ms", "120000"]);
     let session_id = fixture.fresh_session_id();
     let argv = [
@@ -1287,10 +1357,21 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_
         // Waiting on the launch to probe `claude --version`.
         std::thread::sleep(Duration::from_millis(50));
     };
-    let launch_pid = process_chain(probe, recorder_pid)
-        .into_iter()
+    let chain = process_chain(probe, recorder_pid);
+    let launch_pid = chain
+        .iter()
+        .copied()
         .find(|pid| command_line(*pid).contains(" agent start "))
-        .unwrap_or_else(|| panic!("vacuity: the probe {probe} runs under `ah agent start`"));
+        .unwrap_or_else(|| {
+            panic!(
+                "vacuity: the probe {probe} runs under `ah agent start`; its ancestors: {}",
+                chain
+                    .iter()
+                    .map(|pid| format!("{pid} {}", command_line(*pid)))
+                    .collect::<Vec<_>>()
+                    .join(" <- ")
+            )
+        });
     let daemon = fixture
         .daemon_pid()
         .unwrap_or_else(|| panic!("the recorded launch's daemon runs"));
@@ -1326,10 +1407,11 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_
         "the launch ends by the SIGTERM:\n{}",
         fixture.describe(&stopped)
     );
+    // Operator decision 1 of 2026-11-12 (see the doc comment).
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("normal".to_string(), "stopped".to_string()),
-        "the row of a launch stopped before its agent ran is settled stopped"
+        ("normal".to_string(), "interrupted".to_string()),
+        "the row of a launch ended by a SIGTERM before its agent ran is settled interrupted"
     );
     assert_eq!(agent.read_pid(), None, "the agent was never spawned");
     assert_eq!(
@@ -1346,8 +1428,9 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_
 }
 
 /// The ACP scaffolding stopped by `signal` sent to `ah agent start` alone
-/// (see [`e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_stops_its_agent`]).
-fn launch_alone_stop_signal_stops_the_agent(name: &str, signal: libc::c_int) {
+/// (see [`e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_settles_interrupted`]),
+/// whose row then reads `status`.
+fn launch_alone_stop_signal_stops_the_agent(name: &str, signal: libc::c_int, status: &str) {
     let fixture = Fixture::new(name);
     fixture.configure_default_priority("high");
     let probe = fixture.signal_noting_agent();
@@ -1367,7 +1450,7 @@ fn launch_alone_stop_signal_stops_the_agent(name: &str, signal: libc::c_int) {
          exits as its agent did (in {took:?}):\n{}",
         fixture.describe(&stopped)
     );
-    mid.assert_stopped_and_gone(&fixture, &session_id);
+    mid.assert_settled_and_gone(&fixture, &session_id, status);
 }
 
 /// A recorder-wrapped `ah agent start` on a **cold** start — no daemon is
@@ -1726,6 +1809,22 @@ struct RunningRecorder {
     stderr_path: PathBuf,
 }
 
+impl Drop for RunningRecorder {
+    /// A recorder a failing test leaves running is killed with its process
+    /// group (the launch, its agent and the turn's tool command), so it can
+    /// neither outlive the test nor respawn the daemon [`Fixture`]'s `Drop`
+    /// stops (the recorder is declared after the fixture, so it is dropped
+    /// first). Only a recorder not yet reaped is signalled: until it is, its
+    /// pid, and the group it leads, cannot belong to anyone else.
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: a plain signal to the group this unreaped child leads.
+            unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// The agent [`Fixture::signal_noting_agent`] wrote.
 struct SignalNotingAgent {
     /// The `--acp-agent-cmd`.
@@ -1904,9 +2003,9 @@ impl MidTurn {
         (output, took)
     }
 
-    /// Nothing of the recorded tree is left, the row reads `stopped` at the
+    /// Nothing of the recorded tree is left, the row reads `status` at the
     /// configured level, and the daemon that ran mid-turn still runs.
-    fn assert_stopped_and_gone(&self, fixture: &Fixture, session_id: &str) {
+    fn assert_settled_and_gone(&self, fixture: &Fixture, session_id: &str, status: &str) {
         let mut everything = self.tree.clone();
         everything.extend([self.mock_pid, self.tool_pid]);
         let left = still_running(&everything, Duration::from_secs(10));
@@ -1919,8 +2018,8 @@ impl MidTurn {
         );
         assert_eq!(
             fixture.terminal_row(session_id),
-            ("high".to_string(), "stopped".to_string()),
-            "the row of a launch stopped by a signal is settled stopped, at its level"
+            ("high".to_string(), status.to_string()),
+            "the row of a launch ended by a signal is settled {status}, at its level"
         );
         assert_eq!(
             fixture.daemon_pid(),
@@ -1953,10 +2052,6 @@ impl CountingAgent {
     /// nothing).
     fn read_pid(&self) -> Option<u32> {
         std::fs::read_to_string(self.dir.join("agent.pid")).ok()?.trim().parse().ok()
-    }
-
-    fn pid(&self) -> u32 {
-        self.read_pid().expect("the counting agent runs")
     }
 
     /// The counts it last wrote.
@@ -2002,7 +2097,9 @@ impl CountingAgent {
 struct CountedRun {
     recorder: RunningRecorder,
     recorder_pid: u32,
-    /// `ah agent start`: the agent's parent.
+    /// `ah agent start`: the agent's parent. Only the Linux-only test that
+    /// signals the launch alone reads it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     launch_pid: u32,
     session_id: String,
     daemon: u32,
@@ -2365,6 +2462,15 @@ impl Fixture {
                 self.root.path().join("detached-runs"),
             )
             .env("PATH", &self.path)
+            .env_remove("AH_LOG_FILE")
+            // The daemon a launch starts inherits the launch's environment, and
+            // its log filter is `RUST_LOG` when that is set. An agent session
+            // that runs this suite exports `RUST_LOG=error`, which left the
+            // daemon's log holding nothing but the `ah daemon serve` banner it
+            // writes to stderr, so the cases that count daemon starts and
+            // shutdowns by their `info` lines (`Self::daemon_log_lines`) read
+            // none. Without it the daemon logs at its own default level.
+            .env_remove("RUST_LOG")
             .env_remove("AH_PRIORITY")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("IN_AGENT_SHELL")
@@ -2932,28 +3038,9 @@ impl Fixture {
     /// Stop this fixture's local daemon, if one is running, and wait for it to
     /// exit. (`ah` has no `daemon stop`; the PID file names the process.)
     fn stop_daemon(&self) {
-        let Some(pid) = std::fs::read_to_string(self.ah_home.join("server.pid"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|pid_file| pid_file["pid"].as_u64())
-            .and_then(|pid| libc::pid_t::try_from(pid).ok())
-        else {
-            return;
-        };
-        // SAFETY: plain signals to one pid; a stale pid is a no-op (ESRCH).
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        // SAFETY: signal 0 only probes.
-        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        if let Some(pid) = private_daemon::stop_private_daemon(&self.ah_home) {
+            self.record(&format!("stopped daemon pid {pid}"));
         }
-        // Only a daemon that outlived the grace is killed, so an exited one's
-        // pid, which may be reused by now, is never signalled again.
-        // SAFETY: as above.
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-        self.record(&format!("stopped daemon pid {pid}"));
     }
 
     /// Make the fixture repository a place `ah task create` launches

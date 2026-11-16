@@ -154,7 +154,7 @@ pub(super) fn captured_agent_version(state_dir: &Path) -> Option<String> {
 /// The screen as a generic signal of the record: its `ui`, and the input line.
 pub(super) fn apply_screen_signals(
     tracker: &mut ah_agent_activity::ActivityTracker,
-    screen: &str,
+    screen: &ah_recorder::screen_snapshot::ScreenText,
     declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
     question_on_screen: bool,
 ) {
@@ -162,14 +162,15 @@ pub(super) fn apply_screen_signals(
         .map_or(("", ah_agent_activity::PromptFrame::Bare), |d| {
             (d.idle_prompt, d.prompt_frame)
         });
-    let ui = ah_agent_activity::classify_screen(screen, idle_prompt, frame, question_on_screen);
+    let ui =
+        ah_agent_activity::classify_screen(&screen.plain, idle_prompt, frame, question_on_screen);
     let idle = ui == ah_agent_activity::Ui::IdlePrompt;
     tracker.apply(ah_agent_activity::Signal::Screen(ui));
-    if let (true, Some(declaration)) = (idle, declaration) {
-        let rows: Vec<&str> = screen.lines().collect();
-        tracker.apply(ah_agent_activity::Signal::Draft(
-            ah_agent_activity::read_draft(declaration, &rows),
-        ));
+    if let (true, Some(_)) = (idle, declaration) {
+        tracker.apply(ah_agent_activity::Signal::Draft(composer_reading(
+            declaration,
+            Some(screen),
+        )));
     }
 }
 
@@ -186,7 +187,7 @@ pub(super) fn passthrough_upgrade_look(
     if !driver.runner.is_active() && !confirming {
         return crate::runner_upgrade::Effects::default();
     }
-    let screen = driver.followers.as_ref().map(|feed| feed.screen_text());
+    let screen = driver.followers.as_ref().map(|feed| feed.screen_texts());
     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
     let mut tracker = driver.activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(screen) = screen {
@@ -283,15 +284,20 @@ pub(super) fn spawn_stand_down_listener(
 }
 
 /// The input line of the agent as the declaration reads it from `screen`; a
-/// recorder with no declaration or no screen reads it as unreadable.
+/// recorder with no declaration or no screen reads it as unreadable. The
+/// screen's dim-blanked text goes with the plain one, so a dim suggestion in an
+/// empty composer (Claude Code) is not read as a draft at the checkpoint, nor
+/// as text left on the line after it is cleared for the quit
+/// (`ah_agent_activity::read_draft_undimmed`).
 pub(super) fn composer_reading(
-    declaration: Option<&'static ah_agent_activity::LiveUpgradeDeclaration>,
-    screen: Option<&str>,
+    declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
+    screen: Option<&ah_recorder::screen_snapshot::ScreenText>,
 ) -> ah_agent_activity::Draft {
     match (declaration, screen) {
         (Some(declaration), Some(screen)) => {
-            let rows: Vec<&str> = screen.lines().collect();
-            ah_agent_activity::read_draft(declaration, &rows)
+            let rows: Vec<&str> = screen.plain.lines().collect();
+            let undimmed: Vec<&str> = screen.undimmed.lines().collect();
+            ah_agent_activity::read_draft_undimmed(declaration, &rows, &undimmed)
         }
         _ => ah_agent_activity::Draft::Unreadable,
     }
@@ -433,7 +439,7 @@ pub(super) fn native_stop_step(
         }
     }
     let waiting = pending.as_mut()?;
-    let reading = composer_reading(declaration, Some(&session.visible_text()));
+    let reading = composer_reading(declaration, Some(&session.visible_texts()));
     match waiting.clear.step(std::time::Instant::now(), &reading) {
         crate::runner_handover::ClearStep::Wait => None,
         crate::runner_handover::ClearStep::Write(keys) => {
@@ -516,8 +522,8 @@ pub(super) async fn begin_stop(
     // The quit is typed on an emptied input line, or not at all.
     let mut clear = crate::runner_handover::ComposerClear::new(&plan.clear_input);
     let not_cleared = loop {
-        let screen = driver.followers.as_ref().map(|feed| feed.screen_text());
-        let reading = composer_reading(driver.declaration, screen.as_deref());
+        let screen = driver.followers.as_ref().map(|feed| feed.screen_texts());
+        let reading = composer_reading(driver.declaration, screen.as_ref());
         if driver.stop.load(std::sync::atomic::Ordering::SeqCst) {
             break Some(("the session is ending".to_string(), reading));
         }
@@ -625,24 +631,105 @@ pub(super) async fn run_passthrough_upgrade_driver(mut driver: PassthroughUpgrad
     }
 }
 
-/// Start the new runner of a hand-over: `ah agent record --adopt <file>`
-/// from `argv`, detached into a process group of its own (`setsid`) with its
-/// log in the run directory (`specs/Live-Upgrades.md` § Who starts the
-/// runner).
+/// A runner this one started: the new runner of a hand-over, or a rollback
+/// runner.
+pub(super) enum StartedRunner {
+    /// A `setsid` child of this runner.
+    Child(ah_server::spawn::DetachedChild),
+    /// A transient user service of its own, whose main process is the user
+    /// manager's child: known by its unit and its main process's start time,
+    /// since the manager reaps that process at once and its pid can be reused.
+    Unit(crate::runner_handover::UnitSuccessor),
+}
+
+impl StartedRunner {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Child(child) => child.id(),
+            Self::Unit(unit) => unit.pid,
+        }
+    }
+
+    /// Whether it is still running.
+    fn running(&mut self) -> bool {
+        match self {
+            Self::Child(child) => matches!(child.try_wait(), Ok(None)),
+            Self::Unit(unit) => unit.running(),
+        }
+    }
+
+    /// What a stop of it signals: its group, or its unit.
+    fn target(&self) -> crate::runner_handover::SuccessorTarget {
+        match self {
+            Self::Child(child) => crate::runner_handover::SuccessorTarget::Group(child.id()),
+            Self::Unit(unit) => crate::runner_handover::SuccessorTarget::Unit(unit.clone()),
+        }
+    }
+
+    /// Its tree, as the stop paths keep it.
+    fn tree(&self) -> crate::runner_handover::SuccessorTree {
+        match self {
+            Self::Child(child) => crate::runner_handover::SuccessorTree::new(child.id()),
+            Self::Unit(unit) => crate::runner_handover::SuccessorTree::for_unit(unit),
+        }
+    }
+}
+
+/// Start the runner of `generation` that takes the session over (the new
+/// runner of a hand-over, or a rollback runner): `ah agent record --adopt
+/// <file>` from `argv`, with its log in the run directory, in the parenting
+/// model of `specs/Live-Upgrades.md` § Who starts the runner (§ Stop and
+/// resume, step 4).
+///
+/// A runner hosted as its own transient user service starts it as a unit of
+/// its own, `ah-runner-<session id>-<generation>` (rule 1 there). A child of
+/// this runner would be in this runner's unit, and the user manager stops
+/// everything in a unit when its main process exits, which this runner does
+/// once the new one has resumed. Any other runner detaches it into a process
+/// group of its own (`setsid`).
 pub(super) fn spawn_successor(
     context: &crate::runner_handover::HandoverContext,
+    generation: u64,
     argv: Vec<std::ffi::OsString>,
-) -> Result<ah_server::spawn::DetachedChild> {
+) -> Result<StartedRunner> {
+    use anyhow::Context as _;
     let log = context.manifest_dir().join(format!(
         "{}.runner.log",
         ah_core::task_manager_wire::runner_manifest_file_name(&context.session_id)
             .trim_end_matches(".json")
     ));
+    if super::runner_is_unit_hosted() {
+        let unit = crate::runner_handover::successor_unit_name(&context.session_id, generation);
+        let working_dir = std::env::current_dir()
+            .context("could not read the directory the new runner starts in")?;
+        let env_file = context.manifest_dir().join(format!("{unit}.env"));
+        let pid = ah_server::spawn::spawn_in_user_unit(&ah_server::spawn::UserUnitSpawn {
+            unit: &unit,
+            args: argv,
+            log: &log,
+            working_dir: &working_dir,
+            env_file: &env_file,
+        })?;
+        // A main process that is gone already, or is not in the unit, is not a
+        // runner this one can wait for: the unit is stopped, so no runner is
+        // left holding the session while a rollback starts another.
+        return match crate::runner_handover::UnitSuccessor::observe(&unit, pid) {
+            Some(started) => Ok(StartedRunner::Unit(started)),
+            None => {
+                ah_server::spawn::stop_user_unit(&unit);
+                Err(anyhow::anyhow!(
+                    "the new runner's unit `{unit}` has no running main process; its output is in {}",
+                    log.display()
+                ))
+            }
+        };
+    }
     ah_server::spawn::spawn_detached_with_output(
         argv,
         Vec::new(),
         ah_server::spawn::DetachedOutput::SharedFile(log),
     )
+    .map(StartedRunner::Child)
 }
 
 /// How the new runner's start came out.
@@ -669,8 +756,9 @@ pub(super) async fn run_successor(
     use crate::runner_handover::{HandoverFailure, ResumeWait};
     let mut child = None;
     let successor = context.finish_with(plan, last_emitted, |argv| {
-        let started = spawn_successor(context, argv).map_err(std::io::Error::other)?;
-        let pid = started.id();
+        let started = spawn_successor(context, context.generation + 1, argv)
+            .map_err(std::io::Error::other)?;
+        let pid = started.pid();
         child = Some(started);
         Ok(pid)
     });
@@ -692,12 +780,18 @@ pub(super) async fn run_successor(
         generation: context.generation + 1,
         pid: successor.pid,
     };
-    let running = |child: &mut Option<ah_server::spawn::DetachedChild>| {
-        child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-    };
+    let running =
+        |child: &mut Option<StartedRunner>| child.as_mut().is_some_and(StartedRunner::running);
     // What descends from the new runner, kept while it is waited on: its agent
     // is in a session of its own, not in the runner's process group.
-    let mut tree = crate::runner_handover::SuccessorTree::new(successor.pid);
+    let mut tree = child.as_ref().map_or_else(
+        || crate::runner_handover::SuccessorTree::new(successor.pid),
+        StartedRunner::tree,
+    );
+    let target = child.as_ref().map_or(
+        crate::runner_handover::SuccessorTarget::Group(successor.pid),
+        StartedRunner::target,
+    );
     let waited = crate::runner_handover::wait_resumed(
         &successor.manifest,
         &expected,
@@ -720,8 +814,8 @@ pub(super) async fn run_successor(
                 pid = successor.pid,
                 "the new runner did not confirm the resume in time; asking it to stand down"
             );
-            let ended = crate::runner_handover::stand_down_successor(
-                successor.pid,
+            let ended = crate::runner_handover::stand_down_successor_target(
+                &target,
                 crate::runner_handover::STAND_DOWN_GRACE,
                 || !running(&mut child),
                 || crate::runner_handover::successor_has_resumed(&successor.manifest, &expected),
@@ -748,8 +842,8 @@ pub(super) async fn run_successor(
         ResumeWait::SuccessorExited => {
             // The new runner started an agent in a session of its own, which
             // outlives it and holds the conversation.
-            let left = match crate::runner_handover::stop_successor(
-                successor.pid,
+            let left = match crate::runner_handover::stop_successor_target(
+                &target,
                 crate::runner_handover::SUCCESSOR_STOP_GRACE,
                 || !running(&mut child),
                 &mut tree,
@@ -828,8 +922,9 @@ pub(super) async fn roll_back(
     let rollback = context.plan_rollback(plan, failure, continue_after)?;
     let mut child = None;
     let started = context.start_rollback(&rollback, |argv| {
-        let spawned = spawn_successor(context, argv).map_err(std::io::Error::other)?;
-        let pid = spawned.id();
+        let spawned =
+            spawn_successor(context, rollback.generation, argv).map_err(std::io::Error::other)?;
+        let pid = spawned.pid();
         child = Some(spawned);
         Ok(pid)
     })?;
@@ -843,10 +938,16 @@ pub(super) async fn roll_back(
         generation: rollback.generation,
         pid: started.pid,
     };
-    let running = |child: &mut Option<ah_server::spawn::DetachedChild>| {
-        child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-    };
-    let mut tree = crate::runner_handover::SuccessorTree::new(started.pid);
+    let running =
+        |child: &mut Option<StartedRunner>| child.as_mut().is_some_and(StartedRunner::running);
+    let mut tree = child.as_ref().map_or_else(
+        || crate::runner_handover::SuccessorTree::new(started.pid),
+        StartedRunner::tree,
+    );
+    let target = child.as_ref().map_or(
+        crate::runner_handover::SuccessorTarget::Group(started.pid),
+        StartedRunner::target,
+    );
     let waited = crate::runner_handover::wait_resumed(
         &started.manifest,
         &expected,
@@ -864,8 +965,8 @@ pub(super) async fn roll_back(
             Ok(())
         }
         ResumeWait::Deadline => {
-            match crate::runner_handover::stand_down_successor(
-                started.pid,
+            match crate::runner_handover::stand_down_successor_target(
+                &target,
                 crate::runner_handover::STAND_DOWN_GRACE,
                 || !running(&mut child),
                 || crate::runner_handover::successor_has_resumed(&started.manifest, &expected),
@@ -882,8 +983,8 @@ pub(super) async fn roll_back(
             }
         }
         ResumeWait::SuccessorExited => {
-            crate::runner_handover::stop_successor(
-                started.pid,
+            crate::runner_handover::stop_successor_target(
+                &target,
                 crate::runner_handover::SUCCESSOR_STOP_GRACE,
                 || !running(&mut child),
                 &mut tree,
@@ -913,6 +1014,11 @@ fn rollback_failed_event(
 /// command that resumes the agent's own session by hand. The runner's own end
 /// is the failure of the hand-over, as before the rollback existed
 /// (`EX_TEMPFAIL`).
+///
+/// `terminal` is the slot the launch hosting this recorder settles from: a
+/// rollback that a runner confirmed leaves the session running, so the launch
+/// settles nothing ([`super::RecorderTerminalStatus::mark_handed_over`]); one
+/// that failed ends the session `interrupted`, which the launch keeps.
 pub(super) async fn conclude_failed_handover(
     context: &crate::runner_handover::HandoverContext,
     plan: &crate::runner_handover::StopPlan,
@@ -920,6 +1026,7 @@ pub(super) async fn conclude_failed_handover(
     survivors: &[u32],
     leftovers: &[PathBuf],
     mut uplink: Uplink,
+    terminal: Option<&super::RecorderTerminalStatus>,
 ) -> anyhow::Error {
     let now = || u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     uplink.send(failure.event(now()), "upgrade failed event").await;
@@ -933,11 +1040,19 @@ pub(super) async fn conclude_failed_handover(
         Err(crate::runner_handover::RollbackFailure::NewAgentStillRunning(format!("{survivors:?}")))
     };
     match rolled_back {
-        Ok(()) => info!(
-            code = failure.code(),
-            "the upgrade was rolled back: the session runs on the version it left"
-        ),
+        Ok(()) => {
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
+            info!(
+                code = failure.code(),
+                "the upgrade was rolled back: the session runs on the version it left"
+            );
+        }
         Err(why) => {
+            if let Some(terminal) = terminal {
+                terminal.record(ah_rest_api_contract::SessionStatus::Interrupted);
+            }
             let resume_command = crate::runner_handover::native_resume_command(
                 &context.software,
                 &plan.native_session_id,
@@ -989,9 +1104,13 @@ pub(super) async fn conclude_native_handover(
     leftovers: &[PathBuf],
     held_daemon_client: Option<DaemonEventForwarder>,
     outcome: SuccessorOutcome,
+    terminal: Option<&super::RecorderTerminalStatus>,
 ) -> Result<()> {
     match outcome {
         SuccessorOutcome::Resumed => {
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
             if let Some(client) = held_daemon_client {
                 let _ = client.close().await;
             }
@@ -1004,6 +1123,7 @@ pub(super) async fn conclude_native_handover(
             &survivors,
             leftovers,
             Uplink::Native(held_daemon_client),
+            terminal,
         )
         .await),
     }
@@ -1016,6 +1136,7 @@ pub(super) async fn complete_handover(
     signal: Option<std::sync::Arc<ah_recorder::handover::HandoverSignal>>,
     forwarder: Option<PassthroughSessionEventForwarder>,
     runner_files: Option<&mut RunnerFilesGuard>,
+    terminal: Option<&super::RecorderTerminalStatus>,
 ) -> Result<()> {
     // The successor reads these files, and the daemon's recovery reads them if
     // this runner dies: they stay, but for the ones the successor does not
@@ -1034,6 +1155,10 @@ pub(super) async fn complete_handover(
             .as_deref()
             .is_some_and(ah_recorder::handover::HandoverSignal::is_unconfirmed)
         {
+            // The session goes back to the old runner: nothing to settle.
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
             return stand_down(&context, forwarder).await;
         }
         anyhow::bail!("the agent ended as a hand-over, but none was planned");
@@ -1046,6 +1171,9 @@ pub(super) async fn complete_handover(
         forwarder.as_ref().map(PassthroughSessionEventForwarder::last_emitted_frame_seq);
     match run_successor(&context, &state.plan, last_emitted, &leftovers).await {
         SuccessorOutcome::Resumed => {
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
             if let Some(forwarder) = forwarder {
                 forwarder.finish().await;
             }
@@ -1058,6 +1186,7 @@ pub(super) async fn complete_handover(
             &survivors,
             &leftovers,
             Uplink::Headless(forwarder),
+            terminal,
         )
         .await),
     }
@@ -1090,4 +1219,85 @@ pub(super) async fn stand_down(
         "stood down: the resume was not confirmed, so the previous runner takes the session back"
     );
     Ok(())
+}
+
+/// The draft as the recorders read it from the terminal model fed real terminal
+/// bytes (`specs/Live-Upgrades.md` § Safe checkpoint, "Capture", and § Stop and
+/// resume, the composer-clearing step; issue
+/// `2026-11-10-a-dim-suggestion-in-claudes-empty-composer-reads-as-a-draft`).
+/// The bytes are modelled on a dim (SGR 2) suggestion, not captured from a real
+/// Claude Code, whose suggestion's appearance is not measured. No mock: the
+/// screen is the `vt100` model the recorders keep, and the reading is the one
+/// the checkpoint and the clearing step make.
+#[cfg(test)]
+mod composer_draft_tests {
+    use super::composer_reading;
+    use ah_agent_activity::{Draft, declaration_for};
+    use ah_recorder::screen_snapshot::ScreenText;
+
+    const RULE: &str = "────────────────────────────────────────";
+
+    /// The screen after `bytes`, as the recorders' terminal model reads it.
+    fn modelled(bytes: &str) -> ScreenText {
+        let mut parser = vt100::Parser::new(8, 60, 0);
+        parser.process(bytes.as_bytes());
+        ScreenText::of(parser.screen())
+    }
+
+    /// Claude Code's composer between its two rules, with `input` drawn after
+    /// the prompt glyph. The rules are drawn dim too, so the frame is shown to
+    /// be read from the plain text, not the dim-blanked one.
+    fn claude_composer(input: &str) -> ScreenText {
+        modelled(&format!(
+            "\x1b[2J\x1b[Hearlier output\r\n\x1b[2m{RULE}\x1b[0m\r\n❯ {input}\x1b[0m\r\n\
+             \x1b[2m{RULE}\x1b[0m\r\n  ? for shortcuts"
+        ))
+    }
+
+    fn claude_reading(screen: &ScreenText) -> Draft {
+        composer_reading(declaration_for("claude-code"), Some(screen))
+    }
+
+    #[test]
+    fn a_dim_suggestion_in_claudes_empty_composer_is_an_empty_draft() {
+        let screen = claude_composer("\x1b[2mTry \"fix the flaky test\"\x1b[0m");
+        // The model shows the suggestion as text, which the plain reading took
+        // for a draft.
+        assert!(
+            screen.plain.contains("❯ Try \"fix the flaky test\""),
+            "{}",
+            screen.plain
+        );
+        assert_eq!(claude_reading(&screen), Draft::Empty);
+    }
+
+    #[test]
+    fn typed_text_in_claudes_composer_is_a_text_draft() {
+        let screen = claude_composer("fix the flaky test");
+        assert_eq!(
+            claude_reading(&screen),
+            Draft::Text("fix the flaky test".into())
+        );
+    }
+
+    #[test]
+    fn typed_text_before_a_dim_suggestion_tail_is_the_draft_alone() {
+        let screen = claude_composer("fix the\x1b[2m flaky test in the parser\x1b[22m");
+        assert_eq!(claude_reading(&screen), Draft::Text("fix the".into()));
+    }
+
+    /// codex's declaration says nothing of dim text: its placeholder, drawn dim
+    /// here, is still matched by `EmptyOnly`, and its typed text still reads
+    /// as unreadable.
+    #[test]
+    fn codex_keeps_its_empty_only_draft_rule() {
+        let codex = declaration_for("codex");
+        let idle = modelled(
+            "\x1b[2J\x1b[H› \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n  mock-model default · /work",
+        );
+        assert_eq!(composer_reading(codex, Some(&idle)), Draft::Empty);
+        let typed =
+            modelled("\x1b[2J\x1b[H› fix the flaky test\r\n\r\n  mock-model default · /work");
+        assert_eq!(composer_reading(codex, Some(&typed)), Draft::Unreadable);
+    }
 }

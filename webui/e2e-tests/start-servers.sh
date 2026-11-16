@@ -70,7 +70,7 @@ stop_server() {
 # time, so the next run in this checkout can stop a sidecar a crashed run left
 # behind, and nothing else. Nothing here kills by name, command-line pattern
 # or port: those used to reach every other checkout's dev server too
-# (issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org).
+# (fixed in 08d8c70d2cc).
 SSR_GROUP_RECORD="$SCRIPT_DIR/.tmp/ssr-sidecar.pgid"
 
 # The start time of PID $1 (empty once it has exited).
@@ -198,7 +198,11 @@ fi
 # until then the daemon has no hub (`local_only`), as before.
 ACCOUNT_LIMITS_HUB_CONFIG="$TEST_RUN_DIR/account-limits-hub.json"
 rm -f "$ACCOUNT_LIMITS_HUB_CONFIG"
-"$MOCK_SERVER_BIN" \
+# The mock stores user preferences like the real server (a JSON file). Keep that file in this
+# run's directory: without it a spec that writes a preference (the Show real cost choice,
+# WPAR-AREQ1) would overwrite the developer's own ~/.config/agent-harbor/preferences.json.
+AH_USER_PREFERENCES_PATH="$TEST_RUN_DIR/user-preferences.json" \
+  "$MOCK_SERVER_BIN" \
   --bind 127.0.0.1:0 \
   --cors \
   --log-level info \

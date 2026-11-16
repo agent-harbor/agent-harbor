@@ -965,6 +965,54 @@ def test_m1_mini_brain_mode_needs_the_label_and_both_loads_per_run(tmp_path):
     assert brain_checker.check(js, 3, readme, "m1-mini") == [f"{md.name}: no row for {name} with both hosts' load"]
 
 
+def _pad_tables(text):
+    """`text` with every markdown table padded the way prettier pads it when
+    the export is committed (each cell left-aligned to its column's width,
+    the separator row's dashes to the same width)."""
+    lines, out, block = text.splitlines(), [], []
+
+    def flush():
+        if block:
+            cells = [[c.strip() for c in ln.strip()[1:-1].split("|")] for ln in block]
+            widths = [max(len(row[i]) for row in cells if i < len(row)) for i in range(len(cells[0]))]
+            for row in cells:
+                if all(set(c) <= {"-"} for c in row):
+                    row = ["-" * w for w in widths]
+                out.append("| " + " | ".join(c.ljust(w) for c, w in zip(row, widths)) + " |")
+            block.clear()
+
+    for ln in lines:
+        if ln.startswith("|"):
+            block.append(ln)
+        else:
+            flush()
+            out.append(ln)
+    flush()
+    return "\n".join(out) + "\n"
+
+
+def test_m1_mini_brain_markdown_padded_by_a_formatter_still_passes(tmp_path):
+    # The repository's prettier hook pads the committed export's tables
+    # (2026-11-14: the real m1-mini export failed 21 rows on its padding alone).
+    js, readme = _brain_export(tmp_path)
+    md = js.with_suffix(".md")
+    padded = _pad_tables(md.read_text())
+    doc = json.loads(js.read_text())
+    name = doc["runs"][2]["name"]
+    assert f"| {name} |" not in padded and f"| late        |" in padded  # the padding is real
+    md.write_text(padded)
+    assert brain_checker.check(js, 3, readme, "m1-mini") == []
+    # Padding hides nothing: an edited load in a padded run row, and an edited
+    # cell in a padded summary row, still fail.
+    load = f"{doc['runs'][2]['load_before']['loadavg'][0]:.2f} / "
+    row = next(ln for ln in padded.splitlines() if ln.startswith(f"| {name} "))
+    md.write_text(padded.replace(row, row.replace(load, "99.99 / ")))
+    assert brain_checker.check(js, 3, readme, "m1-mini") == [f"{md.name}: no row for {name} with both hosts' load"]
+    late = next(ln for ln in padded.splitlines() if ln.startswith("| late ") and "| branch " in ln)
+    md.write_text(padded.replace(late, late.replace("| branch ", "| repos  ", 1)))
+    assert any("summary row missing: | late | branch |" in p for p in brain_checker.check(js, 3, readme, "m1-mini"))
+
+
 # --------------------------------------------------------------------------
 # Q4 (decided 2026-11-08 by Zahary Karadjov): VMP-M3's "shorter" on m1-mini
 # --------------------------------------------------------------------------

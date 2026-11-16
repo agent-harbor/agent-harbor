@@ -95,3 +95,22 @@
     not repeated here.
   - =issues/2026-11-13-rest-server-tests-that-assert-an-exact-child-environment-see-the-command-trace-shims-variables.org=:
     the same class, tests that inherit the session's shim.
+
+* Status 2026-11-15
+
+  Harness half: =LocalSshd::start_with= now starts sshd through
+  =sshd_command= (=crates/ah-remote-exec/src/test_support.rs=), which sets
+  =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1= on the daemon, and
+  =private_sshd::command_outside_the_session= sets it on its =env=. A shim
+  that honours the marker (=stackable-hooks= =LEAVE_MARKER=, in this
+  branch) then leaves the daemon, and with it every =sshd-auth=, outside
+  the session; stripping the environment with =env_clear= could not do that,
+  because the shim puts itself back (issue 2026-11-08). In an armed session
+  the marker is ignored by design, and the shim half still applies: the
+  installed shim must carry e8cd17a9d8c (inert in =sshd-auth=).
+  Separately reported by nixos-ci-bare-003:switch-kills (2026-11-13): a
+  test-built =sshd-auth= on home-pc crashed 122 times with the shim loaded.
+  That count and the 498 core dumps above were not reconciled here; they
+  may be different windows of the same journal.
+  Test: =sshd_command_tests::the_sshd_command_carries_the_leave_session_marker=
+  (with =--features test-support=). Not run: a test that starts a real sshd.

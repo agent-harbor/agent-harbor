@@ -24,6 +24,30 @@
 #     openFirewall = true;
 #   };
 #
+# Appliance mode (specs/One-Click-Cloud-Launchers.md): with
+# `dataVolume.enable` the hub keeps ALL of its state on one persistent volume
+# mounted at /var/lib/ah, so replacing the OS image never touches the database,
+# the SVID CA, the blind vault or the recordings:
+#
+#   services.agent-harbor.fleet-hub = {
+#     enable = true;
+#     dataVolume = {
+#       enable = true;
+#       device = "/dev/disk/by-label/ah-data";   # null: the mount is provided elsewhere
+#     };
+#     database.backend = "sqlite";               # or "postgresql"
+#     gatewayUrl = "https://hub.example.com:9443";
+#     fleet.listen = "0.0.0.0:9443";
+#     rest.host = "127.0.0.1";                    # a TLS proxy fronts it
+#   };
+#
+# The units then (1) refuse to start unless /var/lib/ah is a mountpoint
+# (RequiresMountsFor= orders them after the mount, the pre-start check refuses a
+# directory that is merely part of the root volume), (2) re-assert the
+# directory hierarchy and its modes on every start, (3) generate the one-time
+# bootstrap token on first boot (`ah-hub-first-boot.service`), and (4) with the
+# sqlite backend, snapshot the database hourly.
+#
 # Removing an entry from `apiKeyFiles` restarts the hub without that key,
 # which revokes that client and the sessions it exchanged the key for. The
 # server reads its keys only at start; replacing a key file's content at an
@@ -41,6 +65,135 @@ let
 
   runtimeDirName = "agent-harbor-hub";
   runtimeDir = "/run/${runtimeDirName}";
+
+  # The appliance data volume (specs/One-Click-Cloud-Launchers.md § Appliance
+  # Architecture). Everything below keys off this one flag so the classic
+  # layout (`/var/lib/agent-harbor-hub`, flat files) is untouched when it is
+  # off.
+  volume = cfg.dataVolume.enable;
+
+  # The plaintext bootstrap token lives on tmpfs, never on the data volume
+  # (`ah server bootstrap-token`, ah_rest_server::bootstrap_token).
+  bootstrapRuntimeDirName = "ah-bootstrap";
+  bootstrapRuntimeDir = "/run/${bootstrapRuntimeDirName}";
+
+  # The service account the module creates when `user`/`group` are left alone.
+  defaultAccount = if volume then "ah" else "ah-hub";
+
+  # Where the daemon database lives: `db/` on the volume, flat otherwise.
+  dbDir = if volume then "${cfg.stateDir}/db" else cfg.stateDir;
+  dbPath = "${dbDir}/daemon.sqlite";
+  backupsDir = "${cfg.stateDir}/db/backups";
+
+  # The hierarchy of the data volume (specs/One-Click-Cloud-Launchers.md
+  # § Directory Hierarchy). One table drives both the boot-time tmpfiles rules
+  # and the per-start enforcement script, so they cannot disagree. `acme/` is
+  # owned by the hub's account here; the TLS milestone hands it to the proxy.
+  layout = [
+    {
+      dir = "config";
+      mode = "0700";
+    }
+    {
+      dir = "identity";
+      mode = "0700";
+    }
+    {
+      dir = "identity/tls-internal";
+      mode = "0700";
+    }
+    {
+      dir = "bootstrap";
+      mode = "0700";
+    }
+    {
+      dir = "api-keys";
+      mode = "0700";
+    }
+    {
+      dir = "db";
+      mode = "0700";
+    }
+    {
+      dir = "db/backups";
+      mode = "0700";
+    }
+    {
+      dir = "recordings";
+      mode = "0750";
+    }
+    {
+      dir = "vault";
+      mode = "0700";
+    }
+    {
+      dir = "vault/blobs";
+      mode = "0700";
+    }
+    {
+      dir = "acme";
+      mode = "0700";
+    }
+  ];
+
+  layoutPath = entry: "${cfg.stateDir}/${entry.dir}";
+
+  # PostgreSQL's data lives beside the hub's, owned by `postgres`
+  # (`<stateDir>/postgresql/<major>`; the leaf is created by services.postgresql).
+  postgresParent = "${cfg.stateDir}/postgresql";
+
+  # Runs as root before the hub starts (`+` prefix): re-asserts the layout and
+  # refuses a data volume that is not mounted. Idempotent, so a volume attached
+  # after boot, a restored backup or a hand-made directory is brought back to
+  # the specified owners and modes.
+  layoutScript = pkgs.writeShellScript "ah-hub-enforce-layout" ''
+    set -euo pipefail
+    ${lib.optionalString (volume && cfg.dataVolume.requireSeparateMount) ''
+      # Ask PID 1's mount table, not this process's: the unit's sandbox
+      # (ProtectSystem=strict + ReadWritePaths=<stateDir>) bind-mounts
+      # <stateDir> onto itself inside the unit's own mount namespace, which
+      # `mountpoint` run here would then report as a mountpoint even when the
+      # volume never attached (observed in the ah-fleet-hub-volume-test VM test).
+      if ! ${pkgs.util-linux}/bin/findmnt --task 1 --noheadings --mountpoint ${lib.escapeShellArg cfg.stateDir} >/dev/null; then
+        echo "ah-fleet-hub: ${cfg.stateDir} is not a separate mountpoint; refusing to start"              "so the hub's state does not land on the replaceable root volume." >&2
+        exit 1
+      fi
+    ''}
+    install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg cfg.stateDir}
+    ${lib.concatMapStringsSep "
+" (entry: ''
+      install -d -m ${entry.mode} -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg (layoutPath entry)}
+    '') layout}
+  '';
+
+  # The first-boot unit (`ah server bootstrap-token --init`) and the hub unit
+  # share these: where the state is, and where the plaintext token is staged.
+  bootstrapEnvironment = {
+    AH_HUB_STATE_DIR = cfg.stateDir;
+    AH_BOOTSTRAP_RUNTIME_DIR = bootstrapRuntimeDir;
+  };
+
+  # Hourly online snapshot of the SQLite database: `VACUUM INTO` writes a
+  # transactionally consistent copy while the hub keeps writing (WAL readers do
+  # not block writers; https://www.sqlite.org/lang_vacuum.html#vacuuminto), and
+  # zstd compresses it. The newest `keep` snapshots survive.
+  sqliteBackupScript = pkgs.writeShellScript "ah-hub-sqlite-backup" ''
+    set -euo pipefail
+    umask 0077
+    src=${lib.escapeShellArg dbPath}
+    dest=${lib.escapeShellArg backupsDir}
+    [ -f "$src" ] || exit 0
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    work="$(mktemp -d "$dest/.snapshot.XXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+    ${pkgs.sqlite}/bin/sqlite3 -cmd '.timeout 30000' "$src" "VACUUM INTO '$work/daemon.sqlite'"
+    ${pkgs.zstd}/bin/zstd --quiet --force -o "$work/daemon.sqlite.zst" "$work/daemon.sqlite"
+    mv "$work/daemon.sqlite.zst" "$dest/daemon-$stamp.sqlite.zst"
+    # Prune: keep the newest ${toString cfg.database.sqlite.backup.keep}.
+    ls -1 "$dest"/daemon-*.sqlite.zst | sort -r | tail -n +${
+      toString (cfg.database.sqlite.backup.keep + 1)
+    } | xargs -r rm -f --
+  '';
 
   # StateDirectory= is relative to /var/lib; only a /var/lib path can use it.
   stateDirectory =
@@ -98,7 +251,7 @@ let
           "--fleet-listen"
           cfg.fleet.listen
           "--db-path"
-          "${cfg.stateDir}/daemon.sqlite"
+          dbPath
           "--recordings-dir"
           "${cfg.stateDir}/recordings"
           "--server-ca-cert"
@@ -114,6 +267,12 @@ let
   '';
 in
 {
+  # The `postgresql` database profile configures services.agent-harbor.postgresql,
+  # so its options must exist wherever this module is imported (a definition of
+  # an undeclared option fails evaluation even under a false mkIf). Imported by
+  # path so that a host importing ah-postgresql.nix as well declares it once.
+  imports = [ ./ah-postgresql.nix ];
+
   options.services.agent-harbor.fleet-hub = {
     enable = lib.mkEnableOption "the Agent Harbor OSS fleet hub (REST + fleet QUIC listener)";
 
@@ -126,19 +285,125 @@ in
 
     user = lib.mkOption {
       type = lib.types.str;
-      default = "ah-hub";
+      default = defaultAccount;
+      defaultText = lib.literalExpression ''if dataVolume.enable then "ah" else "ah-hub"'';
       description = "System user the hub runs as. Created when left at the default.";
     };
 
     group = lib.mkOption {
       type = lib.types.str;
-      default = "ah-hub";
+      default = defaultAccount;
+      defaultText = lib.literalExpression ''if dataVolume.enable then "ah" else "ah-hub"'';
       description = "Primary group of the hub's service user.";
+    };
+
+    dataVolume = {
+      enable = lib.mkEnableOption ''
+        the appliance data-volume layout (specs/One-Click-Cloud-Launchers.md):
+        all hub state under one persistent volume at `dataVolume.path`, the
+        fixed directory hierarchy enforced on every start, the units ordered
+        after the mount (`RequiresMountsFor=`), and the first-boot bootstrap
+        token
+      '';
+
+      path = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/ah";
+        description = ''
+          Mountpoint of the persistent data volume; the hub's `stateDir`.
+        '';
+      };
+
+      device = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/dev/disk/by-label/ah-data";
+        description = ''
+          Block device of the data volume. When set, the module declares its
+          `ext4` mount at `path` with `nosuid,nodev` so it is mounted before
+          any Agent Harbor unit starts. Leave `null` when a launcher module
+          or cloud-init provides the mount.
+        '';
+      };
+
+      requireSeparateMount = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Refuse to start unless `path` is a mountpoint of its own. This keeps
+          an appliance whose volume failed to attach from silently keeping the
+          database, SVID CA and vault on the replaceable root volume. Turn it
+          off only for a host that deliberately keeps `path` on its root file
+          system.
+        '';
+      };
+    };
+
+    database = {
+      backend = lib.mkOption {
+        type = lib.types.enum [
+          "sqlite"
+          "postgresql"
+        ];
+        default = "sqlite";
+        description = ''
+          Database profile (specs/One-Click-Cloud-Launchers.md § Database
+          Profile Selection).
+
+          `sqlite` (1-10 executors): the hub's database is
+          `<stateDir>/db/daemon.sqlite` in WAL mode, snapshotted hourly and
+          compressed with zstd under `db/backups/`.
+
+          `postgresql` (10-250 executors): provisions
+          `services.agent-harbor.postgresql` (PostgreSQL 16, PgBouncer,
+          pgBackRest) with its data under `<stateDir>/postgresql/16` and
+          orders the hub after it. The hub's own state (`daemon.sqlite`)
+          stays SQLite until `ah server start` can run its main database on
+          PostgreSQL; see the spec's "Database Profile Selection" amendment.
+        '';
+      };
+
+      sqlite.backup = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = volume;
+          defaultText = lib.literalExpression "dataVolume.enable";
+          description = ''
+            Take hourly zstd snapshots of the SQLite database under
+            `<stateDir>/db/backups/` (sqlite backend only). On by default with
+            the data volume; the classic flat layout has no `db/backups/`.
+          '';
+        };
+
+        keep = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 48;
+          description = "How many snapshots to keep (two days of hourly ones by default).";
+        };
+      };
+    };
+
+    bootstrap.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = volume;
+      defaultText = lib.literalExpression "dataVolume.enable";
+      description = ''
+        Generate the hub's one-time bootstrap token on first boot
+        (`ah-hub-first-boot.service`, `ah server bootstrap-token --init`) and
+        accept its redemption (`ah login --server <url> --bootstrap-token
+        <token>`). The hub then requires REST authentication from its first
+        start, before any API key exists, so `rest.host` may be non-loopback
+        without `apiKeyFile`. The operator reads the token with
+        `sudo ah server bootstrap-token`.
+      '';
     };
 
     stateDir = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/agent-harbor-hub";
+      default = if volume then cfg.dataVolume.path else "/var/lib/agent-harbor-hub";
+      defaultText = lib.literalExpression ''
+        if dataVolume.enable then dataVolume.path else "/var/lib/agent-harbor-hub"
+      '';
       description = ''
         Persistent state: the SQLite database (`daemon.sqlite`, holding
         enrollments and issued SVIDs), recordings and — by default — the
@@ -216,8 +481,8 @@ in
     identity = {
       caCertPath = lib.mkOption {
         type = lib.types.str;
-        default = "${cfg.stateDir}/identity/executor-ca.crt";
-        defaultText = lib.literalExpression ''"''${stateDir}/identity/executor-ca.crt"'';
+        default = "${cfg.stateDir}/identity/${if volume then "ca.crt" else "executor-ca.crt"}";
+        defaultText = lib.literalExpression ''"''${stateDir}/identity/executor-ca.crt" ("ca.crt" with dataVolume)'';
         description = ''
           Executor SVID CA certificate. Generated with its key on first
           start when both are absent; kept across restarts so enrolled
@@ -228,15 +493,15 @@ in
 
       caKeyPath = lib.mkOption {
         type = lib.types.str;
-        default = "${cfg.stateDir}/identity/executor-ca.key";
-        defaultText = lib.literalExpression ''"''${stateDir}/identity/executor-ca.key"'';
+        default = "${cfg.stateDir}/identity/${if volume then "ca.key" else "executor-ca.key"}";
+        defaultText = lib.literalExpression ''"''${stateDir}/identity/executor-ca.key" ("ca.key" with dataVolume)'';
         description = "Private key of the executor SVID CA (written 0600).";
       };
 
       tokenKeyPath = lib.mkOption {
         type = lib.types.str;
-        default = "${cfg.stateDir}/identity/token-signing.key";
-        defaultText = lib.literalExpression ''"''${stateDir}/identity/token-signing.key"'';
+        default = "${cfg.stateDir}/identity/${if volume then "token.key" else "token-signing.key"}";
+        defaultText = lib.literalExpression ''"''${stateDir}/identity/token-signing.key" ("token.key" with dataVolume)'';
         description = ''
           Token-signing key (written 0600). Bootstrap tokens and, without an
           explicit JWT secret, `ah login` sessions are signed with keys
@@ -300,8 +565,23 @@ in
       }
       {
         assertion =
-          lib.elem cfg.rest.host loopbackHosts || cfg.apiKeyFile != null || cfg.apiKeyFiles != { };
-        message = "services.agent-harbor.fleet-hub: a non-loopback rest.host requires apiKeyFile or apiKeyFiles";
+          lib.elem cfg.rest.host loopbackHosts
+          || cfg.apiKeyFile != null
+          || cfg.apiKeyFiles != { }
+          || cfg.bootstrap.enable;
+        message = "services.agent-harbor.fleet-hub: a non-loopback rest.host requires apiKeyFile, apiKeyFiles or bootstrap.enable";
+      }
+      {
+        assertion = !volume || cfg.stateDir == cfg.dataVolume.path;
+        message = "services.agent-harbor.fleet-hub: with dataVolume.enable, stateDir must be dataVolume.path (the appliance keeps all state on the data volume)";
+      }
+      {
+        assertion = !volume || (lib.hasPrefix "/" cfg.dataVolume.path && cfg.dataVolume.path != "/");
+        message = "services.agent-harbor.fleet-hub.dataVolume.path must be an absolute path other than /";
+      }
+      {
+        assertion = !cfg.bootstrap.enable || volume;
+        message = "services.agent-harbor.fleet-hub.bootstrap.enable keeps the verifier on the data volume: enable dataVolume as well";
       }
       {
         assertion = lib.all validKeyName (lib.attrNames cfg.apiKeyFiles);
@@ -320,8 +600,8 @@ in
       }
     ];
 
-    users.users = lib.mkIf (cfg.user == "ah-hub") {
-      ah-hub = {
+    users.users = lib.mkIf (cfg.user == defaultAccount) {
+      ${defaultAccount} = {
         isSystemUser = true;
         group = cfg.group;
         home = cfg.stateDir;
@@ -329,11 +609,124 @@ in
         description = "Agent Harbor fleet hub service user";
       };
     };
-    users.groups = lib.mkIf (cfg.group == "ah-hub") { ah-hub = { }; };
+    users.groups = lib.mkIf (cfg.group == defaultAccount) { ${defaultAccount} = { }; };
 
     environment.systemPackages = [ cfg.package ];
 
-    systemd.tmpfiles.rules = [ "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -" ];
+    # The data volume, when the module is told which device it is. Mounted
+    # `nosuid,nodev` by the system's fstab units, i.e. before multi-user.target
+    # and so before any Agent Harbor unit.
+    fileSystems = lib.mkIf (volume && cfg.dataVolume.device != null) {
+      ${cfg.dataVolume.path} = {
+        device = cfg.dataVolume.device;
+        fsType = "ext4";
+        options = [
+          "nosuid"
+          "nodev"
+        ];
+      };
+    };
+
+    # The hierarchy exists from boot, so units that start independently of the
+    # hub (PostgreSQL, the backup job) find it; the hub re-asserts it on every
+    # start (`layoutScript`).
+    systemd.tmpfiles.rules = [
+      "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
+    ]
+    ++ lib.optionals volume (
+      map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
+      ++ lib.optional (
+        cfg.database.backend == "postgresql"
+      ) "d ${postgresParent} 0700 postgres postgres -"
+    );
+
+    # PostgreSQL profile: the data tier on the volume, started after it is
+    # mounted.
+    services.agent-harbor.postgresql = lib.mkIf (cfg.database.backend == "postgresql") {
+      enable = true;
+      # The appliance's PostgreSQL is reachable only over its local socket (the
+      # hub and PgBouncer run beside it and ah-postgresql.nix does not enable
+      # TCP), so there is no remote connection for TLS to protect. Its
+      # default of `enableSSL = true` would instead refuse to evaluate without
+      # a certificate and key, which an appliance has none of on first boot.
+      # An operator exposing PostgreSQL can set this back to true with paths.
+      database.enableSSL = lib.mkDefault false;
+      database.dataDir = lib.mkDefault "${postgresParent}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
+    };
+    systemd.services.postgresql = lib.mkIf (cfg.database.backend == "postgresql") {
+      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+    };
+
+    # The first-boot generation of the bootstrap token: the durable identity
+    # (when absent) and a single-use token whose SHA-256 verifier lands on the
+    # data volume and whose plaintext lands on tmpfs. It prints no secret, so
+    # the journal and the cloud console log never see one. Runs as the hub's
+    # account so the files are the hub's to read and, at redemption, to delete.
+    systemd.services.ah-hub-first-boot = lib.mkIf cfg.bootstrap.enable {
+      description = "Agent Harbor hub first boot (bootstrap token)";
+      before = [ "ah-fleet-hub.service" ];
+      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      environment = bootstrapEnvironment;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        User = cfg.user;
+        Group = cfg.group;
+        # Root: refuse an unmounted volume and fix the hierarchy before the
+        # unprivileged `--init` writes into it.
+        ExecStartPre = "+${layoutScript}";
+        ExecStart = "${cfg.package}/bin/ah server bootstrap-token --init";
+        RuntimeDirectory = bootstrapRuntimeDirName;
+        RuntimeDirectoryMode = "0700";
+        # The plaintext must outlive this oneshot: the hub deletes it at
+        # redemption, and the operator reads it in between.
+        RuntimeDirectoryPreserve = "yes";
+        UMask = "0077";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ cfg.stateDir ];
+        SyslogIdentifier = "ah-hub-first-boot";
+      };
+    };
+
+    # Hourly zstd snapshots of the SQLite database.
+    systemd.services.ah-hub-sqlite-backup =
+      lib.mkIf (cfg.database.backend == "sqlite" && cfg.database.sqlite.backup.enable)
+        {
+          description = "Agent Harbor hub SQLite snapshot";
+          unitConfig = {
+            RequiresMountsFor = [ cfg.stateDir ];
+            # Nothing to snapshot before the hub has created its database.
+            ConditionPathExists = dbPath;
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            User = cfg.user;
+            Group = cfg.group;
+            ExecStart = sqliteBackupScript;
+            UMask = "0077";
+            NoNewPrivileges = true;
+            PrivateTmp = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            ReadWritePaths = [ backupsDir ];
+            ReadOnlyPaths = [ dbDir ];
+            SyslogIdentifier = "ah-hub-sqlite-backup";
+          };
+        };
+    systemd.timers.ah-hub-sqlite-backup =
+      lib.mkIf (cfg.database.backend == "sqlite" && cfg.database.sqlite.backup.enable)
+        {
+          description = "Hourly Agent Harbor hub SQLite snapshot";
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnCalendar = "hourly";
+            # A hub that was down at the top of the hour snapshots on boot.
+            Persistent = true;
+          };
+        };
 
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedTCPPorts = [ cfg.rest.port ];
@@ -344,8 +737,23 @@ in
       description = "Agent Harbor fleet hub";
       documentation = [ "https://github.com/agent-harbor/agent-harbor" ];
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+      ]
+      ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service"
+      ++ lib.optional (cfg.database.backend == "postgresql") "postgresql.service";
+      wants = [
+        "network-online.target"
+      ]
+      ++ lib.optional (cfg.database.backend == "postgresql") "postgresql.service";
+      # A hub that cannot create its bootstrap token would come up claimable by
+      # nobody; refuse to start instead.
+      requires = lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service";
+      # Order after the data volume's mount and fail without it
+      # (specs/One-Click-Cloud-Launchers.md): not a soft dependency, because a
+      # hub that started on the root volume would create a second, empty
+      # identity and database there.
+      unitConfig = lib.optionalAttrs volume { RequiresMountsFor = [ cfg.stateDir ]; };
 
       # The server reads its API keys only at start (Self-Hosted-Fleet.md §3.3).
       # The start script names every key and LoadCredential= lists every key
@@ -367,11 +775,16 @@ in
         AH_MAX_SESSION_LIFETIME_SECS = toString cfg.maxSessionLifetime;
         RUST_LOG = lib.mkDefault "info";
       }
+      // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; }
+      // lib.optionalAttrs cfg.bootstrap.enable bootstrapEnvironment
       // lib.optionalAttrs (cfg.gatewayUrl != null) { AH_EXECUTOR_GATEWAY_URL = cfg.gatewayUrl; }
       // cfg.environment;
 
       serviceConfig = {
         Type = "simple";
+        # Root (`+`): enforce the layout and the mount before the unprivileged
+        # hub starts.
+        ExecStartPre = lib.optional volume "+${layoutScript}";
         ExecStart = startScript;
         User = cfg.user;
         Group = cfg.group;
@@ -407,6 +820,10 @@ in
         # `-` tolerates a directory that does not exist yet.
         ReadWritePaths = lib.unique (
           [ cfg.stateDir ]
+          # The hub unlinks the plaintext token at redemption. The directory
+          # belongs to ah-hub-first-boot (RuntimeDirectoryPreserve), so it is
+          # opened for writing here rather than declared a second time.
+          ++ lib.optional cfg.bootstrap.enable bootstrapRuntimeDir
           ++ map (path: "-${builtins.dirOf path}") [
             cfg.identity.caCertPath
             cfg.identity.caKeyPath

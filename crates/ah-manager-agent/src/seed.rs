@@ -108,6 +108,39 @@ pub struct JournalWindow {
     pub retain_tokens: usize,
 }
 
+/// A retain budget that is not below the window
+/// (`specs/Manager-Agent.md` § Zero-Compaction Rolling Session Restart,
+/// item 2): the journal a restart kept would cross the window again within
+/// an item or two, and nearly every spawn would restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "manager-journal-retain-tokens ({retain_tokens}) must be less than \
+     manager-journal-window-tokens ({window_tokens})"
+)]
+pub struct InvalidJournalWindow {
+    /// The configured window.
+    pub window_tokens: usize,
+    /// The configured retain budget.
+    pub retain_tokens: usize,
+}
+
+impl JournalWindow {
+    /// The window of the two settings, refused when the retain budget is
+    /// not below the window.
+    pub fn new(window_tokens: usize, retain_tokens: usize) -> Result<Self, InvalidJournalWindow> {
+        if retain_tokens >= window_tokens {
+            return Err(InvalidJournalWindow {
+                window_tokens,
+                retain_tokens,
+            });
+        }
+        Ok(Self {
+            window_tokens,
+            retain_tokens,
+        })
+    }
+}
+
 impl Default for JournalWindow {
     fn default() -> Self {
         Self {
@@ -159,6 +192,28 @@ pub struct Seed {
     pub text: String,
     /// Where its journal part begins.
     pub plan: JournalPlan,
+    /// Where in [`Self::text`] the journal part's first item would begin:
+    /// everything before it is the seed's journal-free start.
+    pub journal_start: usize,
+    /// The byte range in [`Self::text`] of each item of the journal part,
+    /// in order; together they run from [`Self::journal_start`] to the end.
+    pub journal_items: Vec<std::ops::Range<usize>>,
+}
+
+impl Seed {
+    /// The seed before its journal part: the role prompt, the Behavior
+    /// Files, the Workspace Index and the journal's heading. A mechanism
+    /// that feeds the journal to a baseline item by item starts it with
+    /// this.
+    pub fn start(&self) -> &str {
+        &self.text[..self.journal_start]
+    }
+
+    /// Each item of the journal part as the seed renders it, in order:
+    /// [`Self::start`] and then these, concatenated, are [`Self::text`].
+    pub fn journal_items(&self) -> impl Iterator<Item = &str> {
+        self.journal_items.iter().map(|range| &self.text[range.clone()])
+    }
 }
 
 /// The token estimate the window is measured in: bytes divided by four,
@@ -240,9 +295,12 @@ pub fn plan_journal(journal: &[JournalItem], window: JournalWindow) -> JournalPl
 /// [`plan_journal`].
 pub fn build_seed(source: &SeedSource, window: JournalWindow) -> Seed {
     let plan = plan_journal(&source.journal, window);
+    let (text, journal_start, journal_items) = render_seed_with_items(source, &plan);
     Seed {
-        text: render_seed(source, &plan),
+        text,
         plan,
+        journal_start,
+        journal_items,
     }
 }
 
@@ -252,6 +310,15 @@ pub fn build_seed(source: &SeedSource, window: JournalWindow) -> Seed {
 /// parts are as they were at the fold point. Nothing follows the journal
 /// part, so a later item only appends to the seed.
 pub fn render_seed(source: &SeedSource, plan: &JournalPlan) -> String {
+    render_seed_with_items(source, plan).0
+}
+
+/// [`render_seed`], with where its journal part begins and the byte range
+/// of each of the journal part's items.
+fn render_seed_with_items(
+    source: &SeedSource,
+    plan: &JournalPlan,
+) -> (String, usize, Vec<std::ops::Range<usize>>) {
     let (index, behavior) = folded_parts(source, plan.fold_point);
     let mut seed = String::new();
     seed.push_str("# Manager role\n\n");
@@ -267,10 +334,14 @@ pub fn render_seed(source: &SeedSource, plan: &JournalPlan) -> String {
         index.as_deref().unwrap_or(""),
     );
     seed.push_str("# Manager journal\n\n");
+    let journal_start = seed.len();
+    let mut items = Vec::new();
     for item in plan.journal_part(&source.journal) {
+        let start = seed.len();
         render_item(&mut seed, item);
+        items.push(start..seed.len());
     }
-    seed
+    (seed, journal_start, items)
 }
 
 /// The working tree's uncommitted work as the event part renders it, after

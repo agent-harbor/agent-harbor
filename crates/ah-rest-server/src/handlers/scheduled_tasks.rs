@@ -52,14 +52,14 @@
 
 use ah_domain_types::practice_owner::RESERVED_NAME_PREFIX;
 use ah_domain_types::scheduled_task::{
-    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
-    ScheduledTaskOwner, ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec,
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduleTrigger,
+    ScheduledTask, ScheduledTaskOwner, ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec,
     ScheduledTaskStatus,
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext, WakeupKind};
 use ah_scheduled_tasks_parser::{
-    DEFAULT_JITTER_CAP_SECS, ScheduleError, check_jitter, preview_fires, preview_fires_for_task,
-    scheduled_next_fire_at,
+    DEFAULT_JITTER_CAP_SECS, ScheduleError, check_jitter, check_one_shot, preview_fires,
+    preview_fires_for_task, scheduled_next_fire_at,
 };
 use axum::{
     Json,
@@ -221,6 +221,37 @@ fn not_found(id: &str) -> axum::response::Response {
         Json(json!({
             "error": "scheduled_task_not_found",
             "id": id,
+        })),
+    )
+        .into_response()
+}
+
+/// `409` for an action on a one-shot (`at`) task that already fired: it is
+/// finished and never fires again, so it cannot be paused, resumed,
+/// triggered or edited; the caller creates a new one.
+fn completed_refusal(task: &ScheduledTask, action: &str) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "scheduled_task_completed",
+            "id": task.id,
+            "detail": format!(
+                "the task is a completed one-shot: it fired once and never fires again, so it \
+                 cannot be {action}; create a new one"
+            ),
+        })),
+    )
+        .into_response()
+}
+
+/// `400` for a request that sets `status` to `Completed`: only a one-shot's
+/// own fire completes it.
+fn completed_not_settable() -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "scheduled_task_completed_not_settable",
+            "detail": "a task is completed only by the fire of its one-shot (`at`) schedule",
         })),
     )
         .into_response()
@@ -410,7 +441,13 @@ pub async fn create_scheduled_task(
     if payload.name.starts_with(RESERVED_NAME_PREFIX) {
         return reserved_name(&payload.name);
     }
+    if payload.status == ScheduledTaskStatus::Completed {
+        return completed_not_settable();
+    }
     let now = clock_now(&state);
+    if let Err(error) = check_one_shot(&payload.schedule, now) {
+        return schedule_error_response(error);
+    }
     let mut task = ScheduledTask {
         id: uuid::Uuid::now_v7().to_string(),
         org_id: tenant_ctx.org_id().as_str().to_string(),
@@ -543,6 +580,17 @@ pub async fn patch_scheduled_task(
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     };
+    if payload.status == Some(ScheduledTaskStatus::Completed) {
+        return completed_not_settable();
+    }
+    if current.status == ScheduledTaskStatus::Completed
+        && (payload.schedule.is_some()
+            || payload.status.is_some()
+            || payload.paused_until.is_some()
+            || payload.target.is_some())
+    {
+        return completed_refusal(&current, "changed");
+    }
     if let Some(owner) = current.owner.as_ref() {
         if let Some(field) = managed_field_in(&payload, &current) {
             return owned_refusal(&current, owner, field);
@@ -580,6 +628,7 @@ pub async fn patch_scheduled_task(
     if let Some(description) = payload.description {
         current.description = description;
     }
+    let payload_schedule_changed = payload.schedule.is_some();
     // A change to when the task may fire recomputes `next_fire_at` below.
     let fire_time_changed = payload.schedule.is_some()
         || payload.status.is_some_and(|status| status != current.status)
@@ -612,6 +661,11 @@ pub async fn patch_scheduled_task(
         current.notify_on_failure = notify_on_failure;
     }
     let now = clock_now(&state);
+    if payload_schedule_changed {
+        if let Err(error) = check_one_shot(&current.schedule, now) {
+            return schedule_error_response(error);
+        }
+    }
     if fire_time_changed {
         current.next_fire_at = match computed_next_fire_at(&current, now) {
             Ok(next) => next,
@@ -988,6 +1042,9 @@ pub async fn pause_scheduled_task(
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     };
+    if task.status == ScheduledTaskStatus::Completed {
+        return completed_refusal(&task, "paused");
+    }
     // Idempotent: already-paused is a no-op success.  We still send a
     // wake-up so a multi-host deployment observes the touch (cheap),
     // but skip the write to avoid churning updated_at.
@@ -1029,6 +1086,9 @@ pub async fn resume_scheduled_task(
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     };
+    if task.status == ScheduledTaskStatus::Completed {
+        return completed_refusal(&task, "resumed");
+    }
     // Idempotent: already-enabled is a no-op success.  See `pause`
     // above for the wake-up rationale.
     if matches!(task.status, ScheduledTaskStatus::Enabled) {
@@ -1048,6 +1108,11 @@ pub async fn resume_scheduled_task(
         Ok(next) => next,
         Err(error) => return schedule_error_response(error),
     };
+    // A one-shot whose instant passed during the pause has no fire left (a
+    // pause is not caught up): it is finished, not enabled with nothing to do.
+    if task.next_fire_at.is_none() && matches!(task.schedule.trigger, ScheduleTrigger::At { .. }) {
+        task.status = ScheduledTaskStatus::Completed;
+    }
     task.updated_at = now;
     match store(&state, &tenant_ctx).update_task(&task).await {
         Ok(()) => {
@@ -1112,6 +1177,9 @@ pub async fn trigger_scheduled_task(
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     };
+    if task.status == ScheduledTaskStatus::Completed {
+        return completed_refusal(&task, "triggered");
+    }
     let now = clock_now(&state);
 
     // A practice-owned task fires, triggered or not, only while its owner is

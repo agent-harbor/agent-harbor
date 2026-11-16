@@ -5,16 +5,40 @@
 //!
 //! Stores user preferences in local JSON files. Single-user mode keeps the
 //! legacy `~/.config/agent-harbor/preferences.json` location, while
-//! multi-tenant mode scopes files by tenant ID.
+//! multi-tenant mode keeps one document per organization AND authenticated
+//! user: `<root>/<org>/users/<user component>.json` (see
+//! [`user_document_component`]). A caller with no user identity is the
+//! deployment owner and has a document of its own. The organization-level
+//! files of the earlier layout (`<root>/<org>/preferences.json`) are neither
+//! read, copied nor deleted.
 
 use crate::ServerResult;
 use crate::config::{DeploymentMode, ServerConfig};
 use crate::error::ServerError;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::{UpdatePreferencesRequest, UserPreferences, UserVoicePreferences};
 use axum::{Extension, Json, extract::State};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Serializes the read-merge-write of a `PUT`, so two concurrent updates of one
+/// document both land (neither merges onto a stale read). The critical section
+/// is a few small synchronous file operations, so one process-wide lock is
+/// enough and different users' updates are not noticeably serialized.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Longest user id (in UTF-8 bytes) stored as its own hex spelling. The file
+/// name `x-<hex>.json` must stay within the 255-byte limit of common
+/// filesystems: 2 + 2 * 100 + 5 = 207.
+const MAX_INLINE_USER_ID_BYTES: usize = 100;
+
+/// Document name of a caller with no user identity (the deployment owner).
+/// The encoded user documents start with `x-` or `h-`, so no user id can
+/// produce this name.
+const OWNER_DOCUMENT: &str = "deployment-owner";
 
 const PREFERENCES_PATH_ENV: &str = "AH_USER_PREFERENCES_PATH";
 
@@ -34,9 +58,45 @@ fn single_user_preferences_path() -> Result<PathBuf, ServerError> {
     Ok(config_dir.join("agent-harbor").join("preferences.json"))
 }
 
+/// Encode an authenticated user id as ONE path component (without extension).
+///
+/// Properties the preferences root relies on:
+/// - It never contains a separator, `.` or `..`: the output alphabet is
+///   `[a-z0-9-]`, so an id such as `../x` or `a/b` cannot leave the root.
+/// - It is injective, so no two users share a document: ids up to
+///   [`MAX_INLINE_USER_ID_BYTES`] bytes are `x-` plus the LOWERCASE hex of
+///   their UTF-8 bytes (reversible; `a_b`, `a/b` and `A` / `a` all differ), and
+///   longer ids are `h-` plus the SHA-256 of the id in lowercase hex (a
+///   cryptographic hash, collision-free in practice, and the distinct prefix
+///   keeps the two forms apart). Hex is used instead of percent-encoding
+///   because the latter needs upper-case escapes, and lower and upper case
+///   collide on case-insensitive filesystems (macOS, Windows); here every
+///   output is lower case, so distinct outputs stay distinct there too.
+/// - The length is bounded (at most 66 characters for a hash, 202 for an
+///   inline id), inside the 255-byte file name limit with the `.json` suffix.
+///
+/// An empty id is not an identity (it would otherwise alias the deployment
+/// owner or a missing claim) and is refused.
+fn user_document_component(user_id: &str) -> Result<String, ServerError> {
+    if user_id.is_empty() {
+        return Err(ServerError::BadRequest(
+            "The authenticated user id is empty; user preferences cannot be stored".to_string(),
+        ));
+    }
+    if user_id.len() <= MAX_INLINE_USER_ID_BYTES {
+        Ok(format!("x-{}", hex::encode(user_id.as_bytes())))
+    } else {
+        Ok(format!(
+            "h-{}",
+            hex::encode(Sha256::digest(user_id.as_bytes()))
+        ))
+    }
+}
+
 fn multi_tenant_preferences_path(
     config: &ServerConfig,
     tenant_ctx: &TenantContext,
+    principal: &AuthenticatedTenantPrincipal,
 ) -> Result<PathBuf, ServerError> {
     let storage_root = if let Some(recordings_dir) = &config.recordings_dir {
         recordings_dir.join("user-preferences")
@@ -54,16 +114,24 @@ fn multi_tenant_preferences_path(
             .join("user-preferences")
     };
 
-    Ok(storage_root.join(tenant_ctx.org_id().as_str()).join("preferences.json"))
+    let component = match principal.user_id.as_deref() {
+        Some(user_id) => user_document_component(user_id)?,
+        None => OWNER_DOCUMENT.to_string(),
+    };
+    Ok(storage_root
+        .join(tenant_ctx.org_id().as_str())
+        .join("users")
+        .join(format!("{component}.json")))
 }
 
 fn preferences_path(
     config: &ServerConfig,
     tenant_ctx: &TenantContext,
+    principal: &AuthenticatedTenantPrincipal,
 ) -> Result<PathBuf, ServerError> {
     match config.deployment_mode {
         DeploymentMode::SingleUser => single_user_preferences_path(),
-        DeploymentMode::MultiTenant => multi_tenant_preferences_path(config, tenant_ctx),
+        DeploymentMode::MultiTenant => multi_tenant_preferences_path(config, tenant_ctx, principal),
     }
 }
 
@@ -72,8 +140,9 @@ fn preferences_path(
 fn read_preferences(
     config: &ServerConfig,
     tenant_ctx: &TenantContext,
+    principal: &AuthenticatedTenantPrincipal,
 ) -> Result<UserPreferences, ServerError> {
-    let path = preferences_path(config, tenant_ctx)?;
+    let path = preferences_path(config, tenant_ctx, principal)?;
     if !path.exists() {
         return Ok(UserPreferences::default());
     }
@@ -88,9 +157,10 @@ fn read_preferences(
 fn write_preferences(
     config: &ServerConfig,
     tenant_ctx: &TenantContext,
+    principal: &AuthenticatedTenantPrincipal,
     prefs: &UserPreferences,
 ) -> Result<(), ServerError> {
-    let path = preferences_path(config, tenant_ctx)?;
+    let path = preferences_path(config, tenant_ctx, principal)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             ServerError::Internal(format!("Failed to create preferences directory: {}", e))
@@ -98,8 +168,21 @@ fn write_preferences(
     }
     let data = serde_json::to_string_pretty(prefs)
         .map_err(|e| ServerError::Internal(format!("Failed to serialize preferences: {}", e)))?;
-    std::fs::write(&path, data)
-        .map_err(|e| ServerError::Internal(format!("Failed to write preferences file: {}", e)))?;
+    // Write beside the document and rename over it: a crash or a full disk
+    // mid-write leaves the previous document intact instead of a truncated one
+    // that every later read would refuse to parse. The rename is atomic within
+    // one directory (https://man7.org/linux/man-pages/man2/rename.2.html).
+    let mut temp_name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    temp_name.push(format!(".tmp-{}", std::process::id()));
+    let temp_path = path.with_file_name(temp_name);
+    let result = std::fs::write(&temp_path, data).and_then(|()| std::fs::rename(&temp_path, &path));
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(ServerError::Internal(format!(
+            "Failed to write preferences file: {}",
+            e
+        )));
+    }
     Ok(())
 }
 
@@ -144,6 +227,9 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
     if incoming.open_ide_preference.is_some() {
         existing.open_ide_preference = incoming.open_ide_preference;
     }
+    if incoming.show_real_cost.is_some() {
+        existing.show_real_cost = incoming.show_real_cost;
+    }
     if let Some(voice_preferences) = incoming.voice_preferences {
         merge_voice_preferences(&mut existing.voice_preferences, voice_preferences);
     }
@@ -163,8 +249,9 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
 pub async fn get_preferences(
     State(state): State<AppState>,
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
 ) -> ServerResult<Json<UserPreferences>> {
-    let prefs = read_preferences(&state.config, &tenant_ctx)?;
+    let prefs = read_preferences(&state.config, &tenant_ctx, &principal)?;
     Ok(Json(prefs))
 }
 
@@ -184,12 +271,16 @@ pub async fn get_preferences(
 pub async fn update_preferences(
     State(state): State<AppState>,
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     Json(body): Json<UpdatePreferencesRequest>,
 ) -> ServerResult<Json<UserPreferences>> {
-    let mut existing = read_preferences(&state.config, &tenant_ctx)?;
+    // A poisoned lock only means another request panicked mid-update; the
+    // guarded state is the file system, so continuing is safe.
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut existing = read_preferences(&state.config, &tenant_ctx, &principal)?;
     merge_preferences(&mut existing, body.preferences);
 
-    write_preferences(&state.config, &tenant_ctx, &existing)?;
+    write_preferences(&state.config, &tenant_ctx, &principal, &existing)?;
     Ok(Json(existing))
 }
 
@@ -202,6 +293,135 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn user_document_components_are_injective_single_safe_components() {
+        let long_a = "a".repeat(MAX_INLINE_USER_ID_BYTES + 1);
+        let long_b = format!("{}b", "a".repeat(MAX_INLINE_USER_ID_BYTES));
+        let ids = [
+            "../x",
+            "a/b",
+            "a_b",
+            "a",
+            "A",
+            "..",
+            ".",
+            "a\\b",
+            "caf\u{e9}",
+            "cafe\u{301}",
+            "\u{65e5}\u{672c}",
+            "x-61",
+            "h-00",
+            "deployment-owner",
+            "a b",
+            "a\0b",
+            &long_a,
+            &long_b,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            let component = user_document_component(id).expect("encodes");
+            assert!(
+                component
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "{id:?} -> {component}"
+            );
+            assert!(component.len() + ".json".len() <= 255, "{id:?} too long");
+            assert_ne!(component, OWNER_DOCUMENT);
+            // Case-insensitive filesystems: the lower-cased spelling is the same
+            // spelling, so distinct components stay distinct there.
+            assert_eq!(component, component.to_lowercase());
+            assert!(seen.insert(component), "collision for {id:?}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_caller_with_no_user_identity_is_the_deployment_owner() {
+        let config = ServerConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            recordings_dir: Some(PathBuf::from("/prefs-root")),
+            ..ServerConfig::default()
+        };
+        let tenant = TenantContext::default();
+        let owner = multi_tenant_preferences_path(
+            &config,
+            &tenant,
+            &AuthenticatedTenantPrincipal::default(),
+        )
+        .expect("owner path");
+        let user = multi_tenant_preferences_path(
+            &config,
+            &tenant,
+            &AuthenticatedTenantPrincipal {
+                user_id: Some("deployment-owner".to_string()),
+                role: None,
+            },
+        )
+        .expect("user path");
+        let org = tenant.org_id().as_str().to_string();
+        assert_eq!(
+            owner,
+            PathBuf::from("/prefs-root/user-preferences")
+                .join(&org)
+                .join("users")
+                .join("deployment-owner.json")
+        );
+        assert_ne!(owner, user, "a user named like the owner has another file");
+        assert!(user.starts_with(PathBuf::from("/prefs-root/user-preferences").join(&org)));
+    }
+
+    /// A write goes to a temporary file that is renamed over the document; when
+    /// the rename fails the temporary file is removed and the error surfaces.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let root = tempfile::tempdir().expect("root");
+        let config = ServerConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            recordings_dir: Some(root.path().to_path_buf()),
+            ..ServerConfig::default()
+        };
+        let tenant = TenantContext::default();
+        let principal = AuthenticatedTenantPrincipal {
+            user_id: Some("alice".to_string()),
+            role: None,
+        };
+        let path = multi_tenant_preferences_path(&config, &tenant, &principal).expect("path");
+        // A directory where the document belongs makes the rename fail.
+        std::fs::create_dir_all(&path).expect("directory in place of the document");
+        let prefs = UserPreferences::default();
+        assert!(matches!(
+            write_preferences(&config, &tenant, &principal, &prefs),
+            Err(ServerError::Internal(_))
+        ));
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![path.file_name().expect("name").to_os_string()]
+        );
+
+        // A successful write replaces the document and leaves nothing beside it.
+        std::fs::remove_dir(&path).expect("remove directory");
+        write_preferences(&config, &tenant, &principal, &prefs).expect("write");
+        assert_eq!(
+            std::fs::read_dir(path.parent().expect("parent")).expect("dir").count(),
+            1
+        );
+        assert!(read_preferences(&config, &tenant, &principal).is_ok());
+    }
+
+    #[test]
+    fn an_empty_user_id_is_refused() {
+        assert!(matches!(
+            user_document_component(""),
+            Err(ServerError::BadRequest(_))
+        ));
+    }
+
+    #[test]
     #[serial_test::parallel(env)]
     fn merge_preferences_merges_voice_preferences_field_by_field() {
         let mut existing = UserPreferences {
@@ -209,6 +429,7 @@ mod tests {
             agent_selection: Some(json!({"agent": "codex"})),
             theme: Some("dark".to_string()),
             open_ide_preference: Some(OpenIdePreference::Cursor),
+            show_real_cost: Some(false),
             voice_preferences: Some(UserVoicePreferences {
                 audio_mode: Some(VoiceAudioModePreference::AlwaysOn),
                 tts_engine_id: Some("fixture-tts".to_string()),
@@ -233,6 +454,7 @@ mod tests {
         );
 
         assert_eq!(existing.auto_show_inbox, Some(true));
+        assert_eq!(existing.show_real_cost, Some(false));
         assert_eq!(existing.theme.as_deref(), Some("dark"));
         assert_eq!(
             existing.open_ide_preference,

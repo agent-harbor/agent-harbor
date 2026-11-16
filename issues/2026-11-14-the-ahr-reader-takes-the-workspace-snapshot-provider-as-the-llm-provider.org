@@ -1,0 +1,56 @@
+#+TITLE: The AHR reader takes the workspace snapshot provider as the LLM provider
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ d659269287e
+  :area: crates/ah-cli/src/session_file_cmd.rs, ah session resume-ahr
+  :END:
+
+* Observed
+
+  =ah session resume-ahr <AHR> --agent opencode --no-launch= wrote an
+  =opencode.db= whose every message names =providerID= ="none"= and
+  =modelID= ="gpt-6-astra"=. The recording came from a REST session of the
+  in-repo =mock-agent=; ="none"= is that session's filesystem snapshot
+  provider, not an LLM provider.
+
+  =ahr_events_to_timeline_with_coverage= turns a =SessionEvent::Workspace=
+  into a =SessionInfo= whose metadata carries ="provider":
+  workspace.provider= (the snapshot provider), and then copies any
+  =provider= of a =SessionInfo= into =SessionMetadata::provider=, which the
+  writers read as the model provider. The model is the writer's default
+  because the recording names none.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §7.3 has the continuation import run
+  under the target's execution profile, which selects the model. A snapshot
+  provider is never a model provider. OpenCode resumes a session with the
+  =providerID=/=modelID= of its own messages and ignores =-m=
+  (=crates/ah-agents/src/opencode_session/session_writer.rs=,
+  =DEFAULT_PROVIDER=), so an imported session naming provider ="none"= fails
+  to resume (=ProviderModelNotFoundError=) under any real configuration.
+
+* Evidence
+
+  The native resume history matrix (=just test-rust-package-focused
+  acp-client-runs-scenario --test resume_from_ahr_matrix -E
+  'test(test_session_supervision_native_resume_history_matrix)'=) on
+  2026-11-14: the opencode cell's import wrote =none/gpt-6-astra=, and the
+  resume passed only because the cell registers the mocked endpoint under
+  whatever pair the import wrote.
+
+* Suggested direction
+
+  Keep the workspace metadata under a key of its own (=snapshot_provider=)
+  so it never reaches =SessionMetadata::provider=, and give =ah session
+  resume-ahr= the target's model (an option, or the target profile), so an
+  import into an agent that reads its model from the session names one the
+  target can reach.
+
+* Related
+
+  - =milestones/Agent-Session-Supervision.milestones.org= M2 (native resume
+    history matrix) and the §7.3 target execution profile.

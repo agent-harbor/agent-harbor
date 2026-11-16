@@ -74,6 +74,10 @@ ah login --bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>
          [--identity-exec-command <CMD>]
          [--state-dir <PATH>] [--control-socket <PATH>]
 
+ah login --server <URL> --bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>
+         [--device-name <NAME>] [--json]
+         (a hub bootstrap token: `bootstrap_v1_...`; see "Claiming a new hub")
+
 ah login [--state-dir <PATH>] [--control-socket <PATH>] <SUBCOMMAND>
 
 DESCRIPTION
@@ -196,6 +200,59 @@ the command fails with a message that says to run
 
 Signing in is optional. Every Agent Harbor feature that does not inherently require a remote machine works fully signed out.
 
+#### Claiming a new hub
+
+A freshly booted self-hosted hub (a cloud appliance,
+[One-Click-Cloud-Launchers.md](../One-Click-Cloud-Launchers.md)) has no
+credential. Its operator reads the one-time bootstrap token on the hub
+(`ssh <host> sudo ah server bootstrap-token`,
+[server.md](server.md#ah-server-bootstrap-token)) and claims the hub from a
+workstation:
+
+```text
+ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
+```
+
+`--bootstrap-token` and `--bootstrap-token-file` carry two kinds of token, told
+apart by their prefix. A token that starts with `bootstrap_v1_` is a **hub
+bootstrap token** and selects this form. Any other value is an executor
+enrollment token (`ah executors mint-token`) and selects the unattended form
+below, exactly as before, so neither meaning changes for existing users. The
+hub form takes `--server`, `--device-name` and `--json`; it refuses
+`--identity-*`, `--fleet-url`, `--unless-enrolled`, `--enrollment`, `--default`,
+`--api-key-file`, `--browser` and `--device-code`, which belong to other forms.
+`AH_EXECUTOR_BOOTSTRAP_TOKEN` is not read by this form.
+
+`--server` must be the hub's raw `https://` URL (there is no catalog entry
+yet). Plain `http://` is accepted only to a loopback host (an SSH tunnel), so
+the token that mints the owner's key never crosses a network in clear text. A
+token that carries a `_fp_<sha256>` TLS pin is refused with a message until
+`ah` can verify the pin (One-Click-Cloud-Launchers.md M2); ignoring the pin
+would silently accept any certificate.
+
+The command, in order:
+
+1. redeems the token at `POST {server}/api/v1/auth/bootstrap-token/redeem`,
+   sending the token and this machine's device name. The hub answers with the
+   owner's durable API key, a first session and its fleet gateway address;
+2. stores the API key in `<config dir>/keys/<name>.apikey` (`0600`, directory
+   `0700`), first, because from then on the key exists nowhere else;
+3. writes `[servers.<name>]` (`auth_mode = "api_key"`, `api_key_file` naming that
+   file) to the user configuration. `<name>` is the hub's host, with `-<port>`
+   appended for a non-default port;
+4. stores the session in the session store, like an API-key login, and never
+   stores the API key there;
+5. signals the per-user daemon to reconcile the fleet, which self-enrolls this
+   workstation as the hub's first executor (Executor-Enrollment.md §2.4).
+
+Every failure after step 1 names the key file and the command that finishes the
+job by hand, so the owner is never locked out of a hub they have just claimed.
+The failures of step 1 print fixed messages (the hub's prose is not echoed): a
+wrong token is `401`, a token already redeemed is `410` and tells the operator
+to sign in with the owner's key, a hub with no pending token is `404`. A wrong
+token consumes nothing. Later logins use the saved entry:
+`ah login --server <name>`.
+
 #### Unattended enrollment and enrollment management
 
 The synopsis and options of both forms are in [§ ah login](#ah-login) above.
@@ -245,8 +302,10 @@ The options of the unattended form (formerly `ah enroll install`) mean:
 `--api-key-file <PATH>` is only the OSS sign-in of
 [§ OSS single-user servers](#oss-single-user-servers-api-key-login); the
 unattended form refuses it. A headless host that holds a long-lived API key
-enrolls through the per-user daemon (Self-Hosted-Fleet.md §3.2), not through
-an operator enrollment.
+enrolls through the per-user daemon (Self-Hosted-Fleet.md §3.2.1), not through
+an operator enrollment; on Nix it is declared with
+`services.agent-harbor.user-daemon.accounts.<account>.servers` (NixOS) or
+`programs.agent-harbor.servers` (Home Manager).
 
 The unattended form is idempotent, keyed by the enrollment name: running it
 again with different options rewrites that enrollment, and the
@@ -332,6 +391,18 @@ DESCRIPTION
   to reload, and signs nothing out. An automatic enrollment is refused with the
   `ah logout --server` that removes it: while its session lasts, the daemon
   would only enroll the machine again.
+
+  A declared enrollment (`[servers.<name>] enroll = true`, Self-Hosted-Fleet.md
+  §3.2.1) is not undone by a logout: the declaration wins. `ah logout` still
+  removes the session and locks the vault, but it keeps the server's automatic
+  enrollment and its identity, and the per-user daemon, poked right after,
+  signs in again with the entry's API key. Instead of being silently undone,
+  the logout says so, once per declared server it signed out of ("The
+  declaration wins: this computer stays enrolled …"), and `--json` lists those
+  servers as `declared_enrollments_kept`. To sign out for good, remove
+  `enroll = true` (or the entry) from the configuration first. A server counts
+  as declared when this command's configuration declares it or when the daemon
+  reports it as declared.
 
 OPTIONS
   --server <NAME|URL>          Target server to log out from (default: active server)

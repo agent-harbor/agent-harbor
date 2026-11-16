@@ -708,6 +708,15 @@ pub fn load_all_with_workspace_file(
     // instead of vanishing — see `load_file_layer`.
     let mut layer_errors: Vec<LayerLoadError> = Vec::new();
     let system_layer = load_file_layer(&paths.system, System, policy, &mut layer_errors)?;
+    // The account's managed file (Configuration.md §"The managed layer"):
+    // resolved from the system path and the environment, not carried in
+    // `Paths`, so every caller that builds its own `Paths` loads it the same way.
+    let managed_path = paths::managed_config_path(&paths.system);
+    let managed_layer = managed_path
+        .as_ref()
+        .map(|p| load_file_layer(p, Managed, policy, &mut layer_errors))
+        .transpose()?
+        .flatten();
     let user_layer = load_file_layer(&paths.user, User, policy, &mut layer_errors)?;
     let workspace_layer = workspace_file
         .map(|layer| load_workspace_file_layer(layer, policy, &mut layer_errors))
@@ -770,6 +779,9 @@ pub fn load_all_with_workspace_file(
     }
     if let Some(l) = system_layer.as_ref() {
         layers.push(push(&l.json, System, None, Some(&paths.system)));
+    }
+    if let Some(l) = managed_layer.as_ref() {
+        layers.push(push(&l.json, Managed, None, managed_path.as_deref()));
     }
     if let Some(l) = workspace_layer.as_ref() {
         let origin = workspace_file.map(|w| std::path::PathBuf::from(&w.origin));
@@ -2382,5 +2394,156 @@ plugins = true
         assert_eq!(preset2.base_url, "http://localhost:8000/v1");
         assert!(preset2.api_key_file.is_none());
         assert_eq!(preset2.api_style, "openai"); // default value
+    }
+}
+
+/// The managed layer (`specs/Configuration.md` §"The managed layer"): where it
+/// is found, where it sits in the precedence chain, and that its origin is
+/// recorded.
+#[cfg(test)]
+mod managed_layer_tests {
+    use super::*;
+
+    fn paths_under(root: &std::path::Path) -> paths::Paths {
+        paths::Paths {
+            system: root.join("etc").join("config.toml"),
+            user: root.join("user.toml"),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        }
+    }
+
+    fn write(path: &std::path::Path, body: &str) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        std::fs::write(path, body).expect("write layer");
+    }
+
+    fn origin_of(resolved: &Resolved, scope: Scope) -> Option<std::path::PathBuf> {
+        resolved
+            .layers
+            .iter()
+            .find(|layer| layer.scope == scope)
+            .and_then(|l| l.origin.clone())
+    }
+
+    /// The per-account file beside the system file is loaded above System and
+    /// below User, its origin is recorded, and a table it shares with the user
+    /// file merges key by key (a deployment tool can add `enroll = true` to a
+    /// catalog entry the user wrote, or the reverse).
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_managed_layer_sits_between_system_and_user() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
+        std::env::remove_var(paths::MANAGED_CONFIG_ENV);
+        let root = tempfile::tempdir()?;
+        let paths = paths_under(root.path());
+        let Some((managed, source)) = paths::managed_config_path_with_source(&paths.system) else {
+            // No resolvable account name on this host: the default path is
+            // undefined, which is what the function reports.
+            return Ok(());
+        };
+        assert_eq!(source, paths::ManagedConfigSource::PerAccountDefault);
+        assert!(
+            managed.starts_with(root.path().join("etc").join(paths::MANAGED_CONFIG_DIR)),
+            "the per-account file must sit beside the system file: {}",
+            managed.display()
+        );
+
+        write(&paths.system, "editor = \"system\"\n");
+        assert_eq!(load_all(&paths, None)?.json["editor"], "system");
+
+        write(
+            &managed,
+            "editor = \"managed\"\n[servers.hub]\nenroll = true\n",
+        );
+        let resolved = load_all(&paths, None)?;
+        assert_eq!(resolved.json["editor"], "managed");
+        assert_eq!(
+            resolved.provenance.winner.get("editor"),
+            Some(&Scope::Managed)
+        );
+        assert_eq!(origin_of(&resolved, Scope::Managed), Some(managed.clone()));
+
+        write(
+            &paths.user,
+            "editor = \"user\"\n[servers.hub]\nurl = \"https://hub.example\"\n",
+        );
+        let resolved = load_all(&paths, None)?;
+        assert_eq!(
+            resolved.json["editor"], "user",
+            "the user file overrides it"
+        );
+        assert_eq!(resolved.provenance.winner.get("editor"), Some(&Scope::User));
+        assert_eq!(resolved.json["servers"]["hub"]["enroll"], true);
+        assert_eq!(
+            resolved.json["servers"]["hub"]["url"],
+            "https://hub.example"
+        );
+        Ok(())
+    }
+
+    /// `AH_MANAGED_CONFIG` names the file instead of the per-account default;
+    /// a relative value loads no managed layer at all; an absent file is no
+    /// layer and no error.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_managed_layer_env_var_replaces_the_default() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir()?;
+        let paths = paths_under(root.path());
+        write(&paths.system, "editor = \"system\"\n");
+        if let Some(default) = paths::managed_config_path(&paths.system) {
+            write(&default, "editor = \"per-account\"\n");
+        }
+
+        let named = root.path().join("hm").join("managed.toml");
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, &named);
+        let resolved = load_all(&paths, None)?;
+        assert_eq!(
+            resolved.json["editor"], "system",
+            "an absent named file is no layer"
+        );
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "{:?}",
+            resolved.layer_errors
+        );
+
+        write(&named, "editor = \"named\"\n");
+        let resolved = load_all(&paths, None)?;
+        assert_eq!(resolved.json["editor"], "named");
+        assert_eq!(origin_of(&resolved, Scope::Managed), Some(named.clone()));
+        assert_eq!(
+            paths::managed_config_path_with_source(&paths.system).map(|(_, source)| source),
+            Some(paths::ManagedConfigSource::EnvVar)
+        );
+
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, "relative/managed.toml");
+        assert_eq!(paths::managed_config_path(&paths.system), None);
+        assert_eq!(load_all(&paths, None)?.json["editor"], "system");
+        Ok(())
+    }
+
+    /// A layer that does not parse is reported against the managed scope and
+    /// its file, like any discovered layer, and never quotes its values.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_an_invalid_managed_layer_is_reported_not_loaded() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir()?;
+        let paths = paths_under(root.path());
+        let named = root.path().join("managed.toml");
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, &named);
+        write(&named, "editor = [unterminated-secret-value");
+        let resolved = load_all(&paths, None)?;
+        let error = resolved
+            .layer_errors
+            .iter()
+            .find(|error| error.scope == Scope::Managed)
+            .expect("the managed layer's failure is recorded");
+        assert_eq!(error.path, named);
+        assert!(!format!("{error}").contains("unterminated-secret-value"));
+        Ok(())
     }
 }

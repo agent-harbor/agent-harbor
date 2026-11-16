@@ -1,0 +1,81 @@
+#+TITLE: A live-upgrade hand-off carries no account selection, and the new runner's launch re-binds the session registry's account, which may switch it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ dde434e68f (origin/agents)
+  :area: crates/ah-tui/src/runner_handover.rs, crates/ah-agents/src/runner_handoff.rs, crates/ah-cli/src/agent/session_affinity.rs, crates/ah-cli/src/agent/start.rs
+  :END:
+
+* Observed
+
+  =HandoverContext::plan_stop= (=crates/ah-tui/src/runner_handover.rs=) fills
+  only =AdoptedResources::workspace=; =AdoptedResources::account=
+  (=crates/ah-agents/src/runner_handoff.rs=, "the account and credential
+  selection of the session's relay") is always empty, and
+  =crates/ah-tui/src/runner_adopt.rs= reads nothing but the workspace.
+
+  The account is not chosen by the runner. The runner's command is the inner
+  =ah <agent> --no-record= launch, whose =ah agent start= chooses it:
+
+  - Local relay: =LaunchAccountAffinity= (=crates/ah-cli/src/agent/session_affinity.rs=,
+    milestone RAR4) reads the session's row in the daemon registry by the
+    session id the hand-off environment carries. =prepare_launch_affinity=
+    (=crates/ah-cli/src/agent/start.rs=, the call of =rebind_continuation=)
+    re-binds a bound session's persisted =associated_account= instead of
+    running selection, and =record_launch= wrote that binding at the first
+    launch. So the new runner's launch normally keeps the account, but from the
+    registry, not from the hand-off. Under FC10 the re-binding moves the
+    session to another permitted account when its own is at a limit and
+    another is free, and records =SessionAccountSwitched(resume_account_unavailable)=.
+    With no registry (no daemon database, no row) it runs stateless selection
+    again, which under =round-robin= or =balanced= may pick another account.
+  - Remote proxy: the outer launcher opens the capture session before the
+    recorder starts (=prepare_recorded_launch=, =crates/ah-cli/src/agent/remote_llm_proxy.rs=)
+    and hands it to the inner launch in =RECORD_LLM_PROXY_ENV=, which the
+    hand-off environment carries to the new runner; the hub chooses the
+    account, and the resume's =--resume <id>= names the conversation it keeps
+    the session on (RAR-AREQ6, Q119).
+
+* Expected
+
+  =specs/Live-Upgrades.md= § Stop and resume, step 4: the 0600 hand-off file
+  carries "the account selection". § Open questions, "The in-tree
+  =llm-api-proxy= relay": "The new runner reuses the session's recorded
+  account selection (the hand-off file), so a restart does not switch
+  accounts; whether it should re-run account selection when the recorded
+  account is exhausted is not specified."
+
+* Why this is not a small fix
+
+  Filling the field is easy (the registry row's =associated_account=); having
+  the adopted launch honour it is a choice the spec leaves open:
+
+  1. Passing it as =--account= would override the FC10 fallback and the
+     persisted-policy checks (an explicit =--account= is "the caller's choice
+     and is not overridden"), so a session whose account is exhausted would
+     stay on it: the open question above, answered by accident.
+  2. Leaving the registry authoritative keeps today's behaviour (no switch
+     while the account is usable, an FC10 switch when it is not), and the spec
+     should then say the selection is the registry's, not the hand-off file's.
+  3. A launch with no registry has no recorded selection to reuse except one
+     the hand-off would have to carry, which the runner does not know today
+     (the inner launch chooses it after the runner has started).
+
+* Suggested direction
+
+  Decide the open question (stay on an exhausted account, or fall back as
+  FC10 does) and where the recorded selection lives. If the registry is the
+  record, amend step 4 to say so and drop =AdoptedResources::account=; if the
+  hand-off is, the inner launch has to report its choice to the runner (as it
+  reports the agent executable through the agent file) and the adopted launch
+  has to take it with the fallback semantics decided.
+
+* Related
+
+  - =specs/Live-Upgrades.md= § Stop and resume, step 4; § Open questions.
+  - =milestones/Live-Upgrades.milestones.org= LU-M6, open review item "the
+    hand-off's sandbox, mounts and account fields stay empty".
+  - The sandbox half of that item is refused at the checkpoint
+    (=sandbox-not-adoptable=), not adopted.

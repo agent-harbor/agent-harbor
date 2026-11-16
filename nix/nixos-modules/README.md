@@ -59,6 +59,36 @@ services.agent-harbor.breakage-ingest = {
 };
 ```
 
+### `ah-user-daemon` - Per-User Daemon
+
+The standard per-user daemon (`services.agent-harbor.user-daemon`): one
+system-wide systemd user unit, `agent-harbor-daemon`, that runs
+`ah server start --no-access-point-loop --at-startup` for every account whose
+`daemon.autostart` is on, plus the hot-upgrade activation hook.
+`accounts.<account>` declares a headless enrollment that account's daemon
+keeps with an API key, with no `ah login` and no service of its own
+([Self-Hosted-Fleet.md §3.2.1](../../specs/Self-Hosted-Fleet.md#321-headless-enrollment-through-the-per-user-daemon)):
+the module writes `/etc/agent-harbor/users/<account>.toml` (paths only), turns
+on lingering, and hands the daemon the vault passphrase file through
+`/etc/agent-harbor/users/<account>.env`.
+
+```nix
+services.agent-harbor.user-daemon = {
+  enable = true;
+  accounts.alice = {
+    servers.hub = {
+      url = "https://hub.example.com";
+      apiKeyFile = "/run/secrets/agent-harbor-hub.key"; # outside the store
+    };
+    vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
+  };
+};
+```
+
+Operator-enrolled hosts using one-time bootstrap tokens keep using
+`ah-enrollment-daemon` (`services.agent-harbor.enrollment-daemon.enrollments`).
+Evaluation test: `just test-user-daemon-module-nix`.
+
 ### `ah-load-balancer` - Load Balancer (nginx Reverse Proxy)
 
 Production-ready nginx reverse proxy with load balancing across multiple access point instances.

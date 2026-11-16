@@ -90,3 +90,15 @@
   - =milestones/2026-10-22-Department-SaaS-Connectors.milestones.org= (M3),
     =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org= (AQ2).
   - =specs/Organizational-Context.md=: the categories and grants both flows check.
+
+* Update 2026-11-16
+
+  The capability-model proposal for Department SaaS Connectors decisions P
+  and O (=specs/Department-SaaS-Connectors.md= § Capabilities and Grant
+  Bundles for Connector Tool Calls, approval pending) proposes option 1 with a
+  shared authority model. The two stores stay separate. They share one
+  capability vocabulary (APR-AREQ4's, extended with connector capabilities),
+  one check of who holds a capability (=OrgContext::holds_capability=), and the
+  APR-AREQ4 session capability grants, which can settle a held connector call
+  of class =draft=. A single inbox kind (option 2) is not part of it. The issue
+  stays open until a human approves or rejects that proposal.

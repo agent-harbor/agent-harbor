@@ -757,7 +757,7 @@ actual work the agent does in response to LLM instructions.
   - `linesAdded`: Number of lines added
   - `linesRemoved`: Number of lines removed
 - Tool-specific events (mapped to `agentToolUse` internally):
-  - `runCmd`: Execute terminal/shell commands. Handled by the **Mock ACP Server** as ACP client terminal methods (`terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`). Fields: `cmd` (command string),
+  - `runCmd`: Execute terminal/shell commands. Handled by the **Mock ACP Server** as ACP client terminal methods (`terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`). Fields: `cmd` (command string; `command` is accepted as an alias, and a `runCmd` with neither is refused rather than run as an empty shell),
     `cwd` (optional working directory), `timeout` (optional milliseconds),
     `description` (optional description), `run_in_background` (optional boolean). In passthrough mode (see `milestones/ACP.server.status.md`), the Mock ACP Server instructs the client to run a `show-sandbox-execution` command instead of executing directly, so the client’s sandbox/recorder performs the command while streaming output back via ACP terminal notifications.
   - `grep`: Search for patterns in files. Fields: `pattern`, `path`, `glob`

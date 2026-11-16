@@ -10,8 +10,14 @@
 Description=Agent Harbor first-boot bootstrap pickup
 Documentation=https://github.com/agent-harbor/agent-harbor
 
-After=cloud-config.service cloud-init.target local-fs.target
-Wants=cloud-config.service cloud-init.target ah-server-enrollment-agent.service
+# Ordered after cloud-config.service, by which cloud-init has written the
+# carrier (write_files runs in its earlier init stage). Not after
+# cloud-init.target: on Ubuntu that target follows cloud-final.service, which
+# runs after multi-user.target, so ordering this multi-user unit after it is a
+# cycle systemd breaks by dropping this unit's start job (seen on the Ubuntu
+# 24.04 cloud image by tests/nsp10-session-guest/run.sh).
+After=cloud-config.service local-fs.target
+Wants=cloud-config.service ah-server-enrollment-agent.service
 Before=ah-server-enrollment-agent.service
 
 [Service]

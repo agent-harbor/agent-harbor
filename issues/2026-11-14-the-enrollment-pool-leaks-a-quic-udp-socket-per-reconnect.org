@@ -34,9 +34,11 @@
      the daemon's whole lifetime, so it is unbounded. (Introduced by 254c4639e36, 2026-06-11,
      M14. A /failed/ handshake returns early and drops its endpoint, so only connections that
      get established leak: exactly the "hub accepts, then drops" outage shape.)
-  2. The supervisor's =ConnectionOutcome::Disconnected= and =HandshakeFailed= arms set
-     =attempt = 1=, so after a connection that lived a moment the next wait is the first step
-     (1 s, jittered 0.5-1.5 s) and never escalates. A hub that flaps at the accept-then-close
+  2. The supervisor's =ConnectionOutcome::Disconnected= arm set =attempt = 1=, so after a
+     connection that lived a moment the next wait is the first step (1 s, jittered 0.5-1.5 s)
+     and never escalates. (The =HandshakeFailed= arm has its own rule since f5490b311aa:
+     a persistent refusal climbs, one about the attempt retries at the first step. That is
+     deliberate and unchanged.) A hub that flaps at the accept-then-close
      level therefore costs about one leaked socket per second.
 
 * Expected
@@ -111,6 +113,11 @@
     stabilises or the fix lands. 16,382 sockets in the roughly 18.6 h between the daemon's
     start and the first DNS failure is at least one leaked socket per 4 s on average
     (inferred, not measured).
+  - Later the same morning the successor did not grow: during VMP-M5's brain bench on m1-mini
+    (2026-11-14 11:14-11:43 EET), =lsof -nP -a -p 87846 -i UDP= sampled about every 26 s
+    gave 3 UDP sockets in every sample (the bench agent's =udp-load-series.txt=, not
+    committed). Whether the hub stopped dropping the connection in that window was not
+    checked, so this bounds the leak's rate then, not its cause.
   - =sample 10761 3= (taken while the ports were exhausted) shows nothing UDP-related on CPU.
     Its busiest application frames are the account-limits sync worker
     (=ah_rest_server::account_limits::sync::SyncWorker::run= ->

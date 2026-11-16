@@ -103,6 +103,7 @@ members = [
   "crates/ah-config-types",
   "crates/ah-connectivity",
   "crates/ah-container-runtime",
+  "crates/ah-context-channel",
   "crates/ah-core",
   # Credentials management
   "crates/ah-cred-test-server",
@@ -217,6 +218,10 @@ members = [
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
   "crates/ah-manager-agent",
+  # Department SaaS Connectors: the `ah-mcp-connector` stdio MCP server that
+  # hosts the built-in connectors' handlers (Department-SaaS-Connectors.md,
+  # M4), with the proxy-aware HTTP client they call SaaS APIs through.
+  "crates/ah-mcp-connector",
   # TPWI M16: the MCP egress model. Every outbound third-party JSON-RPC frame is
   # an egress sink, the task+workspace taint high-water mark, and the
   # irreversible relay-boundary shielding scan.
@@ -341,6 +346,9 @@ members = [
   "crates/ah-sudo-broker",
   # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
   "crates/ah-test-paths",
+  # Gives a test's `ah` launches their own local daemon and stops it by the pid
+  # it published, after checking it is the test's (AH_HOME)
+  "crates/ah-test-private-daemon",
   # Tears down every process an integration test started (groups, parent-link
   # trees and environment-marked escapees) on success, failure, panic and
   # termination signals
@@ -548,6 +556,7 @@ ah-command-trace-shim-static = { path = "./crates/ah-command-trace-shim-static" 
 ah-config-types = { path = "./crates/ah-config-types" }
 ah-connectivity = { path = "./crates/ah-connectivity" }
 ah-container-runtime = { path = "./crates/ah-container-runtime" }
+ah-context-channel = { path = "./crates/ah-context-channel" }
 ah-core = { path = "./crates/ah-core" }
 ah-credential-broker = { path = "./crates/ah-credential-broker" }
 ah-credentials = { path = "./crates/ah-credentials" }
@@ -664,6 +673,7 @@ ah-static-inject = { path = "./crates/ah-static-inject" }
 ah-subscriptions = { path = "./crates/ah-subscriptions" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
+ah-test-private-daemon = { path = "./crates/ah-test-private-daemon" }
 ah-test-process-tree = { path = "./crates/ah-test-process-tree" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-third-party-sinks = { path = "./crates/ah-third-party-sinks" }
@@ -784,6 +794,15 @@ memmap2 = "0.9"
 mockall = "0.13"
 nix = "0.30"
 once_cell = "1.19"
+# Org-mode query, lossless edit and declarative schema validation engine
+# (github.com/agent-harbor/oq). Pinned to a published revision: the
+# FM1P-verified fb039741 plus the description-tag separator fix (a bare `::`
+# is item text), rule programs compiled once per loaded schema, and each
+# program compiled with only the jq library definitions it can reach.
+# `ah lint` evaluates ah-lib/specs/{milestones-file,manager-journal}
+# .schema.toml with it, and nix/packages.nix builds the `oq` CLI from the
+# same revision. Move the pin only to a reviewed, published revision.
+oq-core = { git = "https://github.com/agent-harbor/oq.git", rev = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8" }
 pkg-config = "0.3"
 predicates = "3.1"
 quinn = { version = "0.11", default-features = false, features = [
@@ -944,7 +963,7 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 
 [patch.crates-io]
 agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" }
-# crossterm 0.28.1 + one fix in its Unix mio event source: after a read that
+# crossterm 0.28.1 + two patches. First, in its Unix mio event source: after a read that
 # fills its 1 KiB buffer it returned the first event without draining the tty,
 # and the tty is registered edge-triggered, so the rest of a larger burst
 # (a typed note) stayed unread until the next key arrived. The live recorder's
@@ -953,6 +972,11 @@ agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" 
 # pieces the terminal sent"). The patch remembers a full read and reads the
 # tty again before the next poll. 0.29.0 has the same loop. Drop this once a
 # crossterm release reads the rest of a full buffer.
+# Second patch: the parser decodes xterm's modifyOtherKeys reports
+# (`CSI 27 ; modifiers ; code ~`, tmux's default `extended-keys-format`),
+# which 0.28 and 0.29 drop as unknown special keys, so the live recorder's
+# leader arrives in that form too (specs/ah-agent-record.md §6.0.5 LRK-AREQ2).
+# Drop it once a crossterm release parses the form.
 crossterm = { path = "./vendor/crossterm" }
 # This fork adds architecture-aware Detours library selection while retaining
 # the published 0.2.0 manifest: its only direct dependency is windows 0.48.
@@ -1137,6 +1161,27 @@ opt-level = 3
 # nothing depends on it.
 [profile.dev.package.cargo-test-catalog]
 opt-level = 2
+
+# `ah lint` evaluates ah-lib/specs/milestones-file.schema.toml with oq, whose
+# jq engine (jaq) parses and compiles each rule's programs on every validation.
+# At opt-level 0 that took several seconds of CPU per milestone file, and the
+# in-process lint of every tracked plan (`milestone_lint_exclude_list`) ran
+# past nextest's 600s budget (2026-11-13). The engine crates are optimised in
+# debug builds so the debug `ah` the pre-commit hook builds stays usable.
+[profile.dev.package.oq-core]
+opt-level = 3
+
+[profile.dev.package.jaq-core]
+opt-level = 3
+
+[profile.dev.package.jaq-std]
+opt-level = 3
+
+[profile.dev.package.jaq-json]
+opt-level = 3
+
+[profile.dev.package.hifijson]
+opt-level = 3
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in

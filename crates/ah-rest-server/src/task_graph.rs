@@ -1318,6 +1318,41 @@ pub fn mark_deferred(document: &mut GraphDocument, node_id: &str, reason: &str) 
     }
 }
 
+/// [`mark_deferred`] for a node a spend cap refused, with the typed refusal.
+///
+/// The node reads `deferred` with `error: { error: "budget_exhausted", ... }`
+/// beside its `reason` (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item
+/// 3), so a Manager tells a node waiting for budget from one deferred for any
+/// other reason by the code, not by parsing the sentence. `error` is the
+/// refusal with the node named.
+pub fn mark_budget_deferred(document: &mut GraphDocument, node_id: &str, error: &ContractError) {
+    mark_deferred(document, node_id, &error.detail);
+    if let Some(node) = document.node_mut(node_id) {
+        node.error = Some(error.clone().with_node(node_id.to_string()));
+    }
+}
+
+/// Campaign-wide pause on a hierarchical budget trip
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 3).
+///
+/// Every node not yet started (`pending`) is deferred with the budget refusal
+/// `error` ([`mark_budget_deferred`]), so nothing new is admitted until the
+/// campaign is topped up. Running nodes are left alone: they finish their
+/// turns, and the turn gate refuses their next one. Returns how many nodes
+/// were deferred.
+pub fn defer_unstarted(document: &mut GraphDocument, error: &ContractError) -> usize {
+    let pending: Vec<String> = document
+        .nodes
+        .iter()
+        .filter(|node| node.status == NodeStatus::Pending)
+        .map(|node| node.id.clone())
+        .collect();
+    for id in &pending {
+        mark_budget_deferred(document, id, error);
+    }
+    pending.len()
+}
+
 // ---------------------------------------------------------------------------
 // The versioned node union (graph schema version 2)
 // ---------------------------------------------------------------------------

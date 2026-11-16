@@ -100,6 +100,7 @@ export const SANDBOX_BROWSER_METHODS: Readonly<Record<string, 'async' | 'sync'>>
 export const SANDBOX_AH_METHODS: Readonly<Record<string, 'async' | 'sync'>> = Object.freeze({
   requestHumanAttention: 'async',
   reportHandoffOutcome: 'sync',
+  solveCaptcha: 'async',
 });
 
 /** What a sandboxed run calls back into. */
@@ -407,6 +408,20 @@ const BOOTSTRAP_SOURCE = String.raw`(() => {
       asyncCall("ah", "requestHumanAttention", [opts]).then(
         value => {
           handoffSeen = true;
+          return value;
+        },
+        error => {
+          if (error && error.__handoffStarted) handoffSeen = true;
+          if (error) delete error.__handoffStarted;
+          throw error;
+        },
+      ),
+    // A captcha the solver may not solve goes to the person: that is a
+    // handoff, which ah.reportHandoffOutcome may then report on.
+    solveCaptcha: opts =>
+      asyncCall("ah", "solveCaptcha", [opts]).then(
+        value => {
+          if (value && value.via === "person") handoffSeen = true;
           return value;
         },
         error => {
@@ -773,7 +788,9 @@ export function startSandboxedScript(
           return;
         }
         const handoffMeta = (): object | undefined =>
-          ns === 'ah' && method === 'requestHumanAttention' && host.hasHandoff()
+          ns === 'ah' &&
+          (method === 'requestHumanAttention' || method === 'solveCaptcha') &&
+          host.hasHandoff()
             ? { handoffStarted: true }
             : undefined;
         Promise.resolve(outcome).then(

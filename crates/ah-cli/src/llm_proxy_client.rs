@@ -260,12 +260,20 @@ pub enum RemoteProxyClientError {
         server: String,
     },
     /// The proxy refused the capture session for another reason.
-    #[error("the remote LLM proxy refused the capture session ({status}): {code}")]
+    #[error(
+        "the remote LLM proxy refused the capture session ({status}): {code}{}",
+        refusal_reason_suffix(.message.as_deref())
+    )]
     ProxyRefused {
         /// The HTTP status.
         status: u16,
         /// The proxy's error code (or status text).
         code: String,
+        /// The proxy's own account of the refusal (the body's `message`), so
+        /// the operator learns which field it refused and why, not only the
+        /// code: an invalid request names the field it could not accept.
+        /// Absent when the body carries none.
+        message: Option<String>,
     },
     /// A response could not be understood.
     #[error("invalid response from {from}: {detail}")]
@@ -286,6 +294,67 @@ pub enum RemoteProxyClientError {
 }
 
 type ClientResult<T> = Result<T, RemoteProxyClientError>;
+
+/// The longest proxy refusal message a launch error repeats; a longer one is
+/// cut, with an ellipsis.
+const MAX_REFUSAL_MESSAGE_CHARS: usize = 300;
+
+/// A proxy's refusal message as a terminal line may carry it: control
+/// characters (an escape sequence, a newline that would forge another line)
+/// and invisible formatting characters (bidirectional overrides and
+/// isolates, which reorder what the line shows, and zero-width characters)
+/// become spaces, runs of whitespace collapse, and the length is bounded. The
+/// proxy is authenticated, but its text is still another machine's. `None`
+/// when nothing printable is left.
+fn printable_reason(message: &str) -> Option<String> {
+    let cleaned: String = message
+        .chars()
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().count() <= MAX_REFUSAL_MESSAGE_CHARS {
+        return Some(cleaned);
+    }
+    let mut cut: String = cleaned.chars().take(MAX_REFUSAL_MESSAGE_CHARS).collect();
+    cut.push('…');
+    Some(cut)
+}
+
+/// Whether `c` is one of the invisible Unicode format characters (category
+/// Cf) a terminal line must not carry from another machine: the soft hyphen,
+/// the Arabic letter mark, zero-width characters, the bidirectional marks,
+/// embeddings, overrides and isolates, the invisible operators and the byte
+/// order mark (https://www.unicode.org/reports/tr9/#Explicit_Directional_Formatting_Characters).
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// ` (<message>)` after a refusal code, or nothing.
+fn refusal_reason_suffix(message: Option<&str>) -> String {
+    message.map(|message| format!(" ({message})")).unwrap_or_default()
+}
 
 /// A device proxy token. `Debug` never shows the value.
 #[derive(Clone, PartialEq, Eq)]
@@ -345,6 +414,12 @@ pub struct CaptureSessionParams {
     /// a request without it is the one a proxy older than Q119 accepts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continues_native_session: Option<String>,
+    /// The Manager's proxy-fed baseline feed stage for this session
+    /// (`specs/Manager-Agent.md` FM-AREQ36): the proxy answers the baseline's
+    /// journal-feed turns itself. Never sent when `None`; a proxy that does
+    /// not take it refuses the request, and the launch fails.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
 }
 
 /// Everything a remote-mode launch needs from the proxy and the server.
@@ -1302,15 +1377,21 @@ impl RemoteProxyClient {
             // 401: the proxy's verifier rejected the token (unknown, revoked,
             // expired); 407 would mean the header never arrived.
             StatusCode::UNAUTHORIZED => Ok(CaptureOutcome::TokenRejected),
-            other => Err(RemoteProxyClientError::ProxyRefused {
-                status: other.as_u16(),
-                code: serde_json::from_slice::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|json| {
-                        json.get("error").and_then(|code| code.as_str()).map(str::to_string)
-                    })
-                    .unwrap_or_else(|| other.canonical_reason().unwrap_or("error").to_string()),
-            }),
+            other => {
+                let json = serde_json::from_slice::<serde_json::Value>(&body).ok();
+                let field = |name: &str| {
+                    json.as_ref()
+                        .and_then(|json| json.get(name))
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                };
+                Err(RemoteProxyClientError::ProxyRefused {
+                    status: other.as_u16(),
+                    code: field("error")
+                        .unwrap_or_else(|| other.canonical_reason().unwrap_or("error").to_string()),
+                    message: field("message").and_then(|message| printable_reason(&message)),
+                })
+            }
         }
     }
 
@@ -1648,6 +1729,43 @@ mod tests {
         assert!(!format!("{token:?}").contains("secretvalue"));
         let error = RemoteProxyClientError::TokenRefused(TokenRefusal::DeviceRevoked);
         assert!(error.to_string().contains("revoked"));
+    }
+
+    /// A proxy's refusal message reaches the terminal as one bounded line:
+    /// no escape sequence, forged line, reordering or invisible character
+    /// survives, and an empty message adds nothing to the refusal.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_proxy_refusal_message_is_shown_as_one_bounded_plain_line() {
+        assert_eq!(
+            printable_reason("invalid\taccount:\n\x1b[31m send\u{202E}the  name\u{200B}")
+                .as_deref(),
+            Some("invalid account: [31m send the name")
+        );
+        for empty in ["", " \n\t", "\u{2066}\u{FEFF}"] {
+            assert_eq!(printable_reason(empty), None, "{empty:?}");
+        }
+        let long = printable_reason(&"x".repeat(MAX_REFUSAL_MESSAGE_CHARS + 5)).unwrap();
+        assert_eq!(long.chars().count(), MAX_REFUSAL_MESSAGE_CHARS + 1);
+        assert!(long.ends_with('…'));
+        let exact = "y".repeat(MAX_REFUSAL_MESSAGE_CHARS);
+        assert_eq!(printable_reason(&exact).as_deref(), Some(exact.as_str()));
+
+        let refused = |message: Option<&str>| RemoteProxyClientError::ProxyRefused {
+            status: 400,
+            code: "remote_proxy_invalid_capture_session_request".to_string(),
+            message: message.map(str::to_string),
+        };
+        assert_eq!(
+            refused(None).to_string(),
+            "the remote LLM proxy refused the capture session (400): \
+             remote_proxy_invalid_capture_session_request"
+        );
+        assert_eq!(
+            refused(Some("invalid account")).to_string(),
+            "the remote LLM proxy refused the capture session (400): \
+             remote_proxy_invalid_capture_session_request (invalid account)"
+        );
     }
 
     #[test]

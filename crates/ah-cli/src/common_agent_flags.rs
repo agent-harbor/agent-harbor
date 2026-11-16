@@ -235,6 +235,16 @@ pub struct CommonAgentFlags {
     #[arg(long, value_parser = crate::agent::start::parse_bool)]
     pub allow_network: Option<bool>,
 
+    /// SDS7: grant this session a sensitive data source (repeatable), as
+    /// `ah agent start --data-source` does: `browser-profile:<name>`,
+    /// `llm-chat-history`, `directory:<name>`, … A source is usable only
+    /// when the configuration also offers it to agents. A sandboxed launch
+    /// granted a browser profile gets a session of the local daemon for its
+    /// agent's `ah browser` (`specs/Browser-Automation/Browser-Command.md`
+    /// § "From inside a sandbox").
+    #[arg(long = "data-source", value_name = "SOURCE")]
+    pub data_sources: Vec<String>,
+
     /// Allow container access in sandbox
     #[arg(long, value_parser = crate::agent::start::parse_bool)]
     pub allow_containers: Option<bool>,
@@ -251,7 +261,9 @@ pub struct CommonAgentFlags {
     #[arg(long = "mcp-config", value_name = "PATH")]
     pub mcp_config: Option<PathBuf>,
 
-    /// Credential account to use for authentication
+    /// Credential account to use for authentication: its name, or the
+    /// `<agent>:<name>` label `ah accounts list` prints (an account of the
+    /// launched agent)
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 
@@ -354,6 +366,18 @@ pub struct CommonAgentFlags {
     /// until its output was wrong. See [`ah_prompt_assembly::role`].
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
+
+    /// The Manager's proxy-fed baseline feed stage for this launch
+    /// (`specs/Manager-Agent.md` FM-AREQ36), as the JSON of a
+    /// `ManagerFeedSpec`. Internal surface of the REST server's task
+    /// executor, which renders it from the task's `managerFeed` setting.
+    #[arg(
+        long = "manager-feed",
+        value_name = "JSON",
+        hide = true,
+        value_parser = ah_domain_types::manager_feed::ManagerFeedSpec::from_json
+    )]
+    pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
 
     /// A prompt snapshot the launching server already assembled for this
     /// session, delivered verbatim (`specs/Enabled-Practices.md` § "Prompt
@@ -942,6 +966,14 @@ impl CommonAgentFlags {
             || ah_agents::passthrough_args::disables_native_sandbox(agent, extra_args)
     }
 
+    /// Whether this launch runs its agent in a sandbox: on unless
+    /// `--no-sandbox` or a native bypass flag turns it off, as
+    /// `AgentLaunch::run` and [`Self::into_agent_start_args`] decide it.
+    #[must_use]
+    pub fn launches_sandboxed(&self, agent: AgentSoftware, extra_args: &[String]) -> bool {
+        !self.no_sandbox && !self.disables_native_sandbox(agent, extra_args)
+    }
+
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
         // 1. Resolve --cloud first: map to cloud variant of the agent
         let agent_after_cloud = if self.cloud {
@@ -996,6 +1028,7 @@ impl CommonAgentFlags {
         };
 
         Ok(AgentStartArgs {
+            print_launch_secret_needs: false,
             sandbox_mode: self.sandbox_mode.unwrap_or(crate::sandbox::SandboxModeArg::Dynamic),
             session_state_dir: None,
             agent: effective_agent,
@@ -1074,13 +1107,18 @@ impl CommonAgentFlags {
             without_extras: self.without_extras,
             role_with_extras: self.role_with_extras,
             role_without_extras: self.role_without_extras,
-            data_sources: Vec::new(),
+            data_sources: self.data_sources,
             data_sources_write: Vec::new(),
             directory_exposure: Default::default(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
             monitor_bootstrap: None,
-            launch_affinity: Default::default(),
+            manager_feed: self.manager_feed,
+            // The launcher names the agent: it is the agent that runs.
+            launch_affinity: crate::agent::start::LaunchAffinityState {
+                agent_pinned: true,
+                ..Default::default()
+            },
             proxy_note: None,
             adopted_session_row: None,
             launch_stop_signals: None,
@@ -2445,6 +2483,7 @@ mod tests {
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
+            manager_feed: None,
             grok_model: None,
             muse_model: None,
             executor: None,
@@ -2515,7 +2554,19 @@ mod tests {
             sandbox_mode: None,
             mount_rw: Vec::new(),
             read_only_workspace: false,
+            data_sources: Vec::new(),
         }
+    }
+
+    /// AQ6: `ah claude --data-source browser-profile:<name>` reaches the
+    /// launch's grant, as `ah agent start --data-source` does.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_data_source_grant_reaches_the_launch() {
+        let mut flags = default_flags();
+        flags.data_sources = vec!["browser-profile:shop".to_string()];
+        let args = flags.into_agent_start_args(AgentSoftware::Claude).expect("claude");
+        assert_eq!(args.data_sources, vec!["browser-profile:shop".to_string()]);
     }
 
     #[test]

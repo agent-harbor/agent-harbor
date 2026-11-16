@@ -1,0 +1,48 @@
+#+TITLE: `fleet-issues accept <host> <slug>` fails opaquely ("no window given / no agent pane") unless given the full `fix-<slug>@<manager>` window name
+
+* Issue
+  :PROPERTIES:
+  :status: open -- observed; root cause located in the shared `wt`/`agent_pane` helper; full-name invocation believed-correct but not re-confirmed
+  :recorded: 2026-11-14
+  :observed_in: dotfiles bin/fleet-issues (cmd_accept) + scripts/agent-pane.sh (wt, agent_pane), driven from gpu-server-002 against nixos-ci-bare-004; agent-harbor-cli 0.6.16 (`--ah-lite` window)
+  :area: dotfiles `bin/fleet-issues` (cmd_accept) and `scripts/agent-pane.sh` (`wt`). Filed here per the fleet-tooling-migration plan; the defect currently lives in the dotfiles helper.
+  :END:
+
+* Observed
+
+  A launched fix window on nixos-ci-bare-004 was named
+  `fix-linux-shim-records-no-in-tree-socket-cre@m-dev-manager` and sat at Claude Code's
+  folder-trust screen. Running:
+
+  : fleet-issues accept nixos-ci-bare-004 fix-linux-shim-records-no-in-tree-socket-cre
+
+  failed with:
+
+  : agent_pane: no window given (no window by that name?); not choosing one
+  : nixos-ci-bare-004:fix-linux-shim-records-no-in-tree-socket-cre: no agent pane
+
+  I answered the trust screen by hand (`tmux send-keys Down; Enter`) and the session ran fine.
+
+* Cause (code)
+
+  `wt()` in scripts/agent-pane.sh emits
+  `tmux list-windows -t <TS> -F '#{window_id} #{window_name}' | awk -v w=<arg> '$2==w{print $1;exit}'`
+  -- an **exact** match of `$2` (the window name) against the passed argument. The real window
+  name carries the `@<manager>` suffix (`...-cre@m-dev-manager`), but the base slug
+  (`...-cre`) was passed, so `$2==w` never matches, `wt` prints nothing, and `agent_pane`
+  receives an empty target and reports "no window given". Other fleet-issues verbs (launch, the
+  campaign naming) work from the base slug, so the inconsistency is the trap.
+
+* Expected
+
+  `accept` (and the other on_agent_pane verbs) should resolve a window from the base slug the
+  rest of the tool uses -- e.g. prefix/`@`-aware matching (`$2==w || $2 ~ "^"w"@"`) -- or, at
+  minimum, fail with a clear "no window matches <slug>; did you mean <full-name>?" instead of
+  the opaque "no window given / no agent pane".
+
+* Notes
+
+  The full `fix-<slug>@<manager>` name is the believed-correct invocation but was not
+  re-confirmed (the window was mid-work and running `accept` on it would have mis-sent keys).
+  Low severity -- manual `tmux send-keys` is an easy workaround -- but it blocks the campaign's
+  autonomous accept step for every launched window.

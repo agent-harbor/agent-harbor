@@ -95,6 +95,13 @@ and a redacted `LaunchCapsule`. A crash after that commit leaves recoverable
 intent. AH must never create an untracked execution and attempt to record it
 afterward.
 
+A workspace the launch allocates for itself (an isolated working copy, a
+branch) is such an allocation. Before the workspace exists the launch cannot
+know its path, and so cannot know its complete capsule. It therefore commits the
+obligation first, naming the branch the workspace will be created as, with a
+provisional capsule, and replaces that capsule once the workspace exists and
+before anything else is allocated (section 3.1, rule 7).
+
 The obligation covers sessions started by AH task, ask, direct agent, TUI,
 REST, ACP, GUI-automation, and cloud-job surfaces. Every surface must use the
 same library-owned admission and start transaction. A process launched directly
@@ -355,7 +362,8 @@ events, API projections, and recovery messages never expose secret values.
 
 The runtime or installed-version payload named by an open obligation is a live
 resource reference. Activation cleanup cannot remove it until the obligation is
-terminal or a compatible migration has atomically replaced the reference.
+terminal or a compatible migration has atomically replaced the reference. The
+payload is the runtime the launching process loaded (section 3.1, rule 8).
 The recorded agent executable is a live reference in the same way wherever
 Agent Harbor can hold it (a Nix GC root for a store path; self-updating and
 `npm -g` installs cannot be held, and Live-Upgrades.md says what a restart
@@ -392,14 +400,20 @@ so no adapter invents its own:
    prompt snapshot, not the launch argv.
 3. **Environment.** Variable names only, sorted and de-duplicated; values are
    never read into the capsule. A credential with no registered reference (an
-   explicit one-off key, a key supplied in the environment) is recorded by name
-   alone, because §3 allows a secret to be stored only as a reference. Whether
-   and how AH retains such a credential so that recovery can reuse it is not
-   decided here: it is an open requirement of M1. Until it is decided nothing
-   is retained, and a recovery that needs the credential finds none, which is
-   the missing-credential case of SS-3.
-4. **Order.** The adapter commits the obligation and capsule and pins the
-   runtime payload; commits the allocation fence and the `allocated` phase;
+   explicit one-off key, a key supplied in the environment) is held in the
+   vault as an entry associated with the session, and the capsule records the
+   variable name and a `vault://` reference to the entry, never the value,
+   because §3 allows a secret to be stored only as a reference. Recovery of
+   the session reads the entry through the reference. The entry is deleted
+   automatically when the session is cleaned up, so no key outlives its
+   session. When the entry is gone or cannot be read, recovery reports the
+   missing-credential cause of SS-3: it does not guess a value, and it does
+   not reuse another key, such as the credential of a different account. The
+   obligation stays open, and the owner can supply the key again.
+4. **Order.** The adapter commits the obligation and capsule (for a launch that
+   allocates its own workspace, the obligation first and the final capsule once
+   the workspace exists: rule 7) and pins the runtime payload; commits the
+   allocation fence and the `allocated` phase;
    re-prepares the command independently and requires it to equal the
    committed capsule; then consumes the one-shot launch fence and spawns in the
    same step. A failure before the fence is consumed starts nothing. A failure
@@ -416,6 +430,76 @@ so no adapter invents its own:
 6. **Scope.** The start sequence covers a session's first launch. A relaunch
    after a stop, interruption or resume is a recovery attempt under a recovery
    claim (section 4), not a second start.
+7. **Workspace.** A launch that allocates its own workspace names the workspace
+   before it exists and keeps naming it while the obligation is open:
+   - The branch id is derived from the session id, so a retry names the same
+     branch. The obligation records it as both `branch_id` and owner identity
+     (the branch is the ownership root), and the allocator is handed the same
+     id. The allocator accepts a handed id only if an open obligation names it,
+     and it looks for that obligation in the ledger the launch committed it to,
+     not in a ledger of its own choosing. The launcher says which ledger that
+     is. When the ledger is a SQLite file, the launcher sets
+     `AH_WORKSPACE_RESERVATION_DB_PATH` to the file's path in the environment
+     of the allocator process, and the allocator opens the file read-only. A
+     launcher that sets nothing is the daemon's own server, whose ledger is the
+     daemon's default database. The path is not a credential, and it never goes
+     on a command line. The allocator refuses an id that the named ledger does
+     not name, before it allocates anything. That covers another session's id,
+     an id no launch reserved and an obligation that is already terminal. A
+     launcher whose ledger is not a SQLite file (PostgreSQL, or in memory)
+     cannot name it to another process. Its allocator accepts only an id that
+     the daemon's default database names, so such a server cannot allocate a
+     workspace this way until the hosted ledger path (milestone M4) gives the
+     allocator a way to reach that ledger.
+   - Before the allocator runs, the adapter commits the obligation with a
+     _provisional_ capsule: everything known without the workspace, with
+     `workspaceBinding` = `provisional`, no arguments, and as working directory
+     the directory the workspace is derived from. Nothing is launched from a
+     provisional capsule.
+   - After the allocator returns, the adapter replaces the provisional capsule
+     exactly once, by compare-and-swap on its revision, with the final capsule:
+     `workspaceBinding` = `bound`, `workspaceBranchId` = the branch, the realized
+     working directory and the complete command. The swap is permitted only while
+     the obligation is `progressing`, `planned`, without an allocation or launch
+     fence and without a payload pin, and only to a capsule that is not itself
+     provisional; the database enforces this, so no writer can replace a capsule
+     a second time, and it changes nothing else: the obligation, its
+     start-effect root and its runtime payload are those the provisional
+     capsule named. The one other change is the capability the launch records
+     (revision, version constraint and selection, section 6): it comes from
+     probing the agent binary in the environment the launcher is handed, which
+     does not exist before the workspace does, so the provisional capsule
+     records that nothing was probed and recovery never relaunches from it. An
+     exact replay returns the stored obligation.
+   - An obligation that names a branch protects it for as long as the
+     obligation is open, against two reapers. The death of the process that
+     created or owned the workspace, a launcher or the daemon that ran the
+     allocator, does not make it an abandoned resource: the owner-death teardown
+     of a session-owned workspace and the leak collector leave a branch that an
+     open obligation names. Only the obligation becoming terminal returns the
+     branch to the ordinary rules. Reclaiming the branch of an obligation that
+     stays open (a provisional capsule never bound, a failed allocation) is
+     reconciliation (section 4), not owner-death teardown, and it is delivered
+     by milestone M5. Until then it does not happen: such an obligation stays
+     open and `planned`, and its branch stays, until an authorized action
+     closes the obligation. The salvage reaper of the resource-intent
+     reconciler does not yet consult the obligation, so the protection above
+     does not extend to it.
+   - A failed allocator leaves the obligation open and `planned`, with no
+     fence: it starts nothing, and nothing can start the session from it.
+8. **Runtime payload.** The payload a launch pins is the runtime the launching
+   process loaded: the version of the activation store (or the immutable package
+   root) its `AH_RUNTIME_ROOT` names, not whichever runtime the store's current
+   pointer names when the launch happens. A daemon that still runs version 1
+   after an activation made version 2 current starts sessions that run version
+   1, and it is version 1 that their obligations keep alive. Only a process that
+   names no loaded runtime falls back to the current activation.
+   `AH_DAEMON_PAYLOAD_VERSION` is a fingerprint of the daemon executable.
+   Whatever starts a daemon computes it, for source-built daemons as well, so it
+   is not an installed-runtime marker, and a process with no other marker is an explicit
+   development/source runtime. A process with an installed marker and an
+   incomplete installation (a loaded runtime root and no activation store, or an
+   activation store with no usable runtime) launches nothing.
 
 ## 4. Reconciliation and exclusive recovery
 
@@ -639,6 +723,55 @@ launch (`crates/ah-rest-server/src/executor/managed_launch.rs`) probes and
 records; no recovery relaunch exists yet (milestone M5), so
 `recovery_capability` has no production caller.
 
+### SS-9: Remote and attach-only strategies query before they act
+
+Recovery of a remote or attach-only strategy acts only on the exact
+identity the launch recorded, after it has read that identity's
+authoritative state. These strategies are an Amp server thread, an ACP
+adapter session, a GUI conversation and a cloud job. Rationale: their state
+is held by a provider, not by the supervised process tree, so a relaunch
+decided from local evidence could start a second job beside one that is
+still running. Satisfaction is observed by the decision's typed refusals.
+
+- **Amp, ACP, GUI and cloud recovery** first queries the authoritative
+  remote state for the recorded exact identity. It is refused before any
+  query when the identity is of another kind than the entry's or is empty.
+  - It attaches to that identity when the state is active.
+  - It continues the same thread or session, when the state is idle and
+    awaiting input, only where the entry is `Supported` for that: the entry
+    promises supervision (SS-7), is not attach-only and declares its resume
+    operation.
+  - It refuses with a typed refusal when the state is terminal, not found,
+    ambiguous, unsupported or unknown, or when the query fails. A state is
+    ambiguous when more than one candidate matches, or when the provider
+    reports another id than the recorded one.
+  - It never creates a new remote thread or job in place of the recorded
+    one. No recovery outcome and no provider operation it uses creates one.
+- **Cursor and Copilot** CLI recovery is native-id resume only: the CLI's
+  own `--resume <id>` continuation of the recorded id. Neither has a synced
+  or cloud recovery.
+- **The default is fail closed** until proof exists:
+  - Amp stays `Unproven`. Its never-duplicate rule is proven by injected
+    provider responses, because its real provider is a credentialed remote
+    service that a test cannot reach.
+  - GUI and cloud strategies are attach-only. None is `Supported` without a
+    proven attach, and none has one, so every GUI and cloud entry stays
+    `Unproven` and fails closed.
+  - A Cursor or Copilot entry is `Supported` only for a version on which a
+    real binary resumed a session it created by its recorded id through the
+    registry's recipe.
+  - An `Unproven` entry may name the correct action (attach to an active
+    job), but recovery promises it no supervision.
+
+The operator decided these outcomes provisionally on 2026-11-15, and may
+change them.
+
+**Implementation.** The decision is `recover_remote` and
+`decide_remote_recovery` in
+`crates/ah-recovery-capability/src/remote.rs`. The provider query is the
+`RemoteStateQuery` trait, which has no production implementation yet. The
+refusals are the `remote_*` variants of the registry's `Refusal`.
+
 ### Baseline agent families
 
 The registry must classify every `AgentSoftware` launchable by AH, including
@@ -647,22 +780,22 @@ catalog is the baseline established by current vendor interfaces; every entry
 still requires a real version probe and integration proof before being marked
 supported.
 
-| Family                                  | Durable identity and recovery shape                                                                           | Required supervisor behavior                                                                         |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Claude Code                             | Local session identifier; native resume accepts an optional prompt.                                           | Native local resume; choose auto-continuation or one prompt from capability evidence.                |
-| Codex                                   | Local thread identifier; headless CLI or app-server thread resume.                                            | Preserve model, sandbox, approval, working directory, and thread identity.                           |
-| Goose                                   | Local session identifier and native headless resume.                                                          | Preserve its database/schema and provider configuration.                                             |
-| OpenCode                                | Local session identifier and native run/resume.                                                               | Probe CLI and storage schema before admission and recovery.                                          |
-| Gemini CLI                              | Project-scoped session identifier and native resume.                                                          | Preserve project registry and checkpoint history.                                                    |
-| Qwen Code                               | Project-scoped session identifier and native resume.                                                          | Preserve chat history and project mapping.                                                           |
-| Grok Build                              | Session identifier and native resume.                                                                         | Resume by immutable identifier, never an ambiguous title.                                            |
-| AntiGravity CLI                         | Backend conversation identifier plus local state.                                                             | Treat as hybrid local/remote; prove reconstructed-history continuation with a real binary.           |
-| GitHub Copilot CLI                      | Local or synchronized session identifier and native continuation.                                             | Capture the identifier and prove prompt delivery through the actual supported interface.             |
-| Cursor Agent CLI                        | Chat identifier and native/server-backed resume.                                                              | Discover the credentialed session and prove interrupted continuation.                                |
-| Amp                                     | Server-authoritative thread identifier.                                                                       | Query the thread first; attach to active work or continue the same thread without blind duplication. |
-| ACP adapter                             | Negotiated protocol session identity and resume/load capability, or the wrapped agent's proven native recipe. | Negotiate capability; never infer support from a display name.                                       |
-| Cursor and AntiGravity GUI              | Provider conversation identity, sometimes importable into a CLI.                                              | Use provider-specific attach/import; label a cloned conversation as a fork.                          |
-| Cloud Codex, Copilot, Cursor, and Jules | Remote job/session identifier and provider state.                                                             | Reconnect while active; retry only through a proven idempotent provider operation.                   |
+| Family                                  | Durable identity and recovery shape                                                                           | Required supervisor behavior                                                                               |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Claude Code                             | Local session identifier; native resume accepts an optional prompt.                                           | Native local resume; choose auto-continuation or one prompt from capability evidence.                      |
+| Codex                                   | Local thread identifier; headless CLI or app-server thread resume.                                            | Preserve model, sandbox, approval, working directory, and thread identity.                                 |
+| Goose                                   | Local session identifier and native headless resume.                                                          | Preserve its database/schema and provider configuration.                                                   |
+| OpenCode                                | Local session identifier and native run/resume.                                                               | Probe CLI and storage schema before admission and recovery.                                                |
+| Gemini CLI                              | Project-scoped session identifier and native resume.                                                          | Preserve project registry and checkpoint history.                                                          |
+| Qwen Code                               | Project-scoped session identifier and native resume.                                                          | Preserve chat history and project mapping.                                                                 |
+| Grok Build                              | Session identifier and native resume.                                                                         | Resume by immutable identifier, never an ambiguous title.                                                  |
+| AntiGravity CLI                         | Backend conversation identifier plus local state.                                                             | Treat as hybrid local/remote; prove reconstructed-history continuation with a real binary.                 |
+| GitHub Copilot CLI                      | Local session identifier and native continuation.                                                             | Resume the recorded id natively only (SS-9); prove prompt delivery through the actual supported interface. |
+| Cursor Agent CLI                        | Chat identifier and native resume.                                                                            | Resume the recorded chat id natively only (SS-9); prove interrupted continuation.                          |
+| Amp                                     | Server-authoritative thread identifier.                                                                       | Query the thread first; attach to active work or continue the same thread without blind duplication.       |
+| ACP adapter                             | Negotiated protocol session identity and resume/load capability, or the wrapped agent's proven native recipe. | Negotiate capability; never infer support from a display name.                                             |
+| Cursor and AntiGravity GUI              | Provider conversation identity, sometimes importable into a CLI.                                              | Attach only to the recorded conversation (SS-9); an import or clone into a CLI is a fork, labelled as one. |
+| Cloud Codex, Copilot, Cursor, and Jules | Remote job/session identifier and provider state.                                                             | Attach only (SS-9): reconnect while active; never retry or create a job in place of the recorded one.      |
 
 Unknown software, unrecognized aliases, and capability-probe failures fail
 closed for supervised launch. Canonicalization must ensure `Opencode` versus
@@ -776,8 +909,12 @@ registers (`session_writer_registry.rs`), fed by the AHR reader of
 compaction behaviour, so the entry's revision digest covers them. An agent is
 an advertised target (`advertised_continuation_targets`) only when that entry
 declares an import and a production writer is registered for it; a writer
-alone does not make one (`agy` has a writer and no import). The capability
-reports:
+alone does not make one (`agy` has a writer and no import). A `native` result
+is installed by the agent's session store: `ClaudeSessionStore`,
+`CodexSessionStore`, and `GrokSessionStore`
+(`crates/ah-agents/src/grok_session/session_store.rs`, which also reads the
+index schema from the installed grok, `GrokIndexSchema::from_binary`). The
+capability reports:
 
 - the mode, and whether the result is installed in the agent's own store;
 - the registry revision it was read from (`<key>#r<n>+sha256:<hex>`) and the
@@ -802,12 +939,13 @@ reports:
   message ahead of its tool calls, so text that followed a tool result is
   seen before it.
 
-| Agent                                              | Mode                 | Result                                                                                                  |
-| -------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------- |
-| Claude Code                                        | `native`             | installed at `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`; `claude --resume <id>`                    |
-| Codex                                              | `native`             | installed at `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl`; `codex resume <thread>`     |
-| goose, opencode, Gemini CLI, Qwen Code, Grok Build | `structured_context` | the agent's own session file, its prior turns and tool results, written to a file; nothing is installed |
-| AntiGravity, and the read-only formats             | none                 | refused before anything is written                                                                      |
+| Agent                                  | Mode                 | Result                                                                                                                |
+| -------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Claude Code                            | `native`             | installed at `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`; `claude --resume <id>`                                  |
+| Codex                                  | `native`             | installed at `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl`; `codex resume <thread>`                   |
+| Grok Build                             | `native`             | installed at `$GROK_HOME/sessions/<encoded cwd>/<id>/`, with its row in the shared search index; `grok --resume <id>` |
+| goose, opencode, Gemini CLI, Qwen Code | `structured_context` | the agent's own session file, its prior turns and tool results, written to a file; nothing is installed               |
+| AntiGravity, and the read-only formats | none                 | refused before anything is written                                                                                    |
 
 What the two modes mean here:
 
@@ -818,6 +956,29 @@ What the two modes mean here:
   in its store. goose and opencode keep one database for every session; Agent
   Harbor writes into it only through the launcher that runs the agent
   (`ah <agent> --resume-session-file`).
+
+Grok Build's import is installed in its store. The operator decided this
+provisionally on 2026-11-15, and may change it. Grok keeps each session in a
+directory of its own, beside a search index that every session shares. The
+import constructs that directory under a fresh UUIDv7 and Grok resumes it by
+id, which is what `native` means here; `structured_context` would leave the
+store untouched, which this import does not. What the directory holds is what
+grok 0.2.82 was measured to need: `grok --resume <id>` resumes a directory
+with `chat_history.jsonl` and `summary.json`, and does not find one without
+`summary.json`. The search index is Grok's own database:
+
+- the import never creates it. Grok creates it, with a row for every session
+  directory, when it next starts;
+- an existing index is written only when its schema is the one the installed
+  grok creates (read from that binary: `grok sessions search` in a scratch
+  home), and only by inserting the new session's row. Another session's row
+  is never changed or removed, and an index that already names the id is
+  refused before anything is written.
+
+`ah session resume-ahr --agent grok` prints the command that resumes the
+installed session and launches nothing, because `ah agent record` follows
+only Claude Code's and Codex's transcripts; `ah session resume --agent`
+stays limited to those two.
 
 AntiGravity is refused because `agy` resumes only from its own
 `conversations/<id>.db`. `replay` is offered by no agent.
@@ -843,7 +1004,7 @@ AHR and applies the default context policy. It writes nothing, so a refusal
 leaves no trace. The policy asks for an approval only where the paragraph
 above does, for `structured_context` and `replay` results:
 
-- a `native` import (Claude Code, Codex) is admitted. What it loses is
+- a `native` import (Claude Code, Codex, Grok Build) is admitted. What it loses is
   reported in its coverage, not refused, so the archived resume of those
   sessions works with the preflight in front of it;
 - a `replay` result, and a lossy `structured_context` result, are refused,

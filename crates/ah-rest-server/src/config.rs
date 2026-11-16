@@ -522,6 +522,13 @@ pub struct ServerConfig {
     /// [`crate::auth::NamedApiKeys`].
     pub named_api_keys: Option<crate::auth::NamedApiKeys>,
 
+    /// The hub's bootstrap-token and owner-key state
+    /// (`specs/One-Click-Cloud-Launchers.md`), opened from
+    /// `AH_HUB_STATE_DIR` by `ah server start`. `Some` mounts
+    /// `POST /api/v1/auth/bootstrap-token/redeem` and makes the owner key it
+    /// mints authenticate. `None` for every other deployment.
+    pub bootstrap_state: Option<std::sync::Arc<crate::bootstrap_token::BootstrapState>>,
+
     /// Additional configuration file to load
     pub config_file: Option<String>,
 
@@ -615,7 +622,7 @@ pub struct ServerConfig {
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
-    /// `AH_VAULT_PASSPHRASE` or the OS keystore
+    /// `AH_VAULT_PASSPHRASE` (or `AH_VAULT_PASSPHRASE_FILE`) or the OS keystore
     /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
@@ -628,6 +635,13 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The organization's compute acquisition document
+    /// (`fleet.compute-acquisition.guide-path`): the Markdown file whose
+    /// `Delivery details` and `Hosting details` sections a prepared compute
+    /// order takes where a machine goes from ([`crate::compute_orders`],
+    /// FBAL-AREQ9). `None`: no order is prepared; the review reports its
+    /// measurements and asks for the document.
+    pub compute_acquisition_guide: Option<std::path::PathBuf>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -749,6 +763,20 @@ pub struct ServerConfig {
     /// `POST /api/v1/inbox/items/{itemId}/claim` and by the evaluation
     /// scheduler. A shared handle, empty when the server starts.
     pub inbox_claims: crate::inbox_claims::InboxClaims,
+
+    /// Where the Manager's sessions are made from: the workspace whose
+    /// journal seeds them and the directory they run in
+    /// (`specs/Manager-Agent.md` § The seed). With a resolved
+    /// [`Self::manager_agent`], the server starts its Manager over the
+    /// fresh-spawn mechanism ([`crate::manager_fresh_spawn::install`]).
+    /// `None` by default: no Manager session is made.
+    pub manager_spawn: Option<crate::manager_fresh_spawn::ManagerSpawnConfig>,
+
+    /// The account every launch of the Manager's sessions names
+    /// (`manager.account`, `specs/Configuration.md` → `[manager]` Section),
+    /// so a baseline and the forks of it share one provider prompt cache.
+    /// `None` by default: each launch picks its account as any other does.
+    pub manager_account: Option<String>,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1122,6 +1150,20 @@ pub struct ServerConfig {
     /// the token.
     pub llm_proxy_allow_plain_http: bool,
 
+    /// How often the usage-summary stream
+    /// (`GET /api/v1/sessions/{id}/usage-summary/stream`) sends a
+    /// `: keep-alive` comment while it has nothing else to send, so a quiet
+    /// stream (an idle session whose rates have fallen to zero) is told from
+    /// a dead one (`specs/REST-Service/API.md` § The usage-summary stream).
+    /// [`crate::usage_summary::DEFAULT_KEEP_ALIVE`] (15 s) by default;
+    /// `[usage-summary] keep-alive-millis` in the server's TOML file. The
+    /// stream tests set it short. Milliseconds in a `u32`, not a `Duration`
+    /// ([`Self::usage_summary_keep_alive`] reads it as one): the field then
+    /// fits the padding of this struct, which debug builds copy through many
+    /// frames of a test thread's small stack (servers started from a test
+    /// body overflow it with little growth).
+    pub usage_summary_keep_alive_millis: u32,
+
     /// How often each replica's operation progress driver advances every
     /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
     /// API", GW2).
@@ -1360,6 +1402,7 @@ impl Default for ServerConfig {
             api_key: None,
             api_keys: None,
             named_api_keys: None,
+            bootstrap_state: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
@@ -1374,6 +1417,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            compute_acquisition_guide: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
@@ -1394,6 +1438,8 @@ impl Default for ServerConfig {
             manager_evaluation: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
+            manager_spawn: None,
+            manager_account: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1465,6 +1511,7 @@ impl Default for ServerConfig {
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             llm_proxy_allow_plain_http: false,
+            usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
             operations: crate::operation_registry::OperationsConfig::default(),
@@ -1900,6 +1947,76 @@ mod tests {
     };
     use uuid::Uuid;
 
+    /// A key file another user owns is refused whatever its mode: a root server
+    /// would otherwise accept a 0600 file that user can rewrite. By the decision
+    /// itself: a test cannot make a file another user's without privilege.
+    #[cfg(unix)]
+    #[test]
+    fn an_api_key_file_owned_by_another_user_is_refused() {
+        let problem = key_file_access_problem(0o100600, 1000, 0).expect("another user's");
+        assert!(problem.contains("owned by uid 1000"), "{problem}");
+        assert!(key_file_access_problem(0o100600, 1000, 1000).is_none());
+        assert!(key_file_access_problem(0o100640, 1000, 1000).is_some());
+    }
+
+    /// Of the database names a hosted server refuses, the `AH_*` ones are the
+    /// server's and scrubbed. The generic ones no server reads as its own: they
+    /// are the operator's and a project's, and reach a launch.
+    #[test]
+    fn the_database_names_are_scrubbed_from_every_launch() {
+        for name in FORBIDDEN_HOSTED_SERVING_DATABASE_ENV {
+            assert_eq!(
+                ah_core::server_secrets::is_server_secret(name),
+                name.starts_with("AH_"),
+                "{name}"
+            );
+        }
+        assert!(ah_core::server_secrets::is_server_secret(
+            "AH_SERVING_DATABASE_URL"
+        ));
+        assert!(ah_core::server_secrets::is_server_secret(
+            "AH_WORKER_DATABASE_URL"
+        ));
+        assert!(!ah_core::server_secrets::is_server_secret("DATABASE_URL"));
+        assert!(!ah_core::server_secrets::is_server_secret("PGHOST"));
+    }
+
+    /// `AH_API_KEY_FILE`: a key its group or others can access, a directory and
+    /// a FIFO are refused before anything is read; a private file, and a
+    /// symbolic link to one, are read.
+    #[cfg(unix)]
+    #[test]
+    fn an_api_key_file_must_be_a_private_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = |path: &std::path::Path| {
+            ApiKeySources {
+                api_key_file: Some(path.to_path_buf()),
+                ..Default::default()
+            }
+            .resolve()
+        };
+        let key = dir.path().join("key");
+        std::fs::write(&key, "the-key\n").unwrap();
+        for mode in [0o644, 0o640, 0o604, 0o660] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = resolve(&key).unwrap_err();
+            assert!(error.contains("group or others"), "{mode:o}: {error}");
+            assert!(!error.contains("the-key"), "{error}");
+        }
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(resolve(&key).unwrap().0.as_deref(), Some("the-key"));
+        let link = dir.path().join("link");
+        symlink(&key, &link).unwrap();
+        assert_eq!(resolve(&link).unwrap().0.as_deref(), Some("the-key"));
+
+        assert!(resolve(dir.path()).is_err(), "a directory");
+        let fifo = dir.path().join("fifo");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(resolve(&fifo).unwrap_err().contains("not a regular file"));
+    }
+
     pub(super) struct TestLog {
         path: PathBuf,
         file: File,
@@ -2058,6 +2175,10 @@ pub struct TomlConfig {
     #[serde(default, rename = "llm-proxy")]
     pub llm_proxy: TomlLlmProxyConfig,
 
+    /// `[usage-summary]`: the usage-summary stream's keep-alive period.
+    #[serde(default, rename = "usage-summary")]
+    pub usage_summary: TomlUsageSummaryConfig,
+
     /// `[operations]`: registered workflow commands and integration actions,
     /// and the operation execution and wait-event limits.
     #[serde(default)]
@@ -2087,6 +2208,17 @@ impl TomlLlmProxyConfig {
             allow_plain_http: section.map(|section| section.allow_plain_http),
         }
     }
+}
+
+/// `[usage-summary]` section of the server's TOML config
+/// (`specs/Configuration.md` § "`[usage-summary]` Section (server)").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlUsageSummaryConfig {
+    /// `keep-alive-millis` ([`ServerConfig::usage_summary_keep_alive_millis`]); must
+    /// be positive.
+    #[serde(rename = "keep-alive-millis")]
+    pub keep_alive_millis: Option<u64>,
 }
 
 /// `[workspace-feed]` section of the TOML config.
@@ -2183,10 +2315,7 @@ impl ApiKeySources {
             }
             (Some(key), None) => Some(key.clone()),
             (None, Some(path)) => {
-                let raw =
-                    zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|error| {
-                        format!("read API key file {}: {error}", path.display())
-                    })?);
+                let raw = zeroize::Zeroizing::new(read_private_key_file(path)?);
                 let key = raw.trim();
                 if key.is_empty() {
                     return Err(format!("API key file {} is empty", path.display()));
@@ -2203,6 +2332,65 @@ impl ApiKeySources {
             .map_err(|error| format!("load named API keys: {error}"))?;
         Ok((api_key, named))
     }
+}
+
+/// Read a key file only if it is a regular file (a symbolic link to one is
+/// followed, as a provisioning system's secrets are) that neither its group nor
+/// others can access. Checked on the opened descriptor, so what is checked is
+/// what is read; opened non-blocking, so a FIFO in its place cannot hang the
+/// server's start. A key anyone else can read is not a credential.
+fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "API key file {} is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(problem) =
+            key_file_access_problem(metadata.mode(), metadata.uid(), unsafe { libc::geteuid() })
+        {
+            return Err(format!("API key file {} {problem}", path.display()));
+        }
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    Ok(raw)
+}
+
+/// Why a key file with this `st_mode` and owner must not be used by `euid`: it
+/// is another user's (who can rewrite it, so a root server would accept a key
+/// that user chose), or its group or others can access it.
+#[cfg(unix)]
+fn key_file_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
+    if owner != euid {
+        return Some(format!(
+            "is owned by uid {owner}, not by this server's uid {euid}"
+        ));
+    }
+    let mode = mode & 0o777;
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "is accessible to its group or others (mode {mode:03o}); it must be its owner's alone"
+        )
+    })
 }
 
 /// Auth section of TOML config
@@ -2341,6 +2529,12 @@ pub struct TomlRendezvousConfig {
 }
 
 impl ServerConfig {
+    /// The usage-summary stream's keep-alive period
+    /// ([`Self::usage_summary_keep_alive_millis`]).
+    pub fn usage_summary_keep_alive(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.usage_summary_keep_alive_millis))
+    }
+
     /// Apply a server `[llm-proxy]` section (`specs/Configuration.md`
     /// § "`[llm-proxy]` Section (server)"). The one place the section reaches
     /// a [`ServerConfig`]: `ah-rest-server --config` applies its TOML file's
@@ -2485,6 +2679,19 @@ impl ServerConfig {
                 }
                 config.operation_progress_interval = std::time::Duration::from_millis(millis);
             }
+        }
+        if let Some(millis) = toml_config.usage_summary.keep_alive_millis {
+            if millis == 0 {
+                return Err(ConfigError::Invalid {
+                    path: path.to_string(),
+                    message: "usage-summary.keep-alive-millis must be positive".to_string(),
+                });
+            }
+            config.usage_summary_keep_alive_millis =
+                u32::try_from(millis).map_err(|_| ConfigError::Invalid {
+                    path: path.to_string(),
+                    message: "usage-summary.keep-alive-millis is too large".to_string(),
+                })?;
         }
         // Outbound exceptions widen what tenants' URLs can reach, so a
         // malformed entry stops the server rather than being skipped.
@@ -2976,6 +3183,37 @@ mod toml_tests {
         assert!(loaded.workspace_feed_fetch_allow.is_empty());
     }
 
+    /// `[usage-summary] keep-alive-millis` sets the usage-summary stream's
+    /// keep-alive period (15 s by default); zero and unknown keys fail the
+    /// load.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_load_toml_usage_summary_keep_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            ServerConfig::default().load_toml_file(path.to_str().unwrap())
+        };
+        assert_eq!(
+            ServerConfig::default().usage_summary_keep_alive(),
+            std::time::Duration::from_secs(15)
+        );
+        let loaded = load("[usage-summary]\nkeep-alive-millis = 250\n").unwrap();
+        assert_eq!(
+            loaded.usage_summary_keep_alive(),
+            std::time::Duration::from_millis(250)
+        );
+        let loaded = load("[server]\nport = 8080\n").unwrap();
+        assert_eq!(
+            loaded.usage_summary_keep_alive(),
+            std::time::Duration::from_secs(15),
+            "absent keeps the default"
+        );
+        assert!(load("[usage-summary]\nkeep-alive-millis = 0\n").is_err());
+        assert!(load("[usage-summary]\nkeep-alive = 5\n").is_err());
+    }
+
     /// Decision Q29: `[llm-proxy] allow-plain-http` is off by default, read
     /// from the server's TOML file, and an unknown key in the section fails
     /// the load.
@@ -3177,6 +3415,11 @@ mod toml_tests {
         let dir = tempfile::tempdir().unwrap();
         let key_file = dir.path().join("api-key");
         std::fs::write(&key_file, "  shared-key-from-file\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let keys_dir = dir.path().join("keys");
         std::fs::create_dir(&keys_dir).unwrap();
         std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
@@ -3213,6 +3456,11 @@ mod toml_tests {
         assert!(both.resolve().is_err());
         let empty_file = dir.path().join("empty");
         std::fs::write(&empty_file, "\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&empty_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(
             ApiKeySources {
                 api_key_file: Some(empty_file),

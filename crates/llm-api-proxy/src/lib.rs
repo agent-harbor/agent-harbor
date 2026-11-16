@@ -11,10 +11,12 @@ pub mod breakage_outbox;
 pub mod browser_backend;
 pub mod build_info;
 pub mod capture_dir;
+pub mod cold_cache_loss;
 pub mod collection_mode;
 pub mod compaction;
 pub mod config;
 pub mod content_coding;
+pub mod context_breakdown;
 pub mod converters;
 /// TPWI M20: the credential broker as a **process**, and the
 /// `upstream_request_builder` seam the proxy reaches it through.
@@ -28,9 +30,14 @@ pub mod cursor_proto;
 pub mod device_ca;
 pub mod error;
 pub mod expected_events;
+/// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`): a production
+/// part of the proxy, off unless a launch enables it.
+pub mod manager_feed;
 /// TEST-ONLY: the Manager option E journal-feed measurement stage (M12).
 #[cfg(feature = "manager-feed-poc")]
 pub mod manager_feed_poc;
+#[cfg(feature = "manager-feed-poc")]
+pub mod manager_prefix_norm_poc;
 pub mod metrics;
 pub mod mitm;
 /// Agent Notification Channel M9: the first-response `ah agent monitor`
@@ -44,6 +51,9 @@ pub mod openai_responses_types;
 pub mod otel;
 pub mod overload;
 pub mod pattern_backstop;
+/// The Manager forks' prefix-normalization stage (`FM-AREQ37`): a production
+/// part of the proxy, off unless a launch enables it.
+pub mod prefix_normalization;
 pub mod proxy;
 pub mod proxy_admin;
 /// RAR5: the wait-out policy, client hold limits, session binding and the

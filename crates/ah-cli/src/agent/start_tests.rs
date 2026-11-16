@@ -3529,7 +3529,7 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
     // A launch with nothing to keep is otherwise checked interactively, where
     // Codex shows its own login.
     let one_shot = case.expected != ExpectedCodexCaptureAuth::NothingToKeep;
-    let (cmd, wrapped) = prepare(parse(one_shot))
+    let (cmd, wrapped, _shield_secrets_file) = prepare(parse(one_shot))
         .await
         .unwrap_or_else(|error| panic!("{name}: captured launch prepares: {error:#}"));
 
@@ -3824,7 +3824,7 @@ async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
             };
             let agent =
                 local_agent_executor(software).unwrap_or_else(|| panic!("{case}: no executor"));
-            let (cmd, _wrapped) = match wrapper
+            let (cmd, _wrapped, _shield_secrets_file) = match wrapper
                 .args
                 .prepare_agent_command_with_optional_request_capture(
                     agent.as_ref(),
@@ -8201,6 +8201,7 @@ async fn test_mcp_config_tilde_expansion() {
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8211,6 +8212,7 @@ async fn test_mcp_config_tilde_expansion() {
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -8348,6 +8350,7 @@ async fn test_mcp_config_absolute_path() {
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8358,6 +8361,7 @@ async fn test_mcp_config_absolute_path() {
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -11668,6 +11672,7 @@ fn vm_orch_test_args(
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -11678,6 +11683,7 @@ fn vm_orch_test_args(
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
+        manager_feed: None,
         launch_affinity: Default::default(),
         proxy_note: None,
         adopted_session_row: None,
@@ -17486,4 +17492,97 @@ async fn a_resumed_conversation_keeps_its_id_in_the_monitor_bootstrap() {
     .await
     .expect("bootstrapped");
     assert_eq!(launch.conversation_id.as_deref(), Some(resumed.as_str()));
+}
+
+/// Issue 2026-11-14 (an executor-launched session's browser network ignores
+/// the Extras clamp): a sandboxed launch whose sandbox gives the browser no
+/// network (an Extras clamp, an egress allowlist, no network at all) tells
+/// the daemon, which reads the stored request. AQ6 review: it does so
+/// whatever the launch asked for, since a launch whose `--allow-network`
+/// disagrees with the stored request (which says the network) would
+/// otherwise leave the browser with the public network its agent lacks.
+/// Only a launch whose sandbox has the public network, or whose browser
+/// session is the direct one it started with its own network, reports
+/// nothing.
+#[test]
+fn an_executor_launch_narrows_its_browser_network_when_its_sandbox_has_less() {
+    let clamped = direct_browser_session_network(false, &[]);
+    let allowlisted = direct_browser_session_network(true, &["mcp.example.invalid".to_string()]);
+    let full = direct_browser_session_network(true, &[]);
+    assert!(executor_session_must_narrow_browser_network(clamped, false));
+    assert!(executor_session_must_narrow_browser_network(
+        allowlisted,
+        false
+    ));
+    assert!(!executor_session_must_narrow_browser_network(full, false));
+    // The direct session this launch started already has its sandbox's
+    // network.
+    assert!(!executor_session_must_narrow_browser_network(clamped, true));
+}
+
+/// AQ6 review: a direct launch's browser gets the public network only when
+/// its sandbox reaches the public network; a sandbox without the network, or
+/// whose network an egress allowlist restricts, gives its browser none.
+#[test]
+fn a_direct_launchs_browser_network_is_never_wider_than_its_sandbox() {
+    assert!(direct_browser_session_network(true, &[]));
+    assert!(!direct_browser_session_network(false, &[]));
+    assert!(!direct_browser_session_network(
+        true,
+        &["mcp.example.invalid".to_string()]
+    ));
+}
+
+/// The launcher pins the conversation a Claude Code launch names itself,
+/// started (`--session-id`, the Manager's proxy-fed baseline) or resumed in
+/// place, and a new one for a fork or any other agent.
+#[test]
+fn a_launch_keeps_the_conversation_its_arguments_name() {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &args(&["--session-id", ID])).as_deref(),
+        Some(ID)
+    );
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &args(&["--resume", ID])).as_deref(),
+        Some(ID)
+    );
+    assert_eq!(
+        launch_own_conversation(
+            AgentSoftware::Claude,
+            &args(&["--resume", ID, "--fork-session"])
+        ),
+        None
+    );
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Codex, &args(&["--session-id", ID])),
+        None
+    );
+}
+
+/// The Manager's feed stage reads Anthropic Messages only and runs in the
+/// capture proxy of a launch on this host, so a launch that names one is
+/// refused for any other agent, for a launch handed to a server, and for one
+/// in a devcontainer or VM, none of which could carry it.
+#[test]
+fn a_manager_feed_is_for_a_local_claude_code_launch_only() {
+    let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(
+        r#"{"role":"baseline","baseline_conversation":"4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f","state_dir":"/var/lib/ah/feed/c"}"#,
+    )
+    .expect("spec");
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), false, false).is_ok());
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, None, true, true).is_ok());
+    assert!(manager_feed_launch_check(AgentSoftware::Codex, None, false, false).is_ok());
+    for other in [
+        AgentSoftware::Codex,
+        AgentSoftware::Acp,
+        AgentSoftware::Goose,
+    ] {
+        let error =
+            manager_feed_launch_check(other, Some(&spec), false, false).expect_err("refused");
+        assert!(error.to_string().contains("Claude Code"), "{error}");
+    }
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), true, false).is_err());
+    assert!(manager_feed_launch_check(AgentSoftware::Claude, Some(&spec), false, true).is_err());
 }

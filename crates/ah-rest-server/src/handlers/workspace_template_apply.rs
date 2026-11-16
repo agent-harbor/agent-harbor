@@ -45,7 +45,8 @@ use std::path::{Path, PathBuf};
 use ah_extensions::builtin::InstalledWithBuiltins;
 use ah_rest_api_contract::org::{ApplyWorkspaceTemplateRequest, ApplyWorkspaceTemplateResponse};
 use ah_workspace_template::{
-    PlanContext, TemplateRequest, UnavailableCredentialProbe, plan_and_apply, read_marker_identity,
+    Anchor, PlanContext, TemplateRequest, UnavailableCredentialProbe, plan_and_apply,
+    read_marker_identity,
 };
 use config_core::provenance::Provenance;
 use config_core::workspace_file::WORKSPACE_FILE_PATH;
@@ -155,11 +156,18 @@ pub(crate) fn apply_hosted_template(
         credentials: &UnavailableCredentialProbe,
         pins,
     };
-    let (plan, applied) = plan_and_apply(&context, root, &template_request, request.dry_run)
-        .map_err(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "workspace template apply refused");
-            ServerError::UnprocessableEntity(without_host_path(&format!("{error:#}"), root))
-        })?;
+    // The hosted checkout must already exist: this path never creates the root.
+    let (plan, applied) = plan_and_apply(
+        &context,
+        root,
+        &template_request,
+        request.dry_run,
+        Anchor::MustExist,
+    )
+    .map_err(|error| {
+        tracing::warn!(error = %format!("{error:#}"), "workspace template apply refused");
+        ServerError::UnprocessableEntity(without_host_path(&format!("{error:#}"), root))
+    })?;
     let plan = serde_json::to_value(&plan)
         .map_err(|error| ServerError::Internal(format!("cannot serialize the plan: {error}")))?;
     let applied = applied

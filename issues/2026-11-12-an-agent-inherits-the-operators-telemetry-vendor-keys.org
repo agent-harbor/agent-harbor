@@ -1,0 +1,40 @@
+#+TITLE: An agent inherits the operator's telemetry vendor keys
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 327b7acf21 (read in the code and the spec, not run)
+  :area: =crates/ah-otel= (vendor presets), the agent's launch in =ah agent start=, =llm-api-proxy raw-tls-mitm-launch= and the recorder
+  :owner: HS-M4 unit U7 (codetracer-pm =milestones/Self-Healing-Pipeline.milestones.org=), delivered as OpenTelemetry Observability Export M8 (=milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org=)
+  :END:
+
+* Observed
+The vendor presets (8b8f957eec, M4) read their credentials from the environment of
+each exporting process: =DD_API_KEY=, =HONEYCOMB_API_KEY=, =LANGFUSE_PUBLIC_KEY= and
+=LANGFUSE_SECRET_KEY= by default, or whatever variable a table names
+(=api_key_env=, =secret_key_env=, =public_key_env=, =headers_env=).
+specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle" has every process
+=ah= launches inherit the table, and the variables with it: the proxy entry points,
+=ah agent record= and a nested =ah=. Nothing removes them where =ah= starts the agent,
+so the agent and every command it runs can read the operator's telemetry keys,
+though the agent exports nothing and needs none of them.
+
+A server-launched session (Homeostate's autopsy among them) is the case that
+matters most: its agent is code the server does not trust, the class of leak
+codetracer-pm Threat-Model.md C-AH-12 is about. The server cannot remove the keys
+from what it launches, because the session's own exporters (its =ah=, recorder and
+proxies) need them; =ah_proc_contain::server_secrets= therefore lists them as needed
+by the launch (HS-M4 unit U4).
+
+* Expected
+The keys reach the processes that export and stop there: the agent's environment
+holds none of the variables the effective table names, nor the presets' defaults.
+
+The spec has to settle one question first: a nested =ah= the agent starts exports
+with the inherited table today. Either it stops exporting with the operator's keys,
+or the keys reach it another way than through the agent's environment.
+
+* Evidence
+The spec and code read above, at 327b7acf21. Not measured: no test runs an agent
+under a configured vendor preset.

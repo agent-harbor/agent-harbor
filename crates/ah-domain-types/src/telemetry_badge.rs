@@ -39,6 +39,27 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 /// "Commits without a patch id"): 14 days, inclusive.
 pub const BADGE_MESSAGE_MATCH_WINDOW_SECS: u64 = 14 * SECONDS_PER_DAY;
 
+/// The longest badge handle, in characters (a GitHub login's limit, so a
+/// user can keep their forge handle).
+pub const BADGE_HANDLE_MAX_CHARS: usize = 39;
+
+/// `handle` in the one form a badge handle is stored and looked up in
+/// (§ "Configuration Schema", `handle`), or `None` when it is not a handle:
+/// 1 to [`BADGE_HANDLE_MAX_CHARS`] ASCII letters, digits, `-` and `_`,
+/// starting with a letter or digit, lowercased. Lowercasing makes `Zah` and
+/// `zah` one handle, so no user can take a look-alike of another's badge
+/// address; the narrow alphabet keeps the handle a single URL path segment
+/// that needs no encoding.
+pub fn normalize_badge_handle(handle: &str) -> Option<String> {
+    let valid = !handle.is_empty()
+        && handle.len() <= BADGE_HANDLE_MAX_CHARS
+        && handle.bytes().next().is_some_and(|first| first.is_ascii_alphanumeric())
+        && handle
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    valid.then(|| handle.to_ascii_lowercase())
+}
+
 /// One of the badge's rolling windows (§ "Rolling Windows").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BadgeWindow {
@@ -156,9 +177,11 @@ pub struct TelemetryBadgeConfig {
     pub default_window: BadgeWindow,
     /// The theme the badge uses when the URL names none.
     pub default_theme: BadgeTheme,
-    /// Restrict the request counter to forge-confirmed merged requests
-    /// (badge milestone M3). Stored here; applied once forge confirmation
-    /// exists.
+    /// Count only the requests a forge webhook confirmed merged
+    /// ([`BadgeLedgerPullRequest::forge_verified`], § "Optional Forge Webhook
+    /// Verification"): when set, a request no webhook confirmed counts
+    /// nowhere on the badge ([`Self::counts_pull_request`]). `false` by
+    /// default.
     pub require_forge_verified_commits: bool,
     /// The per-category opt-ins.
     pub visibility: TelemetryBadgeVisibility,
@@ -184,6 +207,16 @@ impl TelemetryBadgeConfig {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    /// Whether `request` counts on this badge: every request of a feeding
+    /// organization does, except that with
+    /// [`Self::require_forge_verified_commits`] only a request a forge webhook
+    /// confirmed merged does (§ "Optional Forge Webhook Verification"). A
+    /// confirmed request is always `merged`, so the badge's request counters
+    /// then count forge-confirmed merged requests alone.
+    pub fn counts_pull_request(&self, request: &BadgeLedgerPullRequest) -> bool {
+        !self.require_forge_verified_commits || request.forge_verified
     }
 }
 
@@ -270,6 +303,31 @@ pub struct BadgePullRequestObservation {
     pub action: BadgePullRequestAction,
     /// When the session acted, Unix seconds.
     pub observed_at: u64,
+}
+
+/// A forge's signed statement that a pull/merge request was merged (§
+/// "Optional Forge Webhook Verification"), reduced to what the ledger keys on.
+///
+/// Built from a verified GitHub `pull_request` (`closed`, `merged = true`) or
+/// GitLab `merge_request` (`merge`) webhook. It confirms ledger rows that
+/// Agent Harbor sessions already recorded and never creates one: a request no
+/// session recorded is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeForgeMerge {
+    /// The fingerprint of the request's repository, computed from the
+    /// payload's canonical remote exactly as sessions compute it. 64
+    /// lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// The forge (`github` or `gitlab`).
+    pub forge_kind: String,
+    /// The request's number (GitHub `number`, GitLab `iid`; never 0).
+    pub pr_number: u64,
+    /// The head commit the forge merged (40 or 64 lowercase hex characters):
+    /// a row matches only when a session of its user produced or last saw
+    /// that commit.
+    pub head_sha: String,
+    /// When the forge merged the request, Unix seconds.
+    pub merged_at: u64,
 }
 
 /// A deduplicated commit of one user's ledger (`badge_attributed_commits`).
@@ -461,11 +519,13 @@ pub struct BadgeLedgerPullRequest {
     pub latest_head_sha: Option<String>,
     /// The request's ledger state.
     pub status: BadgePullRequestStatus,
-    /// Whether a forge webhook confirmed the merge (M3); `false` until then.
+    /// Whether a forge webhook confirmed the merge ([`BadgeForgeMerge`]);
+    /// `false` until then. A confirmed row is always `merged`.
     pub forge_verified: bool,
     /// When a session first opened it, Unix seconds.
     pub opened_at: Option<u64>,
-    /// When a session first merged it, Unix seconds.
+    /// The earliest time a session merged it or the forge reported it
+    /// merged, Unix seconds.
     pub merged_at: Option<u64>,
 }
 
@@ -526,6 +586,62 @@ impl BadgeOrgInclusion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badge_handles_normalize_to_one_lowercase_url_segment() {
+        assert_eq!(normalize_badge_handle("zah").as_deref(), Some("zah"));
+        assert_eq!(
+            normalize_badge_handle("Zah_1-x").as_deref(),
+            Some("zah_1-x")
+        );
+        let longest = "a".repeat(BADGE_HANDLE_MAX_CHARS);
+        assert_eq!(normalize_badge_handle(&longest), Some(longest.clone()));
+        for refused in [
+            "",
+            "-zah",
+            "_zah",
+            "za h",
+            "zah/x",
+            "zah.svg",
+            "z\u{e9}",
+            "<zah>",
+            "zah\n",
+            &"a".repeat(BADGE_HANDLE_MAX_CHARS + 1),
+        ] {
+            assert_eq!(normalize_badge_handle(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn forge_verified_requirement_narrows_the_counted_requests() {
+        let request = |status, forge_verified| BadgeLedgerPullRequest {
+            org_id: None,
+            repo_fingerprint: "a".repeat(64),
+            forge_kind: "github".into(),
+            pr_number: 7,
+            first_session_id: "s".into(),
+            latest_head_sha: None,
+            status,
+            forge_verified,
+            opened_at: Some(1),
+            merged_at: None,
+        };
+        let opened = request(BadgePullRequestStatus::Opened, false);
+        let merged = request(BadgePullRequestStatus::Merged, false);
+        let confirmed = request(BadgePullRequestStatus::Merged, true);
+        let default = TelemetryBadgeConfig::default();
+        assert!(!default.require_forge_verified_commits);
+        for counted in [&opened, &merged, &confirmed] {
+            assert!(default.counts_pull_request(counted), "{counted:?}");
+        }
+        let strict = TelemetryBadgeConfig {
+            require_forge_verified_commits: true,
+            ..TelemetryBadgeConfig::default()
+        };
+        assert!(!strict.counts_pull_request(&opened));
+        assert!(!strict.counts_pull_request(&merged));
+        assert!(strict.counts_pull_request(&confirmed));
+    }
 
     #[test]
     fn config_defaults_off_with_every_category_hidden() {

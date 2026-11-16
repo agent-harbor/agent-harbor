@@ -1417,7 +1417,7 @@ fn render_context_sidebar(
     // The context breakdown, one column in from each side.
     let mut lines: Vec<Line<'_>> = vec![heading(" Context".to_string())];
     for line in crate::view::context_breakdown::breakdown_lines(
-        vm.context_breakdown(),
+        vm.context_usage(),
         width.saturating_sub(2),
         theme,
     ) {
@@ -1765,11 +1765,10 @@ pub fn render_agent_session(
     if vm.search_active() {
         render_search_footer(frame, footer_area, vm, theme);
     } else {
-        // The status row shared with the native views, in the Agent Activity
-        // view's default template (`specs/Session-Viewer-Status-Bar.md`
-        // § Layout): `{halts} {changes} {spacer} {context} {switch} {acp}`,
-        // with the default gutter (§ Gutters). The view has no inbox source
-        // yet, and the cost, spending-rate, runway and shared widgets are not
+        // The status row shared with the native views, laid out from the
+        // Agent Activity view's template (`specs/Session-Viewer-Status-Bar.md`
+        // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The view
+        // has no inbox source yet, and the runway and shared widgets are not
         // built yet. The switch affordance and the ACP label are mutually
         // exclusive:
         //  (a) the interactive runtime UI-switch affordance
@@ -1779,8 +1778,8 @@ pub fn render_agent_session(
         //  (b) a passive `<Agent> (ACP)` label naming the bridged ACP agent,
         //      drawn WITHOUT any hit zone (structured-only ACP sessions).
         use crate::view::status_bar::{
-            DEFAULT_STATUS_ROW_INSET, StatusRow, StatusWidget, render_relay_notice,
-            render_status_row,
+            DEFAULT_STATUS_ROW_INSET, StatusRow, StatusView, StatusWidget,
+            contributed_status_widgets, render_relay_notice, render_status_row,
         };
 
         // The row spans the whole screen width: its gutter is counted from the
@@ -1792,13 +1791,27 @@ pub fn render_agent_session(
             width: area.width,
             ..footer_area
         };
+        // A rejected template is said once in the relay notice's place
+        // (SVSB-AREQ8).
+        let (template, template_notice) = vm.status_template().resolve(
+            StatusView::Activity,
+            vm.contributed_widgets(),
+            std::time::Instant::now(),
+        );
         // The live recorder's relay notice, while its relay is degraded,
         // takes the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
-        let footer_area = match vm.relay_notice() {
-            Some(notice) => {
-                render_relay_notice(frame, footer_area, notice, theme, DEFAULT_STATUS_ROW_INSET)
-            }
-            None => footer_area,
+        let notices: Vec<&str> =
+            [vm.relay_notice(), template_notice.as_deref()].into_iter().flatten().collect();
+        let footer_area = if notices.is_empty() {
+            footer_area
+        } else {
+            render_relay_notice(
+                frame,
+                footer_area,
+                &notices.join(" \u{b7} "),
+                theme,
+                DEFAULT_STATUS_ROW_INSET,
+            )
         };
         let indicators = vm.footer_indicators();
         let switch = vm
@@ -1815,34 +1828,37 @@ pub fn render_agent_session(
         let acp = (!vm.show_switch_affordance())
             .then(|| StatusWidget::acp(vm.acp_info_label(), theme))
             .flatten();
-        // `{halts} {changes} {cost} {cost-rate} … {spacer} {context} {switch}
-        // {acp}` (§ Layout); the cost segments while a usage source is
-        // attached (SVSB-AREQ6, SVSB-AREQ10).
+        // The cost segments while a usage source is attached (SVSB-AREQ6,
+        // SVSB-AREQ10), and the contributed widgets the template names
+        // (SVSB-AREQ9).
         let cost = vm.cost_segment();
-        let row = StatusRow::new(
-            DEFAULT_STATUS_ROW_INSET,
-            [
-                Some(StatusWidget::halts(&indicators, theme)),
-                StatusWidget::changes(&indicators, theme),
-                cost.as_ref().map(|segment| {
-                    StatusWidget::cost(segment, theme, AgentSessionMouseAction::OpenCostPopup)
-                }),
-                cost.as_ref().map(|segment| {
-                    StatusWidget::cost_rate(segment, theme, AgentSessionMouseAction::OpenCostPopup)
-                }),
-            ],
-            [
-                vm.context_percent_opt().map(|percent| {
-                    StatusWidget::context(
-                        percent,
-                        theme,
-                        AgentSessionMouseAction::OpenContextBreakdown,
-                    )
-                }),
-                switch,
-                acp,
-            ],
-        );
+        let mut available = vec![
+            Some(StatusWidget::halts(&indicators, theme)),
+            StatusWidget::changes(&indicators, theme),
+            cost.as_ref().map(|segment| {
+                StatusWidget::cost(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
+            cost.as_ref().map(|segment| {
+                StatusWidget::cost_rate(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
+            vm.context_percent_opt().map(|percent| {
+                StatusWidget::context(
+                    percent,
+                    theme,
+                    AgentSessionMouseAction::OpenContextBreakdown,
+                )
+            }),
+            switch,
+            acp,
+        ];
+        available.extend(contributed_status_widgets(
+            &template,
+            vm.contributed_widgets(),
+            theme,
+            AgentSessionMouseAction::ContributedWidget,
+        ));
+        let row = StatusRow::from_template(DEFAULT_STATUS_ROW_INSET, &template, available)
+            .with_drop_order(vm.status_template().layout().drop_order().as_deref());
         let hits_drawn = render_status_row(frame, footer_area, theme, &row);
         if let Some(h) = hits.as_deref_mut() {
             for (action, rect) in hits_drawn {

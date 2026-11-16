@@ -55,6 +55,22 @@ Never mix content written for different audiences or lifecycle stages on the sam
 | **Agent Discovery Files (`/llms.txt`, `/llms-full.txt`)**                 | Unprimed external LLMs, RAG pipelines, and tool-calling agents             | Token-efficient structural index (`/llms.txt`) and consolidated plain-text operational reference (`/llms-full.txt`)           | HTML chrome, JavaScript, marketing puffery, or unverified flags                                                                              |
 | **Specifications (`specs/`)**                                             | Product architects, implementation agents, and review gates                | Authoritative requirements, state machines, wire protocols, security boundaries, and acceptance criteria                      | User-facing tutorial hand-holding                                                                                                            |
 
+### 2.1 Surface Voice, Audience Frame, and Temporal Stance
+
+Content boundaries specify *what topics* belong on each surface, yet two authors following the same boundary table can still write mismatched copy if they do not define **audience frame**, **tone of voice**, and **temporal stance** per resource. Before authoring or rewriting public surfaces, define four attributes for each resource in the project's positioning specification:
+
+1. **Audience Mindset & Time Budget**: Name who reads the surface and how long they spend (e.g., a 15–60 second executive and staff-engineer scan on the product website; a 2–5 minute code-first evaluation in the root `README.md`; a 15-minute task lookup in `docs/`; or a token-budgeted tool call reading `/llms.txt`).
+2. **Tone of Voice & Register**:
+   - **Marketing Website**: High-conviction, concrete, outcome-led, commercially transparent (hard benchmark plots, clear pricing units, zero puffery).
+   - **Root `README.md`**: Peer-to-peer engineering craft — conceptually unifying, example-rich, mapping the architecture directly onto tools the reader already knows.
+   - **User Documentation (`docs/`)**: Calm, austere, deterministic, and strictly typed by Diátaxis kind (§3.1).
+   - **Agent Discovery (`/llms.txt`, Topic Guides)**: Terse, imperative, and topic-routed — linking to standalone `.md` topic files so an agent loads only the 1,000–2,000 tokens its task requires rather than duplicating prose manuals across repositories.
+3. **Temporal Stance ("Intended Product" vs. "Executable Binary Parity")**:
+   - **Product Website (pre-promotion and launch)**: Articulate the **complete intended product architecture** in confident present tense. Do not litter headlines or value propositions with internal roadmap caveats or defensive apologies.
+   - **User Documentation (`docs/`) & CLI Reference**: Enforce **strict executable parity** with the shipped binary (§4.1); never present an unshipped flag or unrunnable step as live syntax.
+   - **Root `README.md`**: State the unifying architectural vision boldly in the opening thesis while ensuring every Quickstart and installation command runs cleanly today.
+4. **Shared Conceptual Spine**: Align the introductory thesis across Website, `README.md`, and User Documentation around the same competitive anchors and core abstraction so a reader moving from Website → GitHub → Docs experiences a continuous zoom-in rather than a change of subject.
+
 ---
 
 ## 3. Documentation Architecture: Diátaxis + Progressive Disclosure
