@@ -247,6 +247,19 @@ pub struct CaptureSessionRequest {
     /// replaced by this proxy's own ([`MANAGER_FEED_DIR`]).
     #[serde(default)]
     pub manager_feed: Option<ManagerFeedSpec>,
+    /// The launch's class (`interactive`, `scheduled` or `automated`;
+    /// interactive when absent): a non-interactive opening that no account
+    /// admits is answered `409 remote_proxy_admission_deferred`
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` step 4,
+    /// `specs/Credentials-Management.md` § Placement, "Opening protocol").
+    /// Any other value refuses the request as invalid.
+    #[serde(default)]
+    pub launch_class: Option<ah_credentials::LaunchClass>,
+    /// How long the launch has waited so far, in milliseconds (a retried
+    /// deferral). Accepted and not read yet: the queue order it serves is the
+    /// scheduler's (`MAS-AREQ4`).
+    #[serde(default)]
+    pub deferral_age_ms: Option<u64>,
 }
 
 /// An agent conversation id in its canonical spelling (a lowercase,

@@ -5869,7 +5869,9 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
 /// launcher as Claude Code's own arguments after `--`, which the real
 /// launcher hands the agent verbatim: `--session-id S` to start the
 /// conversation, `--resume S` to feed it and `--resume S --fork-session` to
-/// fork it. Any other launch adds nothing, and a setting on a launch the
+/// fork it, each followed by `--strict-mcp-config`, so no MCP server but the
+/// session's own joins the conversation (FM-AREQ38). Any other launch adds
+/// nothing, and a setting on a launch the
 /// Manager did not make (no `manager` contract: `POST /api/v1/sessions`, an
 /// SDK sub-session), on another agent or beside a branch resume refuses the
 /// launch.
@@ -5894,9 +5896,12 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
     assert!(manager_feed_cli_args(&plain, false, false)?.is_empty());
 
     for (launch, native) in [
-        ("start", vec!["--session-id", ID]),
-        ("resume", vec!["--resume", ID]),
-        ("fork", vec!["--resume", ID, "--fork-session"]),
+        ("start", vec!["--session-id", ID, "--strict-mcp-config"]),
+        ("resume", vec!["--resume", ID, "--strict-mcp-config"]),
+        (
+            "fork",
+            vec!["--resume", ID, "--fork-session", "--strict-mcp-config"],
+        ),
     ] {
         let settings = serde_json::json!({ "managerFeed": {
             "conversation": ID, "launch": launch, "stateDir": "/var/lib/ah/manager-feed",

@@ -105,9 +105,9 @@ pub use link_resolver::{
     scan_path_tokens,
 };
 pub use pty::{
-    PtyEvent, PtyInputModeProbe, PtyRecorder, PtyRecorderConfig,
-    RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG, RecordingSession,
-    apply_recorded_child_logging_defaults,
+    DataBacklog, PTY_DATA_BACKLOG_LIMIT, PtyEvent, PtyInputModeProbe, PtyRecorder,
+    PtyRecorderConfig, RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG,
+    RecordingSession, apply_recorded_child_logging_defaults,
 };
 pub use pty_utils::{
     // SCM_RIGHTS helpers for FD transfer

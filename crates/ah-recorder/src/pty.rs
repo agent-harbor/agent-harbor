@@ -261,6 +261,124 @@ const RESIDUAL_GROUP_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// anyone types; a write that would exceed it is refused whole.
 pub const PTY_INPUT_QUEUE_LIMIT: usize = 1024 * 1024;
 
+/// The most PTY output the reader queues ahead of the consumer, in bytes.
+///
+/// Past it the reader stops reading the PTY, so the agent's own writes block
+/// (kernel backpressure) instead of the backlog growing without bound while a
+/// slow consumer renders. Control events (`Exit`, `Resize`, `Error`) are not
+/// counted and are never delayed by it, so they wait behind at most this much
+/// output.
+pub const PTY_DATA_BACKLOG_LIMIT: usize = 2 * 1024 * 1024;
+
+/// How often a reader blocked on a full backlog re-checks that the consumer
+/// is still there.
+const PTY_BACKLOG_RECHECK: Duration = Duration::from_millis(50);
+
+/// Byte-credit gate between the PTY reader and the consumer of its events.
+///
+/// The event channel stays unbounded so control events can never block, but
+/// the `Data` bytes in it are bounded: the reader [`acquire`](Self::acquire)s
+/// credit for a chunk before queueing it, and the consumer
+/// [`release`](Self::release)s it once it takes the chunk. The gate only
+/// limits anything while a consumer has it enforced
+/// ([`enforce`](Self::enforce) until [`disengage`](Self::disengage)): a
+/// consumer that never releases (a test draining the channel by hand, or one
+/// that has stopped taking events to tear down) would otherwise stall the
+/// reader for good.
+#[derive(Debug)]
+pub struct DataBacklog {
+    queued: Mutex<usize>,
+    released: std::sync::Condvar,
+    enforced: std::sync::atomic::AtomicBool,
+    /// Set by [`disengage`](Self::disengage): the gate never limits again.
+    disengaged: std::sync::atomic::AtomicBool,
+    limit: usize,
+}
+
+impl DataBacklog {
+    /// A gate that lets `limit` bytes queue once enforced.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            queued: Mutex::new(0),
+            released: std::sync::Condvar::new(),
+            enforced: std::sync::atomic::AtomicBool::new(false),
+            disengaged: std::sync::atomic::AtomicBool::new(false),
+            limit,
+        }
+    }
+
+    /// Start limiting the reader: the consumer promises to `release` what it takes.
+    /// Does nothing once disengaged: a consumer attaching after the agent
+    /// already ended (Windows' exit watchdog disengages the gate) must not
+    /// hold back the agent's last output.
+    pub fn enforce(&self) {
+        let _queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.disengaged.load(std::sync::atomic::Ordering::SeqCst) {
+            self.enforced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Stop limiting the reader, and wake one waiting for credit: the consumer
+    /// takes no more events (it is tearing down), and the reader must reach
+    /// the PTY's end instead of waiting for credit that will never come back.
+    /// It is final: a later [`enforce`](Self::enforce) does nothing.
+    pub fn disengage(&self) {
+        // Under the lock, so it cannot interleave with `enforce`, and a
+        // reader between its check of `enforced` and its wait cannot miss
+        // the wake-up.
+        let _queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        self.disengaged.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.enforced.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.released.notify_all();
+    }
+
+    /// Bytes queued and not yet released.
+    pub fn queued_bytes(&self) -> usize {
+        *self.queued.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until `len` more bytes may be queued, then count them.
+    ///
+    /// `while_waiting` runs at every re-check while the queue is full (the
+    /// reader's periodic duties go on while it waits) and returns whether the
+    /// consumer has gone away. When it has, this returns `false` and nothing
+    /// was counted. A chunk larger than the limit is let through once the
+    /// queue is empty.
+    pub fn acquire(&self, len: usize, mut while_waiting: impl FnMut() -> bool) -> bool {
+        if !self.enforced.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        while *queued > 0 && *queued + len > self.limit {
+            if while_waiting() {
+                return false;
+            }
+            if !self.enforced.load(std::sync::atomic::Ordering::SeqCst) {
+                // Disengaged while waiting: nothing is counted from now on.
+                return true;
+            }
+            queued = self
+                .released
+                .wait_timeout(queued, PTY_BACKLOG_RECHECK)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *queued += len;
+        true
+    }
+
+    /// Give back the credit of `len` bytes the consumer took (saturating:
+    /// bytes queued before the gate was enforced were never counted).
+    pub fn release(&self, len: usize) {
+        if !self.enforced.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        *queued = queued.saturating_sub(len);
+        self.released.notify_all();
+    }
+}
+
 /// How the PTY input queue waits for room: `poll(2)` on a duplicate of the
 /// master's descriptor (the slave's input queue is the master's write side).
 /// Without one it retries after a short sleep.
@@ -373,6 +491,8 @@ pub struct PtyRecorder {
     config: PtyRecorderConfig,
     /// Event sender
     tx: mpsc::UnboundedSender<PtyEvent>,
+    /// Bounds the output bytes queued in the event channel.
+    backlog: Arc<DataBacklog>,
     /// Writer for sending input to the PTY: a [`QueuedWriter`], so input the
     /// agent is not reading yet is held in order instead of failing.
     writer: Option<Box<dyn std::io::Write + Send>>,
@@ -738,6 +858,7 @@ impl PtyRecorder {
             child,
             config,
             tx,
+            backlog: Arc::new(DataBacklog::new(PTY_DATA_BACKLOG_LIMIT)),
             writer,
             input_status,
             #[cfg(unix)]
@@ -745,6 +866,12 @@ impl PtyRecorder {
         };
 
         Ok((recorder, rx))
+    }
+
+    /// The gate bounding the output queued for the consumer. Hand it to the
+    /// consumer ([`RecordingSession::attach_backlog`]) before capture starts.
+    pub fn backlog(&self) -> Arc<DataBacklog> {
+        self.backlog.clone()
     }
 
     /// Start capturing PTY output in a background thread
@@ -867,6 +994,25 @@ impl PtyRecorder {
                                     Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
                             }
 
+                            // Backpressure: stop reading while the consumer is
+                            // behind, so the agent blocks on its own write.
+                            // The process group is refreshed while it waits,
+                            // as the loop would: helpers spawned meanwhile
+                            // are pinned before they can be re-parented away.
+                            let consumer_gone = || {
+                                #[cfg(unix)]
+                                if last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL {
+                                    if let Some(process_group) = &self.residual_process_group {
+                                        process_group.refresh();
+                                    }
+                                    last_group_refresh = Instant::now();
+                                }
+                                self.tx.is_closed()
+                            };
+                            if !self.backlog.acquire(n, consumer_gone) {
+                                debug!("PTY event consumer is gone; stopping the reader");
+                                break;
+                            }
                             if let Err(e) = self.tx.send(PtyEvent::Data(data)) {
                                 debug!(
                                     "Failed to send PTY data event: {}. Main thread may have exited.",
@@ -1081,12 +1227,21 @@ impl PtyRecorder {
         {
             if let Some(pid) = self.child.process_id() {
                 let watchdog_tx = self.tx.clone();
+                let backlog = self.backlog.clone();
                 thread::spawn(move || {
                     let exit_code = wait_for_windows_process_exit(pid);
                     debug!(
                         pid,
                         exit_code, "Windows child-exit watchdog observed process exit"
                     );
+                    // The reader may be waiting for credit with the agent's
+                    // last output unread: free it, and give it a head start
+                    // of one exit drain period to forward that output before
+                    // `Exit` is queued. A fixed delay, not a quiet period: a
+                    // reader slower than that can still forward output after
+                    // `Exit`, as it could before the gate existed.
+                    backlog.disengage();
+                    thread::sleep(PTY_EXIT_DRAIN_QUIET_PERIOD);
                     let _ = watchdog_tx.send(PtyEvent::Exit {
                         code: Some(exit_code),
                         signaled: false,
@@ -1160,6 +1315,8 @@ pub struct RecordingSession {
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
     /// Event receiver
     rx: mpsc::UnboundedReceiver<PtyEvent>,
+    /// Credit for the output bytes taken from `rx` (see [`DataBacklog`]).
+    backlog: Option<Arc<DataBacklog>>,
     /// Resizes the local PTY (`None` when the PTY is not local: a remote
     /// session, a piped Windows child, or a test session).
     pty_control: Option<PtyResizer>,
@@ -1233,6 +1390,7 @@ impl RecordingSession {
             link_scanner: None,
             link_event_idx: 0,
             input_gate: None,
+            backlog: None,
         };
         debug!(
             "RecordingSession created with PTY writer: {:?}",
@@ -1455,7 +1613,41 @@ impl RecordingSession {
     /// This should be called in a loop until it returns None (child exited).
     /// Receive the next PTY event from the channel (without processing it)
     pub async fn next_event(&mut self) -> Option<PtyEvent> {
-        self.rx.recv().await
+        let event = self.rx.recv().await;
+        self.release_backlog(&event);
+        event
+    }
+
+    fn release_backlog(&self, event: &Option<PtyEvent>) {
+        if let (Some(backlog), Some(PtyEvent::Data(data))) = (&self.backlog, event) {
+            backlog.release(data.len());
+        }
+    }
+
+    /// Bound the output the reader queues for this session: the session
+    /// returns the gate's credit as it takes events, so the reader waits
+    /// (and the agent with it) while the consumer is behind.
+    pub fn attach_backlog(&mut self, backlog: Arc<DataBacklog>) {
+        backlog.enforce();
+        self.backlog = Some(backlog);
+    }
+
+    /// The session takes no more events: let the PTY reader run to the end of
+    /// the output instead of waiting for credit (see [`DataBacklog::disengage`]).
+    fn disengage_backlog(&self) {
+        if let Some(backlog) = &self.backlog {
+            backlog.disengage();
+        }
+    }
+
+    /// Output bytes queued and not yet taken (0 without an attached gate).
+    pub fn pending_bytes(&self) -> usize {
+        self.backlog.as_ref().map_or(0, |b| b.queued_bytes())
+    }
+
+    /// Events the PTY reader has queued that the consumer has not taken yet.
+    pub fn pending_events(&self) -> usize {
+        self.rx.len()
     }
 
     /// Kill the child process
@@ -1755,6 +1947,9 @@ impl RecordingSession {
     /// bounds its wait without cancelling this future, retaining the process
     /// and capture capabilities until they genuinely finish.
     pub(crate) async fn retire_capture(&mut self) -> Result<Option<String>> {
+        // No more events are taken from here on: a reader waiting for credit
+        // would otherwise never finish.
+        self.disengage_backlog();
         // Keep the actual handle here across awaits and errors. In particular,
         // cancellation must not detach a blocking join task that owns the handle.
         while self.recorder_thread.as_ref().is_some_and(|handle| !handle.is_finished()) {
@@ -1820,6 +2015,10 @@ impl RecordingSession {
     }
 
     async fn finalize_inner(mut self) -> Result<()> {
+        // No more events are taken from here on: free a reader waiting for
+        // credit, or it would hold the join below until its timeout.
+        self.disengage_backlog();
+
         // Wait for the recorder (PTY capture) thread to finish.
         //
         // The capture thread normally exits on its own once the child closes
@@ -1902,6 +2101,114 @@ pub(crate) fn join_capture_readers(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::TerminalState;
+
+    #[test]
+    fn backlog_holds_the_reader_past_the_limit_until_the_consumer_takes_output() {
+        let backlog = Arc::new(DataBacklog::new(100));
+        backlog.enforce();
+        assert!(backlog.acquire(60, || false));
+        assert!(backlog.acquire(40, || false));
+        let waiting = backlog.clone();
+        let reader = thread::spawn(move || waiting.acquire(10, || false));
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !reader.is_finished(),
+            "the reader must wait while the queue is full"
+        );
+        assert_eq!(backlog.queued_bytes(), 100);
+        backlog.release(60);
+        assert!(reader.join().unwrap());
+        assert_eq!(backlog.queued_bytes(), 50);
+    }
+
+    #[test]
+    fn a_reader_waiting_for_credit_keeps_doing_its_periodic_duties() {
+        let backlog = Arc::new(DataBacklog::new(10));
+        backlog.enforce();
+        assert!(backlog.acquire(10, || false));
+        let waiting = backlog.clone();
+        let rechecks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = rechecks.clone();
+        let reader = thread::spawn(move || {
+            waiting.acquire(5, || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            })
+        });
+        // Poll with a generous deadline: a loaded host may run the waiting
+        // thread late, but it must keep re-checking.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while rechecks.load(std::sync::atomic::Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seen = rechecks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            seen >= 3,
+            "the waiting reader ran its duties only {seen} times in 30 s"
+        );
+        assert!(
+            !reader.is_finished(),
+            "the reader must still wait while the queue is full"
+        );
+        backlog.release(10);
+        assert!(reader.join().unwrap());
+    }
+
+    #[test]
+    fn backlog_lets_a_chunk_larger_than_the_limit_through_an_empty_queue() {
+        let backlog = DataBacklog::new(100);
+        backlog.enforce();
+        assert!(backlog.acquire(500, || false));
+    }
+
+    #[test]
+    fn backlog_gives_up_when_the_consumer_is_gone() {
+        let backlog = DataBacklog::new(10);
+        backlog.enforce();
+        assert!(backlog.acquire(10, || false));
+        assert!(!backlog.acquire(5, || true));
+        assert_eq!(backlog.queued_bytes(), 10);
+    }
+
+    #[test]
+    fn backlog_does_not_limit_until_a_consumer_enforces_it() {
+        let backlog = DataBacklog::new(10);
+        assert!(backlog.acquire(1_000, || false));
+        assert_eq!(backlog.queued_bytes(), 0);
+        backlog.release(1_000);
+    }
+
+    #[test]
+    fn disengaging_the_backlog_frees_a_reader_waiting_for_credit() {
+        let backlog = Arc::new(DataBacklog::new(10));
+        backlog.enforce();
+        assert!(backlog.acquire(10, || false));
+        let waiting = backlog.clone();
+        let reader = thread::spawn(move || waiting.acquire(5, || false));
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !reader.is_finished(),
+            "the reader must wait while the queue is full"
+        );
+        backlog.disengage();
+        let started = Instant::now();
+        while !reader.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            reader.is_finished(),
+            "a disengaged gate must free the waiting reader"
+        );
+        assert!(reader.join().unwrap());
+        // Nothing is counted once disengaged, and enforcing again does not
+        // bring the limit back.
+        backlog.enforce();
+        assert!(backlog.acquire(1_000, || false));
+        assert_eq!(backlog.queued_bytes(), 10);
+    }
+
     /// NI-OD5: a recorder tells an agent killed by a signal from one that
     /// exited with status 1, which portable-pty reports alike as code 1.
     /// Read from a real child killed by `SIGKILL` and from one that exits 1,
@@ -1921,9 +2228,6 @@ mod tests {
         assert!(!super::exit_was_signal(&exited), "{exited}");
         assert!(!super::exit_was_signal(&status_of("exit 0")));
     }
-
-    use super::*;
-    use crate::TerminalState;
 
     fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
         let timestamp = std::time::SystemTime::now()

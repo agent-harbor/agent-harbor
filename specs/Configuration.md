@@ -1647,7 +1647,9 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   forks) must run them all on one
   ([Manager-Agent.md → the proxy-fed baseline host](Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22)).
   Default: none. Each launch then relies on the proxy keeping a continuation on its
-  conversation's account.
+  conversation's account. The daemon reads it from the host's layers; a value that is
+  blank or not a string, in any layer, is logged naming its layer, and no account is
+  named. Nothing uses it until the daemon starts a Manager session.
 - **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
   With neither key set and no installed `default-agents` entry there is no Manager session, and
   the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is

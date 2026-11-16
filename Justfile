@@ -911,6 +911,12 @@ check-cache-substitution report publisher="unknown" summary="" outputs="":
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
 
+# The Manager fork measurement script's tests: what its production-stage
+# mechanism (`proxy-fed-baseline-prod`) hands the proxy and reads back
+# (specs/Manager-Agent.md FM-AREQ36).
+test-measure-manager-fork-live:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_measure_manager_fork_live
+
 # The app-icon master's tests: rendering, the WCAG contrast measurement and
 # the Dock-size legibility of the icon (specs/Brand-Style-Guide.md).
 test-app-icon:
@@ -4866,6 +4872,11 @@ test-bump-nixpkgs-package:
 # timeout, platform and version checks).
 test-verify-fork-package-darwin-contract:
     @bash "{{root-dir}}/tests/verify-fork-package-darwin-contract-test"
+
+# Evaluate every package the aarch64 portable release job builds, and pin each
+# musl package's Rust target to its own architecture (evaluation only).
+test-portable-linux-aarch64-eval:
+    @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
 
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
