@@ -772,6 +772,12 @@ pub struct ServerConfig {
     /// `None` by default: no Manager session is made.
     pub manager_spawn: Option<crate::manager_fresh_spawn::ManagerSpawnConfig>,
 
+    /// The account every launch of the Manager's sessions names
+    /// (`manager.account`, `specs/Configuration.md` → `[manager]` Section),
+    /// so a baseline and the forks of it share one provider prompt cache.
+    /// `None` by default: each launch picks its account as any other does.
+    pub manager_account: Option<String>,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1433,6 +1439,7 @@ impl Default for ServerConfig {
             manager_agent: None,
             inbox_claims: Default::default(),
             manager_spawn: None,
+            manager_account: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

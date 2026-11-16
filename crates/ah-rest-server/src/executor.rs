@@ -1174,7 +1174,9 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// baseline conversation, from the agent entry's `managerFeed` setting
 /// (`specs/Manager-Agent.md` § "the proxy-fed baseline host"): `--session-id
 /// S` to start it, `--resume S` to feed it, `--resume S --fork-session` to
-/// fork it, after the launcher's `--`. Empty for every other launch. They go
+/// fork it, after the launcher's `--`, then `--strict-mcp-config`, so each
+/// launch of the conversation has the same MCP servers (FM-AREQ38). Empty for
+/// every other launch. They go
 /// last on the launcher's command line, since everything after `--` is the
 /// agent's.
 ///
@@ -1215,6 +1217,11 @@ fn manager_feed_cli_args(
     let spec = launch.to_feed_spec()?;
     let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
     args.extend(launch.cli_args());
+    // Every launch of the conversation starts with its MCP servers fixed
+    // (FM-AREQ38): only those of the `--mcp-config` file the launcher writes
+    // for the session, never a user-level or project server, which could
+    // join partway through and rewrite the whole cache.
+    args.push("--strict-mcp-config".to_string());
     Ok(args)
 }
 

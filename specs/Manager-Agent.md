@@ -919,8 +919,9 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
 - Baseline and feed sessions carry `ah.manager.role = feed`. They are never inbox items
   and never evaluations, and each is ended once its turn is answered.
 - Every launch names the same account: `settings.account` from `manager.account` when it
-  is set. Otherwise it relies on the conversation record that binds the baseline's
-  account when the capture session is issued (Active Proxy, "One account").
+  is set. Otherwise each launch picks its own, and only the conversation record that
+  binds the baseline's account when the capture session is issued (Active Proxy, "One
+  account"; ☐ pending, below) would hold them to one.
 - Each spawn first brings the baseline up to the seed it was handed, then forks it.
   The baseline is kept while what it was fed (the start, then each item) is the start
   of the new seed's; otherwise (a rolling restart changes the start and drops entries,
@@ -963,32 +964,37 @@ removes it from an agent it copies.
 
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
-`--strict-mcp-config` after the setting's arguments, with the Manager's own
-`--mcp-config` when it configures servers, so no user-level or project server
-joins the conversation partway through. Claude Code keeps a conversation under its working directory, so
+`--strict-mcp-config` after the setting's arguments (`manager_feed_cli_args`),
+so Claude Code loads servers only from the `--mcp-config` file the launcher
+writes for the session (its task's Extensions and Agent Harbor's own servers)
+and no user-level or project server joins the conversation partway through.
+The account is `manager.account` (`specs/Configuration.md` → `[manager]`
+Section), named on every start, feed and fork (above). Claude Code keeps a conversation under its working directory, so
 a resume or a fork launched anywhere else would not find it. A start, feed or
 fork that fails, or a server restart in the middle of a feed, ends that
 baseline. The host starts a new conversation rather than retrying
-`--session-id S`, which Claude Code refuses once S exists. A dormant
-continuation of a baseline or feed session does not carry the setting (☐ Open:
-whether to refuse it). The host ends those sessions once their turn is
-answered, so none should go dormant.
+`--session-id S`, which Claude Code refuses once S exists. The executor
+refuses a dormant continuation of a session that carries the setting, since it
+would be a plain native `--resume`. The host ends those sessions once their
+turn is answered, so none should go dormant.
 
-☐ Pending feed-stage's side (agreed through the Manager's upgrade agent,
-2026-11-15). Until this lands, the setting is accepted but feeding does not
-work: a feed turn is forwarded to the provider, and the host, finding no
-ledger record, ends the baseline. So the host
-(`crates/ah-rest-server/src/manager_proxy_fed.rs`) is built but the server
-does not install it until then, and Claude Code's Manager uses its fresh
-spawn. The parts still to land:
+**Installed for Claude Code** (`crates/ah-rest-server/src/manager_fresh_spawn.rs`,
+`install`). A server that starts a Manager on Claude Code builds this host
+over its fresh-spawn launcher, so the baseline's sessions are made the way a
+fresh spawn's are (caller `manager`, the Manager's fixed directory) and are
+swept on restart the same way. Each conversation's feed state is under the
+`feed_state` directory of the server's Manager configuration. claude-code-acp
+keeps the fresh spawn until its own host is built.
 
-- the launcher handing the capture proxy the feed spec
-  (`ah_domain_types::manager_feed::ManagerFeedSpec`, through a hidden
-  `--manager-feed` flag the executor renders from this setting, with
-  `stateDir` as its `state_dir`);
-- the fleet proxy recording the baseline's account from that spec's
-  `baseline_conversation` (Active Proxy, "One account"). This is proposed
-  instead of the launcher sending `continues_native_session` for a
+- The launch needs the capture proxy: `ah agent start --manager-feed` refuses
+  a launch with no transparent capture wrapper, a remote server, or a
+  devcontainer or VM sandbox. On a host where Claude Code launches are not
+  captured, every feed fails, so every spawn fails. ☐ Open: no other
+  mechanism stands in for the one an agent declares first, so such a host has
+  no working Manager until capture is on.
+- ☐ Pending: the fleet proxy recording the baseline's account from the feed
+  spec's `baseline_conversation` (Active Proxy, "One account"). This is
+  proposed instead of the launcher sending `continues_native_session` for a
   `--session-id` launch, which keeps that field meaning a continuation.
 
 ☐ Proposed, for the operator: **the order.**

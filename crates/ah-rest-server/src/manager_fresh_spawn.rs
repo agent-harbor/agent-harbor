@@ -55,8 +55,13 @@ pub struct ManagerSpawnConfig {
     /// the role prompt.
     pub seed: Arc<ManagerContextSource>,
     /// The fixed directory each fresh-spawn session runs in, outside any git
-    /// repository.
+    /// repository. The proxy-fed baseline's sessions run there too: Claude
+    /// Code keeps a conversation under its working directory, so its feeds
+    /// and forks must share one.
     pub workdir: PathBuf,
+    /// The directory the proxy-fed baseline keeps each conversation's
+    /// feed-stage state under (`<feed_state>/<conversation>`), absolute.
+    pub feed_state: PathBuf,
 }
 
 /// How many times an end is tried before it is given up and logged.
@@ -388,7 +393,22 @@ pub async fn install(state: &AppState) -> anyhow::Result<()> {
         &spawn.workdir,
     )?);
     let leftovers = host.leftover_sessions().await?;
-    let mechanisms = ManagerMechanisms::default().with(agent, Mechanism::FreshSpawn, host.clone());
+    let mut mechanisms =
+        ManagerMechanisms::default().with(agent, Mechanism::FreshSpawn, host.clone());
+    // Claude Code's Manager runs on the proxy-fed baseline (operator,
+    // 2026-11-14), which it declares before the fresh spawn, launching
+    // through the same host so its sessions are made the same way.
+    // claude-code-acp declares it too, but launches over ACP and has no host
+    // for it yet; it keeps the fresh spawn.
+    if agent == ManagerAgent::ClaudeCode {
+        let baseline = crate::manager_proxy_fed::ProxyFedBaselineHost::new(
+            host.clone(),
+            Arc::new(crate::manager_proxy_fed::CaptureDirLedger),
+            spawn.feed_state.clone(),
+            config.manager_account.clone(),
+        )?;
+        mechanisms = mechanisms.with(agent, Mechanism::ProxyFedBaseline, Arc::new(baseline));
+    }
     let manager = SessionSpawnManagerLlm::for_agent(
         &mechanisms,
         agent,
