@@ -642,6 +642,11 @@ test-nixos-system-switch:
 test-nixos-fleet-hub:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh
 
+# The fleet hub's appliance mode (separate /var/lib/ah volume, first-boot
+# bootstrap token, SQLite snapshots) booted in a NixOS VM against the local `ah`.
+test-nixos-fleet-hub-volume:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:

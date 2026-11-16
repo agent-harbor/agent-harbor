@@ -76,12 +76,14 @@ pub mod selection;
 // backtest and property runs (milestone EWS6): test support, not product.
 #[cfg(any(test, feature = "test-support"))]
 pub mod selection_sim;
+pub mod standing;
 pub mod storage;
 pub mod switch_shim;
 pub mod switch_strategy;
 pub mod traffic_redaction;
 pub mod two_factor;
 pub mod types;
+pub mod unspent_loss;
 pub mod validation;
 pub mod vault_account;
 pub mod vault_payload;
@@ -176,6 +178,7 @@ pub use selection::{
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
     select_assignments_with_tiers, select_permitted_fallback, weekly_expiry,
 };
+pub use standing::{AccountStanding, StandingSource, StandingState};
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,
     LoginRequestSink, RecordingLoginRequestSink, VaultFactorAuthenticator, VaultTwoFactorStore,

@@ -122,6 +122,7 @@ Guides define standard operating procedures, architectural doctrine, and enginee
 | `guides/Commercialization-And-Marketing-Playbook.md` | Product Commercialization | Tiered packaging, pricing governance, commercial terms quotes, and SLA framing.                                                                                                                                          |
 | `guides/Content-Authoring-Guide.md`                  | Documentation & Copy      | Universal Diátaxis docs, 3-tier progressive disclosure, executable provenance, anti-AI-slop rules, and `/llms.txt` discovery.                                                                                            |
 | `guides/Iterative-Planning-Pattern.md`               | Milestone Decomposition   | Slicing complex systems into small, verifiable, topological milestones with explicit verification commands.                                                                                                              |
+| `guides/Provisional-Issues.md`                       | Defect Tracking           | The lifecycle of a finding recorded from reading: filed `provisional`, confirmed by an adversarial test that makes the claimed failure happen, and fixed against that test, which stays as the regression test.          |
 | `guides/Recording-Issues.md`                         | Defect Tracking           | Structured protocols for documenting bugs, reproduction commands, and root-cause analysis in `issues/`.                                                                                                                  |
 | `guides/Spec-Driven-Development.md`                  | Core Engineering Doctrine | Code follows specifications. Specifications are living ground truth; code changes without spec updates are rejected. The reference of the `spec-driven-development` practice, whose prompt fragments point agents to it. |
 | `guides/Testing-Architecture.md`                     | Quality & Verification    | Real boundary integration tests over mocks; mandatory header justifications for mocks; anti-vacuity and mutation test standards.                                                                                         |
@@ -207,6 +208,21 @@ Tier 2 dynamic task turn prompts used by loop engines to instruct agents on spec
 | `structural-review.md` | Auditor   | Audits milestone graph for circular dependencies and missing prerequisite edges. |
 | `technical-review.md`  | Auditor   | Audits verification commands and deliverable feasibility for each milestone.     |
 | `README.md`            | Reference | Explains iterative planning step sequencing and ledger state.                    |
+
+### Issue-Hunting Templates (`workflows/issue-hunting/`)
+
+The repeatable process of an issue-hunting campaign
+([Issue-Hunting-Campaigns.md](../Fleet-Balance/Issue-Hunting-Campaigns.md)), following
+`guides/Provisional-Issues.md`:
+
+| File Path              | Role      | Step Purpose                                                                                                     |
+| :--------------------- | :-------- | :--------------------------------------------------------------------------------------------------------------- |
+| `campaign.md`          | Campaign  | Runs a campaign: preflight, ledger, the loop over scope units, the two bounds, the report.                       |
+| `hunt.md`              | Finder    | Reads one scope unit and returns candidate findings, corrections below the bar and questions as JSON.            |
+| `check.md`             | Checker   | Judges one claim against its citations without the finder's reasoning and returns a verdict JSON.                |
+| `confirm.md`           | Confirmer | Writes the adversarial test for one provisional issue, keeps it, records the result and returns an outcome JSON. |
+| `confirmation-pass.md` | Campaign  | Runs a pass over a tracker's provisional issues, dispatching the confirmer for each.                             |
+| `README.md`            | Reference | Explains the files, the two decisions a campaign is started with, the placeholders and the output contracts.     |
 
 ### Refinement Domain Templates (`workflows/refinement-domains/`)
 

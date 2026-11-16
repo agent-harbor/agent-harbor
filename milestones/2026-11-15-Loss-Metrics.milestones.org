@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :manager: @loss-metrics
-  :next_steps: LSM1 (the spec) is written and on agents. Drivers (fresh sessions, launched 2026-11-15 by the manager, window `management:expiry-weighted-selection` on m4 until `management:loss-metrics` exists): `lsm-a@loss-metrics` on nixos-ci-bare-003 (LSM2, LSM3, LSM5, LSM6) and `lsm-b@loss-metrics` on nixos-ci-bare-001 (LSM4), both pinned to the Claude account nedym-metacraft-labs-com, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7.
+  :manager: @selection-and-accounts
+  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. Next: LSM3 (the at-risk gauge, same detector and the same =remote/loss_metrics.rs= feed), then LSM5 and LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account nedym-metacraft-labs-com, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
   :last_updated: 2026-11-15
   :current_milestone: LSM2
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 7 of 47 completed weekly windows (2026-11-02..14) that ended with more than 5% unspent and were never limited. This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
@@ -104,63 +104,242 @@
 
 ** LSM2: Unspent Limits Loss at the window rollover
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: LSM1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] A rollover detector over the limit history: a window has ended when its
-      reset timestamp advances or its reset time passes; =u_end= is the last reading
-      before it; the result is computed from the hub's limit history (AL18) so a
-      restart recomputes it (LOSS-INV2). The detector lives in a library
-      (=ah-credentials=, next to =replay.rs=, which the EWS2 backtest already uses) and
-      the proxy's exporter calls it.
-    - [ ] Series (names proposed; =window= is =weekly=, =rolling_5h= or =other=):
-      =ah_llm_proxy_account_unspent_limit_loss_ratio_total{agent,account,window,cause}=
-      (counter, fractions of one window; =cause= is =expired= or =claimed=),
-      =ah_llm_proxy_account_windows_ended_total{agent,account,window,outcome}= with
-      =outcome= in =loss= (more than 5% unspent, never limited), =spent=,
-      =limited=, =unknown= and =unreachable=. Cardinality: about 30 Claude accounts, 3 Codex, 2 window
-      kinds, 4 outcomes, under 400 series; no session or model label.
-    - [ ] *Account standing (coordinator, 2026-11-15).* A window of an account whose standing is
-      not good at the rollover (suspended, disabled or payment-expired, for example
-      =simeon-paunov= and =zahary-karadjov-agent-harbor-dev=) is not a loss: it reports
-      =outcome=unreachable= with the standing as =cause=. The input is the account
-      standing of the Model-Access plan's account-standing work; until it exists the
-      detector treats a window as unreachable when the account was limited by fault or
-      unreachable at the rollover (observed 403 account-suspended faults through
-      =classify_upstream_fault=, health =second_channel= confirmed; verify those names in
-      the code first and record what you find).
-    - [ ] =ah credentials status= shows the last window's unspent share per account.
+    - [X] A rollover detector over the limit history, in =ah-credentials= next to
+      =replay.rs= (=crates/ah-credentials/src/unspent_loss.rs=, a pure library with an
+      injected =Clock= and =StandingSource=, errors returned, no globals). A window has
+      ended when its reset timestamp advances, a banked-reset claim ends it, or its reset
+      time passes; =u_end= is the last reading before the end; outcomes =loss=, =spent=,
+      =limited=, =unknown=, =unreachable=. It reads the hub's history as the AL18 history
+      route answers it (=WindowHistory::from_hub_history=), so a restart recomputes the
+      same totals; =replay::Recording::loss_history= feeds the EWS2 recording to the same
+      detector, and the reset tolerance constant of =replay.rs= now derives from the
+      detector's. The proxy's exporter calls it (=remote/loss_metrics.rs=), reading the
+      hub's history through =LimitHistorySource= (implemented for the proxy's =ServerClient=
+      and wired in =main.rs= next to the limit reporter).
+    - [X] Series: =ah_llm_proxy_account_unspent_limit_loss_ratio_total{agent,account,window,cause}=
+      and =ah_llm_proxy_account_windows_ended_total{agent,account,window,outcome}=, counters
+      with HELP and TYPE lines, written by =render_loss= from =render_metrics=. Only the
+      outcomes counted at least once have a series, and =claimed= only when it occurred.
+    - [X] *Account standing (coordinator, 2026-11-15).* The detector takes the standing as an
+      input trait (=StandingSource=); with no source (=NoStandingSource=, the only one that
+      exists) a window is unreachable when an account fault held the account back at the
+      rollover (=FaultSpan=, built by =unspent_loss::fault_spans= from the health episodes
+      whose cause is =second_channel_confirmed= or =organization_refused=). What the
+      named code is and is not is recorded under Notes.
+    - [X] =ah credentials status= shows the last ended weekly window's unspent share per
+      account: a =LAST WEEK= column (only once some account has a value) and a
+      =Last weekly window= line in the single-account view, computed by the same detector
+      over the same history route (daemon, hub or offline database).
+    - [ ] Not done, and not LSM2's to do (each needs a decision or work outside this
+      milestone; see Notes, "Review 2026-11-15"): the production standing source (the
+      Model-Access plan's MRP16); a source of banked-reset claims for the detector (the
+      exporter passes none, so no window is reported =claimed= in production yet); and the
+      proxy's read access to the hub's history route: the proxy's service token carries
+      only =account-limits:write= and the history route does not admit a service token
+      at all, so in production the reads are refused, the windows are skipped and logged,
+      and the two families stay empty until the hub admits the token. LSM7 checks this on
+      the fleet.
 
 *** Verification
     - test_name: test_window_rollover_reports_the_unspent_share_once
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
       description: LOSS-T-1..5. A window resets at 14:00 with u_end 0.62 and no limit: one loss of 0.38. A limited window, a window with u_end 0.97 (under 5%), a window with no reading in its last six hours and a window ended by a claim each report their own outcome and no loss. A proxy restart between two readings and the reset yields the same totals. The counter never decreases.
-      status: pending
+      status: passing 2026-11-15 (nextest, binary unspent_limits_loss: 5 tests run after the review, 5 passed; the restart, never-decreases and pruned-history checks are inside this test)
       allowed_mocks: none (a recorded limit-history fixture and a fake clock)
-      falsifying_mutation: LOSS-MUT-1 (u_end read after the reset) and LOSS-MUT-2 (an unknown window counted as a loss) turn the tests red.
+      falsifying_mutation: LOSS-MUT-1 (u_end read after the reset) and LOSS-MUT-2 (an unknown window counted as a loss) turn the tests red. Observed 2026-11-15: MUT-1 red (this test at its LOSS-T-1 assertion, and the LOSS-T-14 test); MUT-2 red (the fixture test, at the vacuity guard that the fixture has an =unknown= window, since the mutation removes every such window; the review added =test_a_window_without_a_reading_in_its_last_six_hours_is_unknown_not_a_loss=, which fails at its own LOSS-T-3 assertion, outcome Loss instead of Unknown, and also pins the six-hour edge: a reading 6 h before the reset counts, 6 h and 1 ms does not).
       vacuity_guard: the fixture contains at least one window of each outcome, so each assertion can fail.
     - test_name: test_exporter_serves_the_loss_series_with_bounded_labels
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
       description: LOSS-T-6. The exporter text carries the counter and outcome series with the TYPE lines, no session id, prompt or path in any label, and at most 400 series on the recorded fixture.
-      status: pending
-      allowed_mocks: none (the real exporter over the recorded fixture)
-      falsifying_mutation: LOSS-MUT-3 (a session id added as a label) turns the label test red.
+      status: passing 2026-11-15 (nextest, binary loss_metrics_export: 2 tests run, 2 passed; 33 accounts, the fixture replicated)
+      allowed_mocks: none (the real exporter over the recorded fixture). Stand-ins, justified in the test header: the hub's history is served from the fixture (the hub is another service), and one health episode is built by hand.
+      falsifying_mutation: LOSS-MUT-3 (a session id added as a label) turns the label test red. Observed 2026-11-15: red, "unexpected labels on ah_llm_proxy_account_windows_ended_total ... session".
 
     - test_name: test_an_unreachable_account_window_is_not_a_loss
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
       description: LOSS-T-14. A window of a suspended, payment-expired or disabled account ends with 0.60 unspent and no limit: outcome unreachable with the standing as cause, nothing added to the loss counter; the same window of an active account is a loss; with no standing source an observed 403 account-suspended fault at the rollover gives the same result.
-      status: pending
+      status: passing 2026-11-15 (same run as above)
       allowed_mocks: none (a recorded limit-history fixture and a standing fixture)
-      falsifying_mutation: LOSS-MUT-7 (the standing ignored, an unreachable window counted as a loss) turns it red.
+      falsifying_mutation: LOSS-MUT-7 (the standing ignored, an unreachable window counted as a loss) turns it red. Observed 2026-11-15: red (this test at the =acct-suspended= assertion, and the LOSS-T-1 test at its vacuity guard).
       vacuity_guard: the fixture holds the same window for an active and for a non-active account.
+    - test_name: the_last_ended_weekly_window_shows_its_unspent_share
+      file: crates/ah-cli/src/credentials/status.rs
+      description: The =ah credentials status= cell and line for the last ended weekly window (38% unspent, lost), absent while the window is open or the history cannot be read, and no new column when no account has a value.
+      status: passing 2026-11-15 (nextest, ah-cli, filter credentials::status::tests and the new test: 34 passed)
+      allowed_mocks: none (a history fixture returned by the history reader)
 
 *** Key Source Files
+    - crates/ah-credentials/src/unspent_loss.rs
     - crates/ah-credentials/src/replay.rs
+    - crates/llm-api-proxy/src/remote/loss_metrics.rs
     - crates/llm-api-proxy/src/remote/observability.rs
+
+*** Notes
+    - *Account standing: what the named code is (verified 2026-11-15 on =origin/agents=
+      =629e66a=).*
+      - =classify_upstream_fault= is =crates/ah-credentials/src/limit_reset.rs:213=. A 403
+        whose body contains one of =ACCOUNT_403_BODY_MARKERS= (=limit_reset.rs:203=: quota,
+        suspended, disabled, billing, subscription) or is the organization refusal returns
+        =UpstreamFault::AuthFailure { status }= (=limit_reset.rs:224..231=), the same value
+        as a 401; the words are dropped. It is a per-response classifier, not a standing: it
+        does not say suspended versus billing versus disabled, and it keeps no state. Not
+        usable as the standing input; MRP16 names the same gap.
+      - Health =second_channel= is =AccountHealthRecord::second_channel: Option<SecondChannelResult>=
+        (=crates/ah-credentials/src/account_health.rs:414=), with =SecondChannelOutcome::Confirmed=
+        (suspended, disabled, credential revoked or no longer listed) and =UnhealthyCause::SecondChannelConfirmed=
+        (=account_health.rs:234=); the proxy exports it in the status document
+        (=remote/observability.rs=, =AccountStatus.second_channel=, =health_cause=). It records
+        an unhealthy /episode/ with start and recovery, which is what the fallback needs
+        (used as =FaultSpan= by =unspent_loss::fault_spans=). It cannot say which standing
+        (suspended or payment-expired or disabled), so the fallback reports =suspended=. Only
+        useful while the proxy holds the episode (records are kept a day after recovery, 30
+        days for an organization refusal), and only for the proxy's own host.
+      - No account-standing concept exists in the code: grep finds none of =AccountStanding=,
+        =payment_expired= or =ah_llm_proxy_account_standing=, and the files the MRP16 plan names
+        (=crates/ah-credentials/tests/account_standing.rs=,
+        =crates/llm-api-proxy/tests/remote_account_standing.rs=) do not exist. The registry's
+        =AccountStatus= (=types.rs:341=) is Active, Inactive, Expired, Error, Retired: nothing
+        for suspended or payment. MRP16 (MAS-AREQ8) is planned. Its states include
+        =credential_revoked= and =unknown=, which LOSS-AREQ1 does not name as causes; the
+        detector's =AccountStanding= has the three of the spec plus =active=, and mapping the
+        other two is MRP16's integration decision (a non-active standing is unreachable
+        either way).
+    - *Decisions taken where the spec is silent (for the manager; no spec text changed).*
+      - A claimed window with more than 5% unspent is reported with =outcome=spent= (it is
+        not a loss), and its share goes to the loss counter's =cause="claimed"= series. A
+        claimed window that was limited or has no fresh reading reports =limited= or =unknown=.
+      - A window the account's standing or a fault made unreachable has no unspent share and
+        adds nothing to either counter; the standing is the =standing= field of the result
+        and the =unreachable (<standing>)= text of =ah credentials status=. The metric has no
+        =cause= label on =windows_ended_total=, as the spec's label set says.
+      - The threshold test is =unspent > 0.05 + 1e-9=, so exactly 95% used is not a loss
+        (=1 - 0.95= is =0.05000000000000004= in floating point).
+      - Only account-wide windows (scope =""=) count; every window kind but weekly and
+        rolling 5-hour is =window="other"=.
+      - The counters are recomputed from the hub's history, which AL18 prunes; a process
+        keeps the per-series maximum (=LossLedger=) so a counter never decreases while it
+        runs. After a restart a counter is recomputed from what the hub still holds; a
+        pruned window would show as a counter reset.
+      - The hub is read at most every five minutes (=REFRESH_INTERVAL_MS=), once per account
+        and window kind.
+    - *Spec amendment (for the operator; additive, made because the metrics catalogue test mirrors it).*
+      =specs/Remote-LLM-Proxy.md= § Metrics gained one table row for the two new families
+      (marked LOSS-AREQ1), and =SERVE_REMOTE_FAMILIES= in =crates/llm-api-proxy/tests/admin_surface.rs=
+      gained the two names (30 to 32): that test fails on any family the spec table does not
+      list. =specs/Loss-Metrics.md= is unchanged. lsm-b will touch the same table row area and
+      the same test list for the cold-cache families (expect a trivial merge conflict).
+    - *Verification evidence (2026-11-15, inside the repo's dev shell, =CARGO_BUILD_JOBS=4
+      NEXTEST_TEST_THREADS=4=, one build at a time).* =just test-rust-package-focused= with
+      =-E 'binary(unspent_limits_loss)'= (ah-credentials): 4 passed. =binary(loss_metrics_export)
+      | binary(admin_surface)= (llm-api-proxy): 14 passed. =test(credentials::status::tests)= (ah-cli):
+      34 passed. =binary(expiry_backtest_baseline) | binary(expiry_backtest)= (the EWS2 backtest that
+      reads =replay.rs=, which this change touched): green with the above. Package runs:
+      ah-credentials 776 tests, 769 passed, 7 failed; llm-api-proxy 1425 tests, 1422 passed,
+      3 failed, all three resolved as follows. The 7 ah-credentials failures
+      (=types::tests::test_usage_record_schema_round_trip= needs =node_modules/tsx= and
+      six =enrollment_m17= tests need a launchable Chromium) fail identically on a clean
+      checkout of the base commit =629e66a= (reproduced in a scratch worktree, same dev shell:
+      the same 7 of 15 failed), so they are environmental and unrelated. llm-api-proxy:
+      =serve_remote_status_and_metrics_report_the_inner_state= failed because of this change
+      (the two new families were not in the test's list); fixed, it passes now.
+      =t_a_granted_session_runs_the_broker_under_its_own_account= needs the
+      =ah-credential-broker-isolation-probe= binary, which the focused recipe does not build;
+      it passes once =cargo build -p ah-credential-broker --bins= has run.
+      =a_held_claude_login_is_refreshed_on_the_proxy_for_two_devices_without_reuse= failed once
+      under load and passed on rerun (not investigated further; it does not read the loss feed).
+      =cargo clippy --locked -p ah-credentials -p llm-api-proxy -p ah-cli --all-targets= exits 0
+      with no warning in these crates; =cargo fmt= is clean (it also wanted to reformat
+      =crates/ah-cli/tests/daemon_installed_version_activation.rs=, which this change does not
+      touch, so that file was left as it is); =prek run --files <changed>= passes every hook
+      (cargo-sort moved the new dependency into its sorted place).
+    - *Environment.* A fresh worktree has an empty =platform/= (an unpopulated submodule), so cargo
+      cannot load the workspace; it was populated with =git worktree add --detach <path>/platform
+      9083d77= from the sibling =platform= repository (a worktree of that repo, no change to
+      this repo's tree). =.envrc= is not allowed in the worktree, so builds ran through =just=.
+    - *Cardinality.* Worst case is 66 account-windows times (1 expired + 5 outcomes + 1
+      claimed), 462 series, above the 400 of LOSS-INV3 if every account of the fleet had
+      every outcome in both windows within the hub's retention (180 days). The fixture run is
+      well below 400 (the test asserts it). If the fleet outgrows it, the =other= window or
+      the outcomes need a spec decision; nothing was cut silently.
+    - *Review 2026-11-15 (independent review agent; the implementer's report was not trusted).*
+      - Verdict: the code, the tests and the wiring are accepted; the milestone stays
+        =partially_completed= because three inputs it needs in production are missing and
+        each needs a decision outside LSM2 (below). No spec text was changed.
+      - Re-run by the reviewer in the repo's dev shell (=CARGO_BUILD_JOBS=4
+        NEXTEST_TEST_THREADS=4=, one build at a time): =unspent_limits_loss= 5 passed (the
+        review added one test); =loss_metrics_export= and =admin_surface= 14 passed;
+        =expiry_backtest= and =expiry_backtest_baseline= (EWS2, through the refactored
+        =replay.rs=) plus the =replay= unit tests, 21 passed together with the new binary;
+        ah-cli =credentials::status= 34 passed; llm-api-proxy package 1425 run, 1424 passed,
+        1 failed, 1 skipped by the harness (real-agent checks); ah-credentials package
+        777 run, 771 passed, 6 failed (all =enrollment_m17=).
+      - Pre-existing failures, reproduced on a clean checkout of the base commit =629e66a=
+        (a scratch worktree, same dev shell): the six =enrollment_m17= tests fail
+        identically ("launch Chromium over CDP ... the browser exited"), and
+        =t_a_granted_session_runs_the_broker_under_its_own_account= fails identically (the
+        isolation probe binary is not built by the focused recipe). The seventh failure the
+        implementer saw, =types::tests::test_usage_record_schema_round_trip=, passed in the
+        review (it depends on =tsx= being installed). =a_held_claude_login_is_refreshed_on_the_proxy_for_two_devices_without_reuse=
+        is load-dependent: its final check compares the provider's grant count before and
+        after one tunnelled request, so a background refresh landing in between fails it; it
+        does not construct the loss feed (the test starts no server). It failed twice of
+        three runs on the reviewed tree in the first minutes after a cold build on a host
+        with load average above 180, and passed on the base commit and on the reviewed tree
+        in the runs that followed.
+      - Mutations (applied one at a time, confirmed red, reverted; the tree holds none):
+        LOSS-MUT-1 (=u_end= read from the next window's first reading): red in the fixture
+        test and in the LOSS-T-14 test. LOSS-MUT-2 (an unknown window counted as a loss):
+        red in the new dedicated test at its own LOSS-T-3 assertion and in the fixture test
+        at the vacuity guard; before the review only the guard could fail. LOSS-MUT-3 (a
+        =session= label): red at "unexpected labels on ah_llm_proxy_account_windows_ended_total".
+        LOSS-MUT-7 (the standing ignored): red at the =acct-suspended= assertion.
+      - Open item, claims source: needs a decision. The hub's history rows
+        (=AccountLimitHistoryRow=) carry no claim, and no record of a banked-reset claim is
+        stored anywhere: =ResetAction= (=crates/ah-credentials/src/reset.rs=) triggers a reset
+        and keeps nothing, and its real-provider transport is deferred (the mock provider is
+        the only one). Inferring a claim from the banked-reset row's count dropping
+        (=credits= window, scope =reset_credits=) is possible but is a heuristic the spec does
+        not state. Until a claim is recorded, a window a provider or a claim ended early (the
+        reset timestamp advanced while the window stood) is reported by its readings as
+        =loss= or =spent=, not =claimed=.
+      - Open item, service token: needs a server-side decision. =GET
+        /api/v1/account-limits/{id}/history= is a data endpoint of the =account-limits=
+        source (=ah-rest-server/src/data_auth.rs=). It admits session capability tokens, UI
+        credentials and REST credentials the tenant middleware validates; only the ingest
+        route (=observations:batch=, =authorize_observations_ingest=) has a carve-out for a
+        proxy service token (=ahps_...=), and the token's one scope is
+        =account-limits:write= (=ah-rest-api-contract/src/llm_proxy.rs=). So the proxy's
+        history read is refused as a REST credential no middleware can verify (read from
+        the code, not exercised against a running hub), and the exporter serves empty families in production, as the exporter's skip-and-log
+        path intends. The fix is a new read scope and a service-token carve-out on the
+        history route, which changes the account-limits access control
+        (=specs/Account-Limits-Dashboard.md= § REST API, "Access control") and the
+        proxy-token contract; it was not made here.
+      - Open item, standing: unchanged (MRP16 does not exist); the fallback of
+        LOSS-AREQ1 is in place and tested.
+      - Open item, cardinality: the fixture run is under 400. The worst case of 462 counts
+        66 account-windows (33 accounts, weekly and 5-hour) at 7 series each. Window kinds
+        other than weekly and 5-hour fold into =window="other"= (one read each), which
+        would add to that bound, and a =per_minute= or =credits= kind is not a quota
+        window whose unspent share means a loss: whether =other= should count them at all
+        needs a spec decision (LOSS-AREQ1 says "other"; LOSS-INV3 says 400).
+      - Regression review: =replay.rs= keeps its behaviour (the tolerance constant now
+        derives from the detector's, 300 s both); =observability.rs= gained one field,
+        one source field and two call sites, nothing else, so the cache-loss series of
+        =lsm-b= merge by adding their own lines. The new =ah-rest-api-contract= dependency
+        of =ah-credentials= is a schema-only crate (types, serde) already compiled by
+        every consumer of the hub's routes, with no path back to =ah-credentials=; no cycle
+        and no new heavy crate (=Cargo.lock= gains the one edge). The line references above
+        were checked against the code; one was off by a few lines and is corrected.
+      - Environment: the scratch worktree and the =platform/= worktree of the implementer
+        are not part of the commit (=platform= is a gitlink that did not change).
 
 ** LSM3: The at-risk gauge
    :PROPERTIES:
@@ -190,19 +369,19 @@
 
 ** LSM4: Cold Cache Loss in the proxy
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: LSM1
    :complexity: large
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] The proxy classifies each completed turn from the account cache ledger: the
+    - [-] The proxy classifies each completed turn from the account cache ledger: the
       previous turn of the session (same prefix fingerprint continuation), the gap
       since it, whether the account changed, and the cache tokens read and written.
       A cold turn adds its tokens to the counters below; the first turn of a session
       and a turn with a new prefix are not losses.
-    - [ ] Series: =ah_llm_proxy_cold_cache_turns_total{agent,account,cause}= and
+    - [-] Series: =ah_llm_proxy_cold_cache_turns_total{agent,account,cause}= and
       =ah_llm_proxy_cold_cache_write_tokens_total{agent,account,cause}= with =cause=
       in =gap=, =account_switch=, =unknown=, plus
       =ah_llm_proxy_cold_cache_loss_input_token_equivalents_total{agent,account,cause}=
@@ -210,7 +389,7 @@
       2.0; a table in the library, not a label). No =model= or =session= label; the
       model enters only through the ratio table. About 35 accounts, 3 causes, under
       300 series.
-    - [ ] The cache lifetime per provider and tier comes from the research in
+    - [X] The cache lifetime per provider and tier comes from the research in
       =docs/research/Prompt-Cache-Lifetimes/= and is a configured table with
       =unknown= as the fallback, never a guess.
 
@@ -218,7 +397,7 @@
     - test_name: test_a_cold_resume_is_a_loss_and_a_new_prefix_is_not
       file: crates/llm-api-proxy/tests/cold_cache_loss.rs
       description: LOSS-T-9..12. Over the recorded account-cache ledger fixtures: a turn after an expired gap that rewrites the same prefix is a gap loss; the first turn on a new account after a switch is an account_switch loss; a turn that appends a new file (new prefix) is no loss; a turn inside the lifetime that reads its cache is no loss; the loss in input-token equivalents matches a hand-computed value; the counters never decrease and survive the ledger being rebuilt.
-      status: pending
+      status: passed (2026-11-15; see Evidence)
       allowed_mocks: none (the real ledger and classifier over recorded exchanges)
       falsifying_mutation: LOSS-MUT-5 (every cache-write counted as a loss) and LOSS-MUT-6 (the gap compared against the wrong lifetime tier) turn the tests red.
       vacuity_guard: the fixture contains every cause and at least one turn of each non-loss class.
@@ -227,6 +406,74 @@
     - crates/llm-api-proxy/src/account_cache.rs
     - crates/llm-api-proxy/src/remote/observability.rs
     - docs/research/Prompt-Cache-Lifetimes/
+
+*** Evidence (lsm-b, 2026-11-15)
+    - Code: =crates/llm-api-proxy/src/cold_cache_loss.rs= (pure classifier =classify_turn=,
+      =CacheLifetimeTable= from =docs/research/Prompt-Cache-Lifetimes/Anthropic.md=: Anthropic
+      5m = 300 s, 1h = 3600 s, everything else unconfigured = =unknown=; =PriceRatios= read 0.1 /
+      5m write 1.25 / 1h write 2.0, held in thousandths; =ColdCacheLossTracker= folds the ledger,
+      counters derive from the persisted ledger JSONL so a rebuild reproduces them).
+      Additive: =AccountCacheLedgerEntry= gains the tier split
+      (=cache_creation_{5m,1h,default}_tokens=, serde-default) and =AccountCacheLedger::record_at=
+      (completion time given; =record= calls it). =remote/observability.rs= gains one marked
+      block (=render_cold_cache_loss=, =RemoteStatus::with_cold_cache_loss=, one field, one call
+      in =render_metrics=).
+    - Formula (hand-checked in the test): loss = sum over tiers of tokens * (write ratio - read
+      ratio). 10,000 5m tokens: 12,500 - 1,000 = 11,500; 20,000 1h tokens: 40,000 - 2,000 = 38,000;
+      8,000 5m tokens: 10,000 - 800 = 9,200.
+    - Run: =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4 nix develop -c just test-rust-package-focused
+      llm-api-proxy -E 'binary(cold_cache_loss)'=: 9 tests run, 9 passed. Clippy
+      (=cargo clippy -p llm-api-proxy --lib --test cold_cache_loss -- -D warnings=) clean.
+    - Falsification, both reverted afterwards (the final tree contains neither):
+      LOSS-MUT-5 (a cache write counts as a loss before the prefix and read checks): 7 of 9 red,
+      including =test_a_cold_resume_is_a_loss_and_a_new_prefix_is_not=. LOSS-MUT-6 (the gap is
+      compared against the 5-minute lifetime whatever the tier): 5 of 9 red, including the same
+      test and =test_the_lifetime_tier_decides_the_gap_cause=.
+    - Not wired: =serve-remote= has no account cache ledger (only the raw-TLS-MITM launcher
+      writes one), so =RemoteStatus::collect= leaves the counters empty. The library, the
+      exposition and the tests are done; feeding a live ledger into =with_cold_cache_loss= belongs
+      with whatever process owns a ledger (LSM6 or a follow-up).
+    - Review 2026-11-16 (reviewer, independent re-run): status set to =partial=, not
+      =completed=. The library classifies and exports correctly over real ledger entries, but
+      no production process feeds it: =serve-remote= has no account cache ledger, so
+      =RemoteStatus::collect= leaves the counters empty and the three series are absent from
+      every live exposition. The deliverable "the proxy classifies each completed turn" is met
+      for the library and not for a running proxy. Open until a process that owns a ledger
+      calls =RemoteStatus::with_cold_cache_loss= (LSM6 or a follow-up milestone, to be
+      decided by the manager).
+    - Review 2026-11-16, defect found and fixed: the first version rendered the three
+      families (HELP/TYPE only) even when empty, which broke
+      =admin_surface::serve_remote_status_and_metrics_report_the_inner_state= (it pins the exact
+      family set of =serve-remote=). =render_cold_cache_loss= now writes nothing for an empty
+      snapshot; a test pins that.
+    - Review 2026-11-16, deviation not fixable inside LSM4 (no spec edit made): the ledger's
+      =prefix_fingerprint= is the fingerprint chain entry through the SECOND-TO-LAST block of
+      the request (=account_cache.rs=, =record_at=). In a real conversation the next turn
+      appends an assistant reply and a user message, so its fingerprint covers more blocks
+      and never equals the previous turn's. "Continuation = equal prefix_fingerprint"
+      (LOSS-AREQ3, as implemented) therefore matches only a resend of the same history with a
+      different last block, and will rarely fire on real agent traffic; the tests use that
+      shape. A faithful continuation needs the ledger to record more of the chain (for
+      example the full-request tip) so a turn can be matched to its predecessor. That is a
+      spec and ledger-schema change for the manager.
+    - Review 2026-11-16, series bound: 35 accounts x 3 causes is 105 series per family and 315
+      for the three families together; LOSS-INV3 says at most 300 for CCL. It holds per family
+      only. The manager decides whether the bound is per family or per metric set.
+    - Review 2026-11-16: the fourth non-loss class "the previous turn left nothing cached" is a
+      narrowing consistent with LOSS-INV1 (no invented loss) but is not in LOSS-AREQ3's list;
+      the =agent= label comes from the wire dialect because the ledger records no session agent.
+    - Review 2026-11-16: =t_m20_credential_broker_process= fails in a package run until
+      =ah-credential-broker-isolation-probe= is built (=cargo build -p ah-credential-broker
+      --bin ah-credential-broker-isolation-probe=); with the probe built it passes. It is
+      environmental and unrelated to this change.
+    - Spec notes from the implementer (no spec edit made): (1) continuation is the equality of
+      =prefix_fingerprint= as written, so a turn that appends messages has a new prefix and is
+      never counted; (2) a fourth non-loss class, the previous turn left nothing cached;
+      (3) LOSS-INV3's "at most 300 for CCL" is met per family (105 for 35 accounts x 3 causes) but
+      the three families together are 315 in that worst case; (4) the ledger has no session agent,
+      so the =agent= label comes from the wire dialect (=claude=, =codex=, =gemini=, else
+      =unknown=); (5) read ratio is the spec's 0.1 although the research notes 0.05 or less on the
+      newest Anthropic models.
 
 ** LSM5: Backtest against the recorded series
    :PROPERTIES:
