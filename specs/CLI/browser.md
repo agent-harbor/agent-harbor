@@ -55,6 +55,13 @@ OPTIONS
 The record fields and the export shape are specified in
 [Browser-Command.md § Handing the page to a person](../Browser-Automation/Browser-Command.md#handing-the-page-to-a-person).
 
+A script's `ah.solveCaptcha(opts)` hands a captcha to the configured solver
+provider (`[captcha-solver]`, none by default) only for an agent session that
+holds the captcha capability, on a site in mode `agent`, while the provider's
+monthly cap has room; otherwise it hands the page to the person as
+`ah.requestHumanAttention` does, and those handoffs are listed here too. See
+[Browser-Command.md § Solving a captcha](../Browser-Automation/Browser-Command.md#solving-a-captcha).
+
 ### ah browser-profiles
 
 ```text

@@ -874,7 +874,8 @@ pub struct SpecStatusArgs {
 /// workspace (`--workspace`, else the effective `--repo`, else the current
 /// directory), the effective `[manager_agent.context]` paths and the runtime
 /// manager-journal schema (through the ah-lib chain, so `--ah-lib-overlay`
-/// applies), and reports the outcome. The contract is
+/// applies) and the user's Git global excludes file, and reports the outcome.
+/// The contract is
 /// `specs/Spec-Index-Agent.md` § "ah spec bootstrap-index".
 #[derive(Args, Clone)]
 #[command(
@@ -928,6 +929,8 @@ impl SpecBootstrapIndexArgs {
             output: self.output,
             context: &context,
             journal_schema: &journal_schema,
+            // The user's Git global excludes, as `git status` would apply them.
+            global_excludes: bootstrap_index::global_excludes_path(),
         })?;
 
         let index = match outcome.index {
