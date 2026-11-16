@@ -2006,9 +2006,14 @@ pub(crate) async fn create_task_from_body(
                 session_ids
             } else {
                 // Native local mode preserves the existing polymorphic spawn path.
+                // Bound to the task from their first durable row: the
+                // executor may claim a session as soon as it is runnable, and
+                // one claimed before its task was known would launch without
+                // the task's execution contract (no grant re-check, no
+                // prepared workspace).
                 state
                     .session_store
-                    .create_session_for_team(&request, active_team.as_ref())
+                    .create_task_sessions(&request, active_team.as_ref(), &task_id)
                     .await
                     .map_err(|e| {
                     tracing::error!(error = %e, task_id = %task_id, "Failed to create sessions");
@@ -6994,5 +6999,107 @@ mod tests {
             Some(4200)
         );
         assert_eq!(rest_server_port_from_sources(None, 0, None), None);
+    }
+
+    /// WA3 fail-open regression, through the real `POST /api/v1/tasks`
+    /// handler (`specs/Workspace-Repositories.md` § "Server-side preparation
+    /// under the admitted contract"): every session the handler creates names
+    /// its task in its FIRST durable row, and still does at the instant its
+    /// launch parameters make it runnable. An executor may claim a session
+    /// from that instant on; one claimed before its task was known would
+    /// launch without the task's execution contract (no grant re-check, no
+    /// prepared workspace).
+    ///
+    /// Observed by the database itself, not by a stand-in store: two SQLite
+    /// triggers, added to the server's real (in-memory) database before the
+    /// server starts, copy each `sessions` row's `task_id` as it is INSERTED,
+    /// and again as each `task_launch_params` row is inserted. Both fire inside
+    /// the writing transaction, so they record exactly what that write made
+    /// durable, whatever a later write changes. No mocks: the real server
+    /// (`RestHarness`), handler, session store and database. The harness's
+    /// stand-in task controller serves only pause/resume/stop, which this
+    /// test does not call, and the harness runs no executor, so nothing but
+    /// the handler writes these rows.
+    ///
+    /// Falsifying mutation: switching the handler back to
+    /// `create_session_for_team` followed by `associate_session_with_task`
+    /// inserts the row (and its launch parameters) without the task, which
+    /// the association only adds afterwards, and turns this test red.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn post_tasks_binds_each_session_to_its_task_from_its_first_durable_row()
+    -> anyhow::Result<()> {
+        use crate::test_harness::rest_harness::RestHarness;
+        let mut log = TestLog::new("task-handler-first-row");
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await?);
+        for statement in [
+            "CREATE TABLE wa3_first_session_rows (session_id TEXT PRIMARY KEY, task_id TEXT, \
+             task_id_when_runnable TEXT, runnable INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TRIGGER wa3_first_session_row AFTER INSERT ON sessions BEGIN \
+             INSERT INTO wa3_first_session_rows (session_id, task_id) VALUES (NEW.id, NEW.task_id); \
+             END",
+            "CREATE TRIGGER wa3_session_runnable AFTER INSERT ON task_launch_params BEGIN \
+             UPDATE wa3_first_session_rows SET runnable = 1, task_id_when_runnable = \
+             (SELECT task_id FROM sessions WHERE id = NEW.session_id) \
+             WHERE session_id = NEW.session_id; END",
+        ] {
+            sqlx::query(statement).execute(db.pool()).await?;
+        }
+        let controller: Arc<dyn crate::dependencies::TaskController> =
+            Arc::new(crate::test_harness::test_controller::TestTaskController::new());
+        let config = crate::config::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            api_key: None,
+            enable_cors: true,
+            acp: crate::config::AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse()?,
+                ..crate::config::AcpConfig::default()
+            },
+            ..crate::config::ServerConfig::default()
+        };
+        let harness =
+            RestHarness::start_with_config_and_database(controller, config, Arc::clone(&db)).await;
+        let mut request = RestHarness::sample_task_request();
+        request.agents[0].count = 2;
+        let response = reqwest::Client::new()
+            .post(format!("{}/api/v1/tasks", harness.rest_url))
+            .json(&request)
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        writeln!(log.file, "POST /api/v1/tasks -> {status} {body}")?;
+        assert_eq!(status, reqwest::StatusCode::CREATED, "{body}");
+        let created: ah_rest_api_contract::CreateTaskResponse = serde_json::from_str(&body)?;
+        assert_eq!(created.session_ids.len(), 2, "{body}");
+
+        for session_id in &created.session_ids {
+            let row: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
+                "SELECT task_id, task_id_when_runnable, runnable FROM wa3_first_session_rows \
+                 WHERE session_id = ?",
+            )
+            .bind(session_id)
+            .fetch_optional(db.pool())
+            .await?;
+            writeln!(log.file, "{session_id}: {row:?}")?;
+            let (first, when_runnable, runnable) =
+                row.unwrap_or_else(|| panic!("vacuity: no row was inserted for {session_id}"));
+            assert_eq!(
+                runnable, 1,
+                "vacuity: {session_id} was made runnable through its launch parameters"
+            );
+            assert_eq!(
+                first.as_deref(),
+                Some(created.task_id.as_str()),
+                "{session_id}'s first durable row must name its task"
+            );
+            assert_eq!(
+                when_runnable.as_deref(),
+                Some(created.task_id.as_str()),
+                "{session_id} must name its task when it becomes runnable"
+            );
+        }
+        Ok(())
     }
 }
