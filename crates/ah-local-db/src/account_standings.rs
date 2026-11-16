@@ -223,6 +223,7 @@ fn record_of_row(row: &sqlx::any::AnyRow) -> Result<AccountStandingRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::TestLog;
     use crate::{Database, PoolConfig};
 
     fn record(account_id: &str, state: StandingState, since_ms: i64) -> AccountStandingRecord {
@@ -246,6 +247,7 @@ mod tests {
     /// the same database (`MAS-INV29`). Real SQLite file, no mock.
     #[tokio::test]
     async fn rows_merge_by_the_record_rule_and_outlive_the_process() {
+        let mut log = TestLog::new("account-standings-merge-and-restart");
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("hub.sqlite");
         {
@@ -291,6 +293,7 @@ mod tests {
             )
             .await
             .unwrap();
+        log.record(format!("after the restart the hub lists {listed:?}"));
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0], later, "the later since wins");
         assert_eq!(listed[1].standing.state, StandingState::Disabled);
