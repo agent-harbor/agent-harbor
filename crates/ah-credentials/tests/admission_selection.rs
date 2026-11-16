@@ -24,7 +24,8 @@ use ah_credentials::admission::{
 use ah_credentials::{
     Account, AccountCandidate, AdmissionInputs, AgentSoftware, LaunchClass, PolicyWeights,
     RateLimitInfo, RotationState, SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission,
-    gate_input_from_limits, select_assignments, select_assignments_admitted,
+    gate_input_from_limits, reset_ordering_decided_admitted, select_assignments,
+    select_assignments_admitted,
 };
 use chrono::{DateTime, Duration, Utc};
 
@@ -179,6 +180,55 @@ fn sel_t_601_admission_precedes_the_scores_and_the_boost() {
             );
         }
     }
+}
+
+/// `MAS-AREQ7`'s decision reason through the admission-aware selection
+/// (`reset_ordering_decided_admitted`): with the agent's target never
+/// arriving and the boost coming only from the account's own target
+/// (`[credentials.selection.overdue-boost.accounts]`), the boost still decided
+/// the pick, so the neutral run must drop the account's own target as
+/// `reset_ordering_decided_with_tiers` does. Both accounts pass the gate.
+#[test]
+fn the_reset_ordering_reason_neutralises_per_account_targets() {
+    let mut candidates = vec![
+        candidate("fresh", Some(five_hour(0, 4 * HOUR)), Some(weekly(1)), 0),
+        // The same weekly reset as `fresh`, so the weekly pressure is equal;
+        // a partly spent 5-hour window and one live session: still admitted,
+        // but ranked below `fresh` by the other terms.
+        candidate(
+            "overdue",
+            Some(five_hour(40_000, 4 * HOUR)),
+            Some(weekly(1)),
+            1,
+        ),
+    ];
+    let admission = AdmissionInputs::new(LaunchClass::Interactive);
+    let only_own_target = PolicyWeights {
+        overdue_target_seconds: f64::INFINITY,
+        ..weights(25)
+    };
+    // With no target at all the boost is neutral and the other terms pick
+    // `fresh`: what the boost has to overturn.
+    let neutral = select(&candidates, 1, &only_own_target, &admission);
+    assert_eq!(names(&neutral), ["fresh"], "{neutral:?}");
+
+    candidates[1].overdue_target_seconds = Some(2.0 * 86_400.0);
+    let boosted = select(&candidates, 1, &only_own_target, &admission);
+    assert_eq!(names(&boosted), ["overdue"], "{boosted:?}");
+    assert!(matches!(
+        boosted.admissions[..],
+        [SlotAdmission::Admitted { .. }]
+    ));
+    assert!(reset_ordering_decided_admitted(
+        &candidates,
+        &only_own_target,
+        &RotationState::default(),
+        &AgentSoftware::Claude,
+        now(),
+        &[],
+        &admission,
+        "overdue",
+    ));
 }
 
 /// OD-10, the cap of EWS8 step 2 (the manager's decision of 2026-11-15):
