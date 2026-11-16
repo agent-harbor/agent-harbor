@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. Next: LSM3 (the at-risk gauge, same detector and the same =remote/loss_metrics.rs= feed), then LSM5 and LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account nedym-metacraft-labs-com, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
-  :last_updated: 2026-11-15
+  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. Next: LSM5 and LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account nedym-metacraft-labs-com, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
+  :last_updated: 2026-11-16
   :current_milestone: LSM2
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 7 of 47 completed weekly windows (2026-11-02..14) that ended with more than 5% unspent and were never limited. This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
   :END:
@@ -343,19 +343,19 @@
 
 ** LSM3: The at-risk gauge
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: LSM2
    :complexity: small
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] =ah_llm_proxy_account_unspent_ratio{agent,account,window}= (gauge: =1 -
+    - [X] =ah_llm_proxy_account_unspent_ratio{agent,account,window}= (gauge: =1 -
       utilization=, absent while the account has no reading) and
       =ah_llm_proxy_account_hours_to_reset{agent,account,window}= (gauge), so the
       at-risk share (unspent in accounts within N hours of the reset) is a PromQL
       expression and a recording rule, not an exporter parameter.
-    - [ ] The recording rule =ah:unspent_at_risk_ratio:24h= and an alert condition live
+    - [X] (scope: gauges and tested expression only) The recording rule =ah:unspent_at_risk_ratio:24h= and an alert condition live
       in the infra repository (LSM6); this milestone ships the gauges and the
       expression, tested.
 
@@ -363,9 +363,79 @@
     - test_name: test_at_risk_gauge_tracks_the_remaining_share
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
       description: LOSS-T-7 and LOSS-T-8. The gauge equals one minus the reading, disappears with no reading, and the hours-to-reset gauge counts down on a fake clock; a window past its reset reports zero hours and the loss counter, once.
-      status: pending
+      status: passing 2026-11-16 (3 passed in loss_metrics_export; mutation LOSS-MUT-4 red, see Notes)
       allowed_mocks: none
       falsifying_mutation: LOSS-MUT-4 (the gauge reports utilization instead of its complement) turns it red.
+
+*** Notes
+    - *Manager decision 2026-11-16.* LSM3's dependency on LSM2 is ordering only. LSM3 in
+      fact depends on LSM2's detector and exporter code (landed), not on LSM2's three open
+      production inputs (claims source, proxy read access to the hub history route,
+      =window="other"= cardinality). LSM2 stays =partially_completed=, with those items
+      tracked in its own milestone. The gauges here need no hub history; only the loss
+      counter assertion (LOSS-T-8) uses the detector.
+    - *Where.* =render_at_risk= in =crates/llm-api-proxy/src/remote/loss_metrics.rs=,
+      called by one line in =render_metrics= (=observability.rs=), reading the same
+      =WindowStatus= data as =account_window_utilization_ratio= / =_reset_timestamp_seconds=.
+      The clock is the status's =generated_at_ms=.
+    - *Choices.* Unspent is floored at 0 for an exceeded window. Only account-wide weekly
+      and 5-hour windows are exported: other kinds fold into one =other= label (duplicate
+      series) and are not quota windows (see LSM2's cardinality item); scoped windows are
+      skipped like the loss counters. A window with a reset but no reading has an hours
+      series and no unspent series.
+    - *Cardinality.* Two series per exported account-window: worst case 33 accounts x 2
+      windows x 2 = 132 gauge series, a separate budget from the 400 of LOSS-INV3 for
+      ULL (462 worst case in LSM2's own accounting, unchanged by LSM3). The test asserts
+      at most 132 on the 33-account fixture.
+    - *At-risk expression* (=AT_RISK_PROMQL_24H= in =loss_metrics.rs=; the rule
+      =ah:unspent_at_risk_ratio:24h= and the alert are LSM6 in infra):
+      =sum by (window) (ah_llm_proxy_account_unspent_ratio and on (agent, account, window) ((ah_llm_proxy_account_hours_to_reset > 0) <= 24))=,
+      in window-equivalents; divide by the count of the same selection for a mean share.
+      =promtool= is not in the dev shell, but a real one was fetched for the review
+      (=nix build nixpkgs#prometheus.cli=, prometheus 3.5.0). =promtool test rules= over
+      synthetic series (a window in range, one beyond 24 h, hours with no unspent series,
+      a window past its reset at 0 h, a 5-hour window, and a weekly unspent series whose
+      hours exist only for the 5-hour window) reports SUCCESS (exit 0): weekly 0.75 and
+      rolling_5h 0.2, so the =and on (agent, account, window)= join neither mixes windows
+      nor counts a reading-less or past-reset account; a deliberately wrong expectation
+      (0.76) fails with exit 1. The scratch rule test was not committed; the committed rule
+      and its rule test are LSM6 in infra. The Rust test also evaluates the same selection
+      by hand over a real scrape (0.75 + 30 x 2 x 0.9).
+    - *Verification evidence (2026-11-16, repo dev shell via =just=, =CARGO_BUILD_JOBS=4
+      NEXTEST_TEST_THREADS=4=, one build at a time).*
+      - =just test-rust-package-focused llm-api-proxy -E 'binary(loss_metrics_export)'=:
+        exit 0, 3 tests run, 3 passed (the new test, LOSS-T-6's test and the
+        no-source test).
+      - LOSS-MUT-4 (the gauge reports =used= instead of =1 - used=, one line in
+        =render_at_risk=): the same command exit 100, 1 failed,
+        =test_at_risk_gauge_tracks_the_remaining_share=, "unspent of the read window:
+        0.25 != 0.75". Reverted; the file was restored from a copy taken before the
+        mutation and the focused run after it is green.
+      - Focused =loss_metrics_export= + =admin_surface=: exit 0, 15 tests run, 15 passed.
+      - =just test-rust-package llm-api-proxy=: exit 100, 1467 run, 1466 passed, 1 failed,
+        1 skipped. The failure is =t_a_granted_session_runs_the_broker_under_its_own_account=,
+        panicking at "the M18 isolation probe must be built alongside this test" (the probe
+        binary is not built by the recipe), the same failure LSM2's review reproduced on a
+        clean base. Review 2026-11-16: that run was exit 100, 1467 run, 1466 passed, 1
+        failed, 1 skipped (=a_held_claude_login_is_refreshed_on_the_proxy_for_two_devices_without_reuse=
+        failed once under load and passed on retry). The probe failure is environmental:
+        after =cargo build -p ah-credential-broker --bin ah-credential-broker-isolation-probe=
+        the same test passes (exit 0, 1 passed), and the test and the probe are untouched
+        by this change.
+      - =nix develop --command prek run --files <the six changed files>=: the first run
+        failed twice (rustfmt reformatted the test file, whitespace only; the milestone lint
+        rejected the status =implemented_awaiting_review=, now =in_progress=); the two
+        runs after the fixes exit 0 (clippy of the touched packages and dependents, rustfmt,
+        milestone lint, spec and SPDX hooks). The focused =loss_metrics_export= +
+        =admin_surface= run on this final tree: exit 0, 15 passed.
+      - Review 2026-11-16 mutations (each applied alone, =loss_metrics_export= run, then
+        reverted; the file hash after revert equals the pre-mutation hash): LOSS-MUT-4 exit
+        100 at "unspent of the read window: 0.25 != 0.75"; =hours_to_reset= not clamped at 0
+        exit 100 at "hours of a window past its reset: -7 != 0"; an absent reading emitting
+        0 instead of no series exit 100 at "a value was invented". Review focused run
+        (=loss_metrics_export=, =admin_surface=, =remote::observability=): exit 0, 20 passed.
+      - =just fmt-rust-check= cannot run from a plain =just= shell here (cargo-fmt not on
+        PATH, exit 1); formatting was checked through prek instead.
 
 ** LSM4: Cold Cache Loss in the proxy
    :PROPERTIES:
