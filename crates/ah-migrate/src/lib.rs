@@ -2902,11 +2902,32 @@ async fn run_product_migration(
         .await
         .map_err(|_| MigrationError::ProductConnection)?;
 
+    // `migrate_postgres_to_current` also runs the PostgreSQL data steps after
+    // the migrations, on this connection as this migration login and under
+    // the same advisory lock: conversions that lift FORCE row-level security,
+    // which the `dev` range check refuses inside a migration (today the
+    // recording generation backfill of FSA10b; docs/Database-Migrations.md,
+    // "Data steps on PostgreSQL"). They run before convergence, so on an
+    // established installation they find FORCE set and restore it.
     let operation = match phase {
         MigrationPhase::FullCurrent => ah_local_db::migrate_postgres_to_current(&pool).await,
     }
-    .map_err(|_| MigrationError::ProductMigration {
-        phase: phase.as_str(),
+    .map_err(|error| {
+        // The cause goes to the log only (this crate's logging contract,
+        // `platform_migration_failure`): it is a PostgreSQL diagnostic or the
+        // name of the failed data step, never the URL, because this pool
+        // disables statement logging and the error carries no DSN.
+        tracing::warn!(
+            component = "ah-migrate",
+            operation = "product_migration",
+            phase = phase.as_str(),
+            error = %error,
+            "product migration or one of its PostgreSQL data steps failed; the returned \
+             error stays redacted as MigrationError::ProductMigration"
+        );
+        MigrationError::ProductMigration {
+            phase: phase.as_str(),
+        }
     });
     let cleanup = close_privileged_product_pool(&pool).await;
 

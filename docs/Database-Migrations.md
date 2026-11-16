@@ -293,6 +293,37 @@ objects your migrations create may be changed and
 dropped freely. The exact list is in the spec. The authoritative description is
 [Database-Promotion-Gates.md § The range check](../specs/Database-Promotion-Gates.md#the-range-check).
 
+### Data steps on PostgreSQL
+
+A conversion of existing rows that has to lift FORCE row-level security on a
+hosted database does not fit in a migration: a converged hosted database
+forces row security on its tenant tables, the owner included, and the
+migration login matches none of their policies, so the conversion needs a
+`DO` block or an `ALTER TABLE .. NO FORCE`, which the range check refuses.
+Such a conversion is a **data step** instead: a function that
+`ah_local_db::migrate_postgres_to_current` runs after the PostgreSQL
+migrations, on the same connection and under the same advisory lock, before
+it returns. That is the product phase of `ah-migrate` on a hosted database and
+the migrating open path of a single-tenant PostgreSQL deployment, so no path
+returns a migrated database whose step has not run. A data step:
+
+- is idempotent: it selects only rows it has not converted, so every run
+  after the first changes nothing;
+- runs in one transaction, lifts FORCE only on a table that has it and sets
+  it again before the commit (the table lock is held to the commit, so no
+  other session sees the relaxed state, and a failure rolls FORCE back too);
+- logs how many rows it converted, and its failure fails the migration.
+
+The schema change stays in a migration. The steps, in order:
+
+1. `RecordingGenerations::backfill_postgres`: the sessions marked `imported`
+   whose recording generation is still `NULL` take their import's generation
+   ([Fleet-Session-Archive.md](../specs/Fleet-Session-Archive.md) §3
+   "Session properties"). Migration `20261107000100`, released before this
+   step existed, still makes the same conversion in a `DO` block; that block
+   stays until the DBISO-M10 flatten (rule 6), and the range check refuses
+   it until then.
+
 ### Running a development build
 
 A development build never touches the installed release's databases: it

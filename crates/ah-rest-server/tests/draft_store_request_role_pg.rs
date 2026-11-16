@@ -4780,3 +4780,367 @@ async fn hosted_session_search_is_masked_audited_and_budgeted_per_user() {
     drop(request_db);
     fixture.release().await;
 }
+
+/// Drops the restricted migration login of
+/// [`ah_migrate_converts_marked_sessions_under_the_restricted_migration_login`]
+/// after the hosted fixture (declared after this guard, so dropped before it)
+/// has dropped the database the login owns. Best effort while unwinding.
+struct MigrationLoginGuard {
+    admin_url: String,
+    role: String,
+    released: bool,
+}
+
+impl MigrationLoginGuard {
+    async fn release(&mut self) {
+        self.released = true;
+        drop_migration_login(&self.admin_url, &self.role).await;
+    }
+}
+
+impl Drop for MigrationLoginGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let (admin_url, role) = (self.admin_url.clone(), self.role.clone());
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build migration login cleanup runtime")
+                .block_on(drop_migration_login(&admin_url, &role));
+        })
+        .join();
+    }
+}
+
+async fn drop_migration_login(admin_url: &str, role: &str) {
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(admin_url)
+        .await
+        .expect("connect PostgreSQL cluster admin to drop the migration login");
+    sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {role}"))
+        .execute(&admin)
+        .await
+        .expect("drop the restricted migration login");
+    admin.close().await;
+}
+
+/// Every session's `(id, imported, recording_generation)`, by id, read by the
+/// cluster administrator (which row security does not bind).
+async fn recording_generation_properties(admin: &sqlx::PgPool) -> Vec<(String, i64, Option<i64>)> {
+    sqlx::query_as("SELECT id, imported::bigint, recording_generation FROM sessions ORDER BY id")
+        .fetch_all(admin)
+        .await
+        .expect("read the session properties")
+}
+
+/// `relforcerowsecurity` of `sessions` and `imported_sessions`, by name.
+async fn sessions_force_flags(admin: &sqlx::PgPool) -> Vec<(String, bool)> {
+    sqlx::query_as(
+        "SELECT relname::text, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid IN ('public.sessions'::regclass, 'public.imported_sessions'::regclass) \
+         ORDER BY relname",
+    )
+    .fetch_all(admin)
+    .await
+    .expect("read the FORCE flags")
+}
+
+/// FSA10b (`specs/Fleet-Session-Archive.md` §3 "Session properties"):
+/// `ah-migrate`'s product phase runs the data step
+/// `RecordingGenerations::backfill_postgres`, the forward path for converting
+/// sessions marked `imported` to `sessions.recording_generation`. The
+/// released migration `20261107000100_sessions_recording_generation`
+/// converts the rows it finds, and its compatibility trigger converts rows
+/// marked later; the step converts what neither saw.
+///
+/// The one-shot runs as a production-shaped migration login (CREATEROLE, not
+/// a superuser, no BYPASSRLS), the shape of the restricted-principal fixture
+/// of `ah-migrate-hosted`'s `migration_pg.rs`, so forced row-level security
+/// binds it: a negative control shows it reads no session while FORCE is
+/// set, so the conversion can only come from the step lifting FORCE.
+///
+/// * The database is converged first (the migration ran on it), then given
+///   sessions marked `imported` with the property `NULL`, written with
+///   triggers suppressed (`session_replication_role = replica`), as logical
+///   replication's apply and `pg_restore --disable-triggers` write rows: the
+///   compatibility trigger never runs for them, so only the step converts
+///   them.
+/// * The second run converts every marked session in both organizations
+///   with its import's generation, leaves the live session `NULL`, leaves a
+///   session already under generations at its own generation, and leaves
+///   FORCE set on both tables.
+/// * A third run changes nothing, even after an import row's generation
+///   moves: a converted session is never converted again.
+///
+/// No mocks: the real one-shot (`run_migration`) with the commercial hosted
+/// migrator, on a private database of the recipe's ephemeral PostgreSQL.
+#[tokio::test]
+async fn ah_migrate_converts_marked_sessions_under_the_restricted_migration_login() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "fsa10b-recording-generation-data-step",
+    );
+    sqlx::any::install_default_drivers();
+    let admin_url = required_postgres_url();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database_name = format!("ahfsa10b_{suffix}");
+    let migration_role = format!("ahfsa10b_migrate_{suffix}");
+    // `PgNames::with_suffix` names, so the shared fixture release accepts
+    // them, with the product catalog in `public` as production has it.
+    let mut names = PgNames::with_suffix(&suffix);
+    names.schema = "public".to_string();
+
+    let cluster_admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url)
+        .await
+        .expect("connect PostgreSQL cluster admin");
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {migration_role} LOGIN PASSWORD 'migrationpw' \
+           CREATEROLE NOSUPERUSER NOCREATEDB NOREPLICATION NOBYPASSRLS"
+    ))
+    .execute(&cluster_admin)
+    .await
+    .expect("create the production-shaped migration login");
+    let mut login_guard = MigrationLoginGuard {
+        admin_url: admin_url.clone(),
+        role: migration_role.clone(),
+        released: false,
+    };
+    sqlx::raw_sql(&format!(
+        "CREATE DATABASE {database_name} OWNER {migration_role}"
+    ))
+    .execute(&cluster_admin)
+    .await
+    .expect("create the migration-owned database");
+    cluster_admin.close().await;
+    let mut fixture = ah_platform_api::test_support::HostedFixture::with_database(
+        &std::env::temp_dir().join("ah-rest-server-test-logs"),
+        &admin_url,
+        &database_name,
+        &names,
+    );
+
+    // What the deployment provisions before the first `ah-migrate`: the
+    // platform roles, held by the migration login with SET but without
+    // INHERIT, and the crypto foundation.
+    let url = database_url(&admin_url, &database_name);
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect the cluster administrator to the fixture database");
+    sqlx::raw_sql(&format!(
+        "DO $bootstrap$ \
+         BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{crypto_executor}') THEN \
+             CREATE ROLE {crypto_executor} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB \
+               NOCREATEROLE NOREPLICATION; \
+           END IF; \
+         END $bootstrap$; \
+         CREATE ROLE {owner} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {request} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {worker} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {maintenance} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE \
+           NOREPLICATION; \
+         GRANT {owner} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {request} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {worker} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {maintenance} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {crypto_executor} TO {owner} WITH ADMIN FALSE, SET TRUE, INHERIT TRUE; \
+         CREATE SCHEMA IF NOT EXISTS {crypto_schema}; \
+         CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA {crypto_schema}; \
+         REVOKE ALL ON SCHEMA {crypto_schema} FROM PUBLIC; \
+         GRANT USAGE ON SCHEMA {crypto_schema} TO {crypto_executor}; \
+         REVOKE ALL ON FUNCTION {crypto_schema}.hmac(BYTEA, BYTEA, TEXT) FROM PUBLIC; \
+         GRANT EXECUTE ON FUNCTION {crypto_schema}.hmac(BYTEA, BYTEA, TEXT) TO {crypto_executor}",
+        crypto_executor = names.crypto_executor,
+        crypto_schema = names.crypto_schema,
+        owner = names.owner,
+        request = names.request,
+        worker = names.worker,
+        maintenance = names.maintenance,
+    ))
+    .execute(&admin)
+    .await
+    .expect("bootstrap the platform roles and the crypto foundation");
+
+    let restricted_url = {
+        let mut restricted = url::Url::parse(&url).expect("parse the fixture database URL");
+        restricted.set_username(&migration_role).expect("set the migration login");
+        restricted.set_password(Some("migrationpw")).expect("set its password");
+        restricted.to_string()
+    };
+    let config = || MigrationConfig {
+        migration_database_url: restricted_url.clone(),
+        org_context_key: ah_platform_api::test_support::org_context_key_for_tests(),
+        hosted_migrator: ah_platform_api::test_support::hosted_migrator_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+    run_migration(config())
+        .await
+        .expect("the restricted migration login migrates and converges a fresh database");
+
+    let login: (bool, bool) =
+        sqlx::query_as("SELECT rolsuper, rolbypassrls FROM pg_catalog.pg_roles WHERE rolname = $1")
+            .bind(&migration_role)
+            .fetch_one(&admin)
+            .await
+            .expect("read the migration login's attributes");
+    assert_eq!(
+        login,
+        (false, false),
+        "the one-shot runs as a login row security binds"
+    );
+    let forced = vec![
+        ("imported_sessions".to_string(), true),
+        ("sessions".to_string(), true),
+    ];
+    assert_eq!(
+        sessions_force_flags(&admin).await,
+        forced,
+        "a converged hosted database forces row security on both tables"
+    );
+
+    // Marked sessions that neither the migration's backfill nor the
+    // compatibility trigger saw.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    {
+        let mut seed = admin.begin().await.expect("begin the seed transaction");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("suppress triggers for the seed");
+        for (org, slug) in [(&org_a, "fsa10b-a"), (&org_b, "fsa10b-b")] {
+            sqlx::query(
+                "INSERT INTO orgs (id, name, slug, status, plan) \
+                 VALUES ($1::uuid, $2, $3, 'active', 'team')",
+            )
+            .bind(org)
+            .bind(format!("FSA10b {slug}"))
+            .bind(format!("{slug}-{suffix}"))
+            .execute(&mut *seed)
+            .await
+            .expect("seed an organization");
+        }
+        // (session, org, imported, its property, its import's generation)
+        let sessions = [
+            ("a-imported", &org_a, 1_i64, None, Some(3_i64)),
+            ("b-live", &org_a, 0, None, None),
+            ("c-imported-other-org", &org_b, 1, None, Some(2)),
+            ("d-already-converted", &org_a, 1, Some(5_i64), Some(1)),
+        ];
+        for (id, org, imported, generation, import_generation) in sessions {
+            sqlx::query(
+                "INSERT INTO sessions (id, org_id, status, started_at, imported, \
+                 recording_generation) \
+                 VALUES ($1, $2::uuid, 'completed', '2026-11-07T00:00:00Z', $3, $4)",
+            )
+            .bind(id)
+            .bind(org)
+            .bind(imported)
+            .bind(generation)
+            .execute(&mut *seed)
+            .await
+            .unwrap_or_else(|error| panic!("seed session {id}: {error}"));
+            if let Some(import_generation) = import_generation {
+                sqlx::query(
+                    "INSERT INTO imported_sessions (session_id, org_id, origin_node, agent, \
+                     native_session_id, converter_version, native_len, native_sha256, \
+                     imported_at, updated_at, recording_generation) \
+                     VALUES ($1, $2, 'exec-1', 'codex', $1, 1, 10, $3, 'now', 'now', $4)",
+                )
+                .bind(id)
+                .bind(org)
+                .bind("ab".repeat(32))
+                .bind(import_generation)
+                .execute(&mut *seed)
+                .await
+                .unwrap_or_else(|error| panic!("seed the import of {id}: {error}"));
+            }
+        }
+        seed.commit().await.expect("commit the seed");
+    }
+    let before = recording_generation_properties(&admin).await;
+    log.record(format_args!("before the step: {before:?}"));
+    assert_eq!(
+        before,
+        vec![
+            ("a-imported".to_string(), 1, None),
+            ("b-live".to_string(), 0, None),
+            ("c-imported-other-org".to_string(), 1, None),
+            ("d-already-converted".to_string(), 1, Some(5)),
+        ],
+        "negative control: no trigger converted the rows written as a replica"
+    );
+
+    // Negative control: under FORCE the migration login sees no session (or
+    // may not even evaluate the tenant policy), so only lifting FORCE lets
+    // the step convert anything.
+    let restricted = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&restricted_url)
+        .await
+        .expect("connect as the migration login");
+    let visible = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions")
+        .fetch_one(&restricted)
+        .await;
+    log.record(format_args!(
+        "migration login reads sessions under FORCE: {visible:?}"
+    ));
+    assert!(
+        !matches!(visible, Ok(count) if count > 0),
+        "FORCE binds the migration login: {visible:?}"
+    );
+    restricted.close().await;
+
+    run_migration(config())
+        .await
+        .expect("ah-migrate's product phase runs the data step as the migration login");
+    let converted = recording_generation_properties(&admin).await;
+    log.record(format_args!("after the step: {converted:?}"));
+    let expected = vec![
+        ("a-imported".to_string(), 1, Some(3)),
+        ("b-live".to_string(), 0, None),
+        ("c-imported-other-org".to_string(), 1, Some(2)),
+        ("d-already-converted".to_string(), 1, Some(5)),
+    ];
+    assert_eq!(
+        converted, expected,
+        "every marked session converts once, in every organization"
+    );
+    assert_eq!(
+        sessions_force_flags(&admin).await,
+        forced,
+        "the step sets FORCE again"
+    );
+
+    // Idempotence: a converted session is not recomputed from its import,
+    // even when the import's (retired) generation column moves.
+    sqlx::query("UPDATE imported_sessions SET recording_generation = 9 WHERE session_id = $1")
+        .bind("a-imported")
+        .execute(&admin)
+        .await
+        .expect("move the retired generation of an import");
+    run_migration(config()).await.expect("a third run of the one-shot");
+    assert_eq!(
+        recording_generation_properties(&admin).await,
+        expected,
+        "a second run of the step changes nothing"
+    );
+    assert_eq!(
+        sessions_force_flags(&admin).await,
+        forced,
+        "FORCE stays set"
+    );
+
+    admin.close().await;
+    fixture.release().await;
+    login_guard.release().await;
+}

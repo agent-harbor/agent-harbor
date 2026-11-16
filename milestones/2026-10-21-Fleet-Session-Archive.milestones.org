@@ -6593,7 +6593,7 @@ ah-cli =session_search_server=, =session_import_upload= and
 
 ** FSA10b: FSA10's hosted backfill moves into ah-migrate
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: FSA10
 :complexity: small
 :END:
@@ -6607,25 +6607,157 @@ copy moves out of the migration chain into =ah-migrate=, which runs with the
 rights to lift FORCE RLS; the schema migration only adds the column. No check
 is weakened.
 
+Operator decision (2026-11-16, Zahary Karadjov): the released migration
+=20261107000100= (in =v0.6.17= and the fleet pin) is not edited. FSA10b lands
+as the =ah-migrate= data step, the forward path for conversions; the
+range check's finding on the migration's =DO= block stays, recorded for the
+DBISO-M10 flatten (docs/Database-Migrations.md rule 6).
+
 *** Deliverables
-- [ ] Spec first (Fleet-Session-Archive.md §3 "Session properties" and §8,
+- [x] Spec first (Fleet-Session-Archive.md §3 "Session properties" and §8,
   docs/Database-Migrations.md if it lists data steps): the hosted backfill
   is an =ah-migrate= data step, idempotent, run once after the schema
-  migration; the §8 open question is closed.
-- [ ] The PostgreSQL migration only adds the column and its constraint, and
-  passes the =dev= range check run locally. The SQLite migration keeps its
-  backfill (covered by the approved exception); if the range check refuses
-  it, the same move applies to it.
-- [ ] The =ah-migrate= step converts every marked row exactly once, under the
+  migration; the §8 open question is closed. (As built it runs on every
+  =migrate_postgres_to_current= call and converts nothing after the first;
+  §8's question is replaced by the recorded finding below.)
+- [ ] SUPERSEDED by the operator's 2026-11-16 decision, not done: the
+  released migration keeps its =DO= block, which the range check refuses;
+  recorded as a finding for the DBISO-M10 flatten (§8). Nothing is
+  outstanding here. Original deliverable: the PostgreSQL migration only adds
+  the column and its constraint, and passes the =dev= range check run
+  locally. The SQLite migration keeps its backfill (covered by the approved
+  exception); if the range check refuses it, the same move applies to it.
+- [x] The =ah-migrate= step converts every marked row exactly once, under the
   real migration login rather than the superuser, so FORCE RLS is
   exercised. A test proves it on PostgreSQL, together with the step's
   idempotence and the restore of FORCE.
 
 *** Verification
-- test_name: the FSA10b ah-migrate step and the dev range check
-  description: The PostgreSQL migration passes the range check; ah-migrate converts marked rows under the migration login, idempotently
-  status: pending
+- test_name: just test-rust-package-focused ah-rest-server -E "binary(draft_store_request_role_pg)"
+  description: ah_migrate_converts_marked_sessions_under_the_restricted_migration_login (the one-shot under a CREATEROLE non-superuser login FORCE binds converts marked sessions the migration and its trigger never saw, in two organizations, leaves a live and an already converted one alone, restores FORCE, and a further run changes nothing)
+  status: passing 2026-11-16 (gpu-server-002): just test-rust-package-focused ah-rest-server --test draft_store_request_role_pg, 19 run, 19 passed; re-run at review, 19/19
+- test_name: just test-rust-package-focused ah-local-db -E "binary(sessions_recording_generation_migration)"
+  description: The migration converts on both dialects as released; on PostgreSQL the data step then changes nothing, converts a marked row written with triggers suppressed, restores FORCE where set, and converts nothing on a second run
+  status: passing 2026-11-16: just test-rust-package-focused ah-local-db --test sessions_recording_generation_migration --test migration_policy, 5 run, 5 passed; re-run at review, 5/5
 
+*** Implementation Details
+Implemented 2026-11-13, revised 2026-11-16 after the operator's decision, on
+the session-archive branch; reviewed and landed on =agents= 2026-11-16.
+
+What changed:
+- The migration =20261107000100_sessions_recording_generation= (both
+  dialects), its manifest line and =MIGRATION_CHECKSUM_MANIFEST_SHA384= are
+  exactly as committed. A 2026-11-13 version of this work removed the =DO=
+  block from the released PostgreSQL file; that edit was reverted on the
+  operator's 2026-11-16 decision (the release-tag check flagged it against
+  =v0.6.17=).
+- No new migration: the column, its =CHECK=, the compatibility trigger and
+  the backfill already exist in =20261107000100=; FSA10b needs no further
+  schema change.
+- The data step =RecordingGenerations::backfill_postgres=
+  (=crates/ah-local-db/src/recording_generations.rs=): in one transaction it
+  reads =relforcerowsecurity= of =sessions= and =imported_sessions=, issues
+  =NO FORCE= only on a table that has it, runs the migration's =UPDATE=
+  restricted to =recording_generation IS NULL= (which makes it idempotent),
+  sets FORCE again and commits; returns the converted count. Where the
+  migration's =DO= block or the compatibility trigger already converted a
+  row it changes nothing; it converts a marked row neither saw, such as one
+  written with triggers suppressed (=session_replication_role = replica=:
+  logical replication's apply, =pg_restore --disable-triggers=).
+- Registration and ordering: =migrate_postgres_to_current=
+  (=crates/ah-local-db/src/connection.rs=) runs =run_postgres_data_steps=
+  (the ordered list of PostgreSQL data steps, one today) after the
+  migrations, on the migration connection and under the migration advisory
+  lock, before it returns. =ah-migrate='s product phase
+  (=run_product_migration=, before both convergence passes) and the
+  migrating open paths both go through it. =ah-migrate= had no data-step
+  registry to follow: its one earlier data pass,
+  =adopt_unowned_resource_branches=, is a function in the convergence
+  transaction, idempotent by its predicate and without a marker; this step
+  has the same shape.
+- Logging: the step logs =step = recording_generation_backfill= with the
+  converted count at =info= (=debug= when it converts nothing, since the
+  open paths run it on every open); a failure names the step.
+  =run_product_migration= now logs the cause of a product migration failure
+  (it discarded it), redacted from the returned error as the crate's
+  logging contract requires.
+
+Spec amendments (agent-made, under the operator's decisions of 2026-11-12
+and 2026-11-16):
+- Fleet-Session-Archive.md §3 "Session properties": the migration item keeps
+  its backfill on both dialects and says the PostgreSQL =DO= block is
+  released and not edited (§8); a new item describes the data step as the
+  forward path (where it runs, which login, idempotence, what it converts
+  that the migration and trigger do not, the FORCE lift and restore, the
+  failure order). Why: the operator's decisions.
+- §8: the open question on promoting =20261107000100= is replaced by a known
+  finding: the range check refuses its PostgreSQL =DO= block (and its SQLite
+  backfill =UPDATE= until DBISO-M10's carve-out); the migration is not
+  edited (rule 6, released in =v0.6.17=), so the =DO= block is a finding for
+  the DBISO-M10 flatten, not fixed. Why: the 2026-11-16 decision.
+- docs/Database-Migrations.md: new subsection "Data steps on PostgreSQL"
+  (what a data step is, where it runs, its idempotence, transaction, FORCE
+  and logging rules, and the list of steps, noting the released =DO= block
+  that stays until the flatten). The document listed no data steps before.
+
+Range check (on a temporary commit object of the tree, no branch moved:
+=python3 scripts/hooks/check-migrations-append-only.py --range origin/dev..<tree> --target origin/dev=,
+=origin/dev= at =d99fdcbdc64f=): 19 findings. Two are =20261107000100=, both
+known and not fixed: the PostgreSQL =DO ? ...= outside the allow-list (for
+the DBISO-M10 flatten) and the SQLite backfill =UPDATE= (the rule 3
+carve-out the check implements from DBISO-M10). The other 17 are earlier
+migrations on =agents= that FSA10's review listed. The release-tag check
+(=--release-tags <tree> --remote origin=): 0 findings over 14 tags.
+
+Tests (gpu-server-002, the recipes' ephemeral PostgreSQL,
+=CARGO_BUILD_JOBS=8=, cargo target =~/.cache/ah/cargo-target/7d64fb6bf828202b=):
+- New: =ah-rest-server= =draft_store_request_role_pg=
+  =ah_migrate_converts_marked_sessions_under_the_restricted_migration_login=:
+  a CREATEROLE, non-superuser, non-BYPASSRLS migration login runs
+  =run_migration= three times; between the first and second run the
+  administrator writes marked sessions with triggers suppressed (=replica=),
+  in two organizations, which neither the migration nor the trigger
+  converts; a negative control shows the login reads no session under
+  FORCE. The second run converts them (3 and 2), leaves a live session
+  =NULL= and an already converted one at 5, FORCE still set; after an
+  import's retired generation moves, the third run changes nothing.
+  Passed 2026-11-13 (its body is unchanged since; only comments and the
+  negative control's message changed on 2026-11-16); passes again
+  2026-11-16 (below).
+- Updated: =ah-local-db= =sessions_recording_generation_migration.rs=: the
+  FSA10 test as committed (the migration converts on both dialects), plus
+  =exercise_data_step= on PostgreSQL: the step converts 0 after the
+  migration, converts a marked row written with triggers suppressed (to its
+  import's generation 4), restores FORCE exactly where set, and converts 0
+  on a second run.
+- 2026-11-13 runs, against the earlier split (the migration without its
+  =DO= block; the data step code is unchanged since): =ah-local-db= full
+  package 787 run, 786 passed (=sds3_key_logging= aborted at exit with
+  =double free or corruption=, unrelated, 3 re-runs alone pass);
+  =ah-migrate= 7/7; =ah-rest-server= (=draft_store_request_role_pg=,
+  =hosted_boot_pg=, =hosted_rls_boot=, =session_import_api=, without the
+  overflowing test) 120/120; the falsifying mutation (no FORCE restore)
+  failed the ah-local-db test.
+- Pre-existing failure found:
+  =hosted_boot_pg::rest_server_agent_execution_routes_stay_reachable=
+  overflows its stack on the unmodified tree too (checked with =git stash=)
+  and, aborting before its fixture release, fails every later hosted test
+  in the cluster; recorded in
+  =issues/2026-11-13-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org=.
+- 2026-11-16, on the final tree (=CARGO_BUILD_JOBS=4= after the operator's
+  disk rule; each binary built alone with =--test=):
+  =just test-rust-package-focused ah-local-db --test sessions_recording_generation_migration --test migration_policy=:
+  5/5 (the migration manifest pin unchanged);
+  =just test-rust-package-focused ah-migrate --lib=: 7/7;
+  =just test-rust-package-focused ah-rest-server --test draft_store_request_role_pg=:
+  19/19, the new test included.
+  =cargo clippy -p ah-local-db -p ah-migrate -p ah-rest-server --lib --test draft_store_request_role_pg --test sessions_recording_generation_migration -- -D warnings=:
+  clean. =prek run --files= on the changed files with =SKIP=clippy= (clippy
+  run as above): every hook passes, =milestone-lint= included.
+  Not re-run on 2026-11-16: the full =ah-local-db= package and the
+  =hosted_boot_pg=, =hosted_rls_boot= and =session_import_api= binaries
+  (their code paths are unchanged since the 2026-11-13 runs; the full
+  package was left out to keep the build small under the disk limit).
 ** FSA12: Tenant-scoped personal chat history
 :PROPERTIES:
 :status: planned
