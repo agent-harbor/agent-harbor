@@ -49,3 +49,19 @@
   Excluding the test (=- test(=rest_server_agent_execution_routes_stay_reachable)=)
   lets every other =hosted_boot_pg= and =hosted_rls_boot= test run on its own
   fixture.
+
+* Additional evidence, 2026-11-16 (=origin/agents= =5176e8f358=)
+
+  Two more tests of the same class overflow on an unmodified
+  =origin/agents= =5176e8f358=, each run alone with =--test-threads 1=
+  (Public-Telemetry-Badges M3 review of the =chat_org_installs= port, whose
+  changes were stashed for the run):
+  =hosted_boot_pg::hosted_operation_progress_driver_acts_under_rls_and_refuses_integrations=
+  (=SIGABRT= after about 141 s, "has overflowed its stack") and
+  =tenant_isolation::test_agentharborfs_routes_are_isolated_by_authenticated_tenant=
+  (=SIGABRT= after about 12 s). In a run of =hosted_boot_pg= and
+  =hosted_rls_boot= with =--test-threads 8=, the first one's abort left the
+  shared crypto executor role drifted and failed the 59 hosted tests after it
+  with =PlatformMigration= ("shared crypto executor role privileges or
+  membership drifted"), the cascade described above and in
+  =issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=.

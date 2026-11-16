@@ -21,6 +21,15 @@ machines that produced it:
 - **Idle hosts.** `IdleThreshold` is the definition of "idle" the plan's rule
   "discard runs taken under load" needs (README.md, "Measurement
   validity"). Runs outside it are rejected and run again.
+- **Cloud talkers.** A talker reached over a cloud API (`CLOUD_TALKERS`:
+  Gemini Live, VMP-M8) has no host of ours to measure and no client count
+  to read: the API serves its own clients and the conductor is the only
+  client of its session. A run on one records `cloud_talker()` where the
+  talker host's load and the talker's health would be. Only a run whose
+  configuration declares a cloud talker (`cloud_spec_of`) is spared the
+  talker-host and client conditions, and it must carry that talker's
+  records (`cloud_reasons`); a cloud record in any other run counts for
+  nothing. The conductor host's conditions are unchanged.
 - **A clean talker.** When a run exhausts the talker's GPU memory (the
   8000-token context cases do), the talker is left short of memory, and a
   later run hits CUDA OOM too: the talker recovers (`oom_recovery`), rebuilds
@@ -137,6 +146,48 @@ def talker_health(talker_url: str, timeout: float = 5) -> dict:
         return {"error": f"HTTP {e.code} (no /health: an older talker?)", "up": True}
     except (OSError, ValueError) as e:
         return {"error": str(e) or type(e).__name__}
+
+
+# --------------------------------------------------------------------------
+# cloud talkers
+# --------------------------------------------------------------------------
+
+# The conductor's --talker specs that name a cloud API (../conductor/talkers.py
+# make_talker), each with the API host recorded in place of a talker host.
+CLOUD_TALKERS = {"gemini": "generativelanguage.googleapis.com"}
+
+
+def cloud_talker(spec: str) -> dict:
+    """What a run on a cloud talker records where a talker host's load and the
+    talker's GET /health would be: which API it was, and when."""
+    if spec not in CLOUD_TALKERS:
+        raise ValueError(f"not a cloud talker: {spec!r} (one of {', '.join(CLOUD_TALKERS)})")
+    return {"cloud": spec, "host": CLOUD_TALKERS[spec], "at": round(time.time(), 3)}
+
+
+def is_cloud(snap) -> bool:
+    """A record `cloud_talker()` wrote (a known API and its host, nothing else claimed)."""
+    return (isinstance(snap, dict) and snap.get("cloud") in CLOUD_TALKERS
+            and snap.get("host") == CLOUD_TALKERS[snap["cloud"]])
+
+
+def cloud_spec_of(run: dict) -> str | None:
+    """The cloud talker a run declares, from its configuration (bench.py's
+    `config.path`, which chose the conductor's --talker), else None. Only
+    a run that declares one is judged as a cloud run: a cloud record in a
+    gpu run's talker fields proves nothing about that run and leaves its
+    talker-host and client checks in force (they then fail)."""
+    path = (run.get("config") or {}).get("path")
+    return path if path in CLOUD_TALKERS else None
+
+
+def cloud_reasons(run: dict, spec: str) -> list[str]:
+    """A run that declares cloud talker `spec` must carry that talker's
+    `cloud_talker()` record in place of the talker host's load before and
+    after and of the talker's health."""
+    return [f"cloud talker {spec}: {field} is not its record ({run.get(field)})"
+            for field in ("server_before", "server_after", "talker_health_before")
+            if not (is_cloud(run.get(field)) and run[field]["cloud"] == spec)]
 
 
 # --------------------------------------------------------------------------
@@ -338,10 +389,16 @@ class IdleThreshold:
             out.append(f"conductor exit {bench.get('rc')}")
         out += self.host_reasons(bench.get("load_before"), "before")
         out += self.host_reasons(bench.get("load_after"), "after")
-        out += self.server_reasons(bench.get("server_before"), "before", check_gpu=True)
-        out += self.server_reasons(bench.get("server_after"), "after", check_gpu=False)
         meta = meta or {}
-        out += self.talker_reasons(bench.get("talker_health_before"), meta.get("talker_clients_max"))
+        spec = cloud_spec_of(bench)
+        if spec is not None:
+            # A cloud talker: no talker host and no client count (the module
+            # docstring), so only its records are checked.
+            out += cloud_reasons(bench, spec)
+        else:
+            out += self.server_reasons(bench.get("server_before"), "before", check_gpu=True)
+            out += self.server_reasons(bench.get("server_after"), "after", check_gpu=False)
+            out += self.talker_reasons(bench.get("talker_health_before"), meta.get("talker_clients_max"))
         out += self.feed_lag_reasons(meta.get("feed_lag_max"))
         out += self.recovery_reasons(bench.get("talker_recovery"))
         return out
@@ -359,9 +416,15 @@ class IdleThreshold:
         idle host never stops a bench: a busy one only makes it wait."""
         return []
 
-    def ready_reasons(self, host: dict, server: dict, health: dict) -> list[str]:
-        """Why a run should not start now (empty: start it)."""
-        out = self.host_reasons(host, "now") + self.server_reasons(server, "now", check_gpu=True)
+    def ready_reasons(self, host: dict, server: dict, health: dict, cloud: str | None = None) -> list[str]:
+        """Why a run should not start now (empty: start it). `cloud`: the run
+        goes to that cloud talker, so `server` and `health` must be its
+        `cloud_talker()` records and nothing else of the talker is checked."""
+        out = self.host_reasons(host, "now")
+        if cloud is not None:
+            return out + cloud_reasons({"server_before": server, "server_after": server,
+                                        "talker_health_before": health}, cloud)
+        out += self.server_reasons(server, "now", check_gpu=True)
         if "clients" not in health:
             out.append(f"talker health: {health.get('error')}")
         elif health["clients"] != 0:
