@@ -418,3 +418,63 @@ fn tokens_are_estimated_from_bytes() {
     assert_eq!(estimate_tokens("abcd"), 1);
     assert_eq!(estimate_tokens("abcde"), 2);
 }
+
+/// A mechanism that feeds a baseline item by item (the proxy-fed baseline)
+/// sends the start and then each item: together they must be the seed, byte
+/// for byte, and each item exactly what the seed renders for it, across a
+/// restart that keeps entries and folds deltas.
+#[test]
+fn the_start_and_the_journal_items_are_the_seed() {
+    let journal = vec![
+        entry(0, 20),
+        delta(
+            DeltaKind::WorkspaceIndex,
+            ".ah/workspace-index.md",
+            "+v2",
+            Some("index v2"),
+        ),
+        entry(1, 20),
+        delta(
+            DeltaKind::Behavior,
+            ".ah/manager/b.md",
+            "+new",
+            Some("new guide"),
+        ),
+        entry(2, 20),
+        delta(DeltaKind::Behavior, "AGENTS.md", "+after", Some("rules v3")),
+    ];
+    let sizes: Vec<usize> = journal.iter().map(item_bytes).collect();
+    let window = window(
+        bytes_to_tokens(sizes[..4].iter().sum()),
+        bytes_to_tokens(sizes[2] + sizes[4]),
+    );
+    let source = source(journal);
+    let seed = build_seed(&source, window);
+    assert!(seed.start().ends_with("# Manager journal\n\n"));
+    assert!(!seed.start().contains("entry-"));
+    let items: Vec<&str> = seed.journal_items().collect();
+    let expected: Vec<String> = seed
+        .plan
+        .journal_part(&source.journal)
+        .into_iter()
+        .map(|item| {
+            let mut rendered = String::new();
+            render_item(&mut rendered, item);
+            rendered
+        })
+        .collect();
+    assert_eq!(items, expected);
+    assert_eq!(
+        items.len(),
+        3,
+        "entry 1, entry 2 and the delta after the fold"
+    );
+    assert_eq!(format!("{}{}", seed.start(), items.concat()), seed.text);
+}
+
+#[test]
+fn an_empty_journal_part_is_all_start() {
+    let seed = build_seed(&source(Vec::new()), JournalWindow::default());
+    assert_eq!(seed.start(), seed.text);
+    assert_eq!(seed.journal_items().count(), 0);
+}

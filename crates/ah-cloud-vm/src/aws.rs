@@ -1293,6 +1293,7 @@ fn parse_images(body: &str) -> Result<Vec<Ec2Image>, VmError> {
                     root_device_name: child_text(item, "rootDeviceName"),
                     architecture: child_text(item, "architecture"),
                     creation_date: child_text(item, "creationDate"),
+                    deprecation_time: child_text(item, "deprecationTime"),
                     tags,
                 });
             }

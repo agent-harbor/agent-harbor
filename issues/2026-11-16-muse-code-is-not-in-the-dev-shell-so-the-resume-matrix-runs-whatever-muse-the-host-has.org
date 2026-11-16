@@ -1,0 +1,46 @@
+#+TITLE: Muse Code is not in the dev shell, so the native resume matrix runs whatever =muse= the host has
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 1c320ce1b7 (the M2 P7 tree of the Agent Session Supervision plan)
+  :area: nix/agent-versions.nix, nix/package-sets/tools.nix, tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs (the Muse native-id cell), crates/ah-recovery-capability/src/registry.rs (=muse_native_1_4_14=)
+  :END:
+
+* Observed
+
+  The agent-harbor flake's dev shell pins every agent the native resume
+  history matrix runs except Muse Code. Inside =nix develop= on 2026-11-16,
+  =command -v= resolved claude, codex, gemini, goose, opencode, qwen, grok,
+  copilot, cursor-agent and agy to their own =/nix/store/...= packages, but
+  =muse= to =~/.nix-profile/bin/muse=, the host user's own profile (Muse
+  Code 1.4.14, =1.4.14-R7309.1=). Neither =nix/agent-versions.nix= nor any
+  other file under =nix/= or =flake.nix= names Muse.
+
+  The Muse native-id cell of =test_session_supervision_native_resume_history_matrix=
+  probes and runs the first =muse= on =PATH=. On this host it passed on
+  1.4.14, and the registry entry =muse/native_cli@1.4.14= is Supported on that
+  evidence (M2 P7). On a host without Muse in its profile, the cell has no
+  binary and fails. On a host with another version, the probed version falls
+  outside the tested range and the cell fails as =version_outside_range=.
+  Either way the cell's result depends on the host, not on the tree.
+
+* Expected
+
+  Not specified. No spec says which binaries the matrix may run. The other
+  cells use binaries that =nix/agent-versions.nix= pins, and the M2 plan's
+  matrix entry treats each cell's binary as the dev shell's.
+
+  Proposed: package Muse Code in the dev shell the way Grok and Cursor are
+  packaged (a per-version fixed-output entry in =nix/agent-versions.nix= and
+  its package set), at 1.4.14, so the matrix's Muse cell runs a pinned binary.
+  Until then, the matrix entry's evidence and the Muse entry's sources say
+  where the binary came from.
+
+* Related
+
+  - [[file:2026-10-17-ah-credentials-has-no-provider-for-muse-code.org]]:
+    another gap in Agent Harbor's Muse support.
+  - Search: =grep -ril muse issues/= on origin/agents (2026-11-16) found six
+    issues that mention Muse, none about its packaging.

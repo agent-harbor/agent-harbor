@@ -49,7 +49,7 @@ for that workspace only.
 `--non-interactive`, `--defaults` and `--manager-name <NAME>` (☐ planned,
 MN-Q15, decided 2026-11-04 by Zahary Karadjov; the details below beyond that
 answer's words, from the user scope to the usage error, were written
-2026-11-05 and await the operator's review): `voice.desktop.leader` has no
+2026-11-05 and approved 2026-11-15 by Zahary Karadjov): `voice.desktop.leader` has no
 configuration default, and the naming step's default selection (MN-Q18) is
 saved only when a person confirms it, so a run without a person to answer
 never writes a name of its own choosing. Without

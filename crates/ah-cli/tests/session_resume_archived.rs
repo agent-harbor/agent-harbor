@@ -1042,7 +1042,7 @@ fn resume_ahr_writes_structured_context_files_and_launches_nothing() {
     let out = env.root.join("structured");
     std::fs::create_dir_all(&out).expect("out dir");
     let before = env.written_files();
-    for agent in ["goose", "opencode", "gemini", "qwen", "grok"] {
+    for agent in ["goose", "opencode", "gemini", "qwen"] {
         // One directory each: several of them keep the source's session ID.
         let out = out.join(agent);
         std::fs::create_dir_all(&out).expect("agent out dir");
@@ -1104,6 +1104,104 @@ fn resume_ahr_writes_structured_context_files_and_launches_nothing() {
     );
 }
 
+/// Grok Build's import is `native` (`specs/Agent-Session-Supervision.md`
+/// §7.3, the operator's provisional decision of 2026-11-15): the session is
+/// installed in its own store, `$GROK_HOME` (here the temporary `HOME`'s
+/// `.grok`), under a fresh UUIDv7, with its `summary.json`, and nothing
+/// else is written; it is not launched, its resume command is printed, and
+/// `--output` and the launch flags are refused. No index exists yet, so none
+/// is created (Grok builds it from the session directories when it starts).
+#[test]
+fn resume_ahr_installs_grok_natively_and_launches_nothing() {
+    let env = Env::new();
+    let mut log = FailureLog::new(SUITE, "resume-ahr-grok");
+    let (_, ahr, _) = import_fixture(&env, &mut log);
+    let ahr = ahr.to_str().expect("utf-8").to_string();
+    let grok_home = env.home.join(".grok");
+    let before = env.written_files();
+    let output = env.ah(
+        &mut log,
+        "grok",
+        &["--json", "session", "resume-ahr", &ahr, "--agent", "grok"],
+        &path_with(None),
+        &[],
+    );
+    assert!(output.status.success(), "{}", combined(&output));
+    let result = stdout_json(&output);
+    assert_eq!(result["mode"], "native");
+    assert_eq!(result["installed"], true);
+    assert!(result["run"].is_null(), "nothing launched");
+    let id = result["native_session_id"].as_str().expect("session id");
+    let parsed = uuid::Uuid::parse_str(id).expect("a UUID");
+    assert_eq!(
+        parsed.get_version_num(),
+        7,
+        "Grok names sessions by UUIDv7s"
+    );
+    let path = PathBuf::from(result["path"].as_str().expect("path"));
+    assert_eq!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("chat_history.jsonl")
+    );
+    let session_dir = path.parent().expect("session dir");
+    assert_eq!(
+        session_dir.file_name().and_then(|name| name.to_str()),
+        Some(id)
+    );
+    assert!(
+        session_dir.starts_with(grok_home.join("sessions")),
+        "installed in Grok's own store: {}",
+        path.display()
+    );
+    let summary: Value = serde_json::from_slice(
+        &std::fs::read(session_dir.join("summary.json")).expect("summary.json"),
+    )
+    .expect("summary JSON");
+    assert_eq!(summary["info"]["id"], id);
+    let command = result["resume_command"].as_str().expect("a resume command");
+    assert!(
+        command.contains(&format!("grok --resume {id}")),
+        "{command}"
+    );
+    assert!(
+        !grok_home.join("sessions").join("session_search.sqlite").exists(),
+        "no index is created"
+    );
+    let mut written: Vec<PathBuf> = env.written_files().difference(&before).cloned().collect();
+    written.sort();
+    let relative = session_dir.strip_prefix(&env.root).expect("under the test root");
+    assert_eq!(
+        written,
+        vec![
+            relative.join("chat_history.jsonl"),
+            relative.join("summary.json")
+        ],
+        "only the session's directory is written"
+    );
+    for (label, extra) in [
+        ("grok-prompt", vec!["--prompt", "go on"]),
+        (
+            "grok-output",
+            vec!["--output", env.root.to_str().expect("utf-8")],
+        ),
+    ] {
+        let mut args = vec!["session", "resume-ahr", ahr.as_str(), "--agent", "grok"];
+        args.extend(extra);
+        let output = env.ah(&mut log, label, &args, &path_with(None), &[]);
+        assert!(!output.status.success(), "{label}");
+        let text = combined(&output);
+        assert!(
+            text.contains("not launched") || text.contains("installed in its own store"),
+            "{label}: {text}"
+        );
+    }
+    assert_eq!(
+        env.written_files().difference(&before).count(),
+        2,
+        "a refused import writes nothing"
+    );
+}
+
 /// Agents that cannot continue anything a writer produces are refused before
 /// anything is written, naming those that can.
 #[test]
@@ -1129,7 +1227,10 @@ fn resume_ahr_refuses_agents_without_a_capability() {
         assert!(!output.status.success(), "{agent}");
         let text = combined(&output);
         assert!(text.contains("cannot resume an AHR"), "{agent}: {text}");
-        assert!(text.contains("claude-code or codex"), "{agent}: {text}");
+        assert!(
+            text.contains("claude-code, codex or grok"),
+            "{agent}: {text}"
+        );
     }
     assert_eq!(env.written_files(), before);
 }

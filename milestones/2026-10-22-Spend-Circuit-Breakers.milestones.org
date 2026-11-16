@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 waits on operator approval of its six Spec Changes entries (all approval: pending), and on the operator's decision whether an SDK token reaches the team-owned sub-sessions of its own task (see M4 Outstanding Tasks); M3 waits on approval of its ah-spend-gate entry. M5 depends on M3 and M4, both partially_completed pending those approvals, so it does not start until they are completed.
-  :last_updated: 2026-11-15
+  :next_steps: M3 and M4 are completed (their Spec Changes entries approved 2026-11-15 by the operator, relayed by fm-mgr). M5 is next.
+  :last_updated: 2026-11-16
   :current_milestone: M5
   :manager: @fm-mgr
   :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
@@ -264,7 +264,7 @@
 
 ** M3: Real-Time Proxy Turn Gate & Post-Turn Settlement in llm-api-proxy and ah-active-proxy
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M2
    :END:
 
@@ -325,11 +325,11 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 1 (crate placement, not named in Key Source Files)
       summary: The turn gate and settlement live in a new crate, ah-spend-gate (crates/ah-spend-gate), which the spec does not list. It wraps SpendEnforcer::check_turn_admission and commit_turn_spend and SpendLedgerStore for the proxies. No spec text was edited.
-      commits: uncommitted (working tree on spend-otel at 2883ed40b04)
-      approval: pending
+      commits: 3d76f9c5ded
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
 
 *** Outstanding Tasks
-    - Operator approval of the ah-spend-gate Spec Changes entry (approval: pending). The M3 deliverables and both Verification entries are complete; the status stays partially_completed until that entry is approved, after which it moves to completed.
+    - [X] Operator approval of the ah-spend-gate Spec Changes entry: approved 2026-11-15 by operator (relayed by fm-mgr).
 
 *** Key Source Files
     - =crates/llm-api-proxy/src/proxy.rs= — pre-turn spend gate and post-turn settlement on base-URL proxy routes
@@ -344,7 +344,7 @@
 
 ** M4: Manager Agent & Task Orchestration SDK Dispatch Gate and Soft Warnings
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M2 M3
    :END:
 
@@ -397,7 +397,7 @@
       - =spend.rs= (new): =spend_warning_notice=, =with_spend_warning=, =spend_warning_event= (=SessionEvent::SpendWarning=), the =DispatchAdmitter= trait and =LedgerDispatchAdmitter=. =ManagerAgentToolRegistry::set_dispatch_admitter= admits every registry tool call before it runs, and a refusal is =ToolError::BudgetExhausted=.
     - =PausedByBudget= is not part of M4. Running siblings finish their current turn: they are not stopped, and the turn gate (M3) refuses their next one. Their transition to =PausedByBudget= and the consolidated approval item land in M5, as the Spec Changes entry for Boundary 2 item 3 records.
     - =specs/Task-Orchestration-SDK.md= §"Spend budget" now points to the three enrichment fields that =Spend-Circuit-Breakers.md= defines.
-    - In the department case of =a_hierarchical_trip_defers_pending_graph_nodes_while_running_siblings_finish= the running sibling does not submit a result. An SDK token's team refinement is organization-level (=middleware/tenant.rs=), so the selected-team gate on session routes answers =404= for a session of a team-owned task, this task's own included. That behaviour predates M4 and is an open operator decision (Outstanding Tasks). The deliverable does not depend on it: the case still asserts that the node that fits runs, that the refused and pending nodes are deferred with =budget_exhausted= and no session, that the running sibling is not stopped and finishes, and that nothing starts after the pause.
+    - In the department case of =a_hierarchical_trip_defers_pending_graph_nodes_while_running_siblings_finish= the running sibling does not submit a result. An SDK token's team refinement is organization-level (=middleware/tenant.rs=), so the selected-team gate on session routes answers =404= for a session of a team-owned task, this task's own included. That behaviour predates M4 and is recorded as an open issue awaiting the operator's decision (=issues/2026-11-16-an-sdk-token-cannot-reach-the-team-owned-sub-sessions-of-its-own-task.org=). The deliverable does not depend on it: the case still asserts that the node that fits runs, that the refused and pending nodes are deferred with =budget_exhausted= and no session, that the running sibling is not stopped and finishes, and that nothing starts after the pause.
     - An =ask= and a Manager turn are weighed with their estimate at admission but hold no reservation while they run: an ask is recorded as a finished session once answered, and a Manager turn is not a sub-session.
     - =crates/ah-spend-gate/tests/spend_gate.rs= =active_warning_reports_the_most_used_scope_in_its_soft_band_only= pins the soft band's edges (79.99% no warning, 80% a warning, the hard threshold a refusal and not a warning), the choice of the most used scope and the remainders.
     - =crates/ah-rest-server/src/error.rs=: =ServerError::BudgetExhausted= now holds a =Box<BudgetRefusal>=. The refusal's four new fields (=scope=, =window=, =limit=, =spent=) made it 160 bytes, the largest variant. Every =ServerResult= temporary in the debug-build handler poll frames grew with it. That pushed two =ah-rest-server= tests that pass on =origin/agents= past their 2 MiB test-thread stack: =ep1_session_repository_layer test_task_repository_reaches_session_configuration= and =tenant_isolation test_single_user_mock_namespaces_partition_created_sessions=. A gdb frame walk placed the overflow on the =POST /api/v1/tasks= path, where =create_task_from_body='s frame is 470 KB. Boxed, =ServerError= is 96 bytes, and both tests pass. =error::tests::the_budget_refusal_does_not_set_the_size_of_server_error= pins this.
@@ -407,36 +407,36 @@
       sections: Boundary 2 item 1 (check_dispatch_admission, "The check, exactly")
       summary: The spec named only check_dispatch_admission(scope, role_reservation). It now gives the signature (&self, &DispatchScope, &RoleReservation) -> DispatchAdmission, with DispatchScope carrying the committed and reserved ScopeSpend rows, and gives the exact integer rule committed + reserved + required <= cap x hard_limit_percent / 100. The signature must be confirmed before templates-saas depends on it.
       commits: 01cf7e2a095
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 2 item 1 ("The scopes a dispatch is weighed against", "Which reservations count")
       summary: The spec did not say which windows a dispatch is checked against or whose reservations count. It now says: the org's calendar windows, the campaign's per_campaign window, and the calendar and per_campaign windows of the campaign's department (its task's owning team, keyed by the team's slug) and of the work's role. The per_branch caps of the role, the department and the org default apply to the new branch. Reservations are held by every unfinished sub-session that a dispatch admitted, anywhere in the organization, as estimate - spent floored at zero, against the org, role and department calendar windows. A reservation counts against per_campaign caps only within its own campaign. An ask and a Manager turn are weighed with their estimate at admission but hold no reservation while they run. Admission is serialized per organization by an in-process lock.
       commits: 01cf7e2a095
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 2 item 1 ("A Manager turn")
       summary: The spec did not say how a Manager turn is gated. It now says: the server's evaluation scheduler admits every Manager turn as a manager-role dispatch into the evaluated session's campaign. The turn needs the manager role's token estimate and no USD. A refusal defers the evaluation with budget_exhausted, the Manager is not asked and nothing is delivered. The DispatchAdmitter trait is the gate, and a ManagerAgentToolRegistry given one admits every tool call before the tool runs.
       commits: 01cf7e2a095
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md, specs/Task-Orchestration-SDK.md
       sections: Spend-Circuit-Breakers.md Boundary 2 item 2; Task-Orchestration-SDK.md "Spend budget"
       summary: The spec listed only the warning's fields. It now says: the warning is the most used scope-window at or above its soft_warn_percent and below its hard threshold, and the notice is the last section of the Manager's decision prompt, under "# Spend notice", so the cache prefix is unchanged. sdk.budget() adds scopes (one { scope, window, sessionId?, unit, limit, spent, reserved, usedPercent, status } row per configured cap and per in-flight branch), warning (or null) and cache ({ cacheReadTokens, cacheWriteTokens, uncachedInputTokens, hitRatio }) beside the task-level snapshot. Task-Orchestration-SDK.md now points to these fields.
       commits: 01cf7e2a095
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 2 item 3 (campaign-wide coordination, "What pauses the graph")
       summary: PausedByBudget is M5. M4 implements only the coordination. A campaign, role, department or org cap that refuses a graph node defers that node and every pending node, each with the typed budget_exhausted error. Running nodes are not stopped and finish their current turn. A refusal by the task ceiling, by a per_branch cap or for an unpriced model defers only its own node. The PausedByBudget transition of running siblings and the consolidated approval item stay with M5.
       commits: 01cf7e2a095
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Layered Precedence (role and department caps)
       summary: The spec did not say how layers combine for role and department caps. It now says: each such cap, and its soft_warn_percent and hard_limit_percent, is the minimum over every layer that declares it. When no layer sets the thresholds, the org's effective thresholds apply. No layer can raise these caps, and pins do not change them.
       commits: 01cf7e2a095
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
 
 *** Outstanding Tasks
-    - Operator approval of the six M4 Spec Changes entries (all approval: pending). The four deliverables and both Verification entries are complete; the status stays partially_completed until those entries are approved, after which it moves to completed.
-    - Operator decision: does an SDK token reach the team-owned sub-sessions of its own task? =specs/Task-Orchestration-SDK.md= §"Authentication and scope" authorizes a token for a session whose =task_id= is the token's task, while =specs/Organizations-and-Teams.md= §"Membership and Access" requires team membership for any team-owned resource, and an SDK token is no team member (its team refinement is organization-level). Today the session routes answer =404= for every session of a team-owned task, so its sub-sessions cannot =submitResult= or =readSession=. Neither spec decides which rule wins for SDK tokens.
+    - [X] Operator approval of the six M4 Spec Changes entries: approved 2026-11-15 by operator (relayed by fm-mgr).
+    - [X] The question whether an SDK token reaches the team-owned sub-sessions of its own task is not an M4 deliverable: the behaviour predates M4 and no M4 test depends on it. It is recorded as the open issue =issues/2026-11-16-an-sdk-token-cannot-reach-the-team-owned-sub-sessions-of-its-own-task.org=, which awaits the operator's decision.
 
 *** Key Source Files
     - =crates/ah-llm-cost/src/spend.rs=: =check_dispatch_admission=, =DispatchScope=, =RoleReservation=

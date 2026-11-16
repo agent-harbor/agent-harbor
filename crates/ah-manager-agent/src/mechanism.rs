@@ -6,10 +6,13 @@
 //! mechanism an agent uses"; `FM-AREQ34`).
 //!
 //! Every mechanism must reach the same caching results (operator,
-//! 2026-11-14), so the order is not a choice on cost. Claude Code's is the
-//! operator's decision: the proxy-fed baseline. Until the cache-parity
-//! measurements settle the other agents' choices, theirs is the order of the
-//! per-agent table in § How a Manager Session Is Made (2026-11-14, part 2).
+//! 2026-11-14), so the order is not a choice on cost. Claude Code's and
+//! claude-code-acp's are the operator's decisions: the proxy-fed baseline
+//! (2026-11-14, 2026-11-15; `FM-AREQ36`, `FM-AREQ37`). agy's is too: its
+//! in-process fork with prefix normalization (2026-11-15, `FM-AREQ37`).
+//! Until the cache-parity measurements settle the other agents' choices,
+//! theirs is the order of the per-agent table in § How a Manager Session Is
+//! Made (2026-11-14, part 2).
 //! Every agent declares a fresh spawn last, as its last resort. The server uses the first
 //! mechanism built for the agent. A declaration names mechanisms, not
 //! implementations: a native fork is a process fork for one agent and an
@@ -19,7 +22,7 @@
 use ah_domain_types::model_defaults::acp_agent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 
-use Mechanism::{AgyInProcessFork, AgyRewind, FreshSpawn, NativeFork, ProxyFedBaseline};
+use Mechanism::{AgyInProcessFork, FreshSpawn, NativeFork, ProxyFedBaseline};
 
 /// A way of making a Manager session that holds the seed (§ How a Manager
 /// Session Is Made).
@@ -121,14 +124,15 @@ impl ManagerAgent {
     /// Its mechanisms, most preferred first.
     pub fn declared(self) -> &'static [Mechanism] {
         match self {
-            // The operator's choice for Claude Code (2026-11-14): forks of a
-            // baseline the proxy feeds, on one pinned account.
-            Self::ClaudeCode => &[ProxyFedBaseline, FreshSpawn],
-            Self::ClaudeCodeAcp => &[ProxyFedBaseline, NativeFork, FreshSpawn],
+            // The operator's choice for Claude Code (2026-11-14) and
+            // claude-code-acp (2026-11-15): forks of a baseline the proxy
+            // feeds, on one pinned account. Their native fork is not built.
+            Self::ClaudeCode | Self::ClaudeCodeAcp => &[ProxyFedBaseline, FreshSpawn],
             Self::Codex | Self::Goose | Self::Opencode => &[NativeFork, FreshSpawn],
-            // An in-process fork allows concurrent forks, a rewind serves one
-            // event at a time.
-            Self::Agy => &[AgyInProcessFork, AgyRewind, FreshSpawn],
+            // The operator's choice (2026-11-15): an in-process fork allows
+            // concurrent forks, where a rewind serves one event at a time,
+            // so agy rewind is not built.
+            Self::Agy => &[AgyInProcessFork, FreshSpawn],
             Self::Other(_) => &[FreshSpawn],
         }
     }

@@ -50,6 +50,7 @@ pub mod custody;
 pub mod fd_limit;
 pub mod health;
 pub mod injection;
+pub mod loss_metrics;
 pub mod observability;
 pub mod path_policy;
 pub(crate) mod recheck;

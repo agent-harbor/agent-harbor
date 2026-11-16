@@ -1,0 +1,56 @@
+#+TITLE: Two remote-proxy end-to-end tests find none of the device's log lines on a clean tree
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor =agents= =8f30b99d7b= (a clean detached worktree, no local change) on nixos-ci-bare-002; first seen in the full =ah-cli= run of the EWS8 step-2 branch =ews8-admission=
+  :area: =crates/ah-cli/tests/remote_llm_proxy_e2e.rs=, the device-side log of a remote-proxy launch
+  :END:
+
+* Expected
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Which account a session gets:
+  the capture-session answer names the bound =account= and its
+  =selection_reason=, and the device logs the launch with them. The two tests
+  check the device side of that, and of the launch's transient-failure retries:
+
+  - =e2e_remote_proxy_account_resolved_on_proxy_host= expects exactly one line
+    "the remote LLM proxy bound the launch to an account" per launch in the
+    device's log, carrying =ah_session_id=, =capture_session_id=, =agent=,
+    =account= and =selection_reason= (line 2895).
+  - =e2e_remote_proxy_launch_rides_out_a_proxy_restart= expects "transient
+    connection failure; retrying" in =ah='s stderr or in a file under the device
+    directory (line 1935).
+
+* Observed
+
+  #+begin_example
+  FAIL e2e_remote_proxy_account_resolved_on_proxy_host
+    the device's log has one launch line with ["ah_session_id=ses-remote-e2e-1",
+    "capture_session_id=…", "agent=claude", "account=host-claude-team",
+    "selection_reason=named"]
+  FAIL e2e_remote_proxy_launch_rides_out_a_proxy_restart
+    the launch's retries are logged
+  #+end_example
+
+  Both fail with these messages on the clean tree above, alone (=just
+  test-rust-package ah-cli -E 'test(...)'=, exit 100), and identically on the
+  =ews8-admission= branch, in its full run and in a focused rerun. In the first
+  test the proxy side is right (the capture sessions, accounts and reasons the
+  test reads from the proxy's state match); only the device's log lines are
+  missing, so the launch and its outcome succeed and the observation fails.
+  The second test's relaunch is served after the proxy restart; only the
+  retry line is not found.
+
+  Clean-tree logs (host nixos-ci-bare-002):
+  =/home/zahary/.aht-0dd96bf4/run-3061523/ah-cli-remote-llm-proxy-e2e-logs/e2e_remote_proxy_account_resolved_on_proxy_host-c99f2040-61a6-4b64-97ae-684394919771.log=,
+  =/home/zahary/.aht-0dd96bf4/run-3061523/ah-cli-remote-llm-proxy-e2e-logs/e2e_remote_proxy_launch_rides_out_a_proxy_restart-016de691-4a0d-4581-9e83-cf95b9a5ab07.log=.
+
+* Impact
+
+  The two tests are red on =agents= independently of the change that found
+  them; the remote-proxy launch path they cover still works in them. Not
+  investigated further (the manager's decision of 2026-11-16): where the
+  device writes its log in this harness, or whether the log level or target
+  changed, is the next question.
