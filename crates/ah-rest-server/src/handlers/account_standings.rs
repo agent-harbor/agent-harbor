@@ -88,6 +88,7 @@ pub async fn exchange_account_standings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sub_session_workspace::tests::TestLog;
     use ah_domain_types::account_standing::{AccountStanding, StandingSource, StandingState};
 
     fn record(account_id: &str, detail: &str) -> AccountStandingRecord {
@@ -105,18 +106,24 @@ mod tests {
 
     #[test]
     fn only_records_the_library_could_write_are_stored() {
+        let mut log = TestLog::new("account_standings_refusal");
         assert_eq!(refusal(&record("claude:work", "card expired")), None);
-        assert!(refusal(&record("work", "")).is_some());
-        assert!(refusal(&record("claude:", "")).is_some());
-        assert!(refusal(&record("claude:work", "two\nlines")).is_some());
-        assert!(refusal(&record("claude:work", " padded")).is_some());
-        let secret = refusal(&record("claude:work", "password = hunter2now")).expect("refused");
+        let mut refused = |record: &AccountStandingRecord| {
+            let refusal = refusal(record);
+            log.record(format!("{}: {refusal:?}", record.account_id));
+            refusal
+        };
+        assert!(refused(&record("work", "")).is_some());
+        assert!(refused(&record("claude:", "")).is_some());
+        assert!(refused(&record("claude:work", "two\nlines")).is_some());
+        assert!(refused(&record("claude:work", " padded")).is_some());
+        let secret = refused(&record("claude:work", "password = hunter2now")).expect("refused");
         assert!(
             !secret.contains("hunter2"),
             "the refusal never echoes the detail"
         );
         let mut sourceless = record("claude:work", "");
         sourceless.standing.source = None;
-        assert!(refusal(&sourceless).is_some());
+        assert!(refused(&sourceless).is_some());
     }
 }

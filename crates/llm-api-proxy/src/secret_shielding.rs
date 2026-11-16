@@ -1124,6 +1124,161 @@ impl ResponseContentTap {
     }
 }
 
+/// The prefix of the private directory `ah` writes a secrets file in
+/// (`ah_cli::agent_launchers::write_shield_secrets_file`). Only a directory so
+/// named is removed with its file.
+pub const SECRETS_FILE_DIR_PREFIX: &str = "ah-shield-";
+
+/// Read the secret values `ah` handed over in `path` (a JSON array of strings),
+/// then remove the file, and its directory when `ah` made that directory for it.
+/// The values therefore reach this process without a command line or an
+/// environment, where any process of the same user could read them. The file is
+/// removed even when it cannot be parsed, and a file another user owns, or that
+/// its group or others can read, is refused unread.
+///
+/// A file that cannot be removed is an error even when it was read: the values
+/// would stay on disk for as long as the proxy runs and after, which is what
+/// handing them over in a file that is taken once is meant to prevent. The
+/// caller refuses to start ([`remove_secrets_file`] says which removal failed).
+pub fn take_secrets_file(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let read = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(path)?;
+            // SAFETY: always succeeds.
+            let euid = unsafe { libc::geteuid() };
+            if !meta.file_type().is_file() || meta.uid() != euid || meta.mode() & 0o077 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the shield's secrets file must be a regular file of this user that only it can read",
+                ));
+            }
+        }
+        let text = std::fs::read_to_string(path)?;
+        serde_json::from_str::<Vec<String>>(&text)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })();
+    // The removal outcome outranks the read outcome: a refused or unparsable
+    // file that is also left behind is reported as left behind, because that
+    // is what the operator has to clean up.
+    remove_secrets_file(path)?;
+    read
+}
+
+/// Remove a secrets file and, when its directory is the private one `ah` made
+/// for it (named with [`SECRETS_FILE_DIR_PREFIX`]), that directory. A file or
+/// directory that is already gone is not an error: what matters is that
+/// neither is left. Any other failure is returned, naming the path, and never
+/// the content.
+///
+/// The proxy also calls this when it exits before taking the file (its
+/// arguments did not parse), so a launch that fails that early leaves nothing
+/// behind either.
+pub fn remove_secrets_file(path: &std::path::Path) -> std::io::Result<()> {
+    fn gone_is_fine(
+        result: std::io::Result<()>,
+        what: &str,
+        at: &std::path::Path,
+    ) -> std::io::Result<()> {
+        match result {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not remove the shield's secrets {what} {}: {error}",
+                    at.display()
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+    gone_is_fine(std::fs::remove_file(path), "file", path)?;
+    if let Some(dir) = path.parent() {
+        if dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(SECRETS_FILE_DIR_PREFIX))
+        {
+            gone_is_fine(std::fs::remove_dir(dir), "directory", dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod secrets_file_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write(dir: &std::path::Path, mode: u32, text: &str) -> std::path::PathBuf {
+        let path = dir.join("secrets.json");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_secrets_file_is_read_once_and_removed_with_its_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join(format!("{SECRETS_FILE_DIR_PREFIX}x"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = write(&dir, 0o600, r#"["one","two"]"#);
+        assert_eq!(take_secrets_file(&path).unwrap(), vec!["one", "two"]);
+        assert!(!path.exists() && !dir.exists());
+    }
+
+    #[test]
+    fn a_secrets_file_others_can_read_is_refused_unread_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), 0o644, r#"["one"]"#);
+        assert!(take_secrets_file(&path).is_err());
+        assert!(!path.exists());
+        assert!(dir.path().exists(), "a directory ah did not make is left");
+    }
+
+    /// A file that cannot be removed fails the take, even though it was read: the
+    /// proxy then refuses to start instead of running with the values still on
+    /// disk. The directory is made read-only (0500), so unlinking the file in it
+    /// fails with EACCES for its owner. (Not for root, who is never refused; the
+    /// test then fails on `is_err`, so it cannot pass vacuously.)
+    #[test]
+    fn a_secrets_file_that_cannot_be_removed_fails_the_take() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join(format!("{SECRETS_FILE_DIR_PREFIX}ro"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = write(&dir, 0o600, r#"["one"]"#);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = take_secrets_file(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            path.exists(),
+            "vacuity guard: the file really could not be removed"
+        );
+        let error = result.expect_err("a secrets file left behind must fail the take");
+        assert!(
+            error.to_string().contains("could not remove the shield's secrets file"),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("one"),
+            "the error names no value: {error}"
+        );
+    }
+
+    /// Removing what is already gone is not an error, so a second removal (the
+    /// proxy's own, after `ah` cleaned up, or the reverse) succeeds.
+    #[test]
+    fn removing_a_secrets_file_that_is_gone_succeeds() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join(format!("{SECRETS_FILE_DIR_PREFIX}gone"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = write(&dir, 0o600, r#"["one"]"#);
+        remove_secrets_file(&path).unwrap();
+        assert!(!path.exists() && !dir.exists());
+        remove_secrets_file(&path).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

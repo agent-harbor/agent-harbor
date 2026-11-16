@@ -254,7 +254,7 @@ pub struct RemoteProxyConfig {
     /// Resolves a capture session's account selection to the credential
     /// injected upstream.
     pub credentials: Arc<dyn UpstreamCredentialSource>,
-    /// Bounds of the capture-session table (idle TTL, maximum age,
+    /// Bounds of the capture-session table (idle TTL, optional maximum age,
     /// per-device cap; `super::capture` § Bounds).
     pub capture_session_limits: CaptureSessionLimits,
     /// How often the state directory is checked for a rotated CA even when

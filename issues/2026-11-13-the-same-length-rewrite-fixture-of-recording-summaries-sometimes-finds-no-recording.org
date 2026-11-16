@@ -1,0 +1,30 @@
+#+TITLE: The same-length rewrite fixture of the recording summaries test sometimes finds no recording
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 287bfc264a (with an unrelated uncommitted change to handlers/sessions.rs), Linux
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= tests, =recording_summaries_match_whole_recording_summaries=
+  :owner: agent-harbor (the incrementally kept recording summaries, #673)
+  :END:
+
+* Observed
+=just test-rust-package ah-rest-server --lib= failed
+=handlers::sessions::tests::recording_summaries_match_whole_recording_summaries= once
+(1761 of 1762), panicking at =sessions.rs:17878= with "a recording of the same length".
+Run alone, the test passed three of three times at a clean =287bfc264a= build and three of
+three with the change; the change does not touch the recording summaries or the AHR writer.
+
+* Expected
+The test checks that a recording rewritten in place with another one of the same length is
+summarised again. Its fixture searches up to 499 recordings, written by =record_status= with
+deterministic event timestamps, for one whose =events.ahr= has the original's byte length.
+That length evidently also depends on something the fixture does not fix (the writer's own
+framing or compression of the run), so the search can come up empty, and the test then
+fails on its fixture rather than on the behaviour it checks.
+
+* Suggested direction
+Build the same-length recording deterministically (for instance by rewriting the original's
+bytes in place with a changed status timestamp of the same encoded width) instead of
+searching for one, so the case is exercised every run.

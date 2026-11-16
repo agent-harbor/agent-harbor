@@ -36,21 +36,17 @@ mod test_log;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ah_foreign_sqlite::test_support::DirectorySnapshot;
 use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use rusqlite::Connection;
 use test_log::TestLog;
 
 /// Every file in `dir`, by name, with its bytes.
 fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    std::fs::read_dir(dir)
-        .expect("list the store directory")
-        .map(|entry| {
-            let entry = entry.expect("directory entry");
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                std::fs::read(entry.path()).expect("read a store file"),
-            )
-        })
+    DirectorySnapshot::of(dir)
+        .files
+        .into_iter()
+        .map(|(name, state)| (name.to_string_lossy().into_owned(), state.bytes))
         .collect()
 }
 
@@ -188,24 +184,18 @@ fn rows_without_side_files(path: &Path, log: &mut TestLog) -> i64 {
 /// byte what it was, returning the rows read.
 fn assert_read_leaves_directory_untouched(path: &Path, log: &mut TestLog) -> i64 {
     let dir = path.parent().expect("the store's directory");
-    let before = snapshot(dir);
-    log.record(format!("before: {}", describe(&before)));
+    let before = DirectorySnapshot::of(dir);
+    log.record(format!("before: {}", before.describe()));
     let rows = rows_without_side_files(path, log);
-    let after = snapshot(dir);
-    log.record(format!("after: {}", describe(&after)));
-    assert_eq!(
-        before.keys().collect::<Vec<_>>(),
-        after.keys().collect::<Vec<_>>(),
-        "the read created or removed a file (log: {})",
+    let after = DirectorySnapshot::of(dir);
+    log.record(format!("after: {}", after.describe()));
+    let differences = before.differences(&after);
+    assert!(
+        differences.is_empty(),
+        "the read changed the store's directory: {} (log: {})",
+        differences.join("; "),
         log.path().display()
     );
-    for (name, bytes) in &before {
-        assert!(
-            after.get(name) == Some(bytes),
-            "the read changed {name} (log: {})",
-            log.path().display()
-        );
-    }
     rows
 }
 

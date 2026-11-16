@@ -1,0 +1,33 @@
+#+TITLE: A passthrough scenario test leaks Claude stdin-prompt wrappers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ e515c40225 (clean, and with an unrelated uncommitted change), Linux
+  :area: =crates/ah-cli/tests/session_state_scenarios_e2e.rs= =test_ni_m3_session_state_scenarios_end_to_end_passthrough=; the Claude stdin-prompt launch (=crates/ah-agents/src/claude.rs=, =ah-claude-stdin-prompt=)
+  :owner: agent-harbor (session state scenarios, NI-M3)
+  :END:
+
+* Observed
+One run of =just test-rust-package ah-cli= with this target among 25 others left 48 processes
+=ah-command-relay --exec sh -- sh -c prompt_file … ah-claude-stdin-prompt … claude --print=
+alive four hours after the run ended. Every one of them carries
+=NEXTEST_BINARY_ID=ah-cli::session_state_scenarios_e2e= and
+=NEXTEST_TEST_NAME=test_ni_m3_session_state_scenarios_end_to_end_passthrough= in its
+environment, and was reparented to the supervisor of the session the test runner ran under
+(=__ah-supervise-command-tree=), which never reaps them. They ignore SIGTERM; SIGKILL ends them.
+The same leak was seen from runs of both trees, the change's and the clean one (35 and 48
+processes, killed by hand during the HS-M4 U4 review round 11).
+
+The test also fails, on both trees, as
+=2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org= records.
+Whether the leak follows the failure (a run that fails before its teardown) or happens on a
+passing run too was not established.
+
+* Expected
+A test leaves no process behind, passing or failing; the launch it drives ends the Claude
+wrapper and its shell when the session ends.
+
+* Evidence
+=/proc/<pid>/environ= of each leaked process, as above.

@@ -29,4 +29,7 @@ zbus = "3"
 zvariant = "3"
 
 [dev-dependencies]
+# The cookie-store readers' tests drive each reader over a WAL-mode store in
+# every side-file state and assert the profile directory is left untouched.
+ah-foreign-sqlite = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

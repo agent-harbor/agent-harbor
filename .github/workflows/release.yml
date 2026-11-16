@@ -796,6 +796,13 @@ jobs:
       # would make this unnecessary; remove it when they are the norm.
       CARGO_BUILD_JOBS: '1'
       AH_NIX_ARGS: '--max-jobs 1 --cores 1'
+      # Even one compiler at a time is not enough: with the release profile's
+      # codegen-units = 1 the single rustc of ah_rest_server was killed (signal
+      # 9) on the ~12 GiB guest (dry run 43873969697). Sixteen units shrink
+      # each LLVM module; the Windows jobs build with 16 too. The Nix builds of
+      # the Docker and portable jobs get the same through
+      # nix/workspace-rust-platform.nix.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -1990,14 +1997,24 @@ jobs:
     # alone), so the label array would match no runner and queue forever. Move
     # to the array in the same change that gives agent-harbor an ARM pool.
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-11-arm' || 'eph-win-arm64' }}
-    # No job-level timeout-minutes yet: no arm64 run has completed, so there is
-    # no successful duration to size one from, and the pre-build steps alone
-    # have taken up to ~230 min. The slow setup steps carry their own limits
-    # below. Revisit with a job-level limit once a successful run exists.
+    # The same 1080 as the x64 job. This job had no limit of its own and so got
+    # GitHub's 360 minutes: release run 42434308640 attempt 2 was cancelled at
+    # that limit (the x64 job needs about 12 h on the same guests), and the
+    # pre-build steps alone have taken up to ~230 min. Revisit with a tighter
+    # limit once a successful run gives a duration to size it from.
+    timeout-minutes: 1080
     env:
       AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      # reprobuild's compile of this repo's repro.nim provider is capped at
+      # 1800 s by default (REPRO_INTERFACE_COMPILE_TIMEOUT_SECONDS, in
+      # repro_interface_artifacts.nim). On the Windows ARM guests (2 vCPUs,
+      # shared with the other m3 guests) it takes longer: "Set up the Reprobuild
+      # dev environment" took 58 min in dry run 43771904139 and hit the cap
+      # (exit 124) in dry run 43882771512. 7200 s leaves room for the slowest
+      # observed setup (the x64 job's took 87 min).
+      REPRO_INTERFACE_COMPILE_TIMEOUT_SECONDS: '7200'
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
