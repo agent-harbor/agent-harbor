@@ -48,15 +48,16 @@ use std::path::PathBuf;
 use ah_credentials::account_limits::WindowKind;
 use ah_credentials::selection_sim::{
     DecisionPurpose, DecisionView, GeneratorConfig, Placement, PlacementKind, SimConfig,
-    SimObserver, SplitMix64, Telemetry, generate_trace, place, simulate,
+    SimObserver, SplitMix64, Telemetry, generate_trace, place, place_admitted, simulate,
 };
 use ah_credentials::{
-    Account, AccountStatus, InMemoryLimitSnapshots, LiveSessionCounts, PolicyWeights,
-    reset_ordering_decided, select_assignments,
+    Account, AccountStatus, InMemoryLimitSnapshots, LaunchClass, LiveSessionCounts, PolicyWeights,
+    SlotAdmission, reset_ordering_decided, select_assignments,
 };
 use ah_domain_types::AgentSoftware;
 use llm_api_proxy::remote::selection::{
-    OrderInputs, RankedAccount, SelectionReason, candidate_order_explained,
+    OrderInputs, RankedAccount, SelectionReason, candidate_order_admitted,
+    candidate_order_explained,
 };
 
 const DAY: f64 = 86_400.0;
@@ -187,15 +188,18 @@ fn proxy_inputs(view: &DecisionView<'_>) -> ProxyInputs {
     }
 }
 
-fn proxy_order(
-    view: &DecisionView<'_>,
-    inputs: &ProxyInputs,
-    weights: &PolicyWeights,
-    default_account: Option<&str>,
-    affinity: Option<&str>,
-    hint: Option<&str>,
-) -> Vec<RankedAccount> {
-    candidate_order_explained(&OrderInputs {
+/// The proxy host's ordering inputs for the simulator's view, with no
+/// per-account overdue target (the simulator sets none).
+fn order_inputs<'a>(
+    view: &DecisionView<'a>,
+    inputs: &'a ProxyInputs,
+    weights: &'a PolicyWeights,
+    overdue: &'a ah_credentials::OverdueBoostSettings,
+    default_account: Option<&'a str>,
+    affinity: Option<&'a str>,
+    hint: Option<&'a str>,
+) -> OrderInputs<'a> {
+    OrderInputs {
         agent: AgentSoftware::Claude,
         accounts: &inputs.accounts,
         policy: None,
@@ -209,10 +213,30 @@ fn proxy_order(
         limited: &inputs.limited,
         limits: &inputs.snapshots,
         weights,
-        overdue: &ah_credentials::OverdueBoostSettings::default(),
+        overdue,
         rotation: view.rotation,
         now: view.now,
-    })
+    }
+}
+
+fn proxy_order(
+    view: &DecisionView<'_>,
+    inputs: &ProxyInputs,
+    weights: &PolicyWeights,
+    default_account: Option<&str>,
+    affinity: Option<&str>,
+    hint: Option<&str>,
+) -> Vec<RankedAccount> {
+    let overdue = ah_credentials::OverdueBoostSettings::default();
+    candidate_order_explained(&order_inputs(
+        view,
+        inputs,
+        weights,
+        &overdue,
+        default_account,
+        affinity,
+        hint,
+    ))
     .expect("no policy restricts the accounts")
 }
 
@@ -271,6 +295,9 @@ impl SimObserver for Parity {
                         first.reason == SelectionReason::LoadFallback
                             && first.decided_by == Some(decider)
                     }
+                    (PlacementKind::FiveHourOverride, DecisionPurpose::Arrival) => {
+                        first.reason == SelectionReason::FiveHourOverride
+                    }
                 };
                 if &first.name != name || !reason_matches {
                     self.fail(
@@ -282,6 +309,12 @@ impl SimObserver for Parity {
                 match p.kind {
                     PlacementKind::Scored => self.scored += 1,
                     PlacementKind::LoadFallback(_) => self.fallback += 1,
+                    // This run has no admission stage, so nothing overrides it.
+                    PlacementKind::FiveHourOverride => self.fail(
+                        "an override without the admission stage",
+                        view,
+                        format!("library {name} {:?}", p.kind),
+                    ),
                 }
                 // The local launcher's entry point, on every account it knows
                 // (held ones included: it drops them itself), and its reason.
@@ -459,5 +492,254 @@ fn test_sel_p_l22_local_and_proxy_sites_agree_over_simulated_traces() {
             "too few affinity checks {totals:?}; log {}",
             log.display()
         );
+    }
+}
+
+/// The admission stage of a case of [`test_sel_p_s13_the_simulator_binds_as_the_proxy_admitted_order`]:
+/// the boost of [`case_config`], a configured cap of 2 to 25 (the fail-safe
+/// while the gate decides), the launch class and the reading cadence.
+fn admission_case_config(seed: u64) -> SimConfig {
+    let mut draw = SplitMix64::stream(seed, "admission");
+    let base = case_config(seed);
+    SimConfig {
+        weights: PolicyWeights {
+            max_concurrent_per_account: [2, 3, 6, 25][draw.below(4) as usize],
+            ..base.weights
+        },
+        admission: Some(if draw.chance(0.5) {
+            LaunchClass::Interactive
+        } else {
+            LaunchClass::Scheduled
+        }),
+        ..base
+    }
+}
+
+/// What the admission parity run counted.
+#[derive(Default)]
+struct AdmittedParity {
+    violations: Vec<String>,
+    decisions: u64,
+    admitted: u64,
+    unavailable: u64,
+    overridden: u64,
+    deferred: u64,
+    fallback: u64,
+    with_denied: u64,
+    gate_rows: u64,
+}
+
+impl AdmittedParity {
+    fn fail(&mut self, rule: &str, view: &DecisionView<'_>, detail: String) {
+        if self.violations.len() < 3 {
+            let mut text = format!("{rule} at {} ({:?}): {detail}\n", view.now, view.purpose);
+            for (i, c) in view.candidates.iter().enumerate() {
+                let _ = writeln!(
+                    text,
+                    "  [{i}] {} {:?} limited {} live {} 5h {:?} weekly {:?}",
+                    c.account.name,
+                    c.account.status,
+                    view.limited[i],
+                    c.concurrent_sessions,
+                    c.limits.rolling_5h.as_ref().map(|w| (
+                        w.usage_percent,
+                        w.reset_at,
+                        w.observed_at
+                    )),
+                    c.limits.weekly.as_ref().map(|w| (w.usage_percent, w.reset_at)),
+                );
+            }
+            self.violations.push(text);
+        }
+    }
+}
+
+impl SimObserver for AdmittedParity {
+    fn on_decision(&mut self, view: &DecisionView<'_>, placement: Option<&Placement>) {
+        self.decisions += 1;
+        let admission = view.admission.expect("the admission stage is on");
+        let library = place_admitted(view);
+        if library.placement.as_ref() != placement {
+            self.fail(
+                "the simulator's decision is not place_admitted's",
+                view,
+                format!("{placement:?} against {:?}", library.placement),
+            );
+        }
+        let inputs = proxy_inputs(view);
+        let overdue = ah_credentials::OverdueBoostSettings::default();
+        let proxy = candidate_order_admitted(
+            &order_inputs(view, &inputs, view.weights, &overdue, None, None, None),
+            admission,
+        )
+        .expect("no policy restricts the accounts");
+        if !library.denied.is_empty() {
+            self.with_denied += 1;
+        }
+        // The closed-state rows the proxy stores in its limit book are the
+        // ones the simulator keeps.
+        self.gate_rows += library.gate_states.len() as u64;
+        if proxy.gate_states != library.gate_states {
+            self.fail(
+                "the closed-state rows differ",
+                view,
+                format!(
+                    "library {:?}, proxy {:?}",
+                    library.gate_states, proxy.gate_states
+                ),
+            );
+        }
+        if library.deferred.is_some() || proxy.deferred.is_some() {
+            self.deferred += 1;
+            if proxy.deferred != library.deferred || !proxy.ranked.is_empty() {
+                self.fail(
+                    "the sites do not defer alike",
+                    view,
+                    format!(
+                        "library {:?}, proxy {:?} and {:?}",
+                        library.deferred,
+                        proxy.deferred,
+                        names(&proxy.ranked)
+                    ),
+                );
+            }
+            return;
+        }
+        match (library.placement, proxy.ranked.first()) {
+            (None, None) => {}
+            (Some(p), Some(first)) => {
+                let name = &view.candidates[p.account].account.name;
+                let scored_reason = matches!(
+                    first.reason,
+                    SelectionReason::Policy | SelectionReason::OnlyAccount
+                );
+                let reason_matches = match (p.kind, view.purpose) {
+                    (PlacementKind::Scored, _) => scored_reason,
+                    (PlacementKind::FiveHourOverride, _) => {
+                        first.reason == SelectionReason::FiveHourOverride
+                    }
+                    (PlacementKind::LoadFallback(_), DecisionPurpose::Rebind) => scored_reason,
+                    (PlacementKind::LoadFallback(decider), DecisionPurpose::Arrival) => {
+                        first.reason == SelectionReason::LoadFallback
+                            && first.decided_by == Some(decider)
+                    }
+                };
+                if &first.name != name || !reason_matches || first.admission != library.admission {
+                    self.fail(
+                        "the proxy host binds another account, reason or admission outcome",
+                        view,
+                        format!(
+                            "library {name} {:?} {:?}, proxy {:?}",
+                            p.kind,
+                            library.admission,
+                            proxy.ranked.first()
+                        ),
+                    );
+                }
+                match (p.kind, library.admission) {
+                    (PlacementKind::LoadFallback(_), _) => self.fallback += 1,
+                    (PlacementKind::FiveHourOverride, _) => self.overridden += 1,
+                    (_, Some(SlotAdmission::Admitted { .. })) => self.admitted += 1,
+                    (_, Some(SlotAdmission::Unavailable { .. })) => self.unavailable += 1,
+                    _ => {}
+                }
+            }
+            (expected, first) => self.fail(
+                "one site binds and the other does not",
+                view,
+                format!("library {expected:?}, proxy {first:?}"),
+            ),
+        }
+    }
+}
+
+/// `SEL-P-S13` (one admission library at both sites) for the simulator:
+/// with the admission stage on, at every decision of generated traces the
+/// simulator's binding (`selection_sim::place_admitted`, which the EWS6
+/// backtest binds through) is the first account of the proxy host's
+/// `candidate_order_admitted` on the same inputs and closed-state rows, with
+/// the same reason and admission outcome, the same deferral and the same
+/// closed-state rows after it. So the backtest's admission runs bind as the
+/// proxy host would.
+#[test]
+fn test_sel_p_s13_the_simulator_binds_as_the_proxy_admitted_order() {
+    let log = log_path("ews6-admission-parity");
+    let mut text = String::new();
+    let generator = GeneratorConfig::default();
+    let mut totals = AdmittedParity::default();
+    for seed in seeds() {
+        let trace = generate_trace(seed, &generator);
+        let config = admission_case_config(seed);
+        let mut parity = AdmittedParity::default();
+        simulate(&trace, &config, &mut parity);
+        let _ = writeln!(
+            text,
+            "seed {seed} (cap {}, {:?}, {:?}): decisions {}, admitted {}, unavailable {}, overridden {}, \
+             deferred {}, fallback {}, with a denial {}, closed-state rows {}",
+            config.weights.max_concurrent_per_account,
+            config.admission,
+            config.telemetry,
+            parity.decisions,
+            parity.admitted,
+            parity.unavailable,
+            parity.overridden,
+            parity.deferred,
+            parity.fallback,
+            parity.with_denied,
+            parity.gate_rows,
+        );
+        if !parity.violations.is_empty() {
+            let _ = writeln!(text, "VIOLATIONS:\n{}", parity.violations.join("\n"));
+            std::fs::write(&log, &text).expect("write the log");
+            panic!(
+                "seed {seed}: the simulator and the proxy host disagree (replay with AH_EWS_SIM_SEED={seed}):\n{}\nlog {}",
+                parity.violations[0],
+                log.display()
+            );
+        }
+        totals.decisions += parity.decisions;
+        totals.admitted += parity.admitted;
+        totals.unavailable += parity.unavailable;
+        totals.overridden += parity.overridden;
+        totals.deferred += parity.deferred;
+        totals.fallback += parity.fallback;
+        totals.with_denied += parity.with_denied;
+        totals.gate_rows += parity.gate_rows;
+    }
+    let summary = format!(
+        "decisions {}, admitted {}, unavailable {}, overridden {}, deferred {}, fallback {}, with a denial {}, \
+         closed-state rows {}",
+        totals.decisions,
+        totals.admitted,
+        totals.unavailable,
+        totals.overridden,
+        totals.deferred,
+        totals.fallback,
+        totals.with_denied,
+        totals.gate_rows,
+    );
+    let _ = writeln!(text, "totals: {summary}");
+    std::fs::write(&log, &text).expect("write the log");
+    if seeds().len() > 1 {
+        // Each outcome of the stage occurs, so the comparison is not vacuous.
+        for (count, floor, what) in [
+            (totals.decisions, 1_000, "decisions"),
+            (totals.admitted, 300, "admitted bindings"),
+            (
+                totals.unavailable,
+                100,
+                "bindings under the cap with the gate unavailable",
+            ),
+            (totals.with_denied, 20, "decisions with a denied account"),
+            (totals.overridden, 5, "overrides"),
+            (totals.deferred, 5, "deferrals"),
+            (totals.fallback, 50, "load-fallback bindings"),
+        ] {
+            assert!(
+                count >= floor,
+                "too few {what} ({count} < {floor}): {summary}; log {}",
+                log.display()
+            );
+        }
     }
 }
