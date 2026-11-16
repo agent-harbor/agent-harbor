@@ -64,8 +64,8 @@ pub use identity::{
     identity_of_claude_token_response,
 };
 pub use lifecycle::{
-    DeriveInput, account_with_state, credential_with_state, derive_account_entry, effective_state,
-    holders_elsewhere, removed_status,
+    DeriveInput, account_with_standing, account_with_state, credential_with_state,
+    derive_account_entry, effective_state, holders_elsewhere, removed_status,
 };
 pub use merge::{
     MergeStamp, account_revision, custody_winner, first_claim_yields, merge_account_entries,

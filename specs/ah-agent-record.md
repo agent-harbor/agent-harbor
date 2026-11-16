@@ -507,7 +507,7 @@ session shows the passive `<agent> (ACP)` label in the affordance's place
 
 The SessionViewer detects file paths in the terminal grid and makes them
 clickable. Clicking a path opens the file per
-[`Click-To-Open-File.md`](Click-To-Open-File.md): in the configured `$EDITOR`
+[`Clickable-Identifiers.md`](Clickable-Identifiers.md): in the configured `$EDITOR`
 through the active terminal multiplexer (new pane / new window / existing editor
 per config), or — when Agent Harbor runs under its own multiplexer or under no
 multiplexer — as a **third view** inside the session viewer, a split pane
@@ -523,7 +523,7 @@ mechanism. The Agent Harbor server/daemon brokers but does not resolve. The view
 only consumes the map to draw the clickable overlay, hit-test the mouse, and open
 on click (no per-click round-trip). Links with multiple candidate targets open a disambiguation
 popup rendered by Agent Harbor's own multiplexer. See
-[`Click-To-Open-File.md`](Click-To-Open-File.md).
+[`Clickable-Identifiers.md`](Clickable-Identifiers.md).
 
 ### 6.0.4 View Composition — one compositor, no duplicated overlay code
 
@@ -567,8 +567,8 @@ z-order and clipping. This works the same whether the session viewer runs direct
 in a terminal or, when Agent Harbor is launched under an **outer multiplexer**, as
 a single sub-window (pane) of that outer mux: the whole viewer occupies one pane and
 still splits and overlays _inside_ it. The outer multiplexer therefore only matters
-as a **destination for new top-level panes/windows** (the `editor.placement`
-new-pane/new-window file-open path, a sibling of the viewer's pane); it never hosts
+as a **destination for new top-level panes/windows** (the `new-window`
+placement of `open.<kind>.placement`, a sibling of the viewer's pane); it never hosts
 the viewer's internal splits or overlays. There is no case where Agent Harbor needs
 to composite an overlay over an external multiplexer, and no overlay fallback.
 

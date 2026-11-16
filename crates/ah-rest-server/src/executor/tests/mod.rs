@@ -5869,7 +5869,9 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
 /// launcher as Claude Code's own arguments after `--`, which the real
 /// launcher hands the agent verbatim: `--session-id S` to start the
 /// conversation, `--resume S` to feed it and `--resume S --fork-session` to
-/// fork it. Any other launch adds nothing, and a setting on a launch the
+/// fork it, each followed by `--strict-mcp-config`, so no MCP server but the
+/// session's own joins the conversation (FM-AREQ38). Any other launch adds
+/// nothing, and a setting on a launch the
 /// Manager did not make (no `manager` contract: `POST /api/v1/sessions`, an
 /// SDK sub-session), on another agent or beside a branch resume refuses the
 /// launch.
@@ -5894,9 +5896,12 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
     assert!(manager_feed_cli_args(&plain, false, false)?.is_empty());
 
     for (launch, native) in [
-        ("start", vec!["--session-id", ID]),
-        ("resume", vec!["--resume", ID]),
-        ("fork", vec!["--resume", ID, "--fork-session"]),
+        ("start", vec!["--session-id", ID, "--strict-mcp-config"]),
+        ("resume", vec!["--resume", ID, "--strict-mcp-config"]),
+        (
+            "fork",
+            vec!["--resume", ID, "--fork-session", "--strict-mcp-config"],
+        ),
     ] {
         let settings = serde_json::json!({ "managerFeed": {
             "conversation": ID, "launch": launch, "stateDir": "/var/lib/ah/manager-feed",
@@ -5920,6 +5925,23 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
             panic!("expected the claude launcher");
         };
         assert_eq!(claude.extra_args, native, "{launch}");
+        // The proxy's feed stage gets the launch as its own spec, in the
+        // launcher's options (after the prompt, before the `--`).
+        let expected = ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(
+            &session.agent.settings,
+        )?
+        .expect("a launch")
+        .to_feed_spec()?;
+        assert_eq!(claude.common.manager_feed, Some(expected), "{launch}");
+        assert_eq!(
+            claude.common.manager_feed.as_ref().map(|spec| spec.role),
+            Some(if launch == "fork" {
+                ah_domain_types::manager_feed::ManagerFeedRole::Fork
+            } else {
+                ah_domain_types::manager_feed::ManagerFeedRole::Baseline
+            }),
+            "{launch}"
+        );
         assert!(
             manager_feed_cli_args(&session, true, true).is_err(),
             "{launch} with a branch resume"
@@ -16003,5 +16025,193 @@ async fn test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop() -> anyho
             "park: {park}"
         );
     }
+    Ok(())
+}
+
+/// A relaunch of a Manager baseline conversation's session is refused: the
+/// relaunch builds a plain native `--resume` with no `--manager-feed`, so the
+/// proxy would run no feed stage and the journal's feed turns would reach the
+/// model. The host never resumes S for a real turn.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_of_a_manager_feed_session_is_refused() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let create = async |settings: serde_json::Value| -> anyhow::Result<String> {
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Claude;
+        request.agents[0].settings = serde_json::from_value(settings)?;
+        Ok(store.create_session(&request).await?.pop().unwrap())
+    };
+    let plain = create(serde_json::json!({})).await?;
+    let fed = create(serde_json::json!({ "managerFeed": {
+        "conversation": ID, "launch": "resume", "stateDir": "/var/lib/ah/manager-feed",
+    }}))
+    .await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::new_for_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/.claude/session.jsonl".into(),
+    )
+    .with_resume_identifier(ID);
+    executor
+        .resumed_launch_inputs(&plain, &config)
+        .await
+        .expect("a session with no managerFeed relaunches as it always did");
+    let refusal = executor
+        .resumed_launch_inputs(&fed, &config)
+        .await
+        .expect_err("a feed session is not relaunched");
+    assert!(
+        format!("{refusal:#}").contains("managerFeed"),
+        "{refusal:#}"
+    );
+    Ok(())
+}
+
+/// The parameters of an `aws-ec2` cloud VM image starting point for
+/// `repo_url` at `commit`, as `ah starting-point` records one.
+fn cloud_vm_image_params(
+    repo_url: &str,
+    commit: &str,
+    mode: &str,
+    ami: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> RecordLayer4BranchStartingPointArtifactParams {
+    RecordLayer4BranchStartingPointArtifactParams {
+        artifact_kind: StartingPointArtifactKind::CloudVmImage,
+        provider: "aws-ec2".to_string(),
+        ..layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            mode,
+            ami,
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::CloudVm,
+                name: "aws-ec2".to_string(),
+            },
+            created_at,
+        )
+    }
+}
+
+/// CVA-AREQ1 (`specs/Cloud-VM-Adapters.md`, operator decision 2026-11-15):
+/// automatic starting-point selection never picks a cloud VM image, because
+/// every launch of one costs money; only an exact selection does.
+///
+/// The repository's only starting point, and later its newest one, is an
+/// `aws-ec2` image of exactly the session's repository, branch and commit.
+/// Every automatic selector (`auto`, `clean`, none) passes it over; naming it
+/// exactly selects it (the vacuity guard: the record is a valid, selectable
+/// candidate for this session). Falsifying mutation: letting the automatic
+/// selectors consider cloud images (dropping the guard in
+/// `resolve_session_starting_point_launch` and giving a local runtime the
+/// cloud selector `exact_launch_runtime_selectors` gives it) turns it red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()> {
+    let log_path = m64_log_path("automatic_selection_never_picks_a_cloud_vm_image")?;
+    let mut log = String::new();
+    let repo_url = "https://example.test/cva-areq1.git";
+    let commit = "abc123cvaareq1";
+    let now = chrono::Utc::now();
+    let db = Arc::new(Database::open_in_memory().await?);
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let cloud_clean = store
+        .record_layer4_branch_starting_point_artifact(&cloud_vm_image_params(
+            repo_url,
+            commit,
+            "clean",
+            "ami-0cvaareq1clean",
+            now,
+        ))
+        .await?;
+
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    let resolve = |selector: Option<&str>| {
+        let selector = selector.map(str::to_string);
+        let session_store = Arc::clone(&session_store);
+        let executor = &executor;
+        async move {
+            let ids = session_store
+                .create_session(&m64_request(repo_url, "main", commit, selector))
+                .await?;
+            let internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+            executor.resolve_session_starting_point_launch(&internal.session).await
+        }
+    };
+    let picks_cloud = |launch: &ResolvedStartingPointLaunch, id: &str| match launch {
+        ResolvedStartingPointLaunch::ImageArtifact {
+            selected_starting_point_id,
+            artifact_kind,
+            ..
+        } => {
+            selected_starting_point_id == id
+                || *artifact_kind == StartingPointArtifactKind::CloudVmImage
+        }
+        ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selected_starting_point_id,
+            ..
+        } => selected_starting_point_id.as_deref() == Some(id),
+        other => format!("{other:?}").contains(id),
+    };
+
+    // Vacuity guard: the cloud image is a valid candidate for this session,
+    // selected when it is named exactly.
+    let exact = resolve(Some(cloud_clean.id.as_str())).await?;
+    log.push_str(&format!("exact: {exact:?}\n"));
+    assert!(
+        matches!(
+            &exact,
+            ResolvedStartingPointLaunch::ImageArtifact { selected_starting_point_id, artifact_kind, .. }
+                if *selected_starting_point_id == cloud_clean.id
+                    && *artifact_kind == StartingPointArtifactKind::CloudVmImage
+        ),
+        "an exact selection reaches the cloud image: {exact:?}"
+    );
+
+    // The only candidate: no automatic selector picks it.
+    for selector in [None, Some("auto"), Some("clean")] {
+        let launch = resolve(selector).await?;
+        log.push_str(&format!("only cloud, selector {selector:?}: {launch:?}\n"));
+        assert!(
+            !picks_cloud(&launch, &cloud_clean.id),
+            "selector {selector:?} picked the cloud image: {launch:?}"
+        );
+    }
+
+    // The best candidate: the cloud image is newer than a local-host OCI image
+    // of the same commit; automatic selection takes the OCI image.
+    let oci = store
+        .record_layer4_branch_starting_point_artifact(&layer4_params_created_at(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            "clean",
+            "mock/layer4:cva-areq1-oci",
+            now - chrono::Duration::seconds(600),
+        ))
+        .await?;
+    for selector in [None, Some("auto"), Some("clean")] {
+        let launch = resolve(selector).await?;
+        log.push_str(&format!(
+            "cloud newest, selector {selector:?}: {launch:?}\n"
+        ));
+        assert!(
+            matches!(
+                &launch,
+                ResolvedStartingPointLaunch::ImageArtifact { selected_starting_point_id, .. }
+                    if *selected_starting_point_id == oci.id
+            ),
+            "selector {selector:?} must take the OCI image over the newer cloud image: \
+             {launch:?}"
+        );
+    }
+    std::fs::write(&log_path, log)?;
     Ok(())
 }

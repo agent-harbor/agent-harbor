@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Turn session ids, session names, file paths and URLs in the WebUI terminal into links (operator request R24, 2026-11-05): files open in the task details sidebar, sessions switch the page, URLs open in a new tab.
-  :related_specs: [[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Click-To-Open-File.md][Click-To-Open-File.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]]
+  :related_specs: [[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]]
   :END:
 
   Each milestone cites the TLINK-AREQn it delivers. Order of work per
@@ -35,7 +35,7 @@
 *** Deliverables
     - [x] TLINK-AREQ1 to TLINK-AREQ8 with design and checks in WebUI-Terminal-Links.md
     - [x] WebUI-PRD.md terminal panel "Smart links" bullet, with the operator's words
-    - [x] Click-To-Open-File.md amendment: the WebUI terminal is the one client that scans for paths
+    - [x] Clickable-Identifiers.md amendment: the WebUI terminal is the one client that scans for paths
 
 *** Verification
     - test_name: just lint-specs

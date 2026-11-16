@@ -6591,6 +6591,14 @@ ah-cli =session_search_server=, =session_import_upload= and
 =session_import_load= 23 of 23 (the load test passes its bound); clippy
 =-D warnings= on the three crates with tests; =cargo fmt --check=.
 
+*Hub upgraded (2026-11-16, operator).* The hub on macbook-2012 runs dotfiles
+pin 21 (agent-harbor =0957d4d60c=), which contains FSA13's landing
+=0548aafc7ed6=. The =NEEDS-OPERATOR= hub step is done. What remains in FSA13:
+the memory deliverable (a heap profile of the hub during a throttled run).
+The throttled check of introspection under a backfill belongs to FSA8, which
+waits for SDS3 (operator decision, 2026-11-12). FSA13 stays =in_progress=
+until the memory deliverable is met.
+
 ** FSA10b: FSA10's hosted backfill moves into ah-migrate
 :PROPERTIES:
 :status: planned

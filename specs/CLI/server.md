@@ -285,6 +285,12 @@ OPTIONS (fleet QUIC service)
                               so executors reconnect as soon as a
                               server is listening again
                               (Self-Hosted-Fleet.md §3.3).
+                              SIGHUP stops it as SIGTERM does. On any
+                              stop it retires the process groups of
+                              the ACP adapters its access point
+                              started, and they end within 4 s if the
+                              server is killed (ACP.md § Adapter
+                              Process Lifetime).
   --fleet-name <NAME>         Fleet name reported in inventory responses.
   --fleet-config <PATH>       YAML/JSON file with follower definitions
                               used for inventory resolution.
@@ -397,7 +403,12 @@ OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
                               (default: platform-specific).
   --acp-agent-cmd <CMD>       Launch an external ACP-capable agent
-                              process (repeatable, shell-split).
+                              process (repeatable, shell-split). Its
+                              processes are pooled per account and
+                              retired after 600 s with no session
+                              (AH_ACCESS_POINT_ADAPTER_IDLE_TIMEOUT_SECS)
+                              and on every stop of the server (ACP.md
+                              § Adapter Process Lifetime).
   --acp-standard-agents <BOOL>
                               Auto-discover well-known ACP agents
                               (`opencode-local`, `goose`) on PATH and

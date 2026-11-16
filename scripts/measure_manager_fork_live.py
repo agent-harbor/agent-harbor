@@ -22,6 +22,15 @@ Each mechanism serves one Manager journal and answers the same Manager events
   `proxy-fed-baseline-warm` sends each feed with `max_tokens: 1` before answering it, so
   that the provider writes a cache entry. `proxy-fed-continue-forward` is
   `continue-forward` with proxy-answered feeds.
+- `proxy-fed-baseline-prod`: the same flow on the PRODUCTION feed stage (FM-AREQ36,
+  crates/llm-api-proxy/src/manager_feed.rs) of a stock proxy, launched as the Manager
+  host launches it: `raw-tls-mitm-launch --manager-feed <ManagerFeedSpec JSON>`, role
+  `baseline` for the baseline and its feeds and `fork` for each fork, one state
+  directory per run (`<out>/feed-state`), the production fork margin. The stage
+  answers every request of the baseline's own conversation (recognised by its
+  `X-Claude-Code-Session-Id`, never by content) and warms a feed turn by itself when
+  the next fork would fall outside the provider's lookback; its warm calls are read
+  from each call's `<call>/mitm/synthesized-turns.jsonl`. Claude Code only.
 - `session-file-reconstruction` and `session-file-seeding`: feeds appended to Claude
   Code's own session file (run_session_file).
 
@@ -152,10 +161,29 @@ class Runner:
         self.calls: list[dict[str, Any]] = []
         self.run_id = uuid.uuid4().hex[:8]
 
-    def wrapper(self, name: str, call_dir: Path) -> tuple[list[str], dict[str, str]]:
+    def feed_spec(self, role: str, agent_args: list[str]) -> str | None:
+        """The production feed stage's spec for one call of `proxy-fed-baseline-prod`, as
+        the Manager host builds it (ah_domain_types::manager_feed_launch::to_feed_spec):
+        role `fork` for a fork, else `baseline`; the conversation the call starts or
+        resumes; the run's one state directory. None for every other mechanism."""
+        if self.mechanism not in PROD_FED:
+            return None
+        conversation = next((agent_args[i + 1] for i, arg in enumerate(agent_args[:-1])
+                             if arg in ("--session-id", "--resume")), None)
+        if conversation is None:
+            raise RuntimeError(f"{role}: no conversation in the agent arguments")
+        state_dir = self.out / "feed-state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        return json.dumps({"role": "fork" if role.startswith("fork") else "baseline",
+                           "baseline_conversation": conversation,
+                           "state_dir": str(state_dir),
+                           "fork_margin_blocks": PROD_FORK_MARGIN_BLOCKS})
+
+    def wrapper(self, name: str, call_dir: Path,
+                feed_spec: str | None = None) -> tuple[list[str], dict[str, str]]:
         env = clean_env()
         if self.path == "fleet-local":
-            command, extra = self.fleet_local_wrapper(name, call_dir)
+            command, extra = self.fleet_local_wrapper(name, call_dir, feed_spec)
             return command, {**env, **extra}
         if self.path == "fleet":
             # The caller's own HOME: a resumed or forked session must find the
@@ -179,6 +207,8 @@ class Runner:
                         "--child-env-template", "ANTHROPIC_BASE_URL={mitm_url}"]
         else:
             raise SystemExit(f"local path not wired for {self.agent}")
+        if feed_spec:
+            command += ["--manager-feed", feed_spec]
         if self.mechanism in PROXY_FED:
             env["AH_TEST_MANAGER_FEED_MARKER"] = FEED_MARKER
             env["AH_TEST_MANAGER_FEED_LEDGER"] = str(self.out / "feed-ledger.jsonl")
@@ -192,7 +222,8 @@ class Runner:
             env["AH_TEST_MANAGER_NORMALIZE_STATE"] = str(self.out / "normalize-state.json")
         return command + ["--", self.agent], env
 
-    def fleet_local_wrapper(self, name: str, call_dir: Path) -> tuple[list[str], dict[str, str]]:
+    def fleet_local_wrapper(self, name: str, call_dir: Path,
+                            feed_spec: str | None) -> tuple[list[str], dict[str, str]]:
         """`ah <agent> --account` with this script as the agent (module docs, `fleet-local`)."""
         real = shutil.which(self.agent)
         if not real:
@@ -201,7 +232,8 @@ class Runner:
                   "call_dir": str(call_dir), "feed": self.mechanism in PROXY_FED,
                   "ledger": str(self.out / "feed-ledger.jsonl"), "normalize": self.args.normalize,
                   "normalize_ledger": str(self.out / "normalize-ledger.jsonl"),
-                  "normalize_state": str(self.out / "normalize-state.json")}
+                  "normalize_state": str(self.out / "normalize-state.json"),
+                  "manager_feed": feed_spec}
         config_path = call_dir / "codex-shim.json"
         config_path.write_text(json.dumps(config, indent=2))
         shim = self.out / f"{self.agent}-shim.sh"
@@ -227,7 +259,7 @@ class Runner:
         name = f"mfp-{SHORT[self.mechanism]}-{self.agent}-{self.path}-{self.run_id}-{index:02d}-{role}".lower()
         call_dir = self.out / f"call-{index:02d}-{role}"
         call_dir.mkdir(parents=True, exist_ok=True)
-        wrapper, env = self.wrapper(name, call_dir)
+        wrapper, env = self.wrapper(name, call_dir, self.feed_spec(role, agent_args))
         command = wrapper + agent_args
         started = time.time()
         with open(call_dir / "stdout.log", "wb") as stdout, open(call_dir / "stderr.log", "wb") as stderr:
@@ -339,6 +371,8 @@ def cmd_claude_inner(argv: list[str]) -> int:
                "--inject-curl-ca", "--child-env-template", "ANTHROPIC_BASE_URL={mitm_url}"]
     if relay_ca:
         command += ["--upstream-ca-cert", relay_ca]
+    if config.get("manager_feed"):
+        command += ["--manager-feed", config["manager_feed"]]
     command += ["--", config["binary"], *argv]
     os.execve(command[0], command, env)
     return 0  # not reached
@@ -425,12 +459,19 @@ def parse_agent_output(agent: str, text: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- mechanisms
 
 MECHANISMS = ["continue-forward", "proxy-fed-continue-forward", "fresh-spawn", "native-fork",
-              "proxy-fed-baseline", "proxy-fed-baseline-warm", "session-file-reconstruction",
-              "session-file-seeding"]
+              "proxy-fed-baseline", "proxy-fed-baseline-warm", "proxy-fed-baseline-prod",
+              "session-file-reconstruction", "session-file-seeding"]
+# The TEST-ONLY `manager-feed-poc` stage's mechanisms.
 PROXY_FED = ("proxy-fed-baseline", "proxy-fed-baseline-warm", "proxy-fed-continue-forward")
+# The production stage's (`--manager-feed`).
+PROD_FED = ("proxy-fed-baseline-prod",)
+# ah_domain_types::manager_feed::DEFAULT_FORK_MARGIN_BLOCKS, which the Manager host
+# always passes.
+PROD_FORK_MARGIN_BLOCKS = 5
 # Short forms for run and session names, which the hub limits in length.
 SHORT = {"continue-forward": "cf", "proxy-fed-continue-forward": "pcf", "fresh-spawn": "fs",
          "native-fork": "nf", "proxy-fed-baseline": "pf", "proxy-fed-baseline-warm": "pfw",
+         "proxy-fed-baseline-prod": "pfp",
          "session-file-reconstruction": "sfr", "session-file-seeding": "sfs"}
 
 
@@ -613,6 +654,12 @@ def codex_per_call(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def fed_upstream(call: dict[str, Any]) -> bool:
+    """Whether the agent reports provider usage for a call (Codex: `prompt_tokens`,
+    Claude Code: input and cache tokens). A feed a stage answered reports none."""
+    return any(call.get(key) for key in ("prompt_tokens", "input", "cache_read", "cache_write"))
+
+
 def summarize(run: Path) -> dict[str, Any]:
     meta = json.loads((run / "meta.json").read_text())
     calls = [json.loads(line) for line in (run / "calls.jsonl").read_text().splitlines()]
@@ -628,6 +675,12 @@ def summarize(run: Path) -> dict[str, Any]:
     if ledger.exists():
         warm = [json.loads(line).get("warm_call") or {} for line in ledger.read_text().splitlines()]
         warm = [w.get("usage") or {} for w in warm if w]
+    # The production stage's ledger, one per call's proxy: its warm calls.
+    for stage_ledger in sorted(run.glob("call-*/mitm/synthesized-turns.jsonl")):
+        for line in stage_ledger.read_text().splitlines():
+            record = json.loads(line)
+            if record.get("kind") == "manager_feed_turn" and (record.get("warm_call") or {}).get("usage"):
+                warm.append(record["warm_call"]["usage"])
     write_price, read_price = ((OPENAI_WRITE, OPENAI_READ) if meta["agent"] == "codex"
                                else (ANTHROPIC_WRITE_1H, ANTHROPIC_READ_SONNET_5_5))
     def equivalent(rows: list[dict[str, Any]], extra: list[dict[str, Any]]) -> float:
@@ -642,8 +695,8 @@ def summarize(run: Path) -> dict[str, Any]:
         "mechanism": mechanism, "journal": meta.get("seed_entries"),
         **{k: meta[k] for k in ("agent", "path")},
         "upkeep_input": total(upkeep, "input"),
-        "fed_locally": len([c for c in upkeep if c["role"] == "feed" and not (c.get("prompt_tokens") or 0)
-                            and meta["agent"] == "codex"]),
+        # Feed calls the agent reports no model usage for: answered by a feed stage.
+        "fed_locally": len([c for c in upkeep if c["role"] == "feed" and not fed_upstream(c)]),
         "events": len(events),
         "event_read": total(events, "cache_read"), "event_write": total(events, "cache_write"),
         "event_input": total(events, "input"),
@@ -701,6 +754,8 @@ def main() -> int:
     if args.command == "run":
         if args.mechanism in PROXY_FED and args.path == "fleet":
             parser.error("the proxy-fed mechanisms need the local proxy: path local or fleet-local (the feed stage is test-only)")
+        if args.mechanism in PROD_FED and (args.path == "fleet" or args.agent != "claude"):
+            parser.error("proxy-fed-baseline-prod runs Claude Code under a local stock proxy: path local or fleet-local")
         if args.normalize and args.path == "fleet":
             parser.error("--normalize needs the local proxy: path local or fleet-local (the stage is test-only)")
         return cmd_run(args)

@@ -10,21 +10,15 @@
 use ah_domain_types::AgentSoftware;
 use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
 
-use Mechanism::{AgyInProcessFork, AgyRewind, FreshSpawn, NativeFork, ProxyFedBaseline};
+use Mechanism::{AgyInProcessFork, FreshSpawn, NativeFork, ProxyFedBaseline};
 
 #[test]
 fn each_agent_declares_the_tables_order_then_fresh_spawn() {
     let table: [(ManagerAgent, &[Mechanism]); 7] = [
         (ManagerAgent::ClaudeCode, &[ProxyFedBaseline, FreshSpawn]),
-        (
-            ManagerAgent::ClaudeCodeAcp,
-            &[ProxyFedBaseline, NativeFork, FreshSpawn],
-        ),
+        (ManagerAgent::ClaudeCodeAcp, &[ProxyFedBaseline, FreshSpawn]),
         (ManagerAgent::Codex, &[NativeFork, FreshSpawn]),
-        (
-            ManagerAgent::Agy,
-            &[AgyInProcessFork, AgyRewind, FreshSpawn],
-        ),
+        (ManagerAgent::Agy, &[AgyInProcessFork, FreshSpawn]),
         (ManagerAgent::Goose, &[NativeFork, FreshSpawn]),
         (ManagerAgent::Opencode, &[NativeFork, FreshSpawn]),
         (ManagerAgent::Other(AgentSoftware::Gemini), &[FreshSpawn]),

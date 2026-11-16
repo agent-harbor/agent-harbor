@@ -19,11 +19,12 @@
 //!   limit is undeclared. A `native` import is admitted and its losses are
 //!   only reported.
 //! * `test_session_supervision_archived_native_resume_passes_the_preflight`:
-//!   the archived resume of a Claude Code and a Codex session (FSA7) still
-//!   works with the preflight in front of it: the preflight admits the
-//!   import, lossy or not, and the real `ah session resume-ahr` installs a
-//!   native session in the agent's own store that the production reader
-//!   parses back to the recorded conversation.
+//!   the archived resume of a Claude Code and a Codex session (FSA7), and the
+//!   native import into Grok Build (M2 P7), work with the preflight in front
+//!   of them: the preflight admits the import, lossy or not, and the real
+//!   `ah session resume-ahr` installs a native session in the agent's own
+//!   store that the production reader parses back to the recorded
+//!   conversation.
 //! * `test_session_supervision_ahr_continuation_checkpoint_round_trip`: an
 //!   immutable checkpoint binds a read-only AHR prefix (its content digest
 //!   and covered sequence) to a real git snapshot of the session's working
@@ -36,9 +37,9 @@
 //!
 //! The AHR is the synthetic Claude Code session of the FSA7 suites
 //! (`common/archived_session_fixture.rs`) converted by the real
-//! `ah session import`. Every `ah` runs with a temporary `HOME`, `AH_HOME`,
-//! `TMPDIR`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, from an unrelated working
-//! directory.
+//! `ah session import`. Every `ah` runs with a temporary `HOME` (Grok
+//! Build's store is its `.grok`), `AH_HOME`, `TMPDIR`, `CLAUDE_CONFIG_DIR`
+//! and `CODEX_HOME`, from an unrelated working directory.
 //!
 //! # Mocks
 //!
@@ -97,7 +98,7 @@ fn target_table() -> BTreeMap<String, (AgentType, Option<&'static str>)> {
         ("opencode", AgentType::OpenCode, None),
         ("gemini", AgentType::Gemini, None),
         ("qwen", AgentType::Qwen, None),
-        ("grok", AgentType::Grok, None),
+        ("grok", AgentType::Grok, Some("1.0.70")),
     ]
     .into_iter()
     .map(|(name, agent, version)| (name.to_string(), (agent, version)))
@@ -662,9 +663,11 @@ fn test_session_supervision_archived_native_resume_passes_the_preflight() {
     let lossy_ahr = env.root.join("fixtures").join("lossy.ahr");
     with_status_event(&ahr, &lossy_ahr);
 
+    let grok_home = env.home.join(".grok");
     for (name, store) in [
         ("claude-code", &env.claude_config),
         ("codex", &env.codex_home),
+        ("grok", &grok_home),
     ] {
         let (agent, version) = &table[name];
         let capability = ahr_import_capability(agent).expect("a native target");
@@ -686,8 +689,13 @@ fn test_session_supervision_archived_native_resume_passes_the_preflight() {
                 &env.root.join("unused"),
             );
             assert_eq!(result["mode"], "native", "{name}/{label}");
+            // Claude Code's and Codex's writers drop the fixture's thinking;
+            // Grok Build's keeps it, so only the lossy recording loses
+            // something there.
+            let writer = production_writer_fidelity(agent).expect("a native target has a writer");
             assert_eq!(
-                result["lossless"], false,
+                result["lossless"],
+                label == "imported" && !writer.losses.contains(&WriterLoss::Thinking),
                 "{name}/{label}: losses are reported"
             );
             let path = PathBuf::from(result["path"].as_str().expect("path"));
