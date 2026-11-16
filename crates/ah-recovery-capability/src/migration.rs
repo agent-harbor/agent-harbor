@@ -87,12 +87,43 @@ const QWEN_R1_TO_R3: &str = "Between r1 and r3 the Qwen Code entry changed in de
      resume recipe are identical, so a record of r1 is decided exactly as under r3 (no probe \
      selects an undeclared range).";
 
+/// What M2 P7 changed in the Grok Build entry (r2 → r3): the AHR import
+/// mode only.
+const GROK_IMPORT_INSTALLED: &str = "M2 P7 changed only the mode of the Grok Build \
+     entry's AhrImportDeclaration, structured_context to native: the import now installs the \
+     session in $GROK_HOME (the operator's provisional decision of 2026-11-15, §7.3). \
+     `ahr_import` is read only by a continuation import into a new agent-native session; \
+     recovery of the recorded session reads the identity, materialization, resume recipe, wake \
+     behavior and completion predicate, which are identical in both revisions, so the session \
+     recovers exactly as it would have.";
+
+/// Grok Build r1 → r3: M2 P3 and M2 P7.
+const GROK_R1_TO_R3: &str = "Between r1 and r3 the Grok Build entry changed in its AHR \
+     import only. M2 P3 (b7de599dbb) replaced the bare `ahr_import` mode with an \
+     AhrImportDeclaration (an undeclared context limit and the target's compaction), and M2 P7 \
+     made its mode native, the import now installed in $GROK_HOME (§7.3). Both are read only by \
+     a continuation import into a new session; the tested range, identity, state authority, \
+     materialization, `--resume <id>` recipe, wake behavior and completion predicate are \
+     identical, so a session recorded under r1 recovers exactly as under r3.";
+
+/// What M2 P7 changed in the Cursor CLI 2026.9.28 entry (r1 → r2): the
+/// disposition only.
+const CURSOR_PROMOTED: &str = "M2 P7 changed only the disposition of the Cursor CLI \
+     2026.9.28 entry, Unproven to Supported by the native-id cell of the native resume history \
+     matrix (the mocked Cursor endpoint now serves the conversation state Cursor's protocol \
+     carries). The disposition decides what admission promises (SS-7), not how a recorded \
+     session resumes; the identity, the `--resume <id>` recipe and every other field recovery \
+     reads are identical. M2 P6 builds recorded r1 for a launch that probed 2026.9.28, because \
+     admission records the selected entry whatever its disposition.";
+
 /// The compatible migrations in force.
 ///
 /// Production launches have recorded a revision since commit c8c607caf6.
 /// The r1 of the Codex, Gemini, goose, Grok and OpenCode entries below was
 /// recorded by builds from there up to b7de599dbb (M2 P3), which bumped each
-/// to r2.
+/// to r2. Grok Build r2 was recorded up to M2 P7, which made it r3, and the
+/// Cursor CLI 2026.9.28 entry's r1 from M2 P6 (1c320ce1b7) up to M2 P7, which
+/// made it r2.
 ///
 /// Claude Code r1 was recorded by builds of c8c607caf6 without 62a30b2450
 /// (NI-M5, r1 → r2): on 2026-11-13 the `agents` tip was 054f882175 until
@@ -141,8 +172,18 @@ pub const COMPATIBLE_MIGRATIONS: &[CompatibleMigration<'static>] = &[
     },
     CompatibleMigration {
         from: "grok/native_cli@1.0.70..=1.0.70#r1+sha256:f8644b3dd679a32dc5a4ca09357a3ed672db19a06687fafb6a19f86723110e03",
-        to: "grok/native_cli@1.0.70..=1.0.70#r2+sha256:2bf64c67f69968c76a7b86106c7e544065301b9ca2de4abc2eff7ed84d05f50d",
-        justification: AHR_IMPORT_ONLY,
+        to: "grok/native_cli@1.0.70..=1.0.70#r3+sha256:89c8f573fc3a89dec4df45846a09dbd9ab518e3670bb57154e8dfa55dfe64c8b",
+        justification: GROK_R1_TO_R3,
+    },
+    CompatibleMigration {
+        from: "grok/native_cli@1.0.70..=1.0.70#r2+sha256:2bf64c67f69968c76a7b86106c7e544065301b9ca2de4abc2eff7ed84d05f50d",
+        to: "grok/native_cli@1.0.70..=1.0.70#r3+sha256:89c8f573fc3a89dec4df45846a09dbd9ab518e3670bb57154e8dfa55dfe64c8b",
+        justification: GROK_IMPORT_INSTALLED,
+    },
+    CompatibleMigration {
+        from: "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20",
+        to: "cursor-cli/native_cli@2026.9.28..=2026.9.28#r2+sha256:d7346645a700e806232f6e344a9323819d8f4c2b730fec354b7612b2ac505b31",
+        justification: CURSOR_PROMOTED,
     },
     CompatibleMigration {
         from: "opencode/native_cli@1.19.4..=1.19.4#r1+sha256:cdf340094be136455169b03973d93d10da65e7cc4c9a297234935da651152894",

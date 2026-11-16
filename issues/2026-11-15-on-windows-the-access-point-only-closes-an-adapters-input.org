@@ -1,0 +1,77 @@
+#+TITLE: On Windows the access point only closes an adapter's input
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 7b5c06395e (agents) plus the change that implements specs/ACP.md § "Adapter Process Lifetime"; read from the code, not measured on Windows
+  :area: crates/ah-cli/src/agent/access_point.rs (AgentProcess::retire, AccessPointArgs::run), crates/ah-agents/src/agent_process_group.rs, crates/ah-agents/src/agent_process_group/watchdog.rs
+  :END:
+
+* Observed
+
+  The ACP access point (=ah agent access-point=, and the access-point loop
+  of =ah server start=) retires the adapters it starts by their process
+  groups: an orderly stop and an idle retirement close the adapter's
+  standard input, wait up to 2 s, then send =SIGTERM= and =SIGKILL= to the
+  adapter's group, and a group watchdog in each group retires it if the
+  access point is killed. All of that is Unix only:
+
+  - =AgentProcess::retire= closes the adapter's input
+    (=SharedAgentProcess::close_input=) on every platform, but its group
+    retirement (=AdapterGroup=) is =#[cfg(unix)]=. On Windows the adapter is
+    not signalled at all; an adapter that does not exit on end of input,
+    and anything it started, keep running.
+  - =AccessPointArgs::run= starts no group watchdog off Unix
+    (=group_watchdog= is =None=), and
+    =ah_agents::agent_process_group::watchdog= is a Unix module. A killed
+    access point's adapters on Windows are not ended at all, unless they end
+    themselves on end of input.
+  - On Windows the orderly stop listens for Ctrl-C only
+    (=termination_requested=).
+
+* Expected
+
+  specs/ACP.md § "Adapter Process Lifetime" (approved 2026-11-15 by Zahary
+  Karadjov) gives the rule for every access point: its adapters are retired
+  on every orderly stop, end within bounded time if it is killed, and are
+  retired when idle. The same section's "Platform scope" paragraph, approved the
+  same day by the same operator, defers Windows: "there an orderly stop or
+  idle retirement closes the adapter's input only, and a killed access
+  point's adapters are not ended. The Windows equivalent (a kill-on-close
+  Job object per adapter, which would cover all three parts) needs the
+  operator's decision before it is specified." This issue records that
+  follow-up; the operator asked for it to be filed on 2026-11-15.
+
+* Evidence
+
+  Inferred from the code of the change that implements the section, not
+  measured on a Windows host: the =#[cfg(unix)]= on =AgentProcess::group=
+  and =AdapterGroup=, the =group_watchdog= of
+  =ah_agents::agent_init::AgentInitConfig= ("Unix only; ignored
+  elsewhere"), and the =#[cfg(not(unix))]= branch of
+  =termination_requested=.
+
+* Suggested direction
+
+  One Job object per adapter, created with
+  =JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE= and holding the adapter from its
+  start (=CREATE_SUSPENDED=, assign, resume), with its handle held only by
+  the access point: the kernel closes the handle when the access point
+  dies, however it dies, which ends the adapter's whole tree (part 2 with
+  no watchdog process). An orderly or idle retirement closes the input,
+  waits the same 2 s, then terminates the job (=TerminateJobObject=), which
+  covers parts 1 and 3. The executor already runs launches in Job objects
+  (specs/REST-Service/API.md § "Task-level Pause / Resume / Stop"), so the
+  nesting with a launch's own job must be checked: Windows 8 and later allow
+  nested jobs. The trade-off against a console-control approach
+  (=GenerateConsoleCtrlEvent= to a process group) is that a job reaches
+  processes that leave the console group, and needs no console. The spec
+  change needs the operator's approval before implementation.
+
+* Related
+
+  - specs/ACP.md § "Adapter Process Lifetime" (its "Platform scope"
+    paragraph).
+  - specs/REST-Service/API.md § "Task-level Pause / Resume / Stop" (the
+    executor's Job object per launch).

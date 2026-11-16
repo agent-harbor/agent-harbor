@@ -538,6 +538,15 @@ grant and remediation are visible. Optional denied capabilities are omitted
 from the runtime handle. This lets a user approve only the access they intend
 without turning `privileged` into an indivisible trust decision.
 
+☐ _Proposed, approval pending (2026-11-16):_ the capability a connector's
+write-gated tool rule names (`cms.publish.public`, `contracts.send`) is not a
+part capability. A part capability is what the part may reach. A connector
+capability names the effect of one call and who may decide it, and comes from a
+closed registry the manifest cannot extend
+([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+The two are granted separately: a part capability at install, a connector
+capability to an org role or a session.
+
 Install confirmation groups requests by `(part_type, part_id)`, shows required
 versus optional requests and their scopes, and records the approver. A user can
 approve, narrow, or deny optional requests. An administrator-managed install

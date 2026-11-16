@@ -1,0 +1,61 @@
+# SessionEvent variants in union order (selector = line position, counting
+# only the lines below that do not start with `#`), as shipped in fleet pin 21
+# (agent-harbor 0957d4d60c). The golden file next to this one pins the bytes
+# of the variants it has samples for; this one pins the ORDER of every variant
+# a fleet pin shipped, including those the golden lacks, so a variant inserted
+# before any of them is caught (tests/session_event_wire_golden.rs).
+# Extend when a pin is cut: append the names declared since, never edit or
+# reorder (specs/Session-Events.md § Wire compatibility of the SSZ union).
+Status
+Log
+Error
+Thought
+ToolUse
+ToolResult
+FileEdit
+FileRead
+Diff
+UserInput
+Plan
+TurnComplete
+Workspace
+SubAgent
+Delegation
+Orchestration
+LlmRequest
+ContextFiles
+FleetFence
+FleetHost
+SessionStarted
+SessionAwaitingInput
+SessionResumed
+SessionEnded
+ProxyCredentialRotated
+ProxyRateLimitAbsorbed
+DispatcherRestarted
+AntiHaltingResumeConfirmed
+SessionLeadershipMigrated
+AgentQuestion
+Participant
+ContextInjection
+LoginRequired
+LinkSpans
+SessionWaitingForRateLimitReset
+SessionRateLimitWaitCompleted
+SessionAccountSwitched
+PriorityChanged
+LlmTraffic
+LlmTrafficCapReached
+ProxySilence
+InvestigationVerdict
+SessionAwaitingInputKind
+SessionActivityObservation
+SessionGitCommitAttributed
+SessionPullRequestAttributed
+SessionRepoInventorySample
+SessionDeepResearchCompleted
+SessionGitCommitPatchId
+AgentCacheReport
+LlmUsage
+AgentSessionReport
+LlmUsageTiming

@@ -156,6 +156,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # A persistent runner may reuse a workspace whose submodule worktrees
+      # an earlier job left at other commits; checkout without `submodules:`
+      # resets only the superproject, and the clean-tree check below would
+      # report them (release dry run 43763516415).
+      - name: Drop submodule worktrees left by earlier jobs
+        run: scripts/deinit-unrequested-submodules.sh
+
       # DBISO-M1 (specs/Local-State-Channels.md § Build channels): publish
       # only builds of commits on a release ref (release-refs.toml), as
       # release.yml checks before it builds. Each run's commit is its

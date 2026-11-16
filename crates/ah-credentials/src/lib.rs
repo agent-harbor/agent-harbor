@@ -50,6 +50,10 @@ pub mod login_mail_channel;
 pub mod login_mailboxes;
 pub mod login_posture;
 pub mod login_sender_profiles;
+// The ULL backtest over the recorded series (milestone LSM5): test support,
+// same gate as the replay reader it reads.
+#[cfg(any(test, feature = "test-support"))]
+pub mod loss_backtest;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;
@@ -72,16 +76,21 @@ pub mod rotation;
 pub mod routing;
 pub mod secret_patterns;
 pub mod selection;
+// The inputs and answer of the admission stage the selection library runs
+// (milestone EWS8, step 2).
+pub mod selection_admission;
 // The closed-loop selection simulator of the expiry-weighted selection
 // backtest and property runs (milestone EWS6): test support, not product.
 #[cfg(any(test, feature = "test-support"))]
 pub mod selection_sim;
+pub mod standing;
 pub mod storage;
 pub mod switch_shim;
 pub mod switch_strategy;
 pub mod traffic_redaction;
 pub mod two_factor;
 pub mod types;
+pub mod unspent_loss;
 pub mod validation;
 pub mod vault_account;
 pub mod vault_payload;
@@ -168,6 +177,12 @@ pub use registry::AccountRegistry;
 pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
+    ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
+    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, gate_input_from_limits,
+    reset_ordering_decided_admitted, select_assignments_admitted,
+    select_assignments_admitted_with_repo_policy,
+};
+pub use selection::{
     AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
     LiveSessionCounts, LoadFallbackDecider, NoPermittedAccountError, PolicyFilteredCandidates,
     PolicyWeights, ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
@@ -176,6 +191,7 @@ pub use selection::{
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
     select_assignments_with_tiers, select_permitted_fallback, weekly_expiry,
 };
+pub use standing::{AccountStanding, StandingSource, StandingState};
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,
     LoginRequestSink, RecordingLoginRequestSink, VaultFactorAuthenticator, VaultTwoFactorStore,

@@ -4630,6 +4630,38 @@ fn render_live_viewer(
     drawn.and(committed)
 }
 
+/// The shortest time between two frames of the live viewer (about 30 per
+/// second). A full-screen render costs tens of milliseconds while an agent's
+/// output arrives every few; see [`crate::frame_pacer`].
+const LIVE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Draw one live-viewer frame through the relay. While the terminal is still
+/// taking an earlier frame this one is skipped, unless `last`: the next is
+/// drawn once it drains. The `last` frame (the live view is closing, and no
+/// next one follows) is queued behind whatever the terminal has not taken
+/// yet, which [`crate::live_relay::LiveRelay::finish`] then waits for.
+fn draw_relayed_live_frame(
+    switchable: &mut SwitchableSession,
+    viewer_config: &ViewerConfig,
+    terminal: &mut LiveTerminal,
+    relay: &mut crate::live_relay::LiveRelay,
+    last: bool,
+) {
+    if !last && !relay.begin_draw() {
+        return;
+    }
+    if relay.take_full_redraw() {
+        let _ = terminal.clear();
+        // A refused frame may have carried a shape change.
+        switchable.forget_cursor_shape();
+    }
+    let hold = relay.frame_hold();
+    if let Err(e) = render_live_viewer(switchable, viewer_config, terminal, &hold) {
+        error!("Failed to render viewer: {}", e);
+        relay.frame_refused();
+    }
+}
+
 /// What the agent asks of the mouse, for the live viewer's mouse mirror and
 /// event forwarding (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8): read from
 /// its terminal state, and nothing once it has exited.
@@ -12439,6 +12471,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let pty_input_status = recorder.input_status();
 
     // Create recording session
+    let pty_backlog = recorder.backlog();
     let (recorder_handle, child_killer, pty_control) = recorder.start_capture_and_get_killer();
     debug!("About to create RecordingSession");
     let mut session = RecordingSession::new(
@@ -12449,6 +12482,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         writer,
         Some(recording_terminal_state.clone()),
     );
+    session.attach_backlog(pty_backlog);
     debug!("RecordingSession created");
     // The upgrade driver counts every write to the agent's PTY (the input rule
     // of Live-Upgrades "Stop and resume", step 2).
@@ -13155,6 +13189,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // The keys of the terminal-input burst being handled, written to the
     // agent together (§4.1 "Input keeps the pieces the terminal sent").
     let mut key_burst = OperatorKeyBurst::default();
+    // Output arrives faster than a full-screen render is worth drawing: frames
+    // are drawn at most once per `LIVE_FRAME_INTERVAL`, whatever has arrived
+    // by then, and the loop spends the time between them on the next events.
+    let mut frame_pacer = crate::frame_pacer::FramePacer::new(LIVE_FRAME_INTERVAL);
     'relay: loop {
         trace!("Main loop tick start");
 
@@ -13187,7 +13225,25 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // latency is independent of recorder startup or earlier idle periods.
         let recording_flush_deadline = session.recording_flush_deadline();
         let tui_submit_due = tui_injection.submit_due();
+        // While the relay defers a frame for a terminal still taking the last
+        // one, the `drained` arm brings the loop back instead: waking it each
+        // interval would only have the frame deferred again. Once the
+        // terminal has drained, the timer runs again (the `drained` wake-up
+        // may have come before the frame fell due).
+        let frame_due_at = frame_pacer.due_at().filter(|_| {
+            !live_relay
+                .as_ref()
+                .is_some_and(|relay| relay.redraw_deferred() && relay.terminal_busy())
+        });
         tokio::select! {
+                    // A frame is owed and its interval has passed: the loop
+                    // comes back round and draws it.
+                    _ = async {
+                        match frame_due_at {
+                            Some(at) => tokio::time::sleep_until(at.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {}
                     _ = async {
                         match recording_flush_deadline {
                             Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
@@ -15383,24 +15439,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             viewer_setup.as_ref().is_some_and(|(s, _, _)| s.context_breakdown_changed());
 
         if needs_redraw {
+            frame_pacer.request();
+        }
+        if frame_pacer.take_if_due(std::time::Instant::now()) {
             if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
-                // While the terminal is still taking an earlier frame, skip
-                // this one: the next is drawn once it drains.
                 if let Some(relay) = live_relay.as_mut() {
-                    if relay.begin_draw() {
-                        if relay.take_full_redraw() {
-                            let _ = terminal.clear();
-                            // A refused frame may have carried a shape change.
-                            switchable.forget_cursor_shape();
-                        }
-                        let hold = relay.frame_hold();
-                        if let Err(e) =
-                            render_live_viewer(switchable, viewer_config, terminal, &hold)
-                        {
-                            error!("Failed to render viewer: {}", e);
-                            relay.frame_refused();
-                        }
-                    }
+                    draw_relayed_live_frame(switchable, viewer_config, terminal, relay, false);
                 }
             } else if record_mode == RecordMode::Overlay {
                 // Render the overlay viewer (headless mode with overlay active).
@@ -15421,6 +15465,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                 }
             }
+            // The interval to the next frame runs from the end of this one
+            // (see `crate::frame_pacer`).
+            frame_pacer.drawn(std::time::Instant::now());
+        }
+    }
+
+    // A frame still owed when the loop ended (paced, or deferred while the
+    // terminal took an earlier one) holds the agent's last output: draw it,
+    // so the screen the session leaves behind shows everything it printed.
+    if let (Some((switchable, viewer_config, terminal)), Some(relay)) =
+        (&mut viewer_setup, live_relay.as_mut())
+    {
+        if frame_pacer.due_at().is_some() || relay.redraw_deferred() {
+            draw_relayed_live_frame(switchable, viewer_config, terminal, relay, true);
         }
     }
 

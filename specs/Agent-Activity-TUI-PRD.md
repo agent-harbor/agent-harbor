@@ -717,7 +717,7 @@ The json-normalized / non-interactive output path is unaffected by the switch.
 - **Snapshot Creation**: Automatic snapshots on file edits (when enabled)
 - **Workspace Navigation**: Quick file opening from activity events. Clicking a
   file path in an activity card opens the file per
-  [`Click-To-Open-File.md`](Click-To-Open-File.md) — in the configured `$EDITOR`
+  [`Clickable-Identifiers.md`](Clickable-Identifiers.md) — in the configured `$EDITOR`
   via the active multiplexer, or as an in-viewer split view when no multiplexer
   is present.
 - **Diff Viewing**: Inline diff display for file changes

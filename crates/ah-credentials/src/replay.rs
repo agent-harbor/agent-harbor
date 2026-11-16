@@ -94,7 +94,7 @@ pub const FIVE_HOUR_WINDOW: &str = "rolling_5h";
 
 /// Two reset times of one window series closer than this are the same window:
 /// a provider may report the same reset a few seconds apart.
-pub const RESET_TOLERANCE_SECONDS: f64 = 300.0;
+pub const RESET_TOLERANCE_SECONDS: f64 = crate::unspent_loss::RESET_TOLERANCE_MS as f64 / 1000.0;
 
 const WEEK_SECONDS: u32 = 7 * 24 * 3600;
 const FIVE_HOURS_SECONDS: u32 = 5 * 3600;
@@ -657,6 +657,41 @@ impl Recording {
         }
         instances.sort_by(|a, b| a.reset_at.total_cmp(&b.reset_at));
         instances
+    }
+
+    /// The limit history of one window series as the unspent-limits-loss
+    /// detector reads it (`crate::unspent_loss`, milestone LSM2): the same
+    /// readings [`Self::windows`] cuts into instances, with the `limited`
+    /// gauge's held-back samples as the recorded limits. The recording
+    /// carries no claim and no fault evidence, so it has none.
+    pub fn loss_history(
+        &self,
+        account: &str,
+        agent: &str,
+        window: &str,
+        scope: &str,
+    ) -> crate::unspent_loss::WindowHistory {
+        use crate::unspent_loss::{LimitObservation, WindowClass, WindowHistory};
+        let mut history = WindowHistory::new(agent, account, WindowClass::of_kind(window));
+        history.readings = self
+            .window_readings(account, agent, window, scope)
+            .into_iter()
+            .map(|reading| LimitObservation {
+                at_ms: reading.at * 1000,
+                used_ratio: reading.utilization,
+                reset_at_ms: reading.reset_at.map(|reset| (reset * 1000.0).round() as i64),
+                limited: false,
+            })
+            .collect();
+        history.limited_ms = self
+            .series
+            .get(&SeriesKey::account(Metric::Limited, account, agent))
+            .into_iter()
+            .flat_map(|samples| samples.iter())
+            .filter(|(_, value)| **value >= 0.5)
+            .map(|(at, _)| at * 1000)
+            .collect();
+        history
     }
 
     /// The live sessions bound to `account` at sample time `at`, summed over

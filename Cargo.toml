@@ -797,11 +797,12 @@ once_cell = "1.19"
 # Org-mode query, lossless edit and declarative schema validation engine
 # (github.com/agent-harbor/oq). Pinned to a published revision: the
 # FM1P-verified fb039741 plus the description-tag separator fix (a bare `::`
-# is item text) and rule programs compiled once per loaded schema.
+# is item text), rule programs compiled once per loaded schema, and each
+# program compiled with only the jq library definitions it can reach.
 # `ah lint` evaluates ah-lib/specs/{milestones-file,manager-journal}
 # .schema.toml with it, and nix/packages.nix builds the `oq` CLI from the
 # same revision. Move the pin only to a reviewed, published revision.
-oq-core = { git = "https://github.com/agent-harbor/oq.git", rev = "7f255222e6d39d8c2fc1aa130dac297829dae97d" }
+oq-core = { git = "https://github.com/agent-harbor/oq.git", rev = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8" }
 pkg-config = "0.3"
 predicates = "3.1"
 quinn = { version = "0.11", default-features = false, features = [

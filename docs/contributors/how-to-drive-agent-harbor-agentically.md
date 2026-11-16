@@ -34,6 +34,11 @@ for the format. Two rules carry most of the weight:
    received, ids and shas. An issue whose evidence is a guess costs the next reader
    the time required to establish that the guess was wrong.
 
+A defect you found by reading a spec or the code, and did not run, is still worth
+recording, as what it is. File it `provisional`, say that it was inferred, and say
+what would demonstrate it. An adversarial test confirms it before anyone fixes it:
+[`ah-lib/guides/Provisional-Issues.md`](../../ah-lib/guides/Provisional-Issues.md).
+
 Before filing, confirm the mechanism is really broken. Two things that look like
 defects and are not: a monitor exiting when a session reaches a terminal status
 (correct — see
@@ -49,7 +54,9 @@ Anything else is.
 
 ## Confirmed issues become minimized tests, proven by mutation
 
-A confirmed issue becomes a test before it becomes a fix.
+A confirmed issue becomes a test before it becomes a fix. For a provisional issue
+the test comes earlier still: it is what confirms the issue, and steps 2 and 3
+below apply when the fix lands.
 
 1. **Replicate it as a minimized integration test** — the smallest test that fails
    for the stated reason, exercising the real path rather than a mock of it. See

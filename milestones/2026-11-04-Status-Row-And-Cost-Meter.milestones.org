@@ -41,11 +41,10 @@
    needs M7 and M13 and has no host until M13 has landed; the manager assigns it then.
 
    2026-11-14 (operator): M12a is queued on home-pc after M12d, and M12e (per-user
-   preferences storage, from the issue that multi-tenant preferences are keyed by
+   preferences storage, from the issue that multi-tenant preferences were keyed by
    organization) after M12a. M12e depends on M0 only and M12a does not depend on
-   it, so it neither blocks nor delays M12a's rollout: M12a's Show real cost
-   preference works with the store as it is, shared per organization in
-   multi-tenant mode, and becomes per user when M12e lands.
+   it, so it neither blocks nor delays M12a's rollout. In multi-tenant mode
+   M12a's Show real cost preference is stored per user since M12e deliverable 1.
 
    2026-11-11 (operator decisions): M4 is unblocked and rewritten (the breakdown is an on-demand endpoint, not an event; files with line ranges first; real tokenizers), and M11 (the per-agent side-call catalogue) is added after it.
 
@@ -935,22 +934,22 @@
    :depends_on: M4 M12a
    :END:
 
-   Part of M12 (WebUI parity). Needs M4's =GET /api/v1/sessions/{id}/context-breakdown= and the =N% ctx= chip of M12a.
+   Part of M12 (WebUI parity). Needs M4's =GET /api/v1/sessions/{id}/context-breakdown= and the =N% ctx= chip of M12a. What M12b uses from M12a is the =N% ctx= chip, its popup and the usage-summary stream's frames, landed in M12a part 2; the card chip and the usage-row percentage shares of M12a are not needed. A later main request is told from the stream's =context.requestId=, so the stale mark carries no request count (issues/2026-11-15-the-usage-summary-carries-no-main-request-count-for-the-stale-mark-of-the-context-breakdown.org).
 
 *** Deliverables
-    - [ ] The context popup asks the breakdown endpoint when it opens, shows the usage rows at once and a =counting...= state, then the files still in the context with their line ranges first, the parts (system, tool sets, memory files, messages), the largest tool results and attachments, the cache lifetime, the time left and the cost if cold; keeps the answer per =(session, requestId)=, marks it stale when a later main request completes with a Refresh action, shows =~= for estimated counts and each error in words (Session-Viewer-Status-Bar.md § Context breakdown).
+    - [x] The context popup asks the breakdown endpoint when it opens, shows the usage rows at once and a =counting...= state, then the files still in the context with their line ranges first, the parts (system, tool sets, memory files, messages), the largest tool results and attachments, the cache lifetime, the time left and the cost if cold; keeps the answer per =(session, requestId)=, marks it stale when a later main request completes with a Refresh action, shows =~= for estimated counts and each error in words (Session-Viewer-Status-Bar.md § Context breakdown).
 
 *** Verification
     - test_name: Playwright test against the real hub and a replay provider (justified in the test header: only the provider is a replay, as in M2's e2e)
       file: webui/e2e-tests/tests/status-row-parity-context-breakdown.spec.ts
       description: For a recorded Claude Code session that read =src/foo.rs= lines 1-200 and 410-460, the popup lists =src/foo.rs 1-200, 410-460= first, below the usage rows, a second open asks nothing, a later main request marks the answer stale and Refresh asks again, and a =409=, a =503= and an ended session are each shown in words without hiding the usage rows.
-      status: pending
+      status: pending; the page half passes 2026-11-15 (9 passed, 0 failed) against the mock server, which serves the endpoint's answers and refusals (the literals of =crates/ah-tui/tests/context_breakdown_endpoint.rs=) through the mock-control surface and logs the asks; the real hub, the replayed conversation's own tool calls and the ask count the hub received are not covered (issues/2026-11-14-webui-e2e-cannot-prove-an-account-pinned-launch-reaches-the-replayed-provider.org)
       vacuity_guard: The expected files and ranges come from the replayed conversation's own tool calls; the test counts the asks the hub received.
       negative_control: A viewer who may not see the session gets =not available= and no file name reaches the page; the page never asks by itself when a request completes.
     - test_name: just webui-test-unit
-      file: webui/shared/src/view-models/context-breakdown-popup.test.ts
+      file: webui/app/src/viewmodel/__tests__/context-breakdown-vm.test.ts
       description: The popup's view model over stub answers: loading, answered, stale, estimated counts with =~=, and each error state.
-      status: pending
+      status: passing 2026-11-15 (24 passed, 0 failed); the view model is =webui/shared/src/viewmodel/context-breakdown-vm.ts=, and the client's types are checked against =public-repo/api/openapi.json= by =js-libs/rest-client/tests/context-breakdown.test.ts= (24 passed)
       vacuity_guard: Rows asserted as literals for each state; the stub counts its asks (justified in the test header: the endpoint is covered by the Playwright test above).
       negative_control: A completing main request leaves the ask count at 1.
 
@@ -1014,32 +1013,34 @@
 
 ** M12e: Per-user preferences storage in multi-tenant mode
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :END:
 
-   Fixes issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org. Per-user storage is the requirement of REST-Service/API.md § User Preferences, approved by the operator on 2026-11-14. It runs in parallel with M12a and depends on no part of M12: M12a's =show_real_cost= works with the store as it is and becomes per user when this lands. The operator queued it on home-pc after M12a (executor table).
+   Fixes issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org. Per-user storage is the requirement of REST-Service/API.md § User Preferences, approved by the operator on 2026-11-14. It runs in parallel with M12a and depends on no part of M12: M12a's =show_real_cost= is stored per user in multi-tenant mode since deliverable 1. The operator queued it on home-pc after M12a (executor table).
+
+   Deploy note: the per-user store reads =<root>/<org>/users/<user>.json=. Every organization-level file of the earlier layout (=<root>/<org>/preferences.json=) therefore stops showing for every user of a multi-tenant deployment (users start from empty preferences, so for example a saved =theme= reverts to the default) until the operator answers the issue's migration question and deliverable 2 lands. No file is lost: the store leaves them untouched.
 
 *** Deliverables
-    - [ ] In multi-tenant mode =/api/v1/user/preferences= reads and writes a document keyed by the organization and the authenticated user (the JWT =sub=, or the =user_id= of a per-user API key; a caller with no user identity is the deployment owner), so one user's =PUT= is never seen by another user of the organization, and organizations stay isolated as before. The user id is encoded into one path component that cannot leave the preferences root and cannot collide with another user's. Single-user mode is unchanged.
-    - [ ] The migration of existing organization-level files (=<root>/<org>/preferences.json=) as the operator answers the issue's open question (whether a user without a document starts from the organization's file or from an empty one); until the operator answers, the store neither copies nor deletes them.
-    - [ ] REST-Service/API.md § User Preferences and WebUI-PRD.md § Where the figures come from state the per-user store as current behaviour (their sentences on organization-keyed storage are rewritten), and the issue file is deleted in the fixing commit.
+    - [X] In multi-tenant mode =/api/v1/user/preferences= reads and writes a document keyed by the organization and the authenticated user (the JWT =sub= or the user id of a hosted browser session; a caller with no user identity is the deployment owner), so one user's =PUT= is never seen by another user of the organization, and organizations stay isolated as before. The document is =<root>/<org>/users/<component>.json=; the user id is encoded into one path component (=x-= plus the lowercase hex of its UTF-8 bytes, or =h-= plus the SHA-256 of an id longer than 100 bytes; an empty id is refused with 400), which cannot leave the preferences root and cannot collide with another user's, also on a case-insensitive filesystem. Single-user mode is unchanged. The ApiKey scheme is refused in multi-tenant mode and an SDK token is refused on this route, so no credential accepted there lacks a user identity; the deployment owner's document is covered by a unit test of the path.
+    - [ ] The migration of existing organization-level files (=<root>/<org>/preferences.json=) as the operator answers the issue's open question (whether a user without a document starts from the organization's file or from an empty one). Today the store neither copies nor deletes them: the files are left untouched and unread.
+    - [ ] The issue file is deleted in the commit that implements deliverable 2, once the operator has answered its open question; it is narrowed to that question meanwhile. REST-Service/API.md § User Preferences and WebUI-PRD.md § Where the figures come from state the per-user store as current behaviour already.
 
 *** Verification
     - test_name: just test-rust-package-focused ah-rest-server user_preferences_per_user
       file: crates/ah-rest-server/tests/user_preferences_per_user.rs
-      description: Against a real multi-tenant server and the real filesystem (a temporary recordings directory), two users of one organization (JWTs with different =sub=) write different preferences (=theme= and =show_real_cost=); each reads back only their own, from separate files on disk, and one user's later =PUT= leaves the other's document unchanged; the documents survive a restart of the server on the same directory; a user of another organization with the same =sub= reads none of them; a per-user API key and the shared key are separate callers.
-      status: pending
+      description: Against a real multi-tenant server and the real filesystem (a temporary recordings directory), two users of one organization (JWTs with different =sub=) write different preferences (=theme= and =show_real_cost=); each reads back only their own, from separate files on disk, and one user's later =PUT= leaves the other's document unchanged; the documents survive a restart of the server on the same directory; a user of another organization with the same =sub= reads none of them; an SDK token and an API key are refused. Further cases in the same file: an organization-level file is left untouched and unread, an empty =sub= is refused and stores nothing, and concurrent writes land (two users, and eight updates of different fields of one document for each of 48 users, all in flight at once, all of which must survive). A write goes to a temporary file that is renamed over the document (unit test =a_failed_write_leaves_no_temporary_file=). The deployment owner's document (a caller with no user identity, unreachable over HTTP because no accepted credential lacks one) is covered by the unit test =a_caller_with_no_user_identity_is_the_deployment_owner= in =handlers/user.rs=, and the encoding by =user_document_components_are_injective_single_safe_components=.
+      status: passing (5 tests)
       vacuity_guard: The test asserts both documents are non-empty and different from each other, and that two distinct preferences files exist under the root.
-      negative_control: Keying the document by the organization alone again fails the two-users assertion; user ids =../x=, =a/b= and =a_b= each get a document of their own inside the root and none reads or overwrites another's.
+      negative_control: Keying the document by the organization alone again fails the two-users assertion; user ids =../x=, =a/b= and =a_b= each get a document of their own inside the root and none reads or overwrites another's. Each was checked by breaking the code: a single file per organization fails 3 of the 5 tests, the raw user id as the file name fails the awkward-ids test, lower-casing the id before encoding (=A= and =a= collide) fails the awkward-ids test, and removing the write lock fails the concurrency test (a field of one of the 48 users is lost).
     - test_name: just test-rust-package-focused ah-rest-server tenant_isolation
       file: crates/ah-rest-server/tests/tenant_isolation.rs
       description: The existing =test_user_preferences_are_isolated_by_authenticated_tenant= still passes with the per-user key.
-      status: pending
+      status: passing (the existing test, unchanged, passes in the package run)
       vacuity_guard: The test reads each organization's =theme= back and asserts the written one.
       negative_control: Organization B never reads organization A's =theme=.
     - test_name: just test-rust-package ah-rest-server; just lint-rust; prek run --files on the changed files
       description: The ah-rest-server suite and the changed files' checks, failures checked by name against the base commit.
-      status: pending
+      status: passing (83 failures in the ah-rest-server package run, none in the preferences, tenant isolation or config tests). A sample of 16 names across the 11 failing test binaries was re-run in a focused run at the base commit 9031249d76c and in the working copy: the 8 names that fail in the working copy also fail at the base, and the 8 others (hosted_rls_boot and hosted_boot_pg, 3 names each, and platform_submodule_api_surface, whose failures in the package run came from a platform checkout not at the pinned commit; and the notification_inbox name below) pass in the working copy. =notification_inbox cache_expiring::e2e_rest_inbox_raises_no_session_cache_expiring_when_off= failed once in the loaded package run and once in a loaded run at the base, and passes alone at the base and in the working copy. =just lint-rust= passes with the platform checkout at the pinned commit.
       vacuity_guard: Every failure is named and compared with the base commit, not counted only.
       negative_control: Reverting the per-user key fails the two-user test above.

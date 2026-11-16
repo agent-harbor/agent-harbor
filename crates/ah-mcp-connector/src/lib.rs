@@ -29,8 +29,9 @@
 //!   function that returns errors instead of exiting.
 //! - [`connectors`]: the built-in Finance & Billing connectors (M4: `stripe`,
 //!   `quickbooks`, `xero`, `mercury-brex`) and Marketing & CRM connectors
-//!   (M5: `hubspot`, `salesforce`, `google-analytics`, `cms-social`). The
-//!   Legal handlers are an M6 deliverable.
+//!   (M5: `hubspot`, `salesforce`, `google-analytics`, `cms-social`), and
+//!   Legal & Knowledge connectors (M6: `google-workspace`, `notion`,
+//!   `docusign-pandadoc`).
 //!
 //! The Connector Tool Gateway (`ah extensions connector-gateway`) stays the
 //! consent boundary in front of this server: tool tiers are enforced there,

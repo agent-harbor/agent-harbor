@@ -53,6 +53,26 @@ pub enum ProviderNativeImageLaunchHandoff {
         target_rest_url: String,
         target_workspace_identity: String,
     },
+    /// The session already ran, in a cloud VM launched from the image: the
+    /// cloud launcher booted the instance with its bootstrap payload, the
+    /// guest enrolled, and the agent ran there as a child VM session
+    /// (`POST /api/v1/vm-sessions/launch`, which records the child with this
+    /// session as its parent). The session hands its outcome off to that
+    /// child instead of running an agent itself
+    /// (`specs/Cloud-VM-Adapters.md` § "Cloud VM image starting points").
+    DelegatedVmSession {
+        /// The child session that ran the agent in the guest.
+        child_session_id: String,
+        /// The executor id the guest enrolled as.
+        executor_id: String,
+        /// The child launch's status: `agent_exited`, `ready`, `timeout` or
+        /// `error`.
+        status: String,
+        /// The agent's exit code, when it ran.
+        exit_code: Option<i32>,
+        /// The child launch's detail; empty when it succeeded.
+        detail: String,
+    },
 }
 
 /// Result of materializing an image-backed starting point for execution.
@@ -86,6 +106,27 @@ impl ProviderNativeImageLaunchOutcome {
                 target_workspace_identity: target_workspace_identity.into(),
             },
             delta_apply_rest_url: Some(target_rest_url),
+        }
+    }
+
+    /// The outcome of a session that ran as a child VM session
+    /// ([`ProviderNativeImageLaunchHandoff::DelegatedVmSession`]).
+    pub fn delegated_vm_session(
+        child_session_id: impl Into<String>,
+        executor_id: impl Into<String>,
+        status: impl Into<String>,
+        exit_code: Option<i32>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            handoff: ProviderNativeImageLaunchHandoff::DelegatedVmSession {
+                child_session_id: child_session_id.into(),
+                executor_id: executor_id.into(),
+                status: status.into(),
+                exit_code,
+                detail: detail.into(),
+            },
+            delta_apply_rest_url: None,
         }
     }
 

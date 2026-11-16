@@ -327,6 +327,12 @@ pub struct DecisionContext {
     /// evaluation (`{{CACHE_DEADLINE}}`, `--auto-answer-timing`); `None` on
     /// the elapsed-time schedule.
     pub cache_deadline: Option<crate::decision::timing::DeadlineEvaluation>,
+    /// The soft spend warning in effect for the campaign this decision serves
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 2), or `None`
+    /// when no scope is between its `soft_warn_percent` and its hard limit.
+    /// While it is set the assembled prompt ends with the structured spend
+    /// notice ([`crate::spend::with_spend_warning`]).
+    pub spend_warning: Option<ah_spend_gate::BudgetWarning>,
 }
 
 impl DecisionContext {

@@ -1,0 +1,32 @@
+#+TITLE: Named API key files have no permission check
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ 46df383aae
+  :area: `crates/ah-rest-server/src/config.rs`, `AH_API_KEYS_DIR`
+  :END:
+
+* Observed
+=AH_API_KEY_FILE= is refused unless it is a regular file that neither its group nor
+others can access (=read_private_key_file=, =crates/ah-rest-server/src/config.rs=).
+The per-client keys of =AH_API_KEYS_DIR= (=NamedApiKeys::load_dir=,
+=crates/ah-rest-server/src/auth/named_api_keys.rs=) are read with no such check: it
+refuses a non-file, and reads a world-readable key.
+
+* Expected
+Each named key is held to the same rule, and so is the directory's mode.
+
+* Evidence
+Read from the sources; see Observed.
+
+* Related
+- Self-Healing-Pipeline HS-M4 unit U4 (=codetracer-pm=).
+
+* Owner
+Self-Hosted-Fleet M22 (=milestones/2026-10-13-Self-Hosted-Fleet.milestones.org=), with
+=test_named_api_key_files_must_be_private_and_owned=. Not fixed with =AH_API_KEY_FILE=
+because every harness that provisions the directory
+(=crates/ah-cli/tests/common/oss_hub_harness.rs= and others) writes its keys with the
+default mode and must change with it. Homeostate's stack uses =AH_API_KEY_FILE= only.

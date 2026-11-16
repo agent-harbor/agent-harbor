@@ -217,7 +217,9 @@ path.
   (`ah_rest_server::startup_reconciliation`). So a session that finished is not made resumable,
   the API reports the same end before and after the restart, and the start-up pass above removes
   its entry. A session interrupted while it ran (its latest status event not terminal) is
-  `Dormant` as before.
+  `Dormant` as before. `GET /api/v1/sessions/{id}` reports `terminalStatusPersisted`: `true` once
+  the row holds the terminal status reported, so a client that keeps a record of the finished
+  session takes it then, not at the first terminal status it reads.
 
 **Preserving the session's `associated_account` across fork, crash restore, and resume** ✓
 (Serves: [`RAR-AREQ6`](Credentials-Management.md#authoritative-requirements),

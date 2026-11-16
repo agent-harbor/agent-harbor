@@ -4117,6 +4117,18 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
         ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
         ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES
     );
+    let order_listing = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION,
+        ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENT_TYPES
+    );
+    let order_recorder = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION,
+        ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENT_TYPES
+    );
+    let schema_owner = quote_ident(&names.owner).expect("quote the schema owner role");
+    let order_update_policy = ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY;
     let tenant_predicate = format!("tenant = {}.current_org_id()", names.sec_schema);
     let lease_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
     // (label that must appear in the refusal, drift, exact revert)
@@ -4337,6 +4349,42 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
             "executor_session_placement_is_live",
             format!("REVOKE EXECUTE ON FUNCTION {placement} FROM {gateway}"),
             format!("GRANT EXECUTE ON FUNCTION {placement} TO {gateway}"),
+        ),
+        // AQ8: the compute-order definers, executable by the gateway alone,
+        // and the schema owner's write to `login_requests`, UPDATE of
+        // `approval` alone through its own update policy.
+        (
+            "compute_orders_for_enrollment",
+            format!("GRANT EXECUTE ON FUNCTION {order_listing} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {order_listing} FROM PUBLIC"),
+        ),
+        (
+            "compute_orders_for_enrollment",
+            format!("REVOKE EXECUTE ON FUNCTION {order_listing} FROM {gateway}"),
+            format!("GRANT EXECUTE ON FUNCTION {order_listing} TO {gateway}"),
+        ),
+        (
+            "compute_order_record_enrollment",
+            format!("GRANT EXECUTE ON FUNCTION {order_recorder} TO {request}"),
+            format!("REVOKE EXECUTE ON FUNCTION {order_recorder} FROM {request}"),
+        ),
+        (
+            "compute_order_record_enrollment",
+            format!("REVOKE EXECUTE ON FUNCTION {order_recorder} FROM {gateway}"),
+            format!("GRANT EXECUTE ON FUNCTION {order_recorder} TO {gateway}"),
+        ),
+        (
+            "login_requests",
+            format!("GRANT UPDATE (status) ON TABLE public.login_requests TO {schema_owner}"),
+            format!("REVOKE UPDATE (status) ON TABLE public.login_requests FROM {schema_owner}"),
+        ),
+        (
+            "login_requests",
+            format!("DROP POLICY {order_update_policy} ON public.login_requests"),
+            format!(
+                "CREATE POLICY {order_update_policy} ON public.login_requests \
+                 FOR UPDATE TO {schema_owner} USING (true) WITH CHECK (true)"
+            ),
         ),
     ];
     let mut refusals = Vec::new();

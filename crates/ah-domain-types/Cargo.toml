@@ -46,8 +46,12 @@ shell-words = "1.1"
 ssz = { package = "ethereum_ssz", version = "0.8", optional = true }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8", optional = true }
 strum = { version = "0.26", features = ["derive"] }
+thiserror = { workspace = true }
 tracing = { workspace = true }
 utoipa = { version = "5", optional = true }
+# The Manager feed spec's baseline conversation is a Claude Code session id
+# (a UUID), canonicalized on validation (`manager_feed`).
+uuid = { workspace = true }
 validator = { version = "0.18", features = ["derive"] }
 
 # The build script computes the checkout id (SHA-256), see build.rs.

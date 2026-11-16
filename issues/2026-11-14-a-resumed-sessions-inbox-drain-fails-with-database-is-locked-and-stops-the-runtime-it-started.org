@@ -1,0 +1,63 @@
+#+TITLE: A resumed session's inbox drain fails with "database is locked" and stops the runtime it started
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (pending landing)
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 050432fe8e (=agents=), SQLite server database, Linux; the Homeostate relaunch gate (codetracer-observability-e2e =assert_l0_dispatch.py --test relaunch=)
+  :area: =crates/ah-local-db/src/session_delivery_operations.rs= =SessionDeliveryStore::finalize= and =append_projection_event_once=; the resume drain in =crates/ah-rest-server/src/session_delivery.rs= (=RestSessionResumer::resume=)
+  :owner: agent-harbor (session delivery, durable inbox)
+  :END:
+
+* Observed
+
+  A wake delivered to a Dormant session right after a server restart resumes
+  it: the materializer starts the resumed =ah agent record=, marks the wake
+  =acknowledged= and finalizes it. About one run in three the finalization
+  failed with
+
+  #+begin_example
+  transport error: database error: error returned from database: (code: 5) database is locked
+  #+end_example
+
+  31 ms after the spawn, while the resumed runtime's session events were being
+  written. The drain treats any error as fatal: it stops the runtime it has
+  just started (the process is cancelled before it writes a log line), the
+  session ends =stopped=, the wake stays =acknowledged= and the task never
+  completes. Nothing logged the error; the writer of the terminal status was
+  =TaskExecutor::stop_task= called from =deliver_to_session_as_inner=.
+
+* Cause
+
+  =finalize= opens a deferred transaction and "locks" the operation row with a
+  plain =SELECT= on SQLite (=FOR UPDATE= only on PostgreSQL). On SQLite a
+  =SELECT= takes no lock: the transaction holds a read snapshot, and when
+  another connection commits before this transaction's first write, that
+  write fails at once with =SQLITE_BUSY=, which =busy_timeout= cannot wait out
+  (https://www.sqlite.org/isolation.html, "WAL mode"). =append_projection_event_once=
+  has the same shape (two =SELECT=s, then an =INSERT=).
+
+* Reproduction (no Homeostate change involved)
+
+  =session_delivery_operations::tests::contended_finalization_waits_for_the_writer_and_finalizes=:
+  another connection holds the write lock (=BEGIN IMMEDIATE= and a no-op update
+  of the session row) while =finalize= starts, and commits 2.5 s later. Before
+  the fix it fails every run with =SqliteError { code: 5, message: "database is
+  locked" }=; =ah-local-db= depends on none of the crates the uncommitted HS-M4
+  U4 change touches, so the test binary is the clean tree's plus the test.
+
+* Fix
+
+  On SQLite both transactions take the write lock first with a no-op update
+  (=lock_operation= for =finalize=, the session row for
+  =append_projection_event_once=), the pattern =claim_next_pending_through=
+  and =activate_session_if_queue_empty= already use, so a concurrent writer is
+  waited for. PostgreSQL is unchanged. The drain's failure and the resumed
+  launcher's exit status and stderr are now logged, and a session's move to a
+  terminal status logs the code that wrote it.
+
+* Related
+
+  Recorded by HS-M4 unit U4's review round 13 (codetracer-pm
+  =milestones/Self-Healing-Pipeline.milestones.org=), where the relaunch gate
+  passed about two runs in three.

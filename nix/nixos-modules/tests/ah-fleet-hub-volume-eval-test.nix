@@ -71,7 +71,6 @@ let
       inherit system pkgs;
       modules = [
         ../ah-fleet-hub.nix
-        ../ah-postgresql.nix
         base
         module
       ];

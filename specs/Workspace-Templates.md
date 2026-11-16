@@ -680,7 +680,8 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
 
 _Added 2026-11-12 during milestone M7 (operator decision 2026-11-08, relayed by
 fm-mgr) so the WebUI template picker can apply a template. The rules below are
-new and agent-proposed; they await human approval. Code:
+new. Approved 2026-11-15 by operator (relayed by fm-mgr), as written, including
+"Write confinement" below. Code:
 `crates/ah-workspace-template` (the shared planner and materializer),
 `crates/ah-rest-server/src/handlers/workspace_template_apply.rs` and
 `workspaces::apply_workspace_template`._
@@ -799,25 +800,44 @@ a multi-tenant server answers `409`.
 #### Write confinement
 
 The symlink refusals above are a _validation_, not what keeps a write inside the
-workspace: a check followed by a path-based write is a time-of-check to
+workspace: a check followed by a path-based access is a time-of-check to
 time-of-use race, because a process that can modify the hosted checkout (an agent
 session running in it) could replace `.agents`, a template directory or
-`.ah-workspace` with a symlink between the last check and the write. The shared
-`ah-workspace-template` crate therefore performs every write descriptor-relative,
-for `ah workspace init --template` and the endpoint alike:
+`.ah-workspace` with a symlink between the last check and the use. The shared
+`ah-workspace-template` crate therefore performs **all access under the
+workspace root handle-relative**, reads and probes as well as writes, for
+`ah workspace init` (with or without `--template`, dry run included) and the
+endpoint alike:
 
-- The workspace root is opened once, as a directory handle. It is the only
-  ambient path lookup (it is the CLI argument or the server's canonicalized
-  root); every managed path below it is resolved from a handle, component by
-  component, never from a path string.
-- Resolution is confined to the root (`cap-std`: `openat2` with
-  `RESOLVE_BENEATH` where available, else `openat` with `O_NOFOLLOW` per
-  component; the handle-relative equivalents on other platforms). A symlink that
-  stays inside the workspace is followed, as before; one that would leave it, an
-  absolute one included, is refused by the operating-system call itself at the
-  moment of use, so a swap after any earlier check has no effect. The refusal is
-  the same `422` / non-zero exit with the same text (it names the
-  workspace-relative path only).
+- **The anchor.** The workspace root is the one path the caller names (the CLI
+  argument, or the server's canonicalized hosted root), so it is the single
+  ambient lookup. The path is resolved once (canonicalized, which is where a
+  symlink in the operator-chosen path is followed), then opened once as a
+  directory handle with `O_DIRECTORY | O_NOFOLLOW` (the equivalent
+  handle-based open on other platforms); a root that is not a directory, or that
+  became a symlink after it was resolved, is refused. A root that does not exist
+  is "absent": a plan sees an empty workspace. Nothing below the root is ever
+  looked up by path string again: every access goes through the held handle. Only
+  the parents of the root itself, which are outside the checkout and not
+  controlled by what runs in it, are trusted.
+- **Creating the anchor.** The anchor is the only thing created by path, and only
+  by `ah workspace init` on the CLI (`ah workspace init <new-dir>`), before the
+  handle is opened. The hosted-checkout apply never creates it: the endpoint
+  requires an existing hosted checkout and passes "must exist" to the apply (a
+  root that has vanished is refused, nothing is created).
+- **Confined resolution.** Resolution below the handle is confined to the root
+  (`cap-std`: `openat2` with `RESOLVE_BENEATH` where available, else `openat`
+  with `O_NOFOLLOW` per component; the handle-relative equivalents on other
+  platforms). A symlink that stays inside the workspace is followed; one that
+  would leave it, an absolute one included, is refused by the operating-system
+  call itself at the moment of use, so a swap after any earlier check has no
+  effect. The refusal is the same `422` / non-zero exit with the same text (it
+  names the workspace-relative path only). The plan-time path checks, the
+  directory and README probes, the read of `.agents/workspace.toml` and the read
+  and parse of `.ah-workspace` (`read_marker_identity`, `plan_marker`) use this
+  same resolution, so a plan and a dry run cannot be steered to a file outside
+  the workspace either, and the identity the endpoint trusts is the identity of
+  the file inside the checkout.
 - Directories are created and opened through the held handles. The starter
   `README.md` and the `.ah-workspace` marker are created with `O_CREAT | O_EXCL`
   relative to their directory handle, which never follows a symlink at the final
@@ -831,21 +851,19 @@ for `ah workspace init --template` and the endpoint alike:
   A workspace file that is itself a symlink staying inside the workspace has its
   final target replaced, not the link. The existing mode is kept.
 - Once a directory handle is held, renaming it away or swapping its name for a
-  symlink cannot redirect later writes made through it; they land in the
-  directory that was opened.
+  symlink cannot redirect later access made through it; it lands in the directory
+  that was opened.
 
 The earlier path-based writer closed the last gap of the compare-and-swap with a
 kernel atomic exchange, which has no handle-relative form in `cap-std`. The
 re-read and the `renameat` are two steps, so an edit landing between exactly those
-two is lost. That is a lost update of the file's own content, not a write outside
-the workspace, and it is the only guarantee the confinement trades.
+two is lost. That is a lost update of the file's own content, not an access
+outside the workspace, and it is the only guarantee the confinement trades.
 
-Scope: this covers the writes. The plan-time read of `.agents/workspace.toml` is
-also confined. The identity read of `.ah-workspace` (`read_marker_identity`,
-`plan_marker`) and the plan-time directory and README probes remain path-based
-checks: they decide whether the apply proceeds and report what it will do, but a
-swap there can only change that decision or the dry-run report, not where a byte
-is written.
+The plan-time checks remain, for the reviewed error text and so a plan is
+refused as a whole before its first write; they are no longer what protects
+anything. An absolute symlink that points back inside the workspace was accepted
+by the old plan-time check and is refused now, as it always was at write time.
 
 ## WebUI Org-Chart and Heartbeat View
 

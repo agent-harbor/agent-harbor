@@ -21,8 +21,9 @@
  * alternative.
  */
 
-import { Index, Show, createEffect, createSignal, onCleanup } from 'solid-js';
+import { Index, Show, createEffect, createSignal, onCleanup, untrack } from 'solid-js';
 
+import type { BreakdownRow, ContextBreakdownView } from '../../viewmodel/context-breakdown-vm.js';
 import type {
   ContextUsagePopup,
   CostPopup,
@@ -39,6 +40,17 @@ export interface StatusRowChipsProps {
   costPopup: CostPopup | null;
   /** The context popup's usage rows; `null` when there is none to show. */
   contextPopup: ContextUsagePopup | null;
+  /**
+   * The endpoint's rows of the context popup (`context-breakdown-vm`): files with their line
+   * ranges, parts, largest results and cache; `null` shows none.
+   */
+  contextBreakdown?: ContextBreakdownView | null | undefined;
+  /** The context popup opened: the page asks the breakdown endpoint (and only then). */
+  onContextOpen?: (() => void) | undefined;
+  /** Refresh was pressed: the page asks the breakdown endpoint again. */
+  onContextRefresh?: (() => void) | undefined;
+  /** One second passed while a time left counts down: the page re-renders the rows. It asks nothing. */
+  onContextTick?: (() => void) | undefined;
   /** The **Show real cost** checkbox changed. */
   onShowRealCostChange: (value: boolean) => void;
   /** Words for a refused write of the choice. */
@@ -203,7 +215,103 @@ function CostPopupBody(props: {
   );
 }
 
-function ContextPopupBody(props: { popup: ContextUsagePopup }) {
+/** A list of breakdown rows: the label may be long (a path), so it wraps rather than truncates. */
+function BreakdownRows(props: { rows: BreakdownRow[]; testId: string }) {
+  return (
+    <dl class="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5" data-testid={props.testId}>
+      <Index each={props.rows}>
+        {row => (
+          <>
+            <dt class="min-w-0 break-all text-secondary" classList={{ 'pl-3': row().indent }}>
+              {row().label}
+            </dt>
+            <dd class="text-right font-mono text-heading">{row().value}</dd>
+          </>
+        )}
+      </Index>
+    </dl>
+  );
+}
+
+function BreakdownHeading(props: { children: string }) {
+  return (
+    <h3 class="mt-2 text-[11px] font-semibold uppercase tracking-wide text-muted">
+      {props.children}
+    </h3>
+  );
+}
+
+/**
+ * The endpoint's rows (SVSB § Context breakdown): `counting...` while the usage rows are
+ * already drawn, then the files with their line ranges first, the parts, the largest results
+ * and the cache; each refusal in words in place of the rows. Refresh asks again.
+ */
+function BreakdownBody(props: {
+  view: ContextBreakdownView;
+  onRefresh?: (() => void) | undefined;
+}) {
+  return (
+    <div data-testid="context-breakdown" data-status={props.view.status}>
+      <BreakdownHeading>Files in context</BreakdownHeading>
+      <Show when={props.view.loadingNote}>
+        <p class="text-muted" role="status" data-testid="context-breakdown-loading">
+          {props.view.loadingNote}
+        </p>
+      </Show>
+      <Show when={props.view.errorWords}>
+        <p class="text-status-error" role="alert" data-testid="context-breakdown-error">
+          {props.view.errorWords}
+        </p>
+      </Show>
+      <Show when={props.view.staleNote}>
+        <p class="text-muted" role="status" data-testid="context-breakdown-stale">
+          {props.view.staleNote}
+        </p>
+      </Show>
+      <Show when={props.view.status === 'ready'}>
+        <Show
+          when={props.view.files.length > 0}
+          fallback={<p class="text-muted">{props.view.filesNote}</p>}
+        >
+          <BreakdownRows rows={props.view.files} testId="context-breakdown-files" />
+        </Show>
+        <Show when={props.view.filesOmitted}>
+          {omitted => <BreakdownRows rows={[omitted()]} testId="context-breakdown-omitted" />}
+        </Show>
+        <BreakdownHeading>Prompt parts</BreakdownHeading>
+        <BreakdownRows rows={props.view.parts} testId="context-breakdown-parts" />
+        <Show when={props.view.largest.length > 0}>
+          <BreakdownHeading>Largest results</BreakdownHeading>
+          <BreakdownRows rows={props.view.largest} testId="context-breakdown-largest" />
+        </Show>
+        <BreakdownHeading>Cache</BreakdownHeading>
+        <BreakdownRows rows={props.view.cache} testId="context-breakdown-cache" />
+        <Show when={props.view.footnote}>
+          <p class="mt-1 text-muted" data-testid="context-breakdown-footnote">
+            {props.view.footnote}
+          </p>
+        </Show>
+      </Show>
+      <Show when={props.onRefresh && props.view.status !== 'idle'}>
+        <button
+          type="button"
+          class="mt-2 rounded border border-bdr-subtle px-2 py-0.5 text-secondary hover:text-heading focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
+          data-testid="context-breakdown-refresh"
+          disabled={!props.view.canRefresh}
+          onClick={() => props.onRefresh?.()}
+        >
+          Refresh
+        </button>
+      </Show>
+    </div>
+  );
+}
+
+function ContextPopupBody(props: {
+  popup: ContextUsagePopup;
+  breakdown?: ContextBreakdownView | null | undefined;
+  onRefresh?: (() => void) | undefined;
+}) {
   return (
     <>
       <Show
@@ -226,6 +334,10 @@ function ContextPopupBody(props: { popup: ContextUsagePopup }) {
             )}
           </Index>
         </dl>
+      </Show>
+      {/* The endpoint's rows: below the usage rows, which never wait for them. */}
+      <Show when={props.breakdown && props.breakdown.status !== 'idle' ? props.breakdown : null}>
+        {view => <BreakdownBody view={view()} onRefresh={props.onRefresh} />}
       </Show>
       <section data-testid="context-popup-compactions">
         <h3 class="mt-2 text-[11px] font-semibold uppercase tracking-wide text-muted">
@@ -310,6 +422,18 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     });
   });
 
+  // The context popup asks the breakdown endpoint when it opens, and at no other time.
+  createEffect(() => {
+    if (open()?.kind === 'context') untrack(() => props.onContextOpen?.());
+  });
+
+  // A time left counts down once a second while the popup shows one; this asks nothing.
+  createEffect(() => {
+    if (open()?.kind !== 'context' || !props.contextBreakdown?.ticking) return;
+    const timer = setInterval(() => props.onContextTick?.(), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
+
   // Tab and Shift+Tab stay inside the popup.
   const trapTab = (event: KeyboardEvent) => {
     if (event.key !== 'Tab' || !popupRef) return;
@@ -387,7 +511,11 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                   />
                 </Show>
                 <Show when={current.kind === 'context' && props.contextPopup}>
-                  <ContextPopupBody popup={props.contextPopup!} />
+                  <ContextPopupBody
+                    popup={props.contextPopup!}
+                    breakdown={props.contextBreakdown}
+                    onRefresh={props.onContextRefresh}
+                  />
                 </Show>
               </div>
             )}

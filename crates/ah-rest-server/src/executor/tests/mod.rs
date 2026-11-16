@@ -4995,6 +4995,85 @@ async fn a_session_the_recorder_ends_forgets_its_llm_credential() -> anyhow::Res
     Ok(())
 }
 
+/// `ah branch create` and workspace cleanup run a repository's hooks, so they
+/// inherit no server secret; what the launch configures still arrives. A real
+/// process reports its environment; a script stands where `ah` stands.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn workspace_commands_inherit_no_server_secret() -> anyhow::Result<()> {
+    std::env::set_var("AH_API_KEY", "SERVER-SECRET");
+    std::env::set_var("AH_VAULT_PASSPHRASE_FILE", "SERVER-SECRET");
+    std::env::set_var("AH_PLAIN_MARKER", "kept");
+    let output = workspace_command(
+        std::path::Path::new("env"),
+        &[(
+            "AH_SDK_TOKEN".to_string(),
+            "the-launch-set-this".to_string(),
+        )],
+    )
+    .output()
+    .await;
+    std::env::remove_var("AH_API_KEY");
+    std::env::remove_var("AH_VAULT_PASSPHRASE_FILE");
+    std::env::remove_var("AH_PLAIN_MARKER");
+    let seen = String::from_utf8(output?.stdout)?;
+    assert!(
+        seen.contains("AH_PLAIN_MARKER=kept"),
+        "vacuity guard: {seen}"
+    );
+    assert!(seen.contains("AH_SDK_TOKEN=the-launch-set-this"), "{seen}");
+    assert!(!seen.contains("SERVER-SECRET"), "{seen}");
+    Ok(())
+}
+
+/// `terminalStatusPersisted` (`GET /api/v1/sessions/{id}`): a session's terminal
+/// status event reaches its log, and the API, before its row. The store's status
+/// stays the row's until the row is written, so the flag is false in that window
+/// and true after it, on the production store on a real database.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_terminal_status_is_reported_persisted_only_once_it_is_in_the_row() -> anyhow::Result<()>
+{
+    use crate::handlers::sessions::terminal_status_is_persisted;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let id = store.create_session(&make_request()).await?.pop().expect("session");
+    executor.transition_session_status(&id, SessionStatus::Running, None).await?;
+    ah_local_db::SessionEventStore::new(db.pool())
+        .append(
+            &id,
+            "status",
+            Some(r#"{"type":"status","status":"completed","timestamp":1793338925989}"#),
+        )
+        .await?;
+    let reported = SessionStatus::Completed;
+    let stored = store.get_session(&id).await?.expect("session").session.status;
+    assert_eq!(
+        stored,
+        SessionStatus::Running,
+        "vacuity guard: the row lags the event"
+    );
+    assert!(!terminal_status_is_persisted(&reported, Some(&stored)));
+
+    store.publish_recorder_terminal_status(&id, SessionStatus::Completed).await?;
+    let stored = store.get_session(&id).await?.expect("session").session.status;
+    assert!(terminal_status_is_persisted(&reported, Some(&stored)));
+
+    // Not terminal, or another status than the one reported, or no row: false.
+    assert!(!terminal_status_is_persisted(
+        &SessionStatus::Running,
+        Some(&SessionStatus::Running)
+    ));
+    assert!(!terminal_status_is_persisted(
+        &SessionStatus::Failed,
+        Some(&SessionStatus::Stopped)
+    ));
+    assert!(!terminal_status_is_persisted(&reported, None));
+    Ok(())
+}
+
 /// At start the server forgets the kept credential of every session that
 /// ended (or is gone) while it was down, and keeps a Dormant session's.
 #[tokio::test]
@@ -5862,6 +5941,97 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     let plain = session_store.create_session(&make_request()).await?.pop().unwrap();
     let plain = session_store.get_session(&plain).await?.expect("session should exist");
     assert!(allowed_tools_cli_args(&plain.session).is_empty());
+    Ok(())
+}
+
+/// A Manager baseline launch (`settings.managerFeed`) reaches the `ah claude`
+/// launcher as Claude Code's own arguments after `--`, which the real
+/// launcher hands the agent verbatim: `--session-id S` to start the
+/// conversation, `--resume S` to feed it and `--resume S --fork-session` to
+/// fork it, each followed by `--strict-mcp-config`, so no MCP server but the
+/// session's own joins the conversation (FM-AREQ38). Any other launch adds
+/// nothing, and a setting on a launch the
+/// Manager did not make (no `manager` contract: `POST /api/v1/sessions`, an
+/// SDK sub-session), on another agent or beside a branch resume refuses the
+/// launch.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_with = |settings: serde_json::Value, software: AgentSoftware| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let mut request = make_request();
+            request.agents[0].agent.software = software;
+            request.agents[0].settings = serde_json::from_value(settings)?;
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session").session)
+        }
+    };
+
+    let plain = session_with(serde_json::json!({}), AgentSoftware::Claude).await?;
+    assert!(manager_feed_cli_args(&plain, false, false)?.is_empty());
+
+    for (launch, native) in [
+        ("start", vec!["--session-id", ID, "--strict-mcp-config"]),
+        ("resume", vec!["--resume", ID, "--strict-mcp-config"]),
+        (
+            "fork",
+            vec!["--resume", ID, "--fork-session", "--strict-mcp-config"],
+        ),
+    ] {
+        let settings = serde_json::json!({ "managerFeed": {
+            "conversation": ID, "launch": launch, "stateDir": "/var/lib/ah/manager-feed",
+        }});
+        let session = session_with(settings.clone(), AgentSoftware::Claude).await?;
+        let args = manager_feed_cli_args(&session, true, false)?;
+        assert!(
+            manager_feed_cli_args(&session, false, false).is_err(),
+            "{launch} on a launch the Manager did not make"
+        );
+
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+        ];
+        cli_args.push("the prompt".to_string());
+        cli_args.extend(args);
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(claude.extra_args, native, "{launch}");
+        // The proxy's feed stage gets the launch as its own spec, in the
+        // launcher's options (after the prompt, before the `--`).
+        let expected = ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(
+            &session.agent.settings,
+        )?
+        .expect("a launch")
+        .to_feed_spec()?;
+        assert_eq!(claude.common.manager_feed, Some(expected), "{launch}");
+        assert_eq!(
+            claude.common.manager_feed.as_ref().map(|spec| spec.role),
+            Some(if launch == "fork" {
+                ah_domain_types::manager_feed::ManagerFeedRole::Fork
+            } else {
+                ah_domain_types::manager_feed::ManagerFeedRole::Baseline
+            }),
+            "{launch}"
+        );
+        assert!(
+            manager_feed_cli_args(&session, true, true).is_err(),
+            "{launch} with a branch resume"
+        );
+
+        let codex = session_with(settings, AgentSoftware::Codex).await?;
+        assert!(
+            manager_feed_cli_args(&codex, true, false).is_err(),
+            "{launch} on Codex"
+        );
+    }
     Ok(())
 }
 
@@ -15761,6 +15931,125 @@ async fn test_ni_m7_1_a_recorders_interrupted_keeps_a_stop_in_progress() -> anyh
     Ok(())
 }
 
+/// NI-M7 (1): an operator's stop or cancel of a CLI-launched session whose
+/// recorder control connection has not attached yet still reaches that
+/// recorder, as the first frame after its verdict when it attaches.
+///
+/// A recorder that starts the daemon itself connects its control link with
+/// backoff, so its agent can be running (and its row `running`) before the
+/// link attaches. The stop used to look for a connected recorder once, find
+/// none, settle the row `stopped` and leave the agent running: on macOS the
+/// daemon has no other way to stop a launch it did not start (measured by
+/// `launcher_session_priority`'s `…_sigterm_keeps_an_operators_stop`, two
+/// runs of three). The stop is delivered once, and not to a connection that
+/// attaches after the session was resumed. The stop and the attach race in
+/// production; here each order is driven deterministically.
+///
+/// The recorder's sender is the channel the daemon's recording aggregator
+/// hands the executor (`attach_recorder_control`), as in the
+/// recorder-control tests above; no process is involved because the
+/// executor owns none for a CLI-launched session.
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
+-> anyhow::Result<()> {
+    let accepted = TaskManagerMessage::RecorderControlVerdict(
+        ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+    );
+    let stop = TaskManagerMessage::Signal(libc::SIGTERM as u32);
+    // (cancel instead of stop, resumed before the recorder attaches, stopped
+    // at all)
+    for (cancel, resumed, stopped) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let case = format!("cancel: {cancel}, resumed: {resumed}, stopped: {stopped}");
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        if stopped {
+            if cancel {
+                executor.cancel_task(&session_id).await?;
+            } else {
+                executor.stop_task(&session_id).await?;
+            }
+        }
+        if resumed {
+            let mut session = store.get_session(&session_id).await?.expect("session");
+            session.session.status = SessionStatus::Running;
+            store.update_session(&session_id, &session).await?;
+        }
+
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+            .await?;
+        assert_eq!(recorder.recv().await, Some(accepted.clone()), "{case}");
+        let expect_stop = stopped && !resumed;
+        assert_eq!(
+            recorder.try_recv().ok(),
+            expect_stop.then(|| stop.clone()),
+            "the recorder is asked to stop exactly when a stop it missed still holds ({case})"
+        );
+
+        // The same recorder reconnecting is not asked again.
+        let (again, mut reconnected) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), again, None)
+            .await?;
+        assert_eq!(reconnected.recv().await, Some(accepted.clone()), "{case}");
+        assert!(
+            reconnected.try_recv().is_err(),
+            "the kept stop is delivered once ({case})"
+        );
+    }
+
+    // A kept stop is bounded: one older than `UNDELIVERED_RECORDER_STOP_TTL`
+    // (its recorder never attached in time) is not delivered, and is dropped
+    // from the map when the next stop is kept.
+    let (executor, _store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    executor.stop_task(&session_id).await?;
+    let expired = tokio::time::Instant::now()
+        .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
+        .expect("the host has been up longer than the bound");
+    executor
+        .undelivered_recorder_stops
+        .lock()
+        .await
+        .insert(session_id.clone(), expired);
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted.clone()));
+    assert!(
+        recorder.try_recv().is_err(),
+        "a stop kept longer than its bound is not delivered"
+    );
+    executor
+        .undelivered_recorder_stops
+        .lock()
+        .await
+        .insert("an-expired-session".to_string(), expired);
+    executor.keep_undelivered_stop(&session_id).await;
+    let kept = executor.undelivered_recorder_stops.lock().await;
+    assert!(
+        !kept.contains_key("an-expired-session") && kept.contains_key(&session_id),
+        "keeping a stop prunes the expired ones: {:?}",
+        kept.keys().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
 /// NI-M7 (1): the daemon's stop and its rate-limit park of a session it runs
 /// ask the session's recorder to stop over its task-manager connection
 /// before they retire its process. The recorder reads that frame as a stop
@@ -15815,5 +16104,193 @@ async fn test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop() -> anyho
             "park: {park}"
         );
     }
+    Ok(())
+}
+
+/// A relaunch of a Manager baseline conversation's session is refused: the
+/// relaunch builds a plain native `--resume` with no `--manager-feed`, so the
+/// proxy would run no feed stage and the journal's feed turns would reach the
+/// model. The host never resumes S for a real turn.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_of_a_manager_feed_session_is_refused() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let create = async |settings: serde_json::Value| -> anyhow::Result<String> {
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Claude;
+        request.agents[0].settings = serde_json::from_value(settings)?;
+        Ok(store.create_session(&request).await?.pop().unwrap())
+    };
+    let plain = create(serde_json::json!({})).await?;
+    let fed = create(serde_json::json!({ "managerFeed": {
+        "conversation": ID, "launch": "resume", "stateDir": "/var/lib/ah/manager-feed",
+    }}))
+    .await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::new_for_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/.claude/session.jsonl".into(),
+    )
+    .with_resume_identifier(ID);
+    executor
+        .resumed_launch_inputs(&plain, &config)
+        .await
+        .expect("a session with no managerFeed relaunches as it always did");
+    let refusal = executor
+        .resumed_launch_inputs(&fed, &config)
+        .await
+        .expect_err("a feed session is not relaunched");
+    assert!(
+        format!("{refusal:#}").contains("managerFeed"),
+        "{refusal:#}"
+    );
+    Ok(())
+}
+
+/// The parameters of an `aws-ec2` cloud VM image starting point for
+/// `repo_url` at `commit`, as `ah starting-point` records one.
+fn cloud_vm_image_params(
+    repo_url: &str,
+    commit: &str,
+    mode: &str,
+    ami: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> RecordLayer4BranchStartingPointArtifactParams {
+    RecordLayer4BranchStartingPointArtifactParams {
+        artifact_kind: StartingPointArtifactKind::CloudVmImage,
+        provider: "aws-ec2".to_string(),
+        ..layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            mode,
+            ami,
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::CloudVm,
+                name: "aws-ec2".to_string(),
+            },
+            created_at,
+        )
+    }
+}
+
+/// CVA-AREQ1 (`specs/Cloud-VM-Adapters.md`, operator decision 2026-11-15):
+/// automatic starting-point selection never picks a cloud VM image, because
+/// every launch of one costs money; only an exact selection does.
+///
+/// The repository's only starting point, and later its newest one, is an
+/// `aws-ec2` image of exactly the session's repository, branch and commit.
+/// Every automatic selector (`auto`, `clean`, none) passes it over; naming it
+/// exactly selects it (the vacuity guard: the record is a valid, selectable
+/// candidate for this session). Falsifying mutation: letting the automatic
+/// selectors consider cloud images (dropping the guard in
+/// `resolve_session_starting_point_launch` and giving a local runtime the
+/// cloud selector `exact_launch_runtime_selectors` gives it) turns it red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()> {
+    let log_path = m64_log_path("automatic_selection_never_picks_a_cloud_vm_image")?;
+    let mut log = String::new();
+    let repo_url = "https://example.test/cva-areq1.git";
+    let commit = "abc123cvaareq1";
+    let now = chrono::Utc::now();
+    let db = Arc::new(Database::open_in_memory().await?);
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let cloud_clean = store
+        .record_layer4_branch_starting_point_artifact(&cloud_vm_image_params(
+            repo_url,
+            commit,
+            "clean",
+            "ami-0cvaareq1clean",
+            now,
+        ))
+        .await?;
+
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    let resolve = |selector: Option<&str>| {
+        let selector = selector.map(str::to_string);
+        let session_store = Arc::clone(&session_store);
+        let executor = &executor;
+        async move {
+            let ids = session_store
+                .create_session(&m64_request(repo_url, "main", commit, selector))
+                .await?;
+            let internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+            executor.resolve_session_starting_point_launch(&internal.session).await
+        }
+    };
+    let picks_cloud = |launch: &ResolvedStartingPointLaunch, id: &str| match launch {
+        ResolvedStartingPointLaunch::ImageArtifact {
+            selected_starting_point_id,
+            artifact_kind,
+            ..
+        } => {
+            selected_starting_point_id == id
+                || *artifact_kind == StartingPointArtifactKind::CloudVmImage
+        }
+        ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selected_starting_point_id,
+            ..
+        } => selected_starting_point_id.as_deref() == Some(id),
+        other => format!("{other:?}").contains(id),
+    };
+
+    // Vacuity guard: the cloud image is a valid candidate for this session,
+    // selected when it is named exactly.
+    let exact = resolve(Some(cloud_clean.id.as_str())).await?;
+    log.push_str(&format!("exact: {exact:?}\n"));
+    assert!(
+        matches!(
+            &exact,
+            ResolvedStartingPointLaunch::ImageArtifact { selected_starting_point_id, artifact_kind, .. }
+                if *selected_starting_point_id == cloud_clean.id
+                    && *artifact_kind == StartingPointArtifactKind::CloudVmImage
+        ),
+        "an exact selection reaches the cloud image: {exact:?}"
+    );
+
+    // The only candidate: no automatic selector picks it.
+    for selector in [None, Some("auto"), Some("clean")] {
+        let launch = resolve(selector).await?;
+        log.push_str(&format!("only cloud, selector {selector:?}: {launch:?}\n"));
+        assert!(
+            !picks_cloud(&launch, &cloud_clean.id),
+            "selector {selector:?} picked the cloud image: {launch:?}"
+        );
+    }
+
+    // The best candidate: the cloud image is newer than a local-host OCI image
+    // of the same commit; automatic selection takes the OCI image.
+    let oci = store
+        .record_layer4_branch_starting_point_artifact(&layer4_params_created_at(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            "clean",
+            "mock/layer4:cva-areq1-oci",
+            now - chrono::Duration::seconds(600),
+        ))
+        .await?;
+    for selector in [None, Some("auto"), Some("clean")] {
+        let launch = resolve(selector).await?;
+        log.push_str(&format!(
+            "cloud newest, selector {selector:?}: {launch:?}\n"
+        ));
+        assert!(
+            matches!(
+                &launch,
+                ResolvedStartingPointLaunch::ImageArtifact { selected_starting_point_id, .. }
+                    if *selected_starting_point_id == oci.id
+            ),
+            "selector {selector:?} must take the OCI image over the newer cloud image: \
+             {launch:?}"
+        );
+    }
+    std::fs::write(&log_path, log)?;
     Ok(())
 }

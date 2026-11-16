@@ -9,7 +9,7 @@
 > Milestones: [`2026-11-05-WebUI-Terminal-Links.milestones.org`](../milestones/2026-11-05-WebUI-Terminal-Links.milestones.org).
 > Parent spec: [WebUI-PRD.md § Live Terminal panel](WebUI-PRD.md#task-details-page),
 > "Smart links".
-> Related: [Click-To-Open-File.md](Click-To-Open-File.md) (the file-open
+> Related: [Clickable-Identifiers.md](Clickable-Identifiers.md) (the file-open
 > target and the executor source map),
 > [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-AREQ1 warm
 > items, TDP-AREQ14 client-side route change),
@@ -39,29 +39,22 @@ it accepts a session id.
 ## Design overview
 
 The links are an **overlay**: an xterm.js link provider
-(`Terminal.registerLinkProvider`) reads the terminal's own buffer when the
-pointer reaches a line, and nothing is ever written into the byte stream.
-xterm.js asks a provider for the links of one buffer line when the mouse
-moves onto it, and accepts the answer asynchronously, so a candidate token
-can be resolved before it is shown as a link.
-
-Two sources feed the one provider:
-
-1. **Executor link spans** (Click-To-Open-File.md, FM4): file links the
-   executor resolved against its workspace index and sent as `link_spans`
-   events. Where a span covers a token, the span wins.
-2. **Smart links** (this spec): the provider recognizes candidate tokens in
-   the line's text with pure matchers, then resolves each one. A token that
-   does not resolve is not a link.
+(`Terminal.registerLinkProvider`) offers the **spans the annotation stage marked**
+([Clickable-Identifiers.md](Clickable-Identifiers.md)) on the terminal's buffer, and
+nothing is ever written into the byte stream. The browser contains no recognition:
+which tokens are identifiers, and what each names, is decided once by the stage's
+registry for every surface (CLK-AREQ2, CLK-AREQ5, CLK-AREQ9). The provider places
+each span on the viewer's own grid, which may wrap lines differently from the
+recorder's, and handles hover, click and the keyboard link list. This spec says which
+tokens the terminal links and what a click, a hover and a key do.
 
 | Piece                                          | Where                                                         |
 | ---------------------------------------------- | ------------------------------------------------------------- |
-| Token matchers (pure)                          | `webui/shared/src/lib/terminal-link-tokens.ts`                |
+| Span placement on the viewer's grid            | `webui/shared/src/lib/terminal-links.ts`                      |
 | Logical-line reader (wrapped rows, wide cells) | `webui/shared/src/lib/terminal-buffer-text.ts`                |
-| Session directory (ids, prefixes, names)       | `webui/shared/src/lib/session-link-directory.ts`              |
-| Resolution, caching, provider glue             | `webui/app/src/lib/terminal-smart-links.ts`                   |
+| Provider glue, link list                       | `webui/app/src/lib/terminal-smart-links.ts`                   |
 | Keyboard link list                             | `webui/app/src/components/task-details/TerminalLinksMenu.tsx` |
-| Wiring (sidebar, navigation, warm-up)          | `webui/app/src/pages/task-details/task-details-page-vm.ts`    |
+| Wiring (sidebar, navigation)                   | `webui/app/src/pages/task-details/task-details-page-vm.ts`    |
 
 ## Authoritative Requirements
 
@@ -70,7 +63,8 @@ in the browser and in Electron, which loads the same WebUI.
 
 ### TLINK-AREQ1: The recognized tokens `[status:proposed]`
 
-The terminal recognizes these tokens, and only these:
+The terminal links the tokens of every kind of CLK-AREQ2. The forms of the session, file and URL
+kinds are:
 
 - **Session ids**: a canonical UUID (`8-4-4-4-12` hex, any case), optionally
   followed by a child suffix (`<uuid>.<suffix>`, as `ah review` names its
@@ -117,7 +111,7 @@ characters and the glyphs agents prefix lines with (`⏺`, `●`, `⎿`, `└`,
 
 _Why:_ these are what the operator named — "session identifiers and file
 paths", "session names" — plus the `path:line[:col]` and URL forms the
-manager's brief adds. _Observed by:_ the matcher unit tests on Claude Code,
+manager's brief adds. _Observed by:_ the registry's kind tests on Claude Code,
 Codex and `ah` output fixtures (`tlink_areq1_*`).
 
 ### TLINK-AREQ2: A token links only when it resolves `[status:proposed]`
@@ -125,11 +119,9 @@ Codex and `ah` output fixtures (`tlink_areq1_*`).
 Recognition proposes; resolution decides. A token is shown as a link only
 after it resolved, and the resolution is what the click acts on:
 
-- **Session ids and names resolve against the hub's session list** — the
-  sessions `GET /api/v1/sessions` returns to this viewer (the
-  [session directory](#session-directory)).
-  - A full UUID the list does not hold is asked of the hub
-    (`GET /api/v1/sessions/{id}`); it links when the hub answers with it.
+- **Session ids and names resolve against the sessions the viewer may see** (the registry's session
+  source, fed by the broker).
+  - A full UUID the source does not hold links when the broker confirms it.
   - A short id links when it is a prefix of exactly one listed id, matched
     as [CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes)
     does (hex case-insensitively, a `.` matched segment-wise, top-level
@@ -150,56 +142,21 @@ after it resolved, and the resolution is what the click acts on:
     because a session happens to be named after it. Two sessions with the
     same label make that label not a link.
   - The session the page shows is not linked to itself.
-- **File paths resolve against the viewed session's workspace**, in this
-  order:
-  1. an executor link span covering the token (Click-To-Open-File.md);
-  2. `POST /api/v1/sessions/{id}/resolve-path` with the token, when the
-     server can answer it for this session (it holds or reaches the
-     session's workspace: the session's `withheld` does not name
-     `workspace`). Zero candidates is not a link, one is a direct link, more
-     than one is a link that opens a candidate menu;
-  3. when it cannot (a session another machine registered, whose working
-     directory the hub never learns), or when the request fails, a
-     workspace-relative token is checked with
-     `GET /api/v1/sessions/{id}/files/{path}` metadata, which the hub relays
-     to the session's machine; it links when that file exists. That route
-     answers only for a file the session changed (an unchanged file is a
-     `404` there), so on such a session only changed files link until the
-     server relays `resolve-path` too
-     ([issue](../issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session.org)).
-     A file the session deleted does not exist and does not link. An absolute
-     token, or one that climbs out with `..`, is then not resolvable, since
-     the workspace root is withheld. Only a file links: a candidate that is a
-     directory or no longer exists is dropped.
-- **URLs** resolve when the browser's `URL` parser accepts them with an
-  `http:` or `https:` scheme.
+- **File paths resolve against the viewed session's workspace** through the registry's file kind
+  ([Clickable-Identifiers.md](Clickable-Identifiers.md)): zero candidates is not a link, one is a
+  direct link, more than one is a link that opens a candidate menu. A file the session deleted does
+  not exist and does not link. Only a file links: a candidate that is a directory or no longer
+  exists is dropped.
+- **URLs** link when they parse with an `http:` or `https:` scheme.
 
-xterm.js asks again on every redraw of the hovered row, so requests are
-bounded:
-
-- An answer that names something is cached for the page by
-  `(kind, token)`; one that names nothing for 60 s, so a path printed before
-  its file existed ("Creating src/new.ts") links a minute later.
-- A request that fails (a network error, a `5xx`) or takes longer than 3 s
-  counts as failed, links nothing, and is not asked again for 10 s.
-- A request in flight is shared by every row that shows the same token, at
-  most 4 requests run at once, a row resolves at most 8 path candidates and
-  the link list at most 32.
-- An answer that arrives after the row was redrawn with other text is
-  dropped, so a link never covers text it was not resolved for.
-
-Path answers are also keyed by the time-travel snapshot. The server does not
-read `at_snapshot` yet and resolves against the live workspace, so in time
-travel a path links if it exists now (recorded in the
-[issue](../issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session.org)). Short ids and
-names are matched against the directory on every hover: that is local, and
-it lets a session started after the page opened link once the directory has
-refreshed.
+A mark never covers text it was not resolved for: when a row is redrawn with other text, the stage
+retracts its spans (CLK-AREQ6). Short ids and names are matched against the registry as sessions
+start, end and are renamed.
 
 _Why:_ the brief: "no false positives on arbitrary words: a name links only
 when the hub knows it". A path that looks right but names nothing in the
-workspace would open an error in the sidebar. _Observed by:_ the resolver
-unit tests and the near-miss tests (`tlink_areq2_*`).
+workspace would open an error in the sidebar. _Observed by:_ the registry's resolver
+tests and the near-miss tests (`tlink_areq2_*`).
 
 ### TLINK-AREQ3: What a click does `[status:proposed]`
 
@@ -329,85 +286,48 @@ with one.
     are not handles.
   - **Digits:** an all-digit name is a port or a line number
     (`localhost:3000`, `Cargo.toml:12`), not a handle.
-- **Resolution, no false positives.** A handle links only when the hub
-  knows it. The host is compared case-insensitively and the name exactly: 1. A listed session that holds the token as its `handle` (not superseded)
-  links. 2. A listed session that never had a `handle` links when its
-  `<workspace.host>:<description>` is the token (the TLINK-AREQ1 name
-  spelling). 3. When no listed session matches but the token's host is one the list
-  names (a `workspace.host` or a listed handle's qualifier), the terminal asks the hub with `GET /api/v1/sessions/{handle}`,
-  the same route as for an id.
-  - The token links when the hub answers with a session whose `handle` is
-    the token. A handle no live session holds resolves to the session that
-    held it last, flagged `superseded` (SH-AREQ7), and links to it.
-  - `404` (unknown) and `409` (`ambiguous_session_reference`: more than
-    one live session answers to it) are answers, not failures.
-  - Every hub answer about a handle, found or not, is kept for 60 s and
-    then asked again: tmux window names are reused, so after a relaunch
-    the handle may name another session. Spellings that differ only in
-    the host's case share one answer.
-  - At most 4 handles of a row and 16 of a link list (TLINK-AREQ5) are
-    asked about, because every `<listed host>:<word>` has the shape, a
-    shell prompt's `host:dir` included.
-  4. A host the list does not name is never asked about, so `key:value` text
-     never becomes a request.
+- **Resolution, no false positives.** A handle links only when the registry's session source
+  knows it. The host is compared case-insensitively and the name exactly:
+  1. A session that holds the token as its `handle` (not superseded) links.
+  2. A session that never had a `handle` links when its `<workspace.host>:<description>` is the
+     token (the TLINK-AREQ1 name spelling).
+  3. A handle no live session holds resolves to the session that held it last, flagged
+     `superseded` (SH-AREQ7), and links to it. More than one live session answering to the token
+     (`ambiguous_session_reference`) makes it not a link. The source re-checks a handle it
+     answered, because tmux window names are reused and after a relaunch the handle may name
+     another session.
+  4. A host the source does not know is never a handle, so `key:value` text never links.
 
-  Two listed sessions with the same handle make it not a link. The viewed
-  session is not linked to itself, and its own handle still claims its
-  extent, so nothing inside it links to the session it replaced.
+  Two sessions with the same handle make it not a link. The viewed session is not linked to
+  itself, and its own handle still claims its extent, so nothing inside it links to the session it
+  replaced.
 
-- **Precedence.** A handle the list holds (rules 1 and 2) claims its whole
-  extent, ahead of the other tokens it overlaps:
-  - a file name its host reads as (`mac-mini.local`);
-  - a short id;
-  - the bare `name@manager` spelling inside it (TLINK-AREQ1).
-
-  A handle that must be asked of the hub (rule 3) comes after every other
-  token and is asked about only when none of them covers it. So text that
-  merely has the shape, such as `Cargo.toml:dependencies` (grep output),
-  `0f5c77d1:running` or `<host>:Fix the login bug`, keeps the link it had
-  without handles. The one exception is a bare name that lies inside any handle
-  token and does not start with it. That name does not link: on the
-  handle's host the same window name may be another session, which the
-  hub's answer names instead, and on a host the list does not name the text
-  names a session the hub does not know.
+- **Precedence.** A handle the source holds (rules 1 and 2) claims its whole extent, ahead of the
+  other tokens it overlaps: a file name its host reads as (`mac-mini.local`), a short id, and the
+  bare `name@manager` spelling inside it. A handle resolved by rule 3 comes after every other
+  token and applies only when none of them covers it, so text that merely has the shape, such as
+  `Cargo.toml:dependencies` (grep output), `0f5c77d1:running` or `<host>:Fix the login bug`,
+  keeps the link it had without handles. A bare name that lies inside a handle token and does not
+  start with it does not link: on the handle's host the same window name may be another session,
+  and on a host the source does not know the text names a session the broker does not know.
 
 - **Action.** As for any session link (TLINK-AREQ3): a client-side route
   change to the session's page.
 
-_Observed by:_ the `tlink_areq9_*` tests:
-
-- matcher and directory tests on real fleet output that quotes handles
-  (`terminal-link-tokens.test.ts`, `session-link-directory.test.ts`);
-- resolver tests for the hub fallback, its `404` and `409` answers, the
-  caps, the 60 s expiry and the precedence above
-  (`terminal-smart-links.test.ts`, `terminal-link-rest.test.ts`).
-
-## Session directory
-
-The directory is an app-level store (it survives task-page navigation, as the
-sidebar's list does under TDP-AREQ14) built from `GET /api/v1/sessions`
-(`perPage` 200, newest first). It is read when a terminal first asks for a
-session token, then at most once every 30 s, and only when a token missed —
-a session started after the last read is found on the next miss. A failed
-read keeps the last good directory. Each entry is the session id, its
-`description`, its `workspace.host` and its `handle` unless superseded (TLINK-AREQ9). Matching is pure
-(`session-link-directory.ts`) and is tested without a network.
+_Observed by:_ the `tlink_areq9_*` tests: kind tests on real fleet output that quotes handles,
+and registry tests for the superseded and ambiguous answers, the re-check and the precedence above.
 
 ## Non-goals
 
-- Paths in the activity timeline already come from the executor's source map
-  (Click-To-Open-File.md) and are unchanged.
 - OSC 8 hyperlinks the agent itself emits keep xterm.js's own handling.
-- The terminal SessionViewer (TUI) is unchanged. Its links stay
-  executor-span only.
 
 ## Tests
 
 | Layer     | Test                                                                                                                                    | File                                                                 |
 | --------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| Unit      | matchers on Claude Code, Codex and `ah` output fixtures; near-misses                                                                    | `webui/shared/src/lib/terminal-link-tokens.test.ts`                  |
+| Unit      | kinds on Claude Code, Codex and `ah` output fixtures; near-misses; handles, ambiguity, self                                             | `crates/ah-identifiers/tests/`                                       |
 | Unit      | logical lines across wraps and wide cells                                                                                               | `webui/shared/src/lib/terminal-buffer-text.test.ts`                  |
-| Unit      | directory: ids, prefixes, names, handles, ambiguity, self                                                                               | `webui/shared/src/lib/session-link-directory.test.ts`                |
-| Unit      | resolution order, caching, provider ranges, span precedence                                                                             | `webui/app/src/lib/__tests__/terminal-smart-links.test.ts`           |
+| Unit      | span placement on the viewer's grid, provider ranges                                                                                    | `webui/app/src/lib/__tests__/terminal-smart-links.test.ts`           |
+| Unit      | the WebUI contains no matcher; it only consumes spans                                                                                   | `webui/shared/src/lib/no-recognition.test.ts`                        |
 | Component | panel: hover text, read-only, bytes unchanged, keyboard list                                                                            | `webui/app/src/__tests__/terminal-smart-links-panel.test.tsx`        |
 | Browser   | real daemon, real session: click a path → sidebar shows the file; click a session id → route change without document load; wrapped path | `webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts` |

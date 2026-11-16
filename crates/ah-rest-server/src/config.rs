@@ -635,6 +635,13 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The organization's compute acquisition document
+    /// (`fleet.compute-acquisition.guide-path`): the Markdown file whose
+    /// `Delivery details` and `Hosting details` sections a prepared compute
+    /// order takes where a machine goes from ([`crate::compute_orders`],
+    /// FBAL-AREQ9). `None`: no order is prepared; the review reports its
+    /// measurements and asks for the document.
+    pub compute_acquisition_guide: Option<std::path::PathBuf>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -764,6 +771,12 @@ pub struct ServerConfig {
     /// fresh-spawn mechanism ([`crate::manager_fresh_spawn::install`]).
     /// `None` by default: no Manager session is made.
     pub manager_spawn: Option<crate::manager_fresh_spawn::ManagerSpawnConfig>,
+
+    /// The account every launch of the Manager's sessions names
+    /// (`manager.account`, `specs/Configuration.md` → `[manager]` Section),
+    /// so a baseline and the forks of it share one provider prompt cache.
+    /// `None` by default: each launch picks its account as any other does.
+    pub manager_account: Option<String>,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1404,6 +1417,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            compute_acquisition_guide: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
@@ -1425,6 +1439,7 @@ impl Default for ServerConfig {
             manager_agent: None,
             inbox_claims: Default::default(),
             manager_spawn: None,
+            manager_account: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1932,6 +1947,76 @@ mod tests {
     };
     use uuid::Uuid;
 
+    /// A key file another user owns is refused whatever its mode: a root server
+    /// would otherwise accept a 0600 file that user can rewrite. By the decision
+    /// itself: a test cannot make a file another user's without privilege.
+    #[cfg(unix)]
+    #[test]
+    fn an_api_key_file_owned_by_another_user_is_refused() {
+        let problem = key_file_access_problem(0o100600, 1000, 0).expect("another user's");
+        assert!(problem.contains("owned by uid 1000"), "{problem}");
+        assert!(key_file_access_problem(0o100600, 1000, 1000).is_none());
+        assert!(key_file_access_problem(0o100640, 1000, 1000).is_some());
+    }
+
+    /// Of the database names a hosted server refuses, the `AH_*` ones are the
+    /// server's and scrubbed. The generic ones no server reads as its own: they
+    /// are the operator's and a project's, and reach a launch.
+    #[test]
+    fn the_database_names_are_scrubbed_from_every_launch() {
+        for name in FORBIDDEN_HOSTED_SERVING_DATABASE_ENV {
+            assert_eq!(
+                ah_core::server_secrets::is_server_secret(name),
+                name.starts_with("AH_"),
+                "{name}"
+            );
+        }
+        assert!(ah_core::server_secrets::is_server_secret(
+            "AH_SERVING_DATABASE_URL"
+        ));
+        assert!(ah_core::server_secrets::is_server_secret(
+            "AH_WORKER_DATABASE_URL"
+        ));
+        assert!(!ah_core::server_secrets::is_server_secret("DATABASE_URL"));
+        assert!(!ah_core::server_secrets::is_server_secret("PGHOST"));
+    }
+
+    /// `AH_API_KEY_FILE`: a key its group or others can access, a directory and
+    /// a FIFO are refused before anything is read; a private file, and a
+    /// symbolic link to one, are read.
+    #[cfg(unix)]
+    #[test]
+    fn an_api_key_file_must_be_a_private_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = |path: &std::path::Path| {
+            ApiKeySources {
+                api_key_file: Some(path.to_path_buf()),
+                ..Default::default()
+            }
+            .resolve()
+        };
+        let key = dir.path().join("key");
+        std::fs::write(&key, "the-key\n").unwrap();
+        for mode in [0o644, 0o640, 0o604, 0o660] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = resolve(&key).unwrap_err();
+            assert!(error.contains("group or others"), "{mode:o}: {error}");
+            assert!(!error.contains("the-key"), "{error}");
+        }
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(resolve(&key).unwrap().0.as_deref(), Some("the-key"));
+        let link = dir.path().join("link");
+        symlink(&key, &link).unwrap();
+        assert_eq!(resolve(&link).unwrap().0.as_deref(), Some("the-key"));
+
+        assert!(resolve(dir.path()).is_err(), "a directory");
+        let fifo = dir.path().join("fifo");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(resolve(&fifo).unwrap_err().contains("not a regular file"));
+    }
+
     pub(super) struct TestLog {
         path: PathBuf,
         file: File,
@@ -2230,10 +2315,7 @@ impl ApiKeySources {
             }
             (Some(key), None) => Some(key.clone()),
             (None, Some(path)) => {
-                let raw =
-                    zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|error| {
-                        format!("read API key file {}: {error}", path.display())
-                    })?);
+                let raw = zeroize::Zeroizing::new(read_private_key_file(path)?);
                 let key = raw.trim();
                 if key.is_empty() {
                     return Err(format!("API key file {} is empty", path.display()));
@@ -2250,6 +2332,65 @@ impl ApiKeySources {
             .map_err(|error| format!("load named API keys: {error}"))?;
         Ok((api_key, named))
     }
+}
+
+/// Read a key file only if it is a regular file (a symbolic link to one is
+/// followed, as a provisioning system's secrets are) that neither its group nor
+/// others can access. Checked on the opened descriptor, so what is checked is
+/// what is read; opened non-blocking, so a FIFO in its place cannot hang the
+/// server's start. A key anyone else can read is not a credential.
+fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "API key file {} is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(problem) =
+            key_file_access_problem(metadata.mode(), metadata.uid(), unsafe { libc::geteuid() })
+        {
+            return Err(format!("API key file {} {problem}", path.display()));
+        }
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+    Ok(raw)
+}
+
+/// Why a key file with this `st_mode` and owner must not be used by `euid`: it
+/// is another user's (who can rewrite it, so a root server would accept a key
+/// that user chose), or its group or others can access it.
+#[cfg(unix)]
+fn key_file_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
+    if owner != euid {
+        return Some(format!(
+            "is owned by uid {owner}, not by this server's uid {euid}"
+        ));
+    }
+    let mode = mode & 0o777;
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "is accessible to its group or others (mode {mode:03o}); it must be its owner's alone"
+        )
+    })
 }
 
 /// Auth section of TOML config
@@ -3274,6 +3415,11 @@ mod toml_tests {
         let dir = tempfile::tempdir().unwrap();
         let key_file = dir.path().join("api-key");
         std::fs::write(&key_file, "  shared-key-from-file\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let keys_dir = dir.path().join("keys");
         std::fs::create_dir(&keys_dir).unwrap();
         std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
@@ -3310,6 +3456,11 @@ mod toml_tests {
         assert!(both.resolve().is_err());
         let empty_file = dir.path().join("empty");
         std::fs::write(&empty_file, "\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&empty_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(
             ApiKeySources {
                 api_key_file: Some(empty_file),

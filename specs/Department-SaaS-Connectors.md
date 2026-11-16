@@ -1,12 +1,12 @@
 ---
 title: Pre-Built Department SaaS Connectors and Extension Presets
 status: Draft
-last_updated: 2026-11-05
+last_updated: 2026-11-16
 ---
 
 # Pre-Built Department SaaS Connectors and Extension Presets
 
-<!-- cspell:words docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname -->
+<!-- cspell:words esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname -->
 
 > **Status:** ☐ Proposed. Composes [Extensions](Extensions.md),
 > [Workspace Templates](Workspace-Templates.md),
@@ -224,7 +224,9 @@ credentials = true
 > ✓ the four finance connectors (`stripe`, `quickbooks`, `xero`,
 > `mercury-brex`, § Finance connector handlers); ✓ the four marketing and
 > CRM connectors (`hubspot`, `salesforce`, `google-analytics`, `cms-social`,
-> M5, § Marketing and CRM connector handlers); ☐ the legal connectors (M6).
+> M5, § Marketing and CRM connector handlers); ✓ the three legal and
+> knowledge connectors (`google-workspace`, `notion`, `docusign-pandadoc`,
+> M6, § Legal and knowledge connector handlers).
 
 Every built-in connector declares the same stdio MCP server,
 `ah-mcp-connector <connector> --mode <access_mode>`, as in the manifest above.
@@ -481,6 +483,113 @@ and the server writing no file, with these differences and additions:
   Executing an approved write needs each provider's write scope, which the
   manifests (read scopes) do not request yet (M7e).
 
+### Legal and knowledge connector handlers
+
+> **Status (M6, agent-proposed, pending human approval):** ✓ the read tools
+> of the three legal and knowledge connectors and the clause diff; ✓ the
+> `legal-suite` preset; ☐ DocuSign reached (the per-tenant host template,
+> § Manifest Validation Rules); ☐ every write tool, each of whose approval
+> category is conditional, two-category or unstated (operator decision O:
+> in no tier until it is decided); ☐ webhook and polling triggers
+> (decisions L, N).
+
+`ah-mcp-connector` serves the Extensions `google-workspace-docs`
+(`google-workspace`), `notion-knowledge` (`notion`) and
+`docusign-pandadoc-legal` (`docusign-pandadoc`), packaged under
+`ah-lib/extensions/`, departments `legal`, `ops` and `legal`. Each
+handler's tools are exactly the tools its manifest's tiers name. They follow
+§ Finance connector handlers for modes, arguments, provider errors and the
+server writing no file, with these differences and additions:
+
+- **Modes.** None of the three has a write tier (below), so their
+  manifests fix `--mode read-only` and both modes list the same read tools.
+  They do **not** declare `forbidden_tools = ["*"]`: the catch-all would
+  classify the tools that wait on decision O as forbidden rather than leave
+  them unclassified. Having no write tier, none is refused at launch by
+  operator decision C.
+- **Credentials and hosts.** `GOOGLE_WORKSPACE_ACCESS_TOKEN` (one Google
+  token) goes to `www.googleapis.com` (Drive v3 under `/drive/v3`),
+  `docs.googleapis.com` and `sheets.googleapis.com`; `NOTION_ACCESS_TOKEN`
+  to `api.notion.com`, with `Notion-Version: 2022-06-28` on every request;
+  `PANDADOC_ACCESS_TOKEN` (a PandaDoc OAuth access token; PandaDoc's
+  `API-Key` scheme is not a bearer value) to `api.pandadoc.com`. Each is sent
+  only as a bearer header value; a missing one is a tool error naming the
+  variable, with nothing sent. The `google-workspace` OAuth profile's
+  defaults include the Sheets read scope and host.
+- **DocuSign.** An account's eSignature API is served from its own base URI
+  host, which the per-tenant host template would name, so (as for
+  Salesforce) `docusign-pandadoc-legal` declares only `account.docusign.com`
+  and the handler has no DocuSign client: the DocuSign tools are listed and
+  check their arguments (`-32602` as usual), and every other call is a tool
+  error stating that nothing was sent. Its listing function exists and is
+  tested in process. `DOCUSIGN_ACCESS_TOKEN` is independent of the
+  PandaDoc token.
+- **Google Docs as Markdown.** `gdocs.documents.markdown` reads a document
+  with `suggestionsViewMode=SUGGESTIONS_INLINE` and renders CommonMark: the
+  `TITLE` style is a level-1 heading and `HEADING_1` to `HEADING_5` levels 2
+  to 6 (`HEADING_6` is 6 too); `SUBTITLE` an italic paragraph; bulleted
+  paragraphs list items (ordered when the nesting level has a glyph type),
+  three spaces per nesting level; bold, italic, strikethrough and links whose
+  target is `http`, `https` or `mailto`; tables as pipe tables; people chips
+  as their names; formatting characters in the text backslash-escaped. A
+  suggested insertion is `{++…++}` and a deletion `{--…--}` (CriticMarkup),
+  with the suggestion ids returned. Comment threads (at most five pages of
+  100, `comments_truncated` beyond) are returned as records (author as
+  `{full_name, email}`, quoted text, resolution, replies; deleted comments
+  and replies dropped) and as `comments_markdown`. Drive folder listings
+  include shared drives; a Sheets range returns its first row as `columns`
+  and at most 10000 further rows (`truncated` beyond).
+- **Notion mirror.** `notion.pages.markdown` reads a page and its block
+  tree (all child pages of 100, nested blocks to depth 4, at most 1000 blocks
+  in all, `blocks_truncated` beyond; child pages and databases are not
+  descended into) and renders it: `heading_1` to `heading_3` are levels 2 to
+  4 under the page title; lists, to-dos and toggles as list items; code and
+  equations as fences; tables from their rows; files and images as their
+  caption only (Notion's file URLs are signed and expire). Property values
+  are flattened by type (text as plain text, select and status as the
+  name, dates as `{start, end}`, people as `{full_name, email}`, relations
+  as ids, formulas and rollups as their value). `notion.databases.query`
+  takes `edited_after`, a `last_edited_time` filter, and returns rows oldest
+  edit first, which is the cursor a later poll would keep. The mirror is one
+  way.
+- **Contract intake.** PandaDoc listings return `contract` records (status
+  without its `document.` prefix); details add signers as
+  `{signer_name, email, role, completed}`, template variables, the total as
+  a decimal string with an upper-case currency, and the template. Downloading
+  a document's PDF is not offered (Outstanding Tasks of M6).
+- **Clause diff.** `legal.clauses.diff` is a read tool that sends nothing.
+  It compares a contract's Markdown with a playbook, by default
+  `ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` (compiled in), or the
+  `playbook_markdown` given (each at most 512 KiB; CRLF accepted). A text is
+  cut at its clause headings: ATX headings outside fenced code; a first
+  heading that is the only one at the shallowest level, with other headings
+  after it, is the title; the clause level is the shallowest level of the
+  rest; deeper headings stay in the clause; text before the first clause is
+  the preamble, which is not compared. A heading's significant words are the
+  lowercase alphanumeric words of its part before `—`, `–`, `-` or `:`
+  (the whole heading when that part has none), without numbering, numbers
+  and stop words. Clauses are paired greedily by descending score, the
+  shared words over the smaller heading's word count, at a score of at least
+  0.5. Each playbook clause is `matched` (with the document clause, the
+  score, unchanged, removed and added line counts and a CriticMarkup
+  redline from a line diff over whitespace-normalised lines, or
+  `diffed: false` past 1500 lines) or `missing`; each unpaired document
+  clause is `extra`. The diff reports structure and wording; judging a
+  deviation is the agent's and the approver's work.
+- **Unclassified write tools (decision O).** A `write_gated_tools` rule
+  names one approval category, but the catalog routes Google Docs comment
+  replies and suggestions to "`legal.approve` for legal folders", gives
+  every DocuSign and PandaDoc write (a draft envelope or document from an
+  approved template, a redlined response, a signature request) the column
+  "`legal.approve` / `publication.approve`", and states none for the Notion
+  writes. Until decision O settles this, `gdocs.comments.reply`,
+  `gdocs.suggestions.create`, `pandadoc.documents.create_from_template`,
+  `docusign.envelopes.create_draft`, `pandadoc.documents.send`,
+  `docusign.envelopes.send`, `notion.pages.update` and
+  `notion.databases.create_row` are in no manifest tier (the gateway
+  refuses them as unclassified), listed by no handler in any mode (a call
+  is `-32602`), and sent by no function.
+
 ### Manifest Validation Rules
 
 ✓ `ExtraManifest::validate` (`crates/ah-extensions/src/schema.rs`) enforces the
@@ -524,7 +633,10 @@ silently ignored one.
   of the three approval routes a connector tool may use: `spend.approve`,
   `publication.approve`, `legal.approve`. A misspelling, a category that does not
   exist (`requirements.approve`, `release.approve`) and a real category that is
-  not an approval route (`task.create`) are each refused.
+  not an approval route (`task.create`) are each refused. _(Proposed
+  replacement, approval pending: a rule names a registered `capability`, with
+  optional `escalate` conditions, in place of `approval_category`; see
+  [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
 - `amount_field` is optional and is a field path of the restricted form
   `$.<key>[.<key>…]` with keys of letters, digits and `_` (`$.amount_usd`,
   `$.invoice.total_usd`): no array index, wildcard, filter or recursive
@@ -1171,6 +1283,11 @@ malformed org configuration refuses the decision, and holding a proposal (`422`)
 fail closed; the configuration's error is logged by the server and not returned
 to the caller, who on `POST /api/v1/proposals` is the requesting agent.
 _(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
+_(Proposed, approval pending: authority over a proposal derives from holding
+its selected capability, directly, through a grant bundle or through its
+category, and a `draft` capability can be settled by the session's own
+capability grant; see
+[Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
 
 **Escalation, not approval.** An approval over the caller's envelope is refused
 (`403`), recorded on the proposal (`escalations[]` and an `## Escalation`
@@ -1232,6 +1349,430 @@ therefore the proposal store (`connector_proposals` and its effect log
 `connector_proposal_effects`), not `task_operations` (the GW2 operation log of
 task operations). _(Amended in M3: decision A.)_
 
+## Capabilities and Grant Bundles for Connector Tool Calls
+
+> **Status:** ☐ Proposed, approval pending. Written 2026-11-16 at the operator's
+> direction of 2026-11-15 for decisions P and O (relayed by fm-mgr): "a granular
+> capability model plus role-like grants that bundle several capabilities, with
+> separate capabilities for creating drafts and for publishing public content
+> (P), and capabilities replacing the single `approval_category` per tool (O)".
+> Nothing here is implemented. Until a human approves it,
+> [Manifest Validation Rules](#manifest-validation-rules) and
+> [Approval Proposals](#approval-proposals) stand as written, and the tools that
+> wait on P and O stay in no tier. The vocabulary it adds to other specs is
+> marked as proposed there: [Organizational Context → Capabilities and grant
+> bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed),
+> [Interactive Login Requests APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved),
+> [Extensions → Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants),
+> [REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls)
+> and [CLI: Proposals](CLI/proposals.md).
+
+### Why one category per tool is not enough
+
+A `write_gated_tools` rule names one `approval_category`, and the category is
+the only thing that says who decides the call. Three categories cannot tell
+apart calls that differ in risk:
+
+- **Drafts and publication (decision P).** A WordPress draft that nobody outside
+  the organization sees and a live post on the public site would both be
+  `publication.approve`. Whoever may approve the draft may also approve the
+  post, and no session can create drafts without asking someone.
+- **The same tool on different targets (decision O).** A suggestion on a
+  marketing document and a suggestion on a contract in a legal folder are one
+  Google Docs tool. With one category per tool, either every suggestion goes to
+  legal or a contract suggestion goes to the marketing approver.
+- **A send and its draft.** A DocuSign draft envelope and the envelope sent for
+  signature share the catalog column "`legal.approve` / `publication.approve`"
+  without saying which applies.
+
+### Concepts, and the existing substrates they reuse
+
+This proposal adds no new approval substrate. It names the existing pieces and
+lets connector calls use them:
+
+| Concept                      | What it is                                                                                                                        | Existing substrate                                                                                                                                                                                                                                                                          |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Capability**               | A named kind of step outside Agent Harbor, such as `cms.draft.create` or `contracts.send`. Each connector call needs exactly one. | The session-capability vocabulary of [APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved) (`ah_rest_api_contract::Capability`: `pay`, `sign`, `message_new`, …), extended with connector capabilities |
+| **Grant bundle**             | A named set of capabilities that a role grants as one entry, so that a role is granted a group of capabilities in one line.       | The three approval request categories of [Organizational Context](Organizational-Context.md#request-categories) become the built-in bundles. Each capability already maps to one of them (`Capability::category`), and an organization can define more bundles in `[[org.bundles]]`         |
+| **Role grant**               | A role's authority: an entry of `[[org.roles]].grants` that names a request category, a bundle, a single capability or `"*"`.     | `[[org.roles]].grants`, resolved through the [identity-resolution chain](Organizational-Context.md#identity-resolution-chain)                                                                                                                                                               |
+| **Session capability grant** | What a session may do without asking a person, with limits, an expiry and a cancel window.                                        | APR-AREQ4 grants and the org and workspace capability policies (`/api/v1/capability-grants`, `/api/v1/capability-policy`)                                                                                                                                                                   |
+| **Proposal**                 | A held connector call, decided by a person or covered by a session capability grant, and run once by the server.                  | The proposal store of [Approval Proposals](#approval-proposals), unchanged as the record of what runs                                                                                                                                                                                       |
+
+Two other things in the specs are called capabilities. Neither is this one, and
+neither changes:
+
+- The **capability envelope of an Extension part**
+  ([Extensions](Extensions.md#capability-bearing-parts-and-grants)) is what an
+  installed part may reach: a named secret, an egress host, a tool-call
+  argument field. A connector's credential and its `allowed_egress_hosts` belong
+  there. A connector capability is about a call's effect and who decides it.
+- The **`capabilities` field of an execution profile**
+  ([Execution Profiles](Execution-Profiles.md#capability-vocabulary)) is the
+  integration-bridge operations a run may use at all (`issues.comment`,
+  `messages.send`). It grants no connector capability, and a connector
+  capability is not one of its names.
+
+**Relation to approval requests.** An approval request (APR-AREQ1 to APR-AREQ3)
+parks the session until a person decides a step that the agent or the person
+then performs. A proposal does not park the session, and the server performs
+the call. The two stay separate stores, because they record different
+executions. They share one capability vocabulary, one check of who holds a
+capability, and one set of session capability grants. A session granted
+`cms.draft.create` therefore holds it through the same grant record,
+policy ceiling, audit trail and revocation as a session granted `pay`. This is
+how the proposal answers the open issue
+`issues/2026-11-13-connector-proposals-and-approval-requests-are-two-approval-substrates-for-the-same-categories.org`:
+its option 1 (separate stores, each spec stating its scope) together with a
+shared authority model. A single inbox kind, its option 2, is not part of this
+proposal.
+
+### The capability registry
+
+Agent Harbor owns the registry and keeps it closed, as it keeps the APR-AREQ4
+list and the execution-profile vocabulary closed. A manifest may name only a
+registered capability, so an installed Extension cannot invent a name or move
+one into a weaker bundle. Each entry declares:
+
+- **`name`.** Two to four dot-separated segments of lowercase ASCII letters,
+  digits and `_`. The first segment is the family (`cms`, `contracts`). A name
+  never equals a request category, and no segment is `approve`, so a `grants`
+  entry is never ambiguous.
+- **`bundle`.** The approval request category whose holders hold the capability:
+  `spend.approve`, `publication.approve` or `legal.approve`. This is the
+  `Capability::category` of APR-AREQ4, unchanged for its seven step
+  capabilities.
+- **`class`.** One of:
+  - `draft`: creates or changes an unpublished object on the external system
+    that nobody outside the organization sees and that commits nothing, such as
+    a CMS draft, an unsent email or an unsent envelope. Publishing, sending or
+    approving that object is a different capability.
+  - `record`: changes the organization's own system of record, visible to its
+    members but not to third parties, such as a CRM note, a deal stage or an
+    internal wiki page.
+  - `outward`: makes content visible to the public or to a third party, such as
+    a post, an email or a reply in a shared document.
+  - `spend`: moves or commits money, or changes the books, such as a refund, a
+    posted journal entry or an issued invoice.
+  - `binding`: commits the organization to a third party, such as a contract
+    sent for signature.
+- **`refines`** (optional). The capability this one is a stricter variant of.
+  For example `docs.suggest.legal` refines `docs.suggest`. Only a refinement can
+  be selected by an argument condition (below).
+
+The class decides whether a session may hold the capability (the rule below).
+The bundle decides who holds it by default, and so whose escalation chain
+applies. Agent Harbor's `Capability` enum gains the connector entries with
+their dotted wire names, and `ah-extensions` validates manifests against it.
+
+**Initial connector capabilities.** Every write tool of the built-in
+connectors, including the ones that wait on P and O, gets the capability below.
+For the tools that already have a tier, the bundle is the category their rule
+names today, so their routing does not change.
+
+| Capability                  | Bundle                | Class     | Refines        | Tools                                                                                                                                            |
+| --------------------------- | --------------------- | --------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `payments.refund`           | `spend.approve`       | `spend`   |                | `stripe.refunds.create`                                                                                                                          |
+| `billing.credit_note.issue` | `spend.approve`       | `spend`   |                | `stripe.credit_notes.create`                                                                                                                     |
+| `billing.draft.create`      | `spend.approve`       | `draft`   |                | `xero.bills.create_draft`, `xero.credit_notes.create_draft`                                                                                      |
+| `billing.invoice.create`    | `spend.approve`       | `spend`   |                | `quickbooks.invoices.create`                                                                                                                     |
+| `ledger.journal_entry.post` | `spend.approve`       | `spend`   |                | `quickbooks.journal_entries.create`                                                                                                              |
+| `ledger.categorize`         | `spend.approve`       | `spend`   |                | `quickbooks.bills.categorize`                                                                                                                    |
+| `disputes.evidence.submit`  | `spend.approve`       | `outward` |                | `stripe.disputes.submit_evidence`                                                                                                                |
+| `cms.draft.create`          | `publication.approve` | `draft`   |                | `wordpress.posts.create_draft`, `webflow.items.create_draft` (decision P)                                                                        |
+| `cms.publish.public`        | `publication.approve` | `outward` |                | `wordpress.posts.publish`, `webflow.items.publish`                                                                                               |
+| `social.post.public`        | `publication.approve` | `outward` |                | `x.posts.create`, `linkedin.posts.create`                                                                                                        |
+| `email.draft.create`        | `publication.approve` | `draft`   |                | `hubspot.marketing_emails.create_draft` (decision P)                                                                                             |
+| `email.sequence.enroll`     | `publication.approve` | `outward` |                | `hubspot.sequences.enroll`                                                                                                                       |
+| `crm.record.update`         | `publication.approve` | `record`  |                | `hubspot.deals.update_stage`, `hubspot.notes.create`, `hubspot.tasks.create`, `salesforce.opportunities.update_stage`, `salesforce.notes.create` |
+| `docs.suggest`              | `publication.approve` | `outward` |                | `gdocs.suggestions.create`, `gdocs.comments.reply` (decision O)                                                                                  |
+| `docs.suggest.legal`        | `legal.approve`       | `outward` | `docs.suggest` | the same two tools, on a document in a legal folder (decision O)                                                                                 |
+| `contracts.draft`           | `legal.approve`       | `draft`   |                | `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft` (decision O)                                                        |
+| `contracts.send`            | `legal.approve`       | `binding` |                | `pandadoc.documents.send`, `docusign.envelopes.send` (decision O)                                                                                |
+| `knowledge.write`           | `publication.approve` | `record`  |                | `notion.pages.update`, `notion.databases.create_row` (decision O)                                                                                |
+
+The capability names the effect, not the provider, so `cms.publish.public`
+covers WordPress.com and Webflow alike, and a role granted it may publish on
+either. The tests in `ah-extensions` that use their own stand-in tool names
+(`cms.publish_post`, `esign.envelopes.send`) name `cms.publish.public` and
+`contracts.send`.
+
+### The manifest rule
+
+A `write_gated_tools` rule names a capability in place of `approval_category`:
+
+```toml
+write_gated_tools = [
+  { tool = "wordpress.posts.create_draft", capability = "cms.draft.create", artifact_dir = "departments/marketing/outbox/drafts" },
+  { tool = "wordpress.posts.publish", capability = "cms.publish.public", artifact_dir = "departments/marketing/outbox/posts" },
+  { tool = "stripe.refunds.create", capability = "payments.refund", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
+  { tool = "gdocs.suggestions.create", capability = "docs.suggest", artifact_dir = "departments/legal/outbox/suggestions", escalate = [
+    { field = "$.folder_id", in_option = "legal_folder_ids", capability = "docs.suggest.legal" },
+  ] },
+]
+```
+
+The rule is `{ tool, capability, amount_field?, artifact_dir, escalate? }`:
+
+| Field          | Rule                                                                                                                                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `capability`   | Required. A registered capability. Replaces `approval_category`, and a rule that still names `approval_category` is refused, with an error that names the capability to use instead. |
+| `amount_field` | Unchanged: optional, a restricted field path, a JSON number in USD. The spend envelope applies whatever the capability's class.                                                      |
+| `escalate`     | Optional. An ordered list of argument conditions, each `{ field, in_option, capability }` (below).                                                                                   |
+
+A call needs exactly one capability. A rule that needs two capabilities at once
+(conjunction) was considered and left out: one capability gives one bundle, one
+escalation chain and one envelope check, and a step that needs two kinds of
+authority is better split into two tools.
+
+**Argument-conditioned selection (decision O).** An `escalate` entry selects a
+stricter capability when the call targets an object the operator listed:
+
+- `field` is a restricted field path, with the same grammar as `amount_field`.
+- `in_option` names a `json` option the connector declares whose `schema` is an
+  array of strings (`legal_folder_ids`). Its value is read only from a scope the
+  agent cannot write: the user or organization scope, or the team scope of a
+  hosted deployment. A workspace or repository file is never read, the same
+  rule as the tenant host template in
+  [Manifest Validation Rules](#manifest-validation-rules). A workspace file
+  cannot remove a folder from the legal list.
+- `capability` must refine the rule's `capability`, directly or through a chain
+  of `refines`, so a condition can only make a call stricter.
+
+The server evaluates the entries in order, and the first entry that matches
+selects its capability. If none matches, the rule's `capability` applies. An
+entry matches when any of these holds:
+
+- the field's value is a string that equals an element of the option's list;
+- the value is an array of strings, any one of which is in the list;
+- the field is missing, `null`, or neither a string nor an array of strings;
+- the option has no value from a trusted scope, or a value that is not an array
+  of strings.
+
+The last two cases are deliberate. An argument the server cannot read, or a list
+it cannot trust, selects the stricter capability, so an operator who has not
+configured `legal_folder_ids` gets every Google Docs suggestion routed to
+`legal.approve`, the outcome of decision O's option (c).
+
+**The agent cannot pick the weaker capability.** Three properties make the
+selection something the agent can neither choose nor dodge:
+
+1. **The server selects.** The gateway sends `POST /api/v1/proposals` with the
+   tool and the arguments only, as it does today. A `capability` the request
+   carries is ignored, like a workspace path. The server reads the rule from
+   its own Extension store and the option values from its trusted
+   configuration. The selection is the pure function
+   `ah_extensions::capability::select_capability(rule, arguments, options)`,
+   and the gateway does not evaluate it: no second evaluation can disagree with
+   the server's.
+2. **The field names the target.** A condition may only test an argument that
+   identifies the object the call changes, and the connector must act on that
+   object and nothing else. Where the deciding fact belongs to the provider
+   (which folder a Google document is in), the tool takes the fact as an
+   argument and the connector checks it before it sends anything. The Google
+   Docs suggestion and reply tools take `folder_id` beside `document_id`, and
+   the connector refuses the call (`-32602`, nothing sent) unless the
+   document's parent in Drive is exactly `folder_id`. A Drive file has one
+   parent ([Drive single-parent model](https://developers.google.com/drive/api/guides/ref-single-parent)).
+   An agent that names a non-legal folder for a contract gets a refusal when
+   the call would run, not a weaker approver's effect.
+3. **The decision re-selects.** At decision time the server runs the selection
+   again with the current option values. If the result is a different
+   capability, because a folder was added to the legal list after the call was
+   held, the proposal is re-routed to the new capability's chain (recorded as
+   an escalation with reason `capability_reselected`). A decider who does not
+   hold the new capability gets `403`.
+
+### Which calls run without a person (decision P)
+
+Every write-gated call is held as a proposal, as today. Who settles it depends
+on the selected capability's class:
+
+1. **A `draft` capability can be held by the session.** When the requesting
+   session holds an APR-AREQ4 grant of the capability that covers the call
+   (in force, within the org cap and the workspace ceiling, and within its
+   limits), the server settles the proposal by the grant and no person decides.
+   The decision records `subject = "grant:<grant id>"`, the use is added to the
+   grant's audit trail, and the call runs through the same executor and effect
+   log as an approved one. As for any APR-AREQ4 grant, the step is announced in
+   the inbox and waits the grant's cancel window first, and a person can cancel
+   it there, which rejects the proposal with the note "cancelled in the cancel
+   window". With a window of `0` it runs at once. A grant's per-step and
+   per-period caps apply to a rule with an `amount_field` (USD, so
+   `currency = "USD"` and minor units are cents). Nothing is granted by default:
+   without a grant a draft is decided by a person like any other proposal.
+2. **Every other class always needs a person.** A capability of class `record`,
+   `outward`, `spend` or `binding` cannot be granted to a session for a
+   connector call. An org or workspace policy that lists one in its ceiling,
+   defaults or profiles is refused (`400`), and so is a grant request. Public
+   publishing, posts, emails, sends, contracts, refunds and ledger postings
+   therefore always wait for a person holding the capability, as the
+   Goals and the risk in the [Summary](#summary)
+   require ("any mutating or outward-facing tool call is intercepted"). This is
+   stricter than APR-AREQ4 is for an agent's own steps, where `pay`, `sign` and
+   `message_new` can be granted. Those steps are filled from the vault (APR-AREQ5)
+   or done by the person on a prepared surface (APR-AREQ3), while a connector
+   call is the server's own write with the operator's credential. Whether that
+   difference should stay is open question 1.
+
+For P this means: a staging draft is write-gated, with its own capability that
+is separate from the publishing one. It runs without a person only in a session
+the operator granted `cms.draft.create` or `email.draft.create`, and it is
+audited and cancellable even then. Publishing the draft needs
+`cms.publish.public`, which only a person can exercise. The local preview
+(`cms.preview.render`) stays a read tool that sends nothing.
+
+### Who may decide
+
+A person may decide a proposal whose capability is C when, in the merged org
+context at decision time:
+
+- a role they hold grants C itself, a bundle that contains C (an org bundle, or
+  C's built-in bundle, the category of the same name), or `"*"`; or
+- they are in C's escalation chain (below), as today a person in the category's
+  chain may decide.
+
+Approving a proposal with an amount still also needs the person's own spend
+envelope to cover it. The [local owner](#approval-proposals) (with the approver
+credential), a solo workspace, and the WebUI credentials of decision Q keep
+their present meaning: they hold every capability.
+
+**Escalation chains.** `[org.escalation]` may be keyed by a capability as well
+as by a category. C's chain is the first of: the entry keyed by C, the entry
+keyed by C's bundle category, then `default`. An org bundle cannot be a key,
+because one capability can be in several org bundles. Today's configurations
+key only categories, so their proposals route exactly as before.
+
+**Spend envelopes.** An envelope stays per role (`[org.spend]`), and it applies
+to every proposal whose rule has an `amount_field`, whatever its capability. No
+per-capability envelope is added. Decision R settled on "the role spend
+envelope" for the WebUI, and an envelope per capability would add a second
+dimension that no stated need asks for (open question 5).
+
+**Compatibility.** A role whose `grants` list `publication.approve` holds every
+capability whose bundle is `publication.approve`, so every existing org
+configuration keeps exactly the authority it has today. The request-category
+vocabulary does not change: the operator's decision that it gained only
+`legal.approve` stands. The three approval categories stay request categories
+and are also the names of the built-in bundles. The bundles are defined by the
+registry, never by a manifest or an org.
+
+### Schema, records and surfaces
+
+- **Manifest** ([Manifest Validation Rules](#manifest-validation-rules)): the
+  rule shape above replaces `{ tool, approval_category, amount_field?,
+artifact_dir }`. `approval_category` is removed rather than aliased. A
+  category cannot be mapped to one capability, and the only manifests that use
+  it are the built-in connectors, which move in the same change. No connector
+  is on `dev` yet, and no third-party connector exists.
+- **Org configuration** ([Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles-proposed)):
+  `[[org.bundles]]` (`id`, `description`, `capabilities`), capability names and
+  bundle ids allowed in `[[org.roles]].grants`, and capability keys in
+  `[org.escalation]`.
+- **Proposal record and REST `Proposal`:** gains `capability` (the selected
+  one) and `capability_selection` (`{ "rule": "<the rule's capability>",
+"matched": { "field": "$.folder_id", "option": "legal_folder_ids" } }`, or
+  `matched: null`). `approval_category` stays, and is the bundle of
+  `capability`, so existing clients keep reading the authority they show.
+  `routing.chain_key` names the escalation key that applied. `decision.subject`
+  may be `grant:<id>`. A record stored before the change has no `capability`,
+  and is decided by its category as it is today.
+- **`POST /api/v1/proposals`:** answers `proposal_queued` as today, or, when a
+  session grant settles the proposal, `proposal_granted` with `grant_id` and
+  `runs_at`. With a cancel window of `0` the answer waits for the effect's
+  outcome, for at most the claim's lease, and carries the tool's result. The
+  agent then gets, for example, the new draft's id in the same call.
+- **`GET /api/v1/proposals`:** gains a `?capability=` filter.
+- **`GET /api/v1/capabilities`** (new, read-only): the registry, with each
+  entry's `name`, `bundle`, `class`, `refines` and whether a session can hold
+  it. This is what the WebUI shows as the authority badge.
+- **Capability grants:** `POST /api/v1/capability-grants` and the policy `PUT`
+  accept connector capabilities of class `draft` and refuse the others (`400`).
+  Granting needs a person holding the capability, which generalizes "holding
+  the capability's category".
+- **CLI:** `ah proposals list` shows the capability in place of the category,
+  and `--capability <NAME>` filters by it. `ah proposals show` prints the
+  capability, its bundle and why it was selected.
+- **The artifact** gains the rows "Capability" and "Selected by" (the condition
+  that matched, or "rule default").
+- **WebUI:** the authority badge of
+  [WebUI Surface](#webui-surface) item 2 shows the capability, with its bundle
+  as the subtitle.
+
+### What M5 and M6 implement once this is approved
+
+The capability registry, the rule schema, `select_capability`, the decision
+rule, the escalation and bundle resolution in `ah-org-context`, the REST and
+CLI changes above, and the migration of the existing rules to the capabilities
+in the table are one piece of work. M5 does them, because P needs them first.
+Then:
+
+- **M5 (decision P):** `wordpress.posts.create_draft` and
+  `webflow.items.create_draft` (`cms.draft.create`) and
+  `hubspot.marketing_emails.create_draft` (`email.draft.create`) enter the
+  write tier. Their handlers list them in write-gated mode and gain send
+  functions. Proposals settled by a session grant run through the approved-call
+  executor, so a granted draft runs only once M7e can execute one. Until then
+  it is held and settled, and its execution waits like an approved proposal's.
+  The first Verification entry of M5 becomes: a draft is held, settled by a
+  session's `cms.draft.create` grant after its cancel window, or decided by a
+  holder of `cms.draft.create`. A person whose roles grant only a drafting
+  bundle cannot approve `wordpress.posts.publish`. A session grant of
+  `cms.publish.public` is refused.
+- **M6 (decision O):** the eight tools enter the write tier with the
+  capabilities in the table. `gdocs.suggestions.create` and
+  `gdocs.comments.reply` (`docs.suggest`, escalated to `docs.suggest.legal` on
+  `$.folder_id` in `legal_folder_ids`) take `folder_id`, and the connector
+  checks the document's parent. The PandaDoc and DocuSign drafts take
+  `contracts.draft`, their sends `contracts.send`, and the two Notion writes
+  `knowledge.write`. The three legal connectors gain a write-gated mode, and a
+  credentialed write-gated connector stays refused at launch until M7 lifts
+  decision C. `gdocs.suggestions.create` still has no request to send (the
+  separate item in M6's Outstanding Tasks), whatever its capability.
+
+### Open questions for the operator
+
+1. **Session-grantable outward connector calls.** Should a session be able to
+   hold an `outward` or `record` connector capability, with a mandatory
+   non-zero cancel window, as APR-AREQ4 allows `message_new` and `pay` for an
+   agent's own steps? A scheduled social cadence would want
+   `social.post.public`, and CRM hygiene would want `crm.record.update`.
+   Recommended: not now. Only `draft` is grantable until a need is stated, and
+   widening it is a later spec change.
+2. **Bundles of `docs.suggest` and `knowledge.write`.** Both are proposed as
+   `publication.approve`, the non-legal choice of the catalog's column. An
+   internal wiki update is not strictly outward-facing. Recommended:
+   `publication.approve`, since an organization that disagrees grants the
+   capability to its ops role directly, which the model now allows.
+3. **Nested legal folders.** The Google Docs condition matches a document's
+   direct parent, so every legal folder, nested ones included, must be listed in
+   `legal_folder_ids`. The alternative is for the connector to walk the
+   ancestors against the list, which needs the list in the connector (a wider
+   command line, or a field in the executor's call). Recommended: the direct
+   parent for M6.
+4. **Grants to people.** Capabilities and bundles are granted to roles only,
+   and a person gets them through a role (a role for one person is cheap, and
+   the audit names the role). Should `[[org.people]]` also take `grants`?
+   Recommended: no.
+5. **Per-capability envelopes.** Should a role's envelope be narrowed per
+   capability (for example $200 for refunds and $5,000 for journal entries)?
+   Recommended: no until asked for. The role envelope of decision R applies.
+6. **The spelling of the seven APR-AREQ4 step capabilities.** They keep their
+   snake_case names (`solve_captcha`, `message_new`) beside the dotted
+   connector names. Should they be respelled in the dotted grammar
+   (`captcha.solve`, `messages.send.new`) before the Acquisition Gaps work
+   reaches `dev`? Recommended: yes, as a separate change of that plan.
+7. **Capabilities from Extensions.** Should a third-party connector be able to
+   register capabilities, with Agent Harbor owning only the namespace and the
+   bundles? This is the open question of
+   [Execution Profiles](Execution-Profiles.md#open-questions) for its own
+   vocabulary. Recommended: keep the registry closed, so a third-party connector
+   names existing capabilities.
+8. **Xero drafts.** `xero.bills.create_draft` and
+   `xero.credit_notes.create_draft` are classed `draft` (a DRAFT bill commits
+   nothing until it is approved in Xero), so a session could be granted
+   `billing.draft.create`. Confirm, or class them `spend` so that every finance
+   write keeps needing a person.
+
 ## Catalog of Built-In Department SaaS Connectors
 
 ### 1. Finance & Billing Connectors (`--with finance-suite`)
@@ -1260,6 +1801,12 @@ task operations). _(Amended in M3: decision A.)_
 | `notion-knowledge`        | Notion Workspaces & Databases  | `bearer_token` / `oauth_subscription`   | Read pages, query structured databases (vendor registries, compliance checklists, product roadmaps), mirror to workspace Markdown | Propose page updates or database row mutations synchronized from committed workspace specs             | Notion database `last_edited_time` cursor poll into `departments/ops/`                                       |
 | `docusign-pandadoc-legal` | DocuSign eSignature & PandaDoc | `oauth_subscription` / `api_key`        | List envelopes/documents, download counterparty MSAs/DPAs/NDAs into `departments/legal/msas/`, extract clause deviations          | Create draft envelope from approved template, send redlined counterparty response or signature request | `X-DocuSign-Signature-1` / PandaDoc HMAC webhook: `envelope-sent`, `envelope-completed`, `envelope-declined` |
 
+The write-gated columns name each group's approval category. The proposed
+capability for every write tool, including the ones that wait on decisions P
+and O, is in the table of
+[Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls)
+(approval pending).
+
 ### Department Preset Bundles
 
 For convenience, three meta-extensions (`categories = ["department-preset"]`,
@@ -1273,6 +1820,11 @@ entire department's connector stack at once:
   `marketing-operations` practice.
 - `--with legal-suite` → enables `docusign-pandadoc-legal`,
   `google-workspace-docs`, and `notion-knowledge`.
+
+✓ `legal-suite` is packaged (M6, agent-proposed, pending human approval):
+its `depends_on` is exactly those three connectors. `finance-suite` and
+`marketing-suite` wait on operator decision K (their practices exist as no
+Extension).
 
 ## CLI, REST, and WebUI Surface
 
@@ -1340,11 +1892,13 @@ the built-ins) and the same expansion
    as libraries and are not yet active in a running session (see "Delivered by M2,
    and what is not").
 
-The four finance connectors (M4) and the four marketing and CRM connectors
-(M5) are packaged as built-in Extensions; the legal connectors are packaged
-by M6, and the three presets with them (the `finance-suite` and
-`marketing-suite` presets wait on decision K). Until then `--with` works for
-any installed Extension of those categories.
+The four finance connectors (M4), the four marketing and CRM connectors
+(M5) and the three legal and knowledge connectors (M6) are packaged as
+built-in Extensions, and so is the `legal-suite` preset, whose dependencies
+are exactly the three legal connectors (the `finance-suite` and
+`marketing-suite` presets wait on decision K, because their practices exist
+as no Extension). Until then `--with` works for any installed Extension of
+those categories.
 
 ### WebUI Surface
 
@@ -1363,6 +1917,44 @@ any installed Extension of those categories.
    `publication.approve`, `legal.approve`), the remaining role spend envelope,
    and **Approve & Execute** / **Reject with Feedback** actions.
 
+✓ Read-only parts of both, built in M6 (agent-proposed, pending human
+approval). The Marketplace route (`webui/app/src/routes/(app)/marketplace.tsx`)
+has a **Department Connectors** tab beside its Extras tab. It reads the
+connector and preset catalogs (`GET /api/v1/extensions?category=saas-connector`
+and `?category=department-preset`, [REST: Extensions](REST-Service/API.md#extensions))
+and groups them:
+
+- a connector by its `[connector_policy] department`: `finance` in **Finance
+  & Billing**, `marketing` in **Marketing & CRM**, and `legal` and `ops` in
+  **Legal & Knowledge** (the catalog's "Legal, Ops & Knowledge": the Notion
+  connector serves `ops`). A connector of any other department, which an
+  installed Extension may declare, is shown in a fourth group, **Other
+  Departments**, so that no connector is hidden;
+- a preset in the group all of its listed members share; a preset whose
+  members span groups, or none of whose members is listed, is in **Other
+  Departments**. A member that no catalog entry lists is shown as not
+  offered.
+
+Each connector card shows its access-policy mode (the catalog's `accessMode`:
+the mode a launch uses unless an option value overrides it, marked as a
+default when an option selects it), its allowed egress hosts, and its
+read-only, write-gated (each with its approval category) and forbidden tools.
+Below the groups, the held write-gated calls of `GET /api/v1/proposals`
+(filtered by status, `pending` first) are shown as read-only cards: the exact
+arguments that run on approval (one row per leaf, values as JSON), the
+requesting session, the approval-category badge, the amount, the approval
+route (`routing.levels` with their people, who covers the amount, and the
+notified level), escalations, the decision, and the execution state with its
+receipt. A server that answers `404` (a multi-tenant server) is reported as
+serving no proposals.
+
+Not built, because open operator decisions govern them: the vault credential
+health badge and the "remaining role spend envelope" (decision R: no endpoint
+reports credential status, and no ledger holds a remaining envelope), the
+**Configure Credentials** wizard (decisions H and F), and any way to decide a
+proposal from the WebUI, including the **Approve & Execute** / **Reject with
+Feedback** actions (decision Q).
+
 ## Cross-References
 
 - [Extensions](Extensions.md) — `extension.toml` manifest schema, `depends_on`, options, and credential injection
@@ -1377,8 +1969,8 @@ any installed Extension of those categories.
 
 ## Implementation
 
-Delivered so far (M0 to M3, and the decision-independent parts of M4 and
-M5; the triggers, the presets and the legal connectors are later):
+Delivered so far (M0 to M3, and the decision-independent parts of M4, M5
+and M6; the triggers and the finance and marketing presets are later):
 
 - Manifest schema, validation and `--with` selection: [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs), [`crates/ah-extensions/src/with_selection.rs`](../crates/ah-extensions/src/with_selection.rs)
 - The exact-host rule shared by the manifest and the broker: [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs)
@@ -1392,6 +1984,8 @@ M5; the triggers, the presets and the legal connectors are later):
 - The connector server framework (M4): [`crates/ah-mcp-connector/`](../crates/ah-mcp-connector/) (`server.rs` the stdio MCP server, `handler.rs` the handler trait, `http.rs` the proxy-aware client, `cli.rs` the command line; `test_support.rs`, built only with `test-hooks`, holds the fixture-replay server and the intercepting proxy fixture)
 - The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
 - The marketing and CRM connectors (M5): `hubspot.rs`, `salesforce.rs` (bounded SOQL), `google_analytics.rs` (CTR anomaly detection) and `cms_social.rs` (local preview) in the same directory, with the shared JSON client `JsonApi` in `support.rs`; the packages: [`ah-lib/extensions/hubspot-crm/`](../ah-lib/extensions/hubspot-crm/), [`salesforce-crm/`](../ah-lib/extensions/salesforce-crm/), [`google-analytics-search-console/`](../ah-lib/extensions/google-analytics-search-console/), [`cms-social-publisher/`](../ah-lib/extensions/cms-social-publisher/)
+- The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
+- The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
 ## Key Integration Tests
@@ -1418,3 +2012,9 @@ M5; the triggers, the presets and the legal connectors are later):
 - [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs): each write function sends exactly the approved request and returns its idempotency key, refusals send nothing, and the bounded Salesforce reads run in process
 - [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes a read, refuses a deletion and an unclassified staging draft, and holds a publication as a `publication.approve` proposal on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C)
+- [`legal_connectors.rs`](../crates/ah-mcp-connector/tests/legal_connectors.rs): each legal and knowledge connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode; Google Docs come back as Markdown with suggestions and comment threads, Notion pages as a Markdown mirror, PandaDoc documents as contract records; the clause diff and DocuSign send nothing; the decision-O tools are listed in no mode and never run; a missing credential sends nothing
+- [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
+- [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
+- [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy and access mode, the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
+- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts and tiers, and renders held proposals read-only (parameters, authority, route, decision, receipt) with no decision control
