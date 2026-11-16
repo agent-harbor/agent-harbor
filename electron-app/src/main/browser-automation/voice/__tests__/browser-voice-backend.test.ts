@@ -6,7 +6,9 @@
  * against the local voice test page (../local-test-page/), plus unit tests of
  * its WAV, assertion-parsing and isolation helpers.
  *
- * What runs for real: Chromium (Playwright's cached build, headless), its fake
+ * What runs for real: Chromium (Playwright's build: the headless shell for the
+ * local page's `playwright-defaults` posture, the full browser in a headed,
+ * minimized window for the `end-user` posture of provider runs), its fake
  * capture device playing a `say -o` WAV, the page's getUserMedia, Web Audio,
  * media elements and a local WebRTC loopback, the in-page audio tap, the HTTP
  * server, and `pmset -g assertions` sampling of the host's audio devices.
@@ -27,10 +29,20 @@
  * input or output during the run (CoreAudio's per-process objects, sampled by
  * ../coreaudio-io-monitor.py; pmset(1)'s device assertions are recorded too,
  * but another program's audio does not count). Nothing is played aloud: the
- * browser runs with --mute-audio and --disable-audio-output. Automation is
- * not hidden either: the page sees `navigator.webdriver === true` and the
- * browser's command line (CDP, returned only under it) has
- * `--enable-automation` and no AutomationControlled or user-agent switch.
+ * browser runs with --mute-audio and --disable-audio-output.
+ *
+ * Launch posture, asserted on the page and on the browser's command line
+ * (the process's own, from ps(1), for an end-user browser; CDP for the
+ * local page's, `browserCommandLine`): an `end-user` browser, the posture of every provider
+ * run (specs/Voice-Backend-System.md, decided 2026-11-16 by Zahary
+ * Karadjov), has no `--enable-automation`, has `AutomationControlled`
+ * disabled, and its page sees `navigator.webdriver === false`,
+ * `window.chrome.runtime` and, in its minimized offscreen window,
+ * `document.visibilityState === 'visible'`. The local page's
+ * `playwright-defaults` browser keeps `--enable-automation` and
+ * `navigator.webdriver === true` (the negative control of the same checks).
+ * Only the local test page and Playwright-routed `.invalid` pages are opened;
+ * no provider site is contacted.
  *
  * macOS only: the fixtures come from `say -o`, and the device check reads
  * CoreAudio's process objects and pmset(1).
@@ -39,7 +51,11 @@
 import { test, expect } from '@playwright/test';
 import type { Page } from 'playwright';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, rmSync } from 'fs';
+import {
+  AUTOMATION_CONTROLLED_DISABLED_ARG,
+  OFFSCREEN_WINDOW_ARGS,
+} from '../../../real-chromium.js';
+import { existsSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -65,9 +81,13 @@ import {
   startVoiceTestPage,
 } from '../local-test-page/server.js';
 import {
+  MOCK_KEYCHAIN_ARG,
+  installedChromeExecutable,
   isolationProblems,
   launchVoiceBrowser,
+  resolveVoiceBrowserExecutable,
   runVoiceTurn,
+  type VoiceBrowserPosture,
   voiceBrowserArgs,
   voiceBrowserLaunchOptions,
   type VoiceTurnReport,
@@ -77,7 +97,7 @@ import { voiceModeControlsFor } from '../providers.js';
 import { ChatGptAdapter } from '../../adapters/chatgpt/index.js';
 import { GeminiAdapter } from '../../adapters/gemini/index.js';
 import { GrokAdapter } from '../../adapters/grok/index.js';
-import { parseArgs } from '../turn-cli.js';
+import { parseArgs, voiceBrowserPostureFor } from '../turn-cli.js';
 
 const QUESTION = 'What is the capital of France?';
 const REPLY = 'The capital of France is Paris.';
@@ -213,17 +233,114 @@ test.describe('browser voice backend', () => {
     expect(noRealAudioDevice({ ...quiet, available: false }, root)).toBe(false);
   });
 
-  test('the voice browser does not hide automation', () => {
-    // specs/Voice-Backend-System.md: no anti-bot bypass. Playwright's default
-    // switches (--enable-automation, so navigator.webdriver is true) must stay
-    // in force, and none of ours may hide automation or spoof the browser.
-    const args = voiceBrowserArgs('/tmp/q.wav', ['--extra']);
-    const launch = voiceBrowserLaunchOptions(true, '/bin/chrome', args);
-    expect(launch).toEqual({ headless: true, executablePath: '/bin/chrome', args });
-    expect(launch).not.toHaveProperty('ignoreDefaultArgs');
-    for (const arg of args) {
-      expect(arg).not.toMatch(/AutomationControlled|enable-automation|user-agent|webdriver/i);
+  test('an end-user voice browser drops the automation tells; the local page keeps the defaults', () => {
+    // specs/Voice-Backend-System.md (decided 2026-11-16): a provider run's
+    // browser is an ordinary end-user browser.
+    const voiceArgs = voiceBrowserArgs('/tmp/q.wav', ['--extra']);
+    const chrome = '/opt/c/Google Chrome';
+    const offscreen = voiceBrowserLaunchOptions('end-user', 'offscreen', chrome, voiceArgs);
+    expect(offscreen.headless).toBe(false);
+    expect(offscreen.executablePath).toBe(chrome);
+    expect(offscreen.ignoreDefaultArgs).toEqual(['--enable-automation']);
+    expect(offscreen.args).toEqual(
+      expect.arrayContaining([
+        AUTOMATION_CONTROLLED_DISABLED_ARG,
+        MOCK_KEYCHAIN_ARG,
+        '--password-store=basic',
+        ...OFFSCREEN_WINDOW_ARGS,
+        ...voiceArgs,
+      ]),
+    );
+    // One --disable-blink-features (Chromium keeps only the last one), and
+    // nothing that spoofs the browser's identity or opens a debugging port.
+    expect(offscreen.args.filter(a => a.startsWith('--disable-blink-features'))).toEqual([
+      AUTOMATION_CONTROLLED_DISABLED_ARG,
+    ]);
+    for (const arg of offscreen.args) {
+      expect(arg).not.toMatch(/enable-automation|user-agent|headless|remote-debugging/i);
     }
+    const visible = voiceBrowserLaunchOptions('end-user', 'visible', chrome, voiceArgs);
+    expect(visible.args).toEqual(offscreen.args.filter(a => !OFFSCREEN_WINDOW_ARGS.includes(a)));
+
+    // Refused: headless, the headless shell, and switches that bring a tell back.
+    expect(() => voiceBrowserLaunchOptions('end-user', 'headless', chrome, voiceArgs)).toThrow(
+      /never headless/,
+    );
+    expect(() =>
+      voiceBrowserLaunchOptions(
+        'end-user',
+        'offscreen',
+        '/c/chrome-headless-shell-mac-arm64/chrome-headless-shell',
+        voiceArgs,
+      ),
+    ).toThrow(/not the headless shell/);
+    for (const bad of [
+      '--enable-automation',
+      '--headless=new',
+      '--disable-blink-features=Foo',
+      '--window-position=0,0',
+    ]) {
+      expect(() =>
+        voiceBrowserLaunchOptions('end-user', 'offscreen', chrome, [...voiceArgs, bad]),
+      ).toThrow(/does not take/);
+    }
+    expect(() =>
+      voiceBrowserLaunchOptions('end-user', 'offscreen', chrome, [
+        ...voiceArgs,
+        '--remote-debugging-port=9222',
+      ]),
+    ).toThrow(/remote-debugging port/);
+
+    // The local test page's posture: Playwright's defaults, untouched.
+    const local = voiceBrowserLaunchOptions('playwright-defaults', 'headless', '/bin/c', voiceArgs);
+    expect(local).toEqual({ headless: true, executablePath: '/bin/c', args: voiceArgs });
+    expect(() =>
+      voiceBrowserLaunchOptions('playwright-defaults', 'offscreen', '/bin/c', voiceArgs),
+    ).toThrow(/end-user posture/);
+  });
+
+  test('the installed Google Chrome is found where Playwright looks for it', () => {
+    const only = (path: string) => (p: string) => p === path;
+    const mac = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    expect(installedChromeExecutable('darwin', {}, only(mac))).toBe(mac);
+    expect(installedChromeExecutable('darwin', {}, () => false)).toBeNull();
+    expect(installedChromeExecutable('linux', {}, only('/opt/google/chrome/chrome'))).toBe(
+      '/opt/google/chrome/chrome',
+    );
+    const win = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+    expect(
+      installedChromeExecutable(
+        'win32',
+        { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local', PROGRAMFILES: 'C:\\Program Files' },
+        only(win),
+      ),
+    ).toBe(win);
+    expect(() =>
+      resolveVoiceBrowserExecutable({ channel: 'chrome', executablePath: '/bin/c' }, 'offscreen'),
+    ).toThrow(/not both/);
+    expect(resolveVoiceBrowserExecutable({ executablePath: '/bin/c' }, 'offscreen')).toBe('/bin/c');
+    // A headed window never resolves to the headless shell, even when the
+    // environment names one (the dev shell's PLAYWRIGHT_CHROMIUM_EXECUTABLE).
+    expect(resolveVoiceBrowserExecutable({}, 'offscreen')).not.toMatch(/headless[-_]shell/);
+  });
+
+  test('the driver runs a provider as an end-user browser and the local page with the defaults', () => {
+    expect(voiceBrowserPostureFor({ service: 'grok', headed: false })).toEqual({
+      posture: 'end-user',
+      window: 'offscreen',
+    });
+    expect(voiceBrowserPostureFor({ service: 'chatgpt', headed: true })).toEqual({
+      posture: 'end-user',
+      window: 'visible',
+    });
+    expect(voiceBrowserPostureFor({ service: 'local-test', headed: false })).toEqual({
+      posture: 'playwright-defaults',
+      window: 'headless',
+    });
+    const base = ['--wav', 'q.wav', '--report-json', 'r.json', '--out-dir', 'o'];
+    const gemini = ['--service', 'gemini', '--profile-dir', '/p', ...base];
+    expect(parseArgs([...gemini, '--chrome']).chrome).toBe(true);
+    expect(() => parseArgs([...gemini, '--chrome', '--executable', '/bin/c'])).toThrow(/exclusive/);
   });
 
   test('the driver refuses a provider run without an operator-chosen profile', () => {
@@ -244,6 +361,7 @@ test.describe('browser voice backend', () => {
     // Whether the real provider page has that control is the live probe's job:
     // Grok's were observed on the signed-in page (2026-11-03), ChatGPT's and
     // Gemini's were not (the controls say "unverified").
+    // The provider posture (the default): what an adapter drives.
     const browser = await launchVoiceBrowser({ wavPath: questionWav });
     // An https document (init scripts, and so the tap, do not reach data: URLs;
     // a secure context, as provider pages are), served by Playwright's router:
@@ -259,7 +377,7 @@ test.describe('browser voice backend', () => {
           adapter.serviceId === 'grok' ? 'verified' : 'unverified',
         );
         await browser.page.goto('https://voice-wiring.invalid/none');
-        expect(await browser.page.evaluate(() => navigator.webdriver)).toBe(true);
+        expect(await browser.page.evaluate(() => navigator.webdriver)).toBe(false);
         expect(await probeVoiceMode(browser.page.mainFrame(), controls)).toEqual({
           startControl: null,
           tapInstalled: true,
@@ -290,25 +408,72 @@ test.describe('browser voice backend', () => {
     }
   });
 
-  /** Page-side ground truth (window.__voiceTestPage). */
-  interface PageRecord {
+  /** What tells a page and the host could read of the browser's posture. */
+  interface PostureRecord {
+    /** `navigator.webdriver` as the page saw it. */
+    webdriver: boolean;
+    /** Whether the page saw `window.chrome.runtime`. */
+    chromeRuntime: boolean;
+    /** `document.visibilityState` as the page saw it. */
+    visibilityState: string;
+    /**
+     * Whether `visibilityState` and `hidden` are own properties of `document`
+     * (the Page Visibility override `real-chromium.ts` installs) rather than
+     * the native accessors on `Document.prototype`. The value alone cannot
+     * tell: Playwright's anti-backgrounding switches keep a minimized page
+     * `visible` on m4 without the override.
+     */
+    visibilityOverridden: boolean;
+    /** The window's state (CDP Browser.getWindowForTarget). */
+    windowState: string;
+    /** The browser's command line (`browserCommandLine`). */
+    commandLine: string;
+  }
+
+  /** Read {@link PostureRecord} of the browser showing `p`, started from `executable`. */
+  async function observePosture(
+    p: Page,
+    executable: string,
+    posture: VoiceBrowserPosture,
+  ): Promise<PostureRecord> {
+    const seen = await p.evaluate(() => ({
+      webdriver: navigator.webdriver,
+      chromeRuntime: Boolean(
+        (window as unknown as { chrome?: { runtime?: unknown } }).chrome?.runtime,
+      ),
+      visibilityState: document.visibilityState,
+      visibilityOverridden:
+        Object.getOwnPropertyDescriptor(document, 'visibilityState') !== undefined &&
+        Object.getOwnPropertyDescriptor(document, 'hidden') !== undefined,
+    }));
+    return {
+      ...seen,
+      windowState: await windowState(p),
+      commandLine: await browserCommandLine(p, executable, posture),
+    };
+  }
+
+  /** Page-side ground truth (window.__voiceTestPage), and the posture the test read. */
+  interface PageRecord extends Partial<PostureRecord> {
     events: Array<{ name: string; at: number; speech_ms?: number; label?: string }>;
     errors: string[];
-    /** `navigator.webdriver` as the page saw it (added by the test, not the page). */
-    webdriver?: boolean;
-    /**
-     * The browser's command line (CDP Browser.getBrowserCommandLine, added by
-     * the test), or the error: Chromium returns it only under
-     * --enable-automation, so the error alone means automation was hidden.
-     */
-    commandLine?: string[] | string;
   }
 
   /** One turn against the test page, with its own record. */
   async function turn(
     play: TestPagePlayMode,
-    opts: { server?: VoiceTestPageOptions; replyTimeoutMs?: number } = {},
+    opts: {
+      server?: VoiceTestPageOptions;
+      replyTimeoutMs?: number;
+      /** The browser's posture (default: the local page's `playwright-defaults`). */
+      posture?: VoiceBrowserPosture;
+    } = {},
   ): Promise<{ report: VoiceTurnReport; page: PageRecord }> {
+    const posture = opts.posture ?? 'playwright-defaults';
+    const browserWindow = posture === 'end-user' ? 'offscreen' : 'headless';
+    // Resolved here, as launchVoiceBrowser would, so the test can find the
+    // browser's process by it.
+    const executablePath = resolveVoiceBrowserExecutable({}, browserWindow);
     const server = await startVoiceTestPage(replyWav, opts.server);
     let page: PageRecord = { events: [], errors: [] };
     try {
@@ -324,12 +489,14 @@ test.describe('browser voice backend', () => {
         wavPath: questionWav,
         outDir: join(dir, `out-${play}-${Date.now()}`),
         replyTimeoutMs: opts.replyTimeoutMs ?? 15_000,
+        browser: { posture, window: browserWindow, executablePath },
         beforeClose: async (p: Page) => {
-          page = await p.evaluate(() => ({
-            ...(window as unknown as { __voiceTestPage: PageRecord }).__voiceTestPage,
-            webdriver: navigator.webdriver,
-          }));
-          page.commandLine = await browserCommandLine(p);
+          page = {
+            ...(await p.evaluate(
+              () => (window as unknown as { __voiceTestPage: PageRecord }).__voiceTestPage,
+            )),
+            ...(await observePosture(p, executablePath, posture)),
+          };
         },
       });
       return { report, page };
@@ -338,35 +505,110 @@ test.describe('browser voice backend', () => {
     }
   }
 
-  /** The browser's command line, or why Chromium would not return it. */
-  async function browserCommandLine(p: Page): Promise<string[] | string> {
+  /**
+   * The command line of the browser showing `p`, started by this worker from
+   * `executable`, as one string (`executable` and its switches).
+   *
+   * Chromium answers CDP Browser.getBrowserCommandLine only under
+   * --enable-automation, so it is asked only of the `playwright-defaults`
+   * browsers, which keep that switch. For an `end-user` browser (no
+   * --enable-automation) the command line is read from
+   * the process table, for the worker's own children only (pgrep -P, then
+   * ps -p for those pids), since Playwright spawns the browser as a direct
+   * child of the test worker. That read costs 0.3-2 s on a loaded m4 (a
+   * read of the whole table cost 2-3 s and pushed the reply tests past their
+   * budgets), so only the end-user tests pay it. Throws unless exactly one
+   * child runs `executable`.
+   */
+  async function browserCommandLine(
+    p: Page,
+    executable: string,
+    posture: VoiceBrowserPosture,
+  ): Promise<string> {
     const browser = p.context().browser();
-    if (!browser) return 'no Browser object (persistent context)';
-    const cdp = await browser.newBrowserCDPSession();
+    if (posture === 'playwright-defaults' && browser) {
+      const cdp = await browser.newBrowserCDPSession();
+      try {
+        const { arguments: argv } = await cdp.send('Browser.getBrowserCommandLine');
+        return [executable, ...argv].join(' ');
+      } finally {
+        await cdp.detach().catch(() => undefined);
+      }
+    }
+    const children = execFileSync('pgrep', ['-P', String(process.pid)], { encoding: 'utf8' })
+      .split(/\s+/)
+      .filter(Boolean);
+    const table = execFileSync('ps', ['-ww', '-o', 'pid=,command=', '-p', children.join(',')], {
+      encoding: 'utf8',
+    });
+    const mine = table
+      .split('\n')
+      .map(line => /^\s*(\d+)\s+(.*)$/.exec(line))
+      .filter((m): m is RegExpExecArray => m !== null)
+      .filter(m => m[2].startsWith(`${executable} `));
+    if (mine.length !== 1) {
+      throw new Error(`expected one browser process of ${executable}, found ${mine.length}`);
+    }
+    return mine[0][2];
+  }
+
+  /** The state of the window that shows `p` (normal, minimized, …). */
+  async function windowState(p: Page): Promise<string> {
+    const cdp = await p.context().newCDPSession(p);
     try {
-      const { arguments: argv } = await cdp.send('Browser.getBrowserCommandLine');
-      return argv;
+      const { bounds } = await cdp.send('Browser.getWindowForTarget');
+      return bounds.windowState ?? 'unknown';
     } catch (err) {
-      return String(err);
+      // A headless browser has no window to report.
+      return `none (${String((err as Error).message ?? err).split('\n')[0]})`;
     } finally {
-      await cdp.detach();
+      await cdp.detach().catch(() => undefined);
     }
   }
 
   const at = (page: PageRecord, name: string) => page.events.find(e => e.name === name);
 
   /**
-   * Every end-to-end run: fake microphone only, no real audio device busy, and
-   * automation not hidden from the page (navigator.webdriver true).
+   * The launch posture as the page and the browser's command line show it: an
+   * `end-user` browser shows no automation tell (the posture of provider
+   * runs); a `playwright-defaults` browser keeps them (the local page's).
+   */
+  function expectPosture(
+    evidence: Pick<VoiceTurnReport['evidence'], 'posture' | 'window' | 'headless' | 'browser'>,
+    page: Partial<PostureRecord>,
+  ): void {
+    const cmd = page.commandLine!;
+    expect(cmd).toBeDefined();
+    expect(cmd).not.toMatch(/--user-agent|--remote-debugging-port/);
+    if (evidence.posture === 'end-user') {
+      expect(evidence.window).toBe('offscreen');
+      expect(evidence.headless).toBe(false);
+      expect(evidence.browser).not.toMatch(/headless[-_]shell/);
+      expect(cmd).not.toMatch(/--enable-automation|--headless/);
+      expect(cmd).toContain(` ${AUTOMATION_CONTROLLED_DISABLED_ARG}`);
+      expect(cmd).toContain(` ${MOCK_KEYCHAIN_ARG}`);
+      expect(page.webdriver).toBe(false);
+      expect(page.chromeRuntime).toBe(true);
+      // Minimized, so not on the operator's screen, yet the page sees itself visible.
+      expect(page.windowState).toBe('minimized');
+      expect(page.visibilityState).toBe('visible');
+      expect(page.visibilityOverridden).toBe(true);
+    } else {
+      expect(evidence.posture).toBe('playwright-defaults');
+      expect(cmd).toContain(' --enable-automation');
+      expect(cmd).not.toMatch(/AutomationControlled/);
+      expect(page.webdriver).toBe(true);
+      // No override: the native Document.prototype accessors.
+      expect(page.visibilityOverridden).toBe(false);
+    }
+  }
+
+  /**
+   * Every end-to-end run: fake microphone only, no real audio device busy,
+   * and the launch posture asked for ({@link expectPosture}).
    */
   function expectIsolated(report: VoiceTurnReport, page: PageRecord): void {
-    // Headless Chromium reports webdriver true even without --enable-automation,
-    // so the command line is the check that bites; webdriver is what a page sees.
-    expect(page.webdriver).toBe(true);
-    expect(page.commandLine).toEqual(expect.arrayContaining(['--enable-automation']));
-    for (const arg of page.commandLine as string[]) {
-      expect(arg).not.toMatch(/AutomationControlled|user-agent/i);
-    }
+    expectPosture(report.evidence, page);
     expect(report.evidence.microphone_labels.length).toBeGreaterThan(0);
     for (const label of report.evidence.microphone_labels) expect(label).toMatch(/^Fake /);
     const devices = report.evidence.devices.filter(d => d.startsWith('audio'));
@@ -524,6 +766,61 @@ test.describe('browser voice backend', () => {
     expect(report.evidence.recorder).toBe('script-processor');
     // One 2048-frame buffer at 48 kHz (43 ms) of timestamp uncertainty.
     expectGoodTurn(report, page, 0.05);
+  });
+
+  test('an end-user browser shows a page no automation tell, from a minimized window', async () => {
+    // The posture alone, on a routed https page (init scripts do not reach
+    // data: URLs), without the timing of a turn; the local page's posture is
+    // the negative control of the same checks.
+    test.setTimeout(120_000);
+    for (const posture of ['end-user', 'playwright-defaults'] as const) {
+      const browserWindow = posture === 'end-user' ? 'offscreen' : 'headless';
+      const executablePath = resolveVoiceBrowserExecutable({}, browserWindow);
+      const browser = await launchVoiceBrowser({
+        wavPath: questionWav,
+        posture,
+        window: browserWindow,
+        executablePath,
+      });
+      let seen: PostureRecord;
+      try {
+        await browser.context.route('https://voice-posture.invalid/**', route =>
+          route.fulfill({ contentType: 'text/html', body: '<p>page</p>' }),
+        );
+        await browser.page.goto('https://voice-posture.invalid/');
+        expect(browser.posture).toBe(posture);
+        expect(browser.window).toBe(browserWindow);
+        seen = await observePosture(browser.page, executablePath, posture);
+      } finally {
+        await browser.close();
+      }
+      expectPosture(
+        {
+          posture,
+          window: browserWindow,
+          headless: browserWindow === 'headless',
+          browser: executablePath,
+        },
+        seen,
+      );
+      if (posture === 'end-user') {
+        // No profile was given: the temporary one is gone after close().
+        const dataDir = /--user-data-dir=(\S+)/.exec(seen.commandLine)?.[1];
+        expect(dataDir).toMatch(/ah-voice-browser-profile-/);
+        expect(existsSync(dataDir!)).toBe(false);
+      }
+    }
+  });
+
+  test('an end-user browser, offscreen and without automation tells, feeds and captures the same', async () => {
+    // The provider posture end to end: a headed full Chromium, minimized,
+    // no --enable-automation, AutomationControlled off, the in-page tell
+    // removal (expectPosture), and still the fake microphone only, no
+    // CoreAudio IO by any process of the browser, and a correct turn.
+    test.setTimeout(90_000);
+    const { report, page } = await turn('webaudio', { posture: 'end-user' });
+    expectGoodTurn(report, page, 0);
+    expect(report.reply.sources.map(src => src.kind)).toEqual(['webaudio']);
   });
 
   test('a page that never replies is reported without a reply', async () => {

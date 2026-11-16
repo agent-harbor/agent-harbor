@@ -1462,6 +1462,47 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 names.request
             ),
         ),
+        // Public-Telemetry-Badges M3: the chat-platform installs are class R
+        // (forced RLS; request SELECT/INSERT/UPDATE, never DELETE; USAGE
+        // alone on the id sequence their inserts draw from).
+        (
+            "chat_org_installs",
+            "ALTER TABLE public.chat_org_installs NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.chat_org_installs FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "GRANT DELETE ON TABLE public.chat_org_installs TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.chat_org_installs FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "REVOKE USAGE ON SEQUENCE public.chat_org_installs_id_seq FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT USAGE ON SEQUENCE public.chat_org_installs_id_seq TO {}",
+                names.request
+            ),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "GRANT SELECT ON SEQUENCE public.chat_org_installs_id_seq TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT ON SEQUENCE public.chat_org_installs_id_seq FROM {}",
+                names.request
+            ),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (

@@ -4813,6 +4813,21 @@ test-appimage-runtime-teardown rounds="200":
       --control-runtime "$(readlink -f "{{root-dir}}/.result/appimage-runtime-unpatched")/bin/runtime-{{arch()}}" \
       --mksquashfs "$(readlink -f "{{appimage-toolset-link}}")/mksquashfs" --rounds "{{rounds}}"
 
+# The extract-and-run cleanup test (specs/Agent-Harbor-GUI.md § "Our own
+# AppImage runtime (design D)", Tests): started with
+# --appimage-extract-and-run or APPIMAGE_EXTRACT_AND_RUN=1, our type2-runtime
+# must remove $TMPDIR/appimage_extracted_<md5> when its program exits (also a
+# nested tree with links, and a non-zero exit), keep it with NO_CLEANUP, and
+# report a removal that fails; the upstream commit without the fix must leave
+# the extraction behind (exit 2 when it does not: inconclusive). Needs no FUSE.
+test-appimage-runtime-extract-cleanup:
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    nix build "{{root-dir}}#appimage-runtime-{{arch()}}.unpatched" --out-link "{{root-dir}}/.result/appimage-runtime-unpatched"
+    python3 "{{root-dir}}/tests/appimage_runtime_extract_cleanup_test.py" \
+      --runtime "$(readlink -f "{{appimage-toolset-link}}")/runtimes/runtime-{{host-electron-arch}}" \
+      --control-runtime "$(readlink -f "{{root-dir}}/.result/appimage-runtime-unpatched")/bin/runtime-{{arch()}}" \
+      --mksquashfs "$(readlink -f "{{appimage-toolset-link}}")/mksquashfs"
+
 # The toolset check: the Nix toolset's runtimes, beforePack.cjs's refusals and
 # the post-build check of the image's runtime (tests/appimage_toolset_test.py).
 test-appimage-toolset:

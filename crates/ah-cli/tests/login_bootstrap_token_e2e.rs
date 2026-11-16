@@ -141,6 +141,7 @@ async fn test_login_with_bootstrap_token_enrolls_workstation() -> Result<()> {
         &BootstrapHub {
             state_dir: &state_dir,
             runtime_dir: &runtime_dir,
+            extra_env: &[],
         },
     )
     .await?;

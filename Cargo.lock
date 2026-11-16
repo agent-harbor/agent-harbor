@@ -1382,6 +1382,7 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-active-proxy",
  "ah-agent-activity",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
@@ -2792,6 +2793,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-identifiers"
+version = "0.6.17"
+dependencies = [
+ "ah-identifiers",
+ "ahash",
+]
+
+[[package]]
 name = "ah-identity-provider"
 version = "0.6.17"
 dependencies = [
@@ -3634,6 +3643,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-hang-diag",
+ "ah-identifiers",
  "ah-ipc",
  "ah-otel",
  "ah-passthrough-protocol",
@@ -12875,6 +12885,7 @@ name = "llm-api-proxy"
 version = "0.6.17"
 dependencies = [
  "ah-account-limits",
+ "ah-active-proxy",
  "ah-agents",
  "ah-breakage-report",
  "ah-cmdtrace-allowlist",

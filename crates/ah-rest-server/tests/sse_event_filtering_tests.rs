@@ -598,6 +598,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmTraffic(_) => "LlmTraffic",
         // Spend Circuit-Breakers M3: the soft-threshold warning, named as its variant.
         SessionEvent::SpendWarning(_) => "SpendWarning",
+        SessionEvent::BudgetCircuitBreakerTripped(_) => "BudgetCircuitBreakerTripped",
+        SessionEvent::BudgetOverrideApproved(_) => "BudgetOverrideApproved",
         SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
         SessionEvent::ProxySilence(_) => "ProxySilence",
         SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",

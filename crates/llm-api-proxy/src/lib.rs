@@ -51,6 +51,9 @@ pub mod openai_responses_types;
 pub mod otel;
 pub mod overload;
 pub mod pattern_backstop;
+/// The Manager forks' prefix-normalization stage (`FM-AREQ37`): a production
+/// part of the proxy, off unless a launch enables it.
+pub mod prefix_normalization;
 pub mod proxy;
 pub mod proxy_admin;
 /// RAR5: the wait-out policy, client hold limits, session binding and the
@@ -66,6 +69,7 @@ pub mod scenario;
 /// starts (the remote relay's credential, the device CA key).
 pub mod secret_fifo;
 pub mod secret_shielding;
+pub mod shielding_launch;
 /// Halt Discovery HD-AREQ2: a session that stops making LLM requests is
 /// noticed, and the silence is classified by how its last exchange ended.
 pub mod silence;

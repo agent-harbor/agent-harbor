@@ -39,17 +39,23 @@ pub enum InboxItemKind {
     ApprovalRequest,
     /// The agent asked for feedback and keeps working.
     AsyncFeedback,
+    /// A hard spend circuit-breaker paused the session and a budget approval
+    /// is needed (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox
+    /// Escalation & Notification Routing"). The session is parked, so its
+    /// cache ages and the item can be boosted.
+    BudgetApprovalRequired,
 }
 
 impl InboxItemKind {
     /// Every kind, in the table's order.
-    pub const ALL: [InboxItemKind; 6] = [
+    pub const ALL: [InboxItemKind; 7] = [
         InboxItemKind::BlockedQuestion,
         InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate,
         InboxItemKind::LoginRequest,
         InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback,
+        InboxItemKind::BudgetApprovalRequired,
     ];
 
     /// Whether the agent is stopped while the item waits. Only a stopped
@@ -68,6 +74,7 @@ impl InboxItemKind {
             InboxItemKind::LoginRequest => "login_request",
             InboxItemKind::ApprovalRequest => "approval_request",
             InboxItemKind::AsyncFeedback => "async_feedback",
+            InboxItemKind::BudgetApprovalRequired => "budget_approval_required",
         }
     }
 }

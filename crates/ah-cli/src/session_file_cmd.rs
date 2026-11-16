@@ -1727,6 +1727,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
         | SessionEvent::SpendWarning(_)
+        | SessionEvent::BudgetCircuitBreakerTripped(_)
+        | SessionEvent::BudgetOverrideApproved(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)

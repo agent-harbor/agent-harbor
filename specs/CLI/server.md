@@ -399,6 +399,38 @@ ENVIRONMENT (REST authentication)
   AH_JWT_SECRET               HS256 session secret (see
                               `--server-token-key` for the default).
 
+ENVIRONMENT (hub database)
+  AH_HUB_POSTGRES_URL         Selects the single-owner PostgreSQL
+                              deployment mode: the hub's own database
+                              (what `daemon.sqlite` holds on the SQLite
+                              hub) is this PostgreSQL database, served
+                              as one owner with API-key authentication,
+                              no JWT tenancy and no row-level security
+                              (One-Click-Cloud-Launchers.md § Database
+                              Profile Selection). The value is a
+                              `postgres://` or `postgresql://` URL, for
+                              example the local socket with peer
+                              authentication,
+                              `postgresql:///ah?host=/run/postgresql&user=ah`.
+                              This variable is the only selector: a
+                              PostgreSQL URL in `--db-url` (the shared
+                              fleet-gateway database) or anywhere else
+                              never selects it, and `--db-path` /
+                              `AH_DAEMON_DB_PATH` always name a file.
+                              Unset keeps the SQLite hub. The server
+                              refuses to start, with the cause named and
+                              any password masked, when the variable is
+                              empty or not a PostgreSQL URL, the database
+                              cannot be reached, it carries the hosted
+                              multi-tenant security layer, or its
+                              migration fails; it never falls back to
+                              SQLite. Every start migrates the database
+                              to the current schema.
+                              With it set, the fleet QUIC service
+                              keeps its durable state in the same
+                              database, `--db-path` stops naming a
+                              database, and `--db-url` is refused.
+
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
                               (default: platform-specific).

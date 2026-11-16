@@ -56,9 +56,9 @@ pub fn dialect_of(format: ApiFormat) -> UsageDialect {
     }
 }
 
-/// A spend signal of one settled turn, for the session's recorder and
-/// supervisor (`SessionEvent::SpendWarning` for a soft threshold; the
-/// breaker-armed signal has no session event until M5).
+/// A spend signal of one settled or refused turn, for the session's recorder
+/// and supervisor (`SessionEvent::SpendWarning` for a soft threshold,
+/// `SessionEvent::BudgetCircuitBreakerTripped` for a tripped breaker).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpendSignal {
     /// A limit reached its soft threshold for the first time in its window.
@@ -85,6 +85,11 @@ pub struct TurnRefusal {
     pub status: u16,
     /// The structured error (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
     pub body: Value,
+    /// The signals the refusal raises: the tripped breaker of a refused
+    /// budget, so that the session's recorder parks it in `PausedByBudget`
+    /// (§"Boundary 1", item 1). Empty for an unpriced-model or
+    /// subscription-window refusal. Forward them with [`send_signals`].
+    pub signals: Vec<SpendSignal>,
 }
 
 /// One completed turn as the wire delivered it, for [`settle`].
@@ -132,16 +137,29 @@ fn refusal_of(refusal: &SpendRefusal, gate: &SpendGate) -> TurnRefusal {
         SpendRefusal::BudgetExhausted(_) | SpendRefusal::SubscriptionWindowExhausted { .. } => 429,
     };
     let scopes = gate.scopes();
+    let signals = gate
+        .refused_breaker(refusal)
+        .map(|event| SpendSignal::BreakerTripped {
+            session_id: scopes.session_id.clone(),
+            event,
+        })
+        .into_iter()
+        .collect();
     TurnRefusal {
         status,
         body: refusal_body(refusal, &scopes.session_id, scopes.campaign_id.as_deref()),
+        signals,
     }
 }
 
-/// The base-URL proxy's answer to a refused turn.
+/// The base-URL proxy's answer to a refused turn. The refusal's signals ride
+/// on the response (`ProxyResponse::spend_signals`), which the transport
+/// forwards to the recorder as it does a settled turn's.
 pub fn refusal_response(refusal: TurnRefusal) -> ProxyResponse {
     let headers = HashMap::from([("content-type".to_string(), "application/json".to_string())]);
-    ProxyResponse::with_defaults(refusal.status, refusal.body, headers, None)
+    let mut response = ProxyResponse::with_defaults(refusal.status, refusal.body, headers, None);
+    response.spend_signals = refusal.signals;
+    response
 }
 
 /// After the upstream response has completed: record the turn's provider
@@ -229,7 +247,7 @@ where
     writer.shutdown().await
 }
 
-/// Forward the signals of one settled turn to the session's recorder over the
+/// Forward the signals of one settled or refused turn to the session's recorder over the
 /// notification socket, immediately, so the agent harness is told at once that
 /// its budget tripped (and does not retry blindly into a 429).
 pub fn send_signals(tx: &broadcast::Sender<ExpectedEventRequest>, signals: &[SpendSignal]) {
