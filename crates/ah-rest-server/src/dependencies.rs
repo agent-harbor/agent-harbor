@@ -114,10 +114,15 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// signed for the session's organization: SELECT and INSERT only, no
 /// sequence. The session index's entries are written, read and deleted (a
 /// re-import) and their blind-index tokens inserted, read and deleted, never
-/// updated (Fleet-Session-Archive.md §4; no sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
+/// updated (Fleet-Session-Archive.md §4; no sequence). The chat-platform
+/// installs are created by the install callbacks, read by the install routes
+/// and the chat-install placement info, and given new metadata or revoked
+/// (an UPDATE), in their organization's signed transaction; nothing deletes
+/// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 20] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_blind_index", "DELETE,INSERT,SELECT", ""),
+    ("chat_org_installs", "INSERT,SELECT,UPDATE", "USAGE"),
     ("chat_sessions", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
@@ -5186,9 +5191,16 @@ impl DefaultServerDependencies {
         let start_token_seen = Arc::new(ah_bot_manager::DbJtiSeenSet::new(background_db.clone()));
 
         // Slack-Chat M1: store for `chat_org_installs` rows.  Empty
-        // at boot — populated by M2's OAuth handler or by tests.
-        let chat_org_installs_store =
-            Arc::new(ah_bot_manager::ChatOrgInstallStore::new(db.clone()));
+        // at boot — populated by M2's OAuth handler or by tests.  On the
+        // real-hosted plane the relation is under the forced tenant floor
+        // (Hosted-Tenant-Isolation class R): the request-scoped store signs
+        // every operation for the install's organization and refuses the
+        // lookups that name none.
+        let chat_org_installs_store = Arc::new(if real_hosted {
+            ah_bot_manager::ChatOrgInstallStore::for_database(db.clone())
+        } else {
+            ah_bot_manager::ChatOrgInstallStore::new(db.clone())
+        });
 
         // GitHub-Channel M1: stores for project bindings + webhook
         // delivery dedup.  Empty at boot.
