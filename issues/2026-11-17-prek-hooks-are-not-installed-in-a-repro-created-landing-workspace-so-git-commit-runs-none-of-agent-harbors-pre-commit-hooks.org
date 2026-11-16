@@ -1,0 +1,53 @@
+#+TITLE: prek's hooks are not installed in a repro-created landing workspace, so =git commit= there runs none of agent-harbor's pre-commit hooks
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ f9ad72b2e4 in =~/ah/vmp-q16= on m4 (macOS), a workspace created 2026-11-16 by =git clone= of the workspace root, =repro ws enable --default=, =repro switch --unstable --yes=, =repro hooks ensure --vcs= and =direnv allow= at the workspace root (=repro= 0.2.24)
+  :area: the agent-harbor dev shell's =shellHook= (=ah_install_prek_hooks=, =scripts/install-git-hooks.sh=), =repro hooks ensure --vcs= (reprobuild), the landing procedure
+  :END:
+
+* Observed
+
+  =agent-harbor/.git/hooks/= holds only reprobuild's dispatchers and managed
+  hooks: =pre-commit=, =pre-commit.repro-managed=, =pre-push=,
+  =pre-push.repro-managed=, =post-commit=, =post-checkout=, =post-merge= (and
+  their =.repro-managed= parts). There is no =pre-commit.repro-local=, so the
+  dispatcher has no local hook to chain and prek is never invoked. Four
+  commits made there on 2026-11-16 (a56862d70f, b84cf04206, 96bc964396,
+  4437113166) printed only reprobuild's post-commit lines; no prek hook ran
+  (cspell, prettier, clippy, milestone-lint, ...). The reviewer ran =prek run
+  --files <staged>= by hand before committing, which is not the same gate: it
+  is skippable by omission and is not re-run on the exact tree committed.
+
+  prek's hooks are installed by =ah_install_prek_hooks= in the agent-harbor
+  dev shell's =shellHook=. A landing workspace enters only the workspace
+  root's environment (=direnv allow= at the root); the agent-harbor dev shell
+  is not entered (realising it needs a large build), so the installer never
+  runs.
+
+* Expected
+
+  The workspace AGENTS.md says git hooks are owned by =repro hooks ensure
+  --vcs= and that work happens "inside the workspace environment"; the shared
+  instructions require running the gates locally on =agents=. Not specified:
+  whether =repro hooks ensure --vcs= must install a repo's own pre-commit
+  framework. Proposed: in a repro-created checkout, the repo's pre-commit
+  hooks run on =git commit= without entering the repo's dev shell, or
+  =repro hooks ensure= / =repro health= reports that they are not installed.
+
+* Evidence
+
+  - =ls ~/ah/vmp-q16/agent-harbor/.git/hooks= (2026-11-17): no
+    =pre-commit.repro-local=.
+  - The commit logs (session scratchpad =q16-land/commit1.log=,
+    =m8-commit1.log=, =m8-commit2.log=) contain only =repro post-commit:=
+    lines.
+  - Inferred, not measured: earlier landings by this campaign from fresh
+    repro landing workspaces had the same gap (their workspaces are deleted).
+
+* Related
+
+  - issues/2026-11-04-nothing-lints-the-platform-workspace-with-clippy-its-prek-hooks-are-not-installed.org (the same gap for =platform=)
+  - issues/2026-11-17-the-milestone-lint-hook-cannot-lint-a-milestone-file-on-a-host-under-42-gib-free-a-code-commit-refuses-and-a-docs-only-commit-defers-to-a-ci-agents-does-not-have.org
