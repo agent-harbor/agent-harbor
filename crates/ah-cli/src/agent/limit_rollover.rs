@@ -181,6 +181,12 @@ impl LimitRolloverWatch {
             command.env(key, value);
         }
         command.env(LIMIT_ROLLOVER_ATTEMPT_ENV, (self.attempt + 1).to_string());
+        #[cfg(unix)]
+        // Closes with this process, which only waits for the re-run from here.
+        std::mem::forget(
+            ah_proc_contain::launch_secrets::hand_to_rerun(&mut command)
+                .context("handing the launch's secrets to the re-run")?,
+        );
         Ok(command)
     }
 }

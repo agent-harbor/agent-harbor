@@ -326,6 +326,7 @@ impl AgentStartArgs {
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            print_launch_secret_needs: false,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
             role_with_extras: Vec::new(),

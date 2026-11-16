@@ -1,0 +1,34 @@
+#+TITLE: The session list projection sometimes disagrees with the detail for a Dormant session under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 050432fe8e, clean and with an unrelated uncommitted change, Linux, =just test-rust-package ah-rest-server --lib=
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= tests (NI-M3, NI-OD5): the session list projection versus =GET /api/v1/sessions/{id}=
+  :owner: agent-harbor (NI-M3 / NI-OD5 session states)
+  :END:
+
+* Observed
+Two tests of one family fail now and then in a full =ah-rest-server --lib= run and pass when
+run alone:
+
+- =handlers::sessions::tests::test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=
+  (=sessions.rs:20036=): for the =asked-then-interrupted= case the list reads
+  =awaiting=false state=None= while the detail reads =status="interrupted" awaiting=true
+  state="waiting_on_operator"=. Seen in 1 of 3 full runs with the change at 050432fe8e (and
+  once at e515c40225 with it); it passed in 3 clean full runs and alone.
+- =handlers::sessions::tests::test_ni_od5_a_stopped_or_interrupted_session_waits_or_shows_its_status_in_every_channel=
+  (=sessions.rs:20148=): for the =turn-ended-then-completed= case the list reads =state=None=
+  while the detail reads =state="ended"=. Seen in 1 of 3 full runs at a clean 050432fe8e.
+
+* Expected
+Each channel shows a Dormant session's state the way the detail does (Session-Activity-States.md,
+NI-OD5). The disagreement is always the list projection lagging the detail for one row, so the
+list appears to be read before the projection of that row's last status write has landed; the
+tests compare the two without waiting for the projection.
+
+* Suggested direction
+Make the tests wait for the list projection of the status they wrote (or read it through the
+same consistency point as the detail), and check whether a real list request can observe the
+same lag.

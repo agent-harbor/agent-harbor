@@ -142,10 +142,8 @@ impl DockerContainerManager {
         let diagnostic_args = redact_command_args_for_diagnostics(args);
         debug!(runtime = bin, args = ?diagnostic_args, "running container command");
 
-        let output =
-            tokio::process::Command::new(bin).args(args).output().await.with_context(|| {
-                format!("failed to execute `{bin}` with args {diagnostic_args:?}")
-            })?;
+        let output = { runtime_cmd(bin).args(args).output().await }
+            .with_context(|| format!("failed to execute `{bin}` with args {diagnostic_args:?}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -764,13 +762,28 @@ fn looks_like_secret(value: &str) -> bool {
         || (value.starts_with("eyJ") && value.matches('.').count() >= 2)
 }
 
+/// The runtime CLI for a container operation. It works for the server, which
+/// does not vouch for it or its CLI plugins, so it inherits none of the
+/// server's secrets.
+fn runtime_cmd(bin: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(bin);
+    ah_proc_contain::server_secrets::scrub_tokio(&mut command);
+    command
+}
+
+/// The runtime CLI for the availability probe; see [`runtime_cmd`].
+fn runtime_probe_command(bin: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(bin);
+    ah_proc_contain::server_secrets::scrub_std(&mut command);
+    command
+}
+
 /// Check whether a container runtime binary is available and functional.
 ///
 /// Runs `<runtime> info` to verify the runtime is not only installed but
 /// also has a running daemon (important for Docker which needs dockerd).
 fn runtime_available(kind: RuntimeKind) -> bool {
-    let bin = crate::binary_for(kind);
-    std::process::Command::new(bin)
+    runtime_probe_command(crate::binary_for(kind))
         .arg("info")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -782,6 +795,25 @@ fn runtime_available(kind: RuntimeKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read from the built command, because the gate that watches a live
+    /// server's processes only sees the runtime calls its scenario happens to make.
+    #[test]
+    fn the_runtime_cli_inherits_no_server_secret() {
+        for name in ah_proc_contain::server_secrets::SERVER_SECRET_ENV_VARS {
+            let key = std::ffi::OsStr::new(name);
+            let operation = runtime_cmd("docker");
+            assert!(
+                operation.as_std().get_envs().any(|(k, v)| k == key && v.is_none()),
+                "a container operation inherits {name}"
+            );
+            let probe = runtime_probe_command("docker");
+            assert!(
+                probe.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "the availability probe inherits {name}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_container_status_known_values() {

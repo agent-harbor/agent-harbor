@@ -93,25 +93,7 @@ impl BridgeTerminals {
             .map(|limit| limit as usize)
             .unwrap_or(DEFAULT_OUTPUT_BYTE_LIMIT);
 
-        let mut cmd = Command::new(command);
-        // cwd and `$PWD` together, as `RestAcpClient::create_terminal` does: the
-        // command is usually a shell, and the two must agree.
-        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &cwd);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(env) = params.get("env").and_then(Value::as_array) {
-            for var in env {
-                if let (Some(name), Some(value)) = (
-                    var.get("name").and_then(Value::as_str),
-                    var.get("value").and_then(Value::as_str),
-                ) {
-                    cmd.env(name, value);
-                }
-            }
-        }
+        let mut cmd = terminal_command(command, &args, &cwd, params.get("env"));
         let mut child = cmd
             .spawn()
             .with_context(|| format!("terminal/create: spawn {command} in {}", cwd.display()))?;
@@ -239,6 +221,34 @@ impl BridgeTerminals {
     }
 }
 
+/// The command an ACP `terminal/create` runs: the agent's program, which the
+/// server does not vouch for, so it inherits none of the server's secrets
+/// (`ah_core::server_secrets`, as `RestAcpClient`'s `terminal/create` does). The
+/// request's own `env` is applied after the scrub and wins.
+fn terminal_command(command: &str, args: &[String], cwd: &Path, env: Option<&Value>) -> Command {
+    let mut cmd = Command::new(command);
+    ah_core::server_secrets::scrub_tokio(&mut cmd);
+    // cwd and `$PWD` together, as `RestAcpClient::create_terminal` does: the
+    // command is usually a shell, and the two must agree.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, cwd);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(env) = env.and_then(Value::as_array) {
+        for var in env {
+            if let (Some(name), Some(value)) = (
+                var.get("name").and_then(Value::as_str),
+                var.get("value").and_then(Value::as_str),
+            ) {
+                cmd.env(name, value);
+            }
+        }
+    }
+    cmd
+}
+
 fn terminal_id(params: &Value) -> Result<&str> {
     params
         .get("terminalId")
@@ -326,6 +336,54 @@ mod tests {
             .await
             .expect("terminal exits")
             .expect("wait_for_exit")
+    }
+
+    /// The agent's `terminal/create` command inherits none of the server's
+    /// secrets, and the request's own `env` still reaches it. A real `env`
+    /// process reports what it got; the secret is planted in this process.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_terminal_inherits_no_server_secret_and_keeps_the_requests_env() {
+        const PLANTED: &str = "planted-server-secret-5c2e";
+        let previous = std::env::var_os("AH_VAULT_PASSPHRASE");
+        // SAFETY: `serial(env)`; restored below.
+        unsafe { std::env::set_var("AH_VAULT_PASSPHRASE", PLANTED) };
+        let dir = TempDir::new().unwrap();
+        let terminals = BridgeTerminals::new();
+        let created = terminals
+            .create(
+                "s1",
+                &json!({
+                    "sessionId": "s1",
+                    "command": "env",
+                    "env": [{ "name": "AH_TERMINAL_EXPLICIT", "value": "kept" }],
+                }),
+                dir.path(),
+            )
+            .await;
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("AH_VAULT_PASSPHRASE", value),
+                None => std::env::remove_var("AH_VAULT_PASSPHRASE"),
+            }
+        }
+        let id = created.unwrap()["terminalId"].as_str().unwrap().to_string();
+        run_to_exit(&terminals, &id).await;
+        let output = terminals.output(&json!({ "terminalId": id })).await.unwrap();
+        let text = output["output"].as_str().unwrap();
+        assert!(
+            text.contains("AH_TERMINAL_EXPLICIT=kept"),
+            "vacuity guard: the command ran and the request's env reached it\n{text}"
+        );
+        assert!(
+            !text.contains(PLANTED),
+            "the terminal command inherited the server's vault passphrase"
+        );
+        let command = terminal_command("sh", &[], dir.path(), None);
+        assert!(ah_core::server_secrets::command_is_scrubbed(
+            command.as_std()
+        ));
     }
 
     #[tokio::test]
