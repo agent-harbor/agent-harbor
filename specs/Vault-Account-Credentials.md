@@ -663,77 +663,83 @@ Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migrat
   credentials.** _Rationale:_ custody is a property of a token family, not
   of an account.
 - **Q120. The pool changes admissibility, not dispatch (VAR-AREQ3).**
-  _Proposed 2026-11-16 (amended from 2026-11-15), not approved._ An account
-  whose tried credential is exhausted or limited is admissible while the pool
-  holds a currently unused, usable member. The admission stage is the existing
-  one (step 4 of the selection order in
-  [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
-  _Rationale:_ the operator's direction: capacity exists on another credential,
-  and admission is where that capacity is counted.
+  _Approved 2026-11-16 by Zahary Karadjov._ An account whose tried credential
+  is exhausted or limited is admissible while the pool holds a currently unused,
+  usable member. The admission stage is the existing one (step 4 of the selection
+  order in [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+  _Rationale:_ capacity exists on another credential, and admission is where that
+  capacity is counted.
 - **Q121. Dispatch is unchanged.** The selection order and routing of
   [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)
   and [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) choose among the admissible
-  accounts. This proposal adds no dispatcher and no routing rule.
+  accounts. This adds no dispatcher and no routing rule.
 - **Q122. Central assignment through the claim authority.** A pool member is
   assigned by the reserve-to-consume claim path (MAS-INV24: one owner, one open
   claim, one id; gap G1). The assignment is recorded before the member's
   credential is presented, and it names one computer at a time. The assignment
   state lives with the claim owner, not on each device.
-  _Rationale:_ prevents the double-claim race for a member that two computers
-  would otherwise use together.
-- **Q123. HA state is shared through the persistent HA database.** In a redundant
-  configuration the assignment state is held in the team-sharded active-active
-  lease layer of [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md):
-  one replica owns each team's shard at a time, the epoch fences a stale owner,
-  and a failover keeps every assignment.
+- **Q123. HA state is shared through the persistent HA database, with failover
+  to a standby.** In a redundant configuration the assignment state is held in
+  the team-sharded active-active lease layer of
+  [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md). On owner
+  failure a standby replica claims the team's shard, adopts its claims, and
+  continues the assignments. The shard epoch fences the old owner, so it cannot
+  still assign after the takeover. The lease deadline and the salvage window use
+  the defaults that document already sets (`lease_deadline` in database time,
+  renewed by heartbeat; `salvage_window`, default `reattach_window`,
+  `AH_SALVAGE_WINDOW_SECS`), and this proposal adds no new value.
 - **Q124. A pool grows only by sign-in, and a member is refused when its refresh
   token is a hash the account already records (Q85, Q81).** The pool never
   derives a member by copying (the rule of Q85 and of `refresh_token_shared`).
   When no admissible account has a usable member, the request fails with the
   reason of each skipped member, and the record names the chosen member's id,
   never a token.
+- **Q125. Members are interchangeable; selection is account-level only.**
+  Limits are per account, and the existing selection spec chooses the account
+  first. Within an account the rotatable members are interchangeable, so the
+  implementation may pick any usable member (for example least recently used, for
+  even wear), but no member ordering is a configurable setting.
+- **Q126. No transparent fallback to a reusable credential.** A reusable
+  credential (an API key or a setup token) is used only when a capability or
+  scope it uniquely provides is explicitly requested. When the rotatable pool is
+  empty and no such scope is requested, the account defers or is unavailable
+  until a new member is minted. This also prevents an accidental fall to a paid
+  API key.
 
 ## Pooled credentials, admission and central assignment (VAR-AREQ3)
 
-_Proposed 2026-11-16 (amended from 2026-11-15), pending the operator's review.
-Nothing here is implemented or approved. It serves
+_Approved 2026-11-16 by Zahary Karadjov, on the terms of Q120-Q126. Not yet
+implemented. It serves
 [VAR-AREQ3](Credentials-Management.md#var-areq3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible)._
 
 Today a credential has one holder, and an account may list several credentials,
 but a device uses one at a time (§ Several credentials, one holder each, Q84).
-The proposal makes an account's unused members count toward admission, and
-assigns each member through one central authority.
+The approved design makes an account's unused members count toward admission,
+and assigns each member through one central authority.
 
 - **Membership.** The pool is the set of an account's non-reusable credentials.
   A reusable credential (a setup token or an API key) is not a pool member; it
-  stays as it is today.
+  is used only as Q126 allows.
 - **Admission.** An account is admissible when its tried credential is usable,
-  or when the pool holds a currently unused, usable member. The admission
-  stage of the selection order keeps it, and the selection order then chooses
-  among the admissible accounts as before (Q120, Q121).
+  or when the pool holds a currently unused, usable member. The admission stage
+  of the selection order keeps it, and the selection order then chooses among the
+  admissible accounts as before (Q120, Q121, Q125).
 - **Assignment.** The claim owner assigns a member through the reserve-to-consume
-  path, records the assignment before presenting the credential, and releases
-  it when the request ends (Q122).
-- **HA.** The assignment state is held in the team-sharded HA database and
-  fenced by epoch (Q123).
+  path, records the assignment before presenting the credential, and releases it
+  when the request ends (Q122).
+- **HA failover.** A standby adopts the team's claims through the HA lease layer,
+  epoch-fenced; assignments are preserved (Q123).
 - **Visibility.** `status` lists each member with its holder and state, and the
   request record names the chosen member's id. Neither shows a token.
 - **Limits.** The account's limit is shared by its members (Q86), so a member
   that exhausts the shared limit makes the account, not only that member,
   inadmissible until the reset.
 
-**Open questions for review (not decided):**
-
-1. The dispatcher location no longer arises, because dispatch is unchanged
-   (Q121). The open question is which replica or device is the claim owner for
-   a team while its owning device is offline.
-2. Among usable members, the assignment order: the existing selection policy's
-   ordering (earliest weekly reset, then name) or another rule. The operator
-   should confirm that no new default is needed.
-3. When the pool is empty and only a reusable credential exists, is the
-   fallback automatic, or does the account's policy need to allow it?
-4. The lease length and the fencing rule for an HA failover, which Q123 leaves to
-   [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md).
+**Resolved by the operator (2026-11-16).** The four questions raised at the
+2026-11-16 amendment are closed: the claim-owner location during an offline owner
+is the standby takeover of Q123; member order is not a decision (Q125); an empty
+pool has no reusable-credential fallback (Q126); and the lease and fencing values
+are the existing defaults of the HA spec (Q123).
 
 ## Open Questions
 

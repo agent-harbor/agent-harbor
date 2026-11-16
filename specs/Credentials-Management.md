@@ -1382,7 +1382,7 @@ It complements
 
 #### VAR-AREQ3: An account's pool of credentials decides which accounts are admissible
 
-_Stated 2026-11-15 by the operator; amended 2026-11-16 at the operator's direction. Status: ☐ proposed, pending review; not implemented and not approved._
+_Stated 2026-11-15 by the operator; amended 2026-11-16 at the operator's direction. Status: ✓ Approved 2026-11-16 by Zahary Karadjov, on the terms of the decisions Q120-Q126 ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)). Not yet implemented._
 
 An account can hold several non-reusable credentials at once, each a rotation
 family of its own, on its own holder. Today an account whose tried credential
@@ -1404,7 +1404,14 @@ existing selection order; it does not change how that order dispatches
   pool members, through the reserve-to-consume claim path of
   [MAS-INV24](#mas-reset-invariants) and gap G1, so one credential is never
   assigned to two computers that use it at the same time. A device never assigns
-  a member on its own.
+  a member on its own. Members are interchangeable and selection is account-level
+  only: which usable member a host gets does not matter, so no member ordering is
+  configured.
+- _Non-negotiable constraint:_ no transparent fallback to a reusable credential.
+  A reusable credential (an API key or a setup token) is used only when a
+  capability or scope it uniquely provides is explicitly requested. With an empty
+  rotatable pool and no such scope, the account defers or is unavailable until a
+  new member is minted.
 - _Non-negotiable constraint:_ in a redundant hub or proxy configuration, the
   central account state is synchronized through the persistent HA database, in
   the team-sharded active-active lease layer of
