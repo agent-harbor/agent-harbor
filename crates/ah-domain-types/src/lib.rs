@@ -18,6 +18,7 @@ pub mod auto_answer_timing;
 pub mod browser_profile;
 pub mod build_channel;
 pub mod canonical_json;
+pub mod capture_dir;
 pub mod cli;
 pub mod client_stores;
 pub mod command_diagnostics;

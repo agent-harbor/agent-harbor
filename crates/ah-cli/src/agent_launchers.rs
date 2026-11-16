@@ -864,13 +864,9 @@ pub(crate) fn request_capture_origins(routes: &[String]) -> Vec<SocketAddr> {
 }
 
 pub(crate) fn request_capture_out_dir(agent: AgentSoftware, session_id: &str) -> PathBuf {
-    std::env::var_os("AH_REQUEST_CAPTURE_OUT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // Shared with the relay, which makes it owner-only from the root down
-            // (decision Q115).
-            llm_api_proxy::capture_dir::default_out_dir(agent.cli_arg(), session_id)
-        })
+    // Shared with the relay, which makes it owner-only from the root down
+    // (decision Q115).
+    llm_api_proxy::capture_dir::session_out_dir(agent.cli_arg(), session_id)
 }
 
 fn request_capture_notification_socket(session_id: &str) -> PathBuf {

@@ -143,7 +143,20 @@ impl Fixture {
     /// An OpenCode session on the Claude API (a priced, token-billed
     /// surface) at `priority`, with `events` stored in order.
     async fn session(&self, priority: SessionPriority, events: Vec<SessionEvent>) -> String {
+        self.labelled_session(priority, &[], events).await
+    }
+
+    /// [`Self::session`], its task carrying `labels`.
+    async fn labelled_session(
+        &self,
+        priority: SessionPriority,
+        labels: &[(&str, &str)],
+        events: Vec<SessionEvent>,
+    ) -> String {
         let mut request = RestHarness::sample_task_request();
+        for (name, value) in labels {
+            request.labels.insert((*name).to_string(), (*value).to_string());
+        }
         request.agents[0].agent.software = AgentSoftware::Opencode;
         request.agents[0].model = "claude-sonnet-4-5".to_string();
         request.priority = Some(priority);
@@ -379,4 +392,40 @@ async fn e2e_rest_inbox_orders_sessions() {
     assert!(warm_item["boost"].is_null());
     assert_eq!(warm_item["explanation"], "Normal priority · cache cold");
     assert_eq!(item(&later, &recent)["effectivePriority"], "low");
+}
+
+/// A proxy-fed baseline's start and feed sessions (`ah.manager.role =
+/// feed`) are the Manager's machinery, answered by the proxy and ended by
+/// their host: their ended turn is never an inbox item. An evaluation
+/// session's ended turn still is, like any other's.
+///
+/// @tag inbox-prioritization
+/// @tag rest
+/// @spec specs/Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_rest_inbox_leaves_out_manager_feed_sessions() {
+    let mut log = TestLog::new("leaves-out-feed-sessions");
+    let fixture = Fixture::start().await;
+    let role = ah_rest_server::manager_session::MANAGER_ROLE_LABEL;
+    let feed = fixture
+        .labelled_session(
+            SessionPriority::Urgent,
+            &[(role, ah_rest_server::manager_session::FEED_ROLE)],
+            vec![parked(fixture.ago(60))],
+        )
+        .await;
+    let evaluation = fixture
+        .labelled_session(
+            SessionPriority::Normal,
+            &[(role, ah_rest_server::manager_session::EVALUATION_ROLE)],
+            vec![parked(fixture.ago(60))],
+        )
+        .await;
+    let inbox = fixture.inbox(&mut log).await;
+    let served = order(&inbox);
+    assert!(
+        !served.contains(&feed),
+        "a feed session is not an inbox item: {inbox}"
+    );
+    assert_eq!(served, [evaluation.as_str()]);
 }
