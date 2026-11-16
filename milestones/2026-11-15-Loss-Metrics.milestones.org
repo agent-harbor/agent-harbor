@@ -5,7 +5,7 @@
   :manager: @selection-and-accounts
   :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account nedym-metacraft-labs-com, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
   :last_updated: 2026-11-16
-  :current_milestone: LSM2
+  :current_milestone: LSM6
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 4 of 47 completed weekly windows (2026-11-02..14, 0.76 account-weeks) that ended with more than 5% unspent and were never limited (7 of the 47 ended below 100% and were never limited at any unspent share; manager's correction, 2026-11-16). This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
   :END:
 
@@ -695,27 +695,59 @@
 
 ** LSM6: Infra rules and dashboard
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: LSM3, LSM4
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] In =metacraft-labs/infra=: recording rules (=ah:unspent_at_risk_ratio:24h=,
+    - [X] In =metacraft-labs/infra=: recording rules (=ah:unspent_at_risk_ratio:24h=,
       =ah:unspent_limit_loss:7d=, =ah:cold_cache_loss:1d= by cause), a rule test in
       =services/monitoring/rule-tests/=, and a Grafana dashboard
       =services/monitoring/dashboards/agent-harbor-losses.json= (loss per account and week,
       at-risk share by hours to reset, cold-cache loss by cause). Alerting is not
       added: the operator decides which of these should page, if any.
-    - [ ] The infra change goes through an infra PR; the manager reviews and the infra
+    - [-] The infra change goes through an infra PR; the manager reviews and the infra
       deploy agent applies it. The series names are taken from LSM2..LSM4 as merged.
 
 *** Verification
     - test_name: promtool rule tests
       file: services/monitoring/rule-tests/
       description: The infra rule tests (the repo's existing promtool test setup) pass over synthetic series for the three recording rules; the dashboard JSON validates.
-      status: pending
+      status: passing locally 2026-11-16 (promtool check rules and test rules over all 46 rule-test files exit 0; =nix build .#checks.x86_64-linux.agent-harbor-losses-rules= passes with 14 mutated rule files required to fail; checks-enrolment-coverage, nixfmt, statix, prettier, =jq empty= clean). Infra CI had not finished when this was written.
       allowed_mocks: synthetic series only
+
+*** Notes
+    - *2026-11-16, PR open, not merged.* infra PR https://github.com/metacraft-labs/infra/pull/2370
+      (branch =lsm6= off =live=, commit =ce39c0a17=): five recording rules in
+      =services/monitoring/rules/mcl-agent-harbor-losses.yml= (=ah:unspent_at_risk_ratio:24h=
+      and its =:accounts= count, =ah:unspent_limit_loss:7d=, =ah:cold_cache_loss:1d= by cause,
+      =ah:cold_cache_loss_by_agent:1d=), seven promtool tests, the dashboard
+      =agent-harbor-losses.json= (21 panels, money only through a =price_per_mtok= variable,
+      default 3 USD per million input tokens, an assumption), the =prometheus.nix= rule-file
+      entry and the flake check =agent-harbor-losses-rules=. No alert (LD-2). The manager merges
+      it after the checks pass; the infra deploy agent applies it. LSM6 becomes =completed= after
+      the deploy.
+    - Series used, verified against the merged proxy code: =ah_llm_proxy_account_unspent_ratio=,
+      =..._hours_to_reset= (=window= is =weekly= or =rolling_5h=),
+      =..._unspent_limit_loss_ratio_total{agent,account,window,cause}= (=other= only here),
+      =ah_llm_proxy_cold_cache_loss_input_token_equivalents_total{agent,account,cause}= (no
+      =window= label). The plan text above said =rolling_5h= and the cold-cache file path
+      loosely; the code is authoritative.
+    - The cold-cache rules and panels stay empty until LSM4's live wiring has a production caller
+      of =RemoteStatus::with_cold_cache_loss= (LSM4's open item); nothing in the PR changes then.
+    - *Open product follow-up (found in the infra review).* After a proxy restart the loss
+      counter is recomputed from hub history, so a series is born at its lifetime value and
+      =increase()= ignores its first sample: the first loss of each (agent, account, window,
+      cause) is missing from =ah:unspent_limit_loss:7d= until a second one follows. Fix in the
+      exporter: emit each loss series at 0 from the start (zero-born series). If hub pruning
+      makes a recomputed value lower than the last exported one, Prometheus also sees a counter
+      reset and adds the new value once (a possible double count). Neither can be fixed in a
+      rule; both belong to LSM2's open items and to LSM7's fleet check.
+    - Not verified: Grafana rendering, results against a live Prometheus, the full
+      =nix flake check=.
+    - The infra checkout is =/home/zahary/m/lsm6/infra= (workspace cut from =~/m/dev= with
+      =--projects=accounting=, because =~/m/dev= has no project named =infra=).
 
 ** LSM7: Land, pin, deploy and verify on the fleet
    :PROPERTIES:
