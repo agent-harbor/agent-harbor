@@ -115,7 +115,12 @@ pub struct PlatformSpec {
     pub platform: Platform,
     /// Native carrier kind.
     pub carrier: BootstrapCarrier,
-    /// Hard ceiling on user-data bytes the carrier can deliver in-band.
+    /// Ceiling on user-data bytes the carrier delivers in-band. Above it a
+    /// platform with [`Self::supports_second_stage`] switches to the
+    /// second-stage descriptor; a platform without it refuses the payload.
+    /// For an in-band-only `UserData` platform the ceiling is checked on
+    /// the exact rendered cloud-config document, before any base64
+    /// transport encoding (see [`crate::RenderError::InBandPayloadTooLarge`]).
     pub max_user_data_bytes: u32,
     /// True iff the cloud's user-data is mutable from inside the VM.
     pub user_data_mutable_in_vm: bool,
@@ -129,21 +134,34 @@ pub struct PlatformSpec {
     pub supports_second_stage: bool,
 }
 
+/// The in-band limit on AWS `UserData`: 8 KiB of rendered cloud-config,
+/// measured before the base64 encoding EC2's API applies.
+///
+/// `Cloud-VM-Bootstrap-Wire.md §3` (AWS note; operator decision of
+/// 2026-11-16): AWS launches do not use second-stage pickup, so the
+/// payload always travels in `UserData` and one rendered larger than this
+/// is refused before any EC2 request. AWS's own hard limit is 16 KiB of
+/// the same measure; the payload measured on a real launch is ~1.4 KiB.
+pub const AWS_MAX_IN_BAND_USER_DATA_BYTES: u32 = 8 * 1024;
+
 /// The 17-row mapping table from `Cloud-VM-Bootstrap-Wire.md §3`.
 ///
 /// Order matches [`Platform::ALL`].
 pub const PLATFORMS: &[PlatformSpec] = &[
-    // AWS EC2 — `UserData` (16 KiB, base64), IMDSv2 required on the
-    // image side. `UserData` is NOT mutable from inside the VM.
+    // AWS EC2 — `UserData` (base64 on the wire), IMDSv2 required on the
+    // image side. `UserData` is NOT mutable from inside the VM. In band
+    // only, within 8 KiB rendered (below EC2's 16 KiB): AWS does not use
+    // second-stage pickup (Bootstrap-Wire §3, operator decision
+    // 2026-11-16), so no AWS render can emit a pickup descriptor.
     PlatformSpec {
         platform: Platform::Aws,
         carrier: BootstrapCarrier::UserData,
-        max_user_data_bytes: 16 * 1024,
+        max_user_data_bytes: AWS_MAX_IN_BAND_USER_DATA_BYTES,
         user_data_mutable_in_vm: false,
         user_data_imds_leakable: false,
         user_data_base64: true,
         enrollment_methods: &[EnrollmentMethod::IidAws, EnrollmentMethod::JwtToken],
-        supports_second_stage: true,
+        supports_second_stage: false,
     },
     // GCP Compute Engine — `metadata.items[user-data]` (utf-8, 256 KiB).
     PlatformSpec {
