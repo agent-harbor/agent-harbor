@@ -127,6 +127,21 @@ setup = 'build-mock-tui-dashboard'
 command = ['bash', 'scripts/build-sbx-helper-for-tests.sh']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+# WA3 `test_preparation_abort_points_absent_from_release_builds` judges a real
+# release-configuration build of the preparer crate (`ah-session-view`): the
+# script builds its `abort_points_probe` example in the `release-check`
+# profile (release settings, LTO off; root `Cargo.toml`) and in the dev
+# profile, and exports both paths. A cold release-check build compiles the
+# crate's ~830 dependencies once, so the budget is 300s x 12 (one hour, a SLOW
+# notice every five minutes); a warm one is a no-op.
+[scripts.setup.build-abort-points-probe]
+command = ['bash', 'scripts/build-abort-points-probe-for-tests.sh']
+slow-timeout = { period = "300s", terminate-after = 12 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-session-view) & binary(=wa3_abort_points_release)'
+setup = 'build-abort-points-probe'
+
 [[profile.default.scripts]]
 # Also the two exec-time-veto tests (Agent-Safety-Prompts M-S2), which drive a
 # destructive-shaped command and therefore launch every case through the same
@@ -1970,6 +1985,10 @@ setup = 'prebuild-nested-cargo-catalog-targets'
 [[profile.single.scripts]]
 filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
 setup = 'build-workspace-bin-ah'
+
+[[profile.single.scripts]]
+filter = 'package(=ah-session-view) & binary(=wa3_abort_points_release)'
+setup = 'build-abort-points-probe'
 
 # NOTE: the resource-guard script definition in [scripts.setup.resource-guard]
 # is shared across all profiles.
