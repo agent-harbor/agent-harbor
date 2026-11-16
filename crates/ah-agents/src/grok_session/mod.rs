@@ -15,6 +15,11 @@
 //!
 //! Entry types: `system`, `user`, `reasoning`, `assistant`, `tool_result`.
 //!
+//! [`GrokSessionStore`] installs a written session in that store, with its
+//! `summary.json` and its row in the shared search index, so that
+//! `grok --resume <id>` resumes it (the `native` AHR import of
+//! `specs/Agent-Session-Supervision.md` §7.3).
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -34,7 +39,14 @@
 //! - Agent spec: `specs/3rd-Party-Agents/Grok-Build.md`
 //! - Research doc: `docs/research/Grok-Session-File-Format.md`
 
+mod session_store;
 mod session_writer;
+
+pub use session_store::{
+    CHAT_HISTORY_FILE_NAME, GROK_HOME_ENV, GrokIndexSchema, GrokInstall, GrokSessionStore,
+    GrokStoreError, INDEX_SCHEMA_TIMEOUT, SEARCH_INDEX_FILE_NAME, SUMMARY_FILE_NAME,
+    canonical_working_directory,
+};
 
 pub use session_writer::{
     GrokChatEntry, GrokContentBlock, GrokReasoningSummary, GrokSessionWriter, GrokToolCall,

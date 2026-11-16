@@ -40,6 +40,7 @@
 //! - Agent initialization: `crates/ah-agents/src/agent_init.rs`
 //! - TestAcpClient patterns: `tests/e2e-tests/acp-client-runs-scenario/src/client.rs`
 
+use crate::acp_bridge_terminals::BridgeTerminals;
 use crate::acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHandler};
 use crate::models::SessionStore;
 use agent_client_protocol as acp;
@@ -325,6 +326,10 @@ impl AcpBridge {
         let working_dir = config.working_dir.clone();
 
         async move {
+            // The session's ACP terminals; dropped (and their commands killed)
+            // when this IO task ends.
+            let terminals = BridgeTerminals::new();
+
             // Create framed writer for stdin
             let mut stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
 
@@ -339,11 +344,16 @@ impl AcpBridge {
                 "method": "initialize",
                 "params": {
                     "protocolVersion": config.protocol_version,
-                    // No client capabilities are served by the bridge.
-                    // `loadSession`, `promptCapabilities` and
-                    // `mcpCapabilities` are AGENT capabilities (ACP
-                    // initialization), so they are not sent here.
-                    "clientCapabilities": {}
+                    // The client capabilities the bridge serves in
+                    // `handle_agent_request`: the `fs/*` methods and the
+                    // `terminal/*` methods. `loadSession`,
+                    // `promptCapabilities` and `mcpCapabilities` are AGENT
+                    // capabilities (ACP initialization), so they are not
+                    // sent here.
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": true, "writeTextFile": true},
+                        "terminal": true
+                    }
                 }
             });
 
@@ -449,6 +459,7 @@ impl AcpBridge {
                                     method,
                                     params,
                                     &working_dir,
+                                    &terminals,
                                 )
                                 .await;
 
@@ -554,6 +565,7 @@ impl AcpBridge {
                     &msg,
                     &session_id,
                     &working_dir,
+                    &terminals,
                     &session_store,
                     &mut stdin_writer,
                     &mut next_id,
@@ -643,6 +655,7 @@ impl AcpBridge {
                                     &line,
                                     &session_id,
                                     &working_dir,
+                                    &terminals,
                                     &session_store,
                                     &mut stdin_writer,
                                     &mut next_id,
@@ -738,6 +751,7 @@ impl AcpBridge {
         line: &str,
         session_id: &str,
         working_dir: &PathBuf,
+        terminals: &BridgeTerminals,
         session_store: &Arc<dyn SessionStore>,
         stdin_writer: &mut FramedWrite<tokio::process::ChildStdin, LinesCodec>,
         next_id: &mut i64,
@@ -747,8 +761,14 @@ impl AcpBridge {
 
         debug!(session_id = %session_id, msg = %msg, "Received message from agent");
 
-        // Check if this is a response to a pending request
-        if let Some(id) = msg.get("id") {
+        // Check if this is a response to a pending request. A message that
+        // names a `method` is a request from the agent, never a response: the
+        // agent numbers its own requests from 0, so its `terminal/output` poll
+        // with id 3 must not be taken for the response to our `session/prompt`
+        // (id 3). Taking it swallowed the agent's request (it was never
+        // answered) and the real prompt response was then ignored, leaving
+        // the session running forever.
+        if let (Some(id), None) = (msg.get("id"), msg.get("method")) {
             if let Some(id_num) = id.as_i64() {
                 if let Some(method) = pending_requests.remove(&id_num) {
                     // This is a response to a request we sent
@@ -782,7 +802,8 @@ impl AcpBridge {
 
             // Handle the request based on method
             let response =
-                Self::handle_agent_request(session_id, method, params, working_dir).await;
+                Self::handle_agent_request(session_id, method, params, working_dir, terminals)
+                    .await;
 
             // Send response back to agent
             let response_msg = match response {
@@ -831,6 +852,7 @@ impl AcpBridge {
         method: &str,
         params: Value,
         working_dir: &PathBuf,
+        terminals: &BridgeTerminals,
     ) -> Result<Value> {
         debug!(session_id = %session_id, method = %method, "Handling agent request");
 
@@ -930,6 +952,17 @@ impl AcpBridge {
 
                 Ok(serde_json::json!({}))
             }
+
+            // ACP terminals (spec method names), run in the session's
+            // working directory. See `acp_bridge_terminals`. These are
+            // answered inline, so `terminal/wait_for_exit` holds the bridge's
+            // read loop until the command exits; agents that need to keep
+            // talking while a command runs poll `terminal/output` instead.
+            "terminal/create" => terminals.create(session_id, &params, working_dir).await,
+            "terminal/output" => terminals.output(&params).await,
+            "terminal/wait_for_exit" => terminals.wait_for_exit(&params).await,
+            "terminal/kill" => terminals.kill(&params).await,
+            "terminal/release" => terminals.release(&params).await,
 
             "createTerminal" => {
                 let command = params
@@ -1220,8 +1253,32 @@ impl AcpBridge {
                         })
                         .unwrap_or(SessionToolStatus::Completed);
 
-                    // Extract output if available
-                    let output = update.get("output").map(|v| v.to_string()).unwrap_or_default();
+                    // Extract output if available. ACP carries a terminal's
+                    // output as text `content` blocks (mock-agent streams each
+                    // `terminal/output` delta that way), so read those when
+                    // there is no legacy `output` field.
+                    let output = update
+                        .get("output")
+                        .map(|v| v.to_string())
+                        .or_else(|| {
+                            update.get("content").and_then(Value::as_array).map(|blocks| {
+                                blocks
+                                    .iter()
+                                    .filter_map(|block| {
+                                        block
+                                            .get("content")
+                                            .filter(|inner| {
+                                                inner.get("type").and_then(Value::as_str)
+                                                    == Some("text")
+                                            })
+                                            .and_then(|inner| inner.get("text"))
+                                            .and_then(Value::as_str)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                        })
+                        .unwrap_or_default();
 
                     return Some(SessionEvent::tool_result(
                         String::new(), // tool_name not always available in update
@@ -1556,6 +1613,158 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::parallel(env)]
+    async fn test_session_update_to_event_tool_call_update_keeps_terminal_output_content() {
+        let update = serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "run-1",
+            "content": [{"type": "content", "content": {"type": "text", "text": "built ok\n"}}]
+        });
+
+        let Some(SessionEvent::ToolResult(result)) =
+            AcpBridge::session_update_to_event("test-session", &update)
+        else {
+            panic!("tool_call_update should map to a ToolResult");
+        };
+        assert_eq!(String::from_utf8_lossy(&result.tool_output), "built ok\n");
+        assert_eq!(String::from_utf8_lossy(&result.tool_execution_id), "run-1");
+    }
+
+    /// An agent request whose id equals the bridge's `session/prompt` id is a
+    /// request to answer, not the prompt's response; only the real response
+    /// (no `method`) ends the session.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_handle_agent_message_agent_request_id_does_not_match_prompt_response() {
+        let (store, session_id, temp_dir) = create_test_session().await;
+        let store: Arc<dyn SessionStore> = store;
+        let working_dir = temp_dir.path().to_path_buf();
+        let terminals = BridgeTerminals::new();
+        let mut sink = Command::new("sh")
+            .args(["-c", "cat > /dev/null"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn stdin sink");
+        let mut stdin_writer =
+            FramedWrite::new(sink.stdin.take().expect("sink stdin"), LinesCodec::new());
+        let mut next_id = 100;
+        let mut pending_requests = std::collections::HashMap::from([(3, "session/prompt".into())]);
+
+        let agent_request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "fs/read_text_file",
+            "params": {"sessionId": "agent", "path": "missing.txt"}
+        });
+        let keep_going = AcpBridge::handle_agent_message(
+            &agent_request.to_string(),
+            &session_id,
+            &working_dir,
+            &terminals,
+            &store,
+            &mut stdin_writer,
+            &mut next_id,
+            &mut pending_requests,
+        )
+        .await
+        .expect("handle agent request");
+        assert!(keep_going, "an agent request must not end the session");
+        assert!(
+            pending_requests.contains_key(&3),
+            "an agent request must not consume the pending session/prompt"
+        );
+
+        let prompt_response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {"stopReason": "end_turn"}
+        });
+        let keep_going = AcpBridge::handle_agent_message(
+            &prompt_response.to_string(),
+            &session_id,
+            &working_dir,
+            &terminals,
+            &store,
+            &mut stdin_writer,
+            &mut next_id,
+            &mut pending_requests,
+        )
+        .await
+        .expect("handle prompt response");
+        assert!(
+            !keep_going,
+            "the session/prompt response must end the session"
+        );
+    }
+
+    /// The ACP spec terminal methods are served in the session directory, so an
+    /// agent's `terminal/create` runs for real rather than failing as an
+    /// unknown method.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_handle_agent_request_acp_spec_terminal_methods_run_in_session_dir() {
+        let temp_dir = TempDir::new().unwrap();
+        let working_dir = temp_dir.path().to_path_buf();
+        let terminals = BridgeTerminals::new();
+
+        let created = AcpBridge::handle_agent_request(
+            "test-session",
+            "terminal/create",
+            serde_json::json!({
+                "sessionId": "test-session",
+                "command": "sh",
+                "args": ["-c", "printf 42 > answer.txt; echo done"]
+            }),
+            &working_dir,
+            &terminals,
+        )
+        .await
+        .expect("terminal/create");
+        let terminal_id = created["terminalId"].as_str().expect("terminalId").to_string();
+        let id = serde_json::json!({ "sessionId": "test-session", "terminalId": terminal_id });
+
+        let exit = AcpBridge::handle_agent_request(
+            "test-session",
+            "terminal/wait_for_exit",
+            id.clone(),
+            &working_dir,
+            &terminals,
+        )
+        .await
+        .expect("terminal/wait_for_exit");
+        assert_eq!(exit["exitCode"], 0);
+
+        let output = AcpBridge::handle_agent_request(
+            "test-session",
+            "terminal/output",
+            id.clone(),
+            &working_dir,
+            &terminals,
+        )
+        .await
+        .expect("terminal/output");
+        assert_eq!(output["output"], "done\n");
+        assert_eq!(output["exitStatus"]["exitCode"], 0);
+        assert_eq!(
+            std::fs::read_to_string(temp_dir.path().join("answer.txt")).unwrap(),
+            "42"
+        );
+
+        AcpBridge::handle_agent_request(
+            "test-session",
+            "terminal/release",
+            id,
+            &working_dir,
+            &terminals,
+        )
+        .await
+        .expect("terminal/release");
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_update_to_event_session_complete() {
         let update = serde_json::json!({
             "sessionUpdate": "session_complete"
@@ -1587,6 +1796,7 @@ mod tests {
             "readTextFile",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1612,6 +1822,7 @@ mod tests {
             "readTextFile",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1636,6 +1847,7 @@ mod tests {
             "writeTextFile",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1661,6 +1873,7 @@ mod tests {
             "writeTextFile",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1687,6 +1900,7 @@ mod tests {
             "createTerminal",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1719,6 +1933,7 @@ mod tests {
             "requestPermission",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1741,6 +1956,7 @@ mod tests {
             "unknownMethod",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1768,6 +1984,7 @@ mod tests {
             "fs/read_text_file",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1795,6 +2012,7 @@ mod tests {
             "fs/write_text_file",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 
@@ -1822,6 +2040,7 @@ mod tests {
             "fs/write_text_file",
             params,
             &temp_dir.path().to_path_buf(),
+            &BridgeTerminals::new(),
         )
         .await;
 

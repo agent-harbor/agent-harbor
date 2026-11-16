@@ -84,6 +84,26 @@ fn default_fork_margin_blocks() -> u32 {
     DEFAULT_FORK_MARGIN_BLOCKS
 }
 
+/// Whether `dir` is an absolute path without `.` or `..` segments: the one
+/// rule for a feed state directory, shared by [`ManagerFeedSpec::validated`]
+/// and the Manager host's launch setting.
+pub fn is_normal_state_dir(dir: &std::path::Path) -> bool {
+    // `Path::components` drops an interior or trailing `.`, so the segments
+    // are read from the text as well.
+    let plain_segments = dir
+        .to_string_lossy()
+        .split(['/', '\\'])
+        .all(|segment| segment != "." && segment != "..");
+    dir.is_absolute()
+        && plain_segments
+        && dir.components().all(|component| {
+            !matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+}
+
 /// Why a [`ManagerFeedSpec`] is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidManagerFeedSpec {
@@ -101,6 +121,15 @@ pub enum InvalidManagerFeedSpec {
 }
 
 impl ManagerFeedSpec {
+    /// Parse and validate a spec from its JSON text (the `--manager-feed`
+    /// launcher option); the error says what is wrong, without echoing the
+    /// text.
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let spec: Self = serde_json::from_str(raw)
+            .map_err(|error| format!("not a Manager feed spec: {error}"))?;
+        spec.validated().map_err(|error| error.to_string())
+    }
+
     /// Check the spec, and canonicalize the conversation to the lowercase
     /// hyphenated spelling Claude Code sends in `X-Claude-Code-Session-Id`.
     pub fn validated(mut self) -> Result<Self, InvalidManagerFeedSpec> {
@@ -109,14 +138,7 @@ impl ManagerFeedSpec {
                 InvalidManagerFeedSpec::Conversation(self.baseline_conversation.clone())
             })?;
         self.baseline_conversation = conversation.hyphenated().to_string();
-        let normal = self.state_dir.is_absolute()
-            && self.state_dir.components().all(|component| {
-                !matches!(
-                    component,
-                    std::path::Component::CurDir | std::path::Component::ParentDir
-                )
-            });
-        if !normal {
+        if !is_normal_state_dir(&self.state_dir) {
             return Err(InvalidManagerFeedSpec::StateDir(self.state_dir));
         }
         if self.fork_margin_blocks >= ANTHROPIC_CACHE_LOOKBACK_BLOCKS {
@@ -186,5 +208,39 @@ mod tests {
         assert_eq!(parsed.fork_margin_blocks, DEFAULT_FORK_MARGIN_BLOCKS);
         assert_eq!(parsed.uncached_budget_blocks(), 15);
         assert!(!parsed.never_warm);
+    }
+
+    #[test]
+    fn a_spec_arrives_as_json_validated_and_canonical() {
+        let spec = ManagerFeedSpec::from_json(
+            r#"{"role":"baseline","baseline_conversation":"6F9A1C2E-1111-4222-8333-944455556666","state_dir":"/tmp/feed"}"#,
+        )
+        .expect("valid");
+        assert_eq!(
+            spec.baseline_conversation,
+            "6f9a1c2e-1111-4222-8333-944455556666"
+        );
+        assert!(ManagerFeedSpec::from_json("{").is_err());
+        assert!(
+            ManagerFeedSpec::from_json(
+                r#"{"role":"fork","baseline_conversation":"x","state_dir":"/tmp/feed"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_state_dir_refuses_dot_segments_anywhere() {
+        let id = "6f9a1c2e-1111-4222-8333-944455556666";
+        for dir in [
+            "/tmp/./feed",
+            "/tmp/feed/.",
+            "/./tmp",
+            "/tmp/feed/..",
+            "/tmp/../x",
+        ] {
+            assert!(spec(id, dir).validated().is_err(), "{dir}");
+        }
+        assert!(spec(id, "/tmp/feed.d/.hidden").validated().is_ok());
     }
 }

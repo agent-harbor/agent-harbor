@@ -21,10 +21,13 @@
 //! |---|---|---|
 //! | Claude Code | `native` | installed in `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`; `claude --resume <id>` |
 //! | Codex | `native` | installed in `$CODEX_HOME/sessions/…/rollout-…-<thread>.jsonl`; `codex resume <thread>` |
-//! | goose, opencode, Gemini CLI, Qwen Code, Grok Build | `structured_context` | the agent's own session file (its prior turns and tool results, structured), written to a file the caller names; nothing is installed |
+//! | Grok Build | `native` | installed in `$GROK_HOME/sessions/<encoded cwd>/<id>/`, with its row in the shared search index ([`crate::grok_session::GrokSessionStore`]); `grok --resume <id>` |
+//! | goose, opencode, Gemini CLI, Qwen Code | `structured_context` | the agent's own session file (its prior turns and tool results, structured), written to a file the caller names; nothing is installed |
 //!
 //! `native` means Agent Harbor constructs the target-native session in the
-//! agent's own store, so the agent resumes it by ID. `structured_context`
+//! agent's own store, under a fresh native ID, so the agent resumes it by ID.
+//! Grok Build's import is installed by the operator's provisional decision of
+//! 2026-11-15 (`specs/Agent-Session-Supervision.md` §7.3). `structured_context`
 //! means the history is handed over as the agent's own structured prior turns
 //! and tool results, in its session format, without placing it in the
 //! agent's store: goose and opencode keep one database for every session,
@@ -311,8 +314,8 @@ mod tests {
     use super::*;
 
     /// The table of the module documentation, which
-    /// `specs/Agent-Session-Supervision.md` §7.3 states: Claude Code and Codex
-    /// are `native` and installed; the other writer agents are
+    /// `specs/Agent-Session-Supervision.md` §7.3 states: Claude Code, Codex
+    /// and Grok Build are `native` and installed; the other writer agents are
     /// `structured_context` and not installed; agy and the read-only formats
     /// have none.
     #[test]
@@ -338,10 +341,11 @@ mod tests {
             assert!(!capability.installs_in_native_store, "{agent:?}");
         }
         #[cfg(feature = "grok-build")]
-        assert_eq!(
-            ahr_import_capability(&AgentType::Grok).map(|c| c.mode),
-            Some(AhrImportMode::StructuredContext)
-        );
+        {
+            let grok = ahr_import_capability(&AgentType::Grok).expect("grok");
+            assert_eq!(grok.mode, AhrImportMode::Native);
+            assert!(grok.installs_in_native_store);
+        }
         #[cfg(not(feature = "grok-build"))]
         assert_eq!(ahr_import_capability(&AgentType::Grok), None);
         for agent in [

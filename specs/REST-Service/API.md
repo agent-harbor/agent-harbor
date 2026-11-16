@@ -2224,7 +2224,7 @@ A stop or cancel is honoured at every point of a session's launch, not only once
 
 The release of a provisioned workspace does not depend on the memory of the executor that provisioned it. The executor records the workspace's cleanup token on the session record, in the same write that records the workspace's mount path and before the agent starts (a hand-over to a continuation moves it; a successful release clears it), so a stop or cancel that reaches the server after it restarted still releases the workspace. On start the executor reconciles the records: it finishes the release of every session already `stopped` or `cancelled` whose record still holds a token — a release the restart interrupted — and keeps every other session's token, so a `completed` or `failed` session keeps its workspace across a restart, as it does without one, until a stop or cancel.
 
-Stopping or cancelling a running session ends every process of its launch, the agent included, whether or not the agent is responsive. An ACP agent leads a process group of its own (its ACP client starts it so, because agent wrappers reparent their payloads), which the signals that end its launch do not reach: the executor's retirement of the launch's process group, the recorder's termination of its terminal's process group and the terminal's hang-up all stop at the ACP client. So an ACP client told to terminate (`SIGTERM`, `SIGHUP` or `SIGINT`) first retires its agent's process group, `SIGTERM` to the group, up to one second for the agent to exit and then `SIGKILL` to the group, and only then exits by that signal. An agent that is busy in a tool call or a streaming response, never reads its closed input, or ignores `SIGTERM`, therefore stops with its session. A process that leaves the agent's group (`setsid`, `setpgid`) is outside this guarantee. On Windows the launch runs in a Job object, which the agent inherits, and retiring the launch retires the Job.
+Stopping or cancelling a running session ends every process of its launch, the agent included, whether or not the agent is responsive. An ACP agent leads a process group of its own (its ACP client starts it so, because agent wrappers reparent their payloads), which the signals that end its launch do not reach: the executor's retirement of the launch's process group, the recorder's termination of its terminal's process group and the terminal's hang-up all stop at the ACP client. So an ACP client told to terminate (`SIGTERM`, `SIGHUP` or `SIGINT`) first retires its agent's process group, `SIGTERM` to the group, up to one second for the agent to exit and then `SIGKILL` to the group, and only then exits by that signal. An agent that is busy in a tool call or a streaming response, never reads its closed input, or ignores `SIGTERM`, therefore stops with its session. A process that leaves the agent's group (`setsid`, `setpgid`) is outside this guarantee. On Windows the launch runs in a Job object, which the agent inherits, and retiring the launch retires the Job. An ACP server (the access point) is not an ACP client in this sense; it retires the adapter processes it pools by this escalation, preceded by the closing of the adapter's input and a grace for it, on its own stops, when an adapter goes idle and when it is killed, as [ACP.md § Adapter Process Lifetime](../ACP.md#adapter-process-lifetime) specifies.
 
 Request body (pause):
 
@@ -2586,6 +2586,17 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   SQLite and PostgreSQL alike), never the workspace file, which the requesting
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
+- ☐ **Capabilities (proposed, approval pending, 2026-11-16).** A held call
+  needs one capability, which the server selects from the rule in its own
+  Extension store and the trusted option values (a `capability` in the request
+  is ignored). The `Proposal` gains `capability`, `capability_selection` and
+  `routing.chain_key`, and keeps `approval_category` as the capability's
+  bundle. A person who holds the capability decides it. A session's capability
+  grant of a `draft` capability settles it, and the answer is then
+  `proposal_granted` with `grant_id` and `runs_at`, carrying the tool's result
+  when the cancel window is `0`. `GET /api/v1/proposals` gains `?capability=`,
+  and a new read-only `GET /api/v1/capabilities` serves the registry. See
+  [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Send Prompt to Existing Session
 
