@@ -107,10 +107,6 @@ const NATIVE_ID_RESUME_MATRIX_SOURCE: &str = "tests/e2e-tests/acp-client-runs-sc
      session it created against the mocked LLM, beside a decoy session; the first resumed \
      request carries the prior turn)";
 
-/// The disposition of a native-id entry whose cell has not passed yet.
-const NATIVE_ID_CELL_NOT_PASSED: &str = "the native-id cell of \
-     test_session_supervision_native_resume_history_matrix has not passed on this version";
-
 /// A native entry for exactly the dev-shell `version` of an agent Agent
 /// Harbor writes no session for ([`Registry::native_id_resume_software`]):
 /// [`version_entry`] with the native-id cell as its source instead of the
@@ -1134,10 +1130,13 @@ fn build_entries() -> Vec<RecoveryCapability> {
         goose_native_1_50_1(),
         acp_entry(AgentSoftware::Goose, "goose acp"),
         grok_native(),
+        grok_native_0_2_82(),
         acp_entry(AgentSoftware::Grok, "grok agent stdio"),
         amp_native(),
         muse_native(),
+        muse_native_1_4_14(),
         antigravity_cli_native(),
+        antigravity_cli_native_1_2_3(),
         gui_entry(
             AgentSoftware::Antigravity,
             "specs/3rd-Party-Agents/AntiGravity.md § Session continuation (GUI conversations \
@@ -1719,15 +1718,20 @@ fn cursor_cli_native() -> RecoveryCapability {
 
 /// Cursor Agent CLI 2026.09.28 (`2026.09.28-64d2043`, read as 2026.9.28),
 /// the dev shell's: native-id resume only (operator decision 2026-11-15,
-/// SS-9).
+/// SS-9). The classification's recipe, `cursor-agent --resume <id>`, proven
+/// by the native-id cell of the native resume history matrix once the mocked
+/// Cursor endpoint serves the conversation state Cursor's protocol carries
+/// (M2 P7, 2026-11-15). r1 (M2 P6) was the same entry, `Unproven` until the
+/// cell passed; a launch that probed 2026.9.28 recorded it, so r1 migrates
+/// to r2 by an explicit pair.
 fn cursor_cli_native_2026_9_28() -> RecoveryCapability {
-    native_id_version_entry(
+    let mut entry = native_id_version_entry(
         cursor_cli_native(),
         "2026.9.28",
-        TestDisposition::Unproven {
-            reason: s(NATIVE_ID_CELL_NOT_PASSED),
-        },
-    )
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.revision = 2;
+    entry
 }
 
 fn goose_native() -> RecoveryCapability {
@@ -1859,10 +1863,15 @@ fn grok_native() -> RecoveryCapability {
         tested_versions: declared("1.0.70 (lab)"),
     };
     entry.probe = version_probe("grok");
-    // ah-agents ahr_import.rs offers it only with the `grok-build` feature.
+    // `set_ahr_import` below made r1 into r2 (2026-11-13, M2 P3). M2 P7
+    // (2026-11-15) made the import `native`: it installs the session in
+    // `$GROK_HOME` (operator decision, provisional; §7.3), so the entry
+    // starts at 2 and is r3. ah-agents ahr_import.rs offers the import only
+    // with the `grok-build` feature.
+    entry.revision = 2;
     set_ahr_import(
         &mut entry,
-        AhrImportMode::StructuredContext,
+        AhrImportMode::Native,
         declared(
             "compacts manually and automatically: /compact, with compaction_checkpoints/ (specs/3rd-Party-Agents/Grok-Build.md § Checkpointing)",
         ),
@@ -1874,6 +1883,28 @@ fn grok_native() -> RecoveryCapability {
             "specs/3rd-Party-Agents/Grok-Build.md § Session continuation, § Live-upgrade declaration",
         ),
     ];
+    entry
+}
+
+/// Grok Build 0.2.82 (`grok 0.2.82 (6d0b07d2de)`), the dev shell's: the
+/// classification's identity, `--resume <id>` recipe and native AHR import,
+/// which the native resume history matrix proves on 0.2.82 (the production
+/// import installs the session in `$GROK_HOME`, and the real binary resumes
+/// it). What the lab measured on 1.0.70 only (the wake evidence and the
+/// live-upgrade re-arm and resume behaviour) is not measured on 0.2.82.
+fn grok_native_0_2_82() -> RecoveryCapability {
+    let mut entry = version_entry(
+        grok_native(),
+        "0.2.82",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 1.0.70 only; unmeasured on 0.2.82");
+    let declaration = &mut entry.live_upgrade;
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions =
+        declared("0.2.82 (native resume by test_session_supervision_native_resume_history_matrix)");
     entry
 }
 
@@ -1984,6 +2015,28 @@ fn muse_native() -> RecoveryCapability {
     entry
 }
 
+/// Muse Code 1.4.14 (`Muse Code 1.4.14 (1.4.14-R7309.1)`), the dev shell's:
+/// native-id resume only (no AHR import, §7.3). The classification's recipe,
+/// `muse … resume <id>` (the TUI, which takes the prompt from the terminal),
+/// measured on 1.4.14 and proven by the native-id cell of the native resume
+/// history matrix (2026-11-15). The agent's spec carries no live-upgrade
+/// declaration. The dev shell does not pin Muse Code, so the cell ran the
+/// host profile's binary; the entry's sources say so.
+fn muse_native_1_4_14() -> RecoveryCapability {
+    let mut entry = native_id_version_entry(
+        muse_native(),
+        "1.4.14",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.sources.push(s(
+        "binary provenance: the agent-harbor dev shell pins no Muse Code; the native-id cell \
+         ran the first `muse` on PATH, Muse Code 1.4.14 (1.4.14-R7309.1) from the host user's \
+         Nix profile (issues/2026-11-16-muse-code-is-not-in-the-dev-shell-so-the-resume-matrix-\
+         runs-whatever-muse-the-host-has.org)",
+    ));
+    entry
+}
+
 fn antigravity_cli_native() -> RecoveryCapability {
     let software = AgentSoftware::AntiGravity;
     let mut entry = base(
@@ -2056,6 +2109,34 @@ fn antigravity_cli_native() -> RecoveryCapability {
         s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("ah-agents antigravity.rs launcher (--model, --dangerously-skip-permissions)"),
     ];
+    entry
+}
+
+/// AntiGravity CLI 1.2.3 (`agy --version` prints `1.2.3`), the dev shell's:
+/// native-id resume only (agy resumes only its own `conversations/<id>.db`,
+/// so there is no AHR import, §7.3). The classification's recipe,
+/// `agy --conversation=<id>`, measured on 1.2.3 and proven by the native-id
+/// cell of the native resume history matrix (2026-11-15). What the lab
+/// measured on 1.3.5 only (the wake evidence, and the live-upgrade quit,
+/// watcher classes, re-arm, resume behaviour and quirks) is not measured on
+/// 1.2.3.
+fn antigravity_cli_native_1_2_3() -> RecoveryCapability {
+    let mut entry = native_id_version_entry(
+        antigravity_cli_native(),
+        "1.2.3",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 1.3.5 only; unmeasured on 1.2.3");
+    let declaration = &mut entry.live_upgrade;
+    declaration.quit = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.watcher_classes = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.quirks = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions = declared(
+        "1.2.3 (native-id resume by test_session_supervision_native_resume_history_matrix)",
+    );
     entry
 }
 

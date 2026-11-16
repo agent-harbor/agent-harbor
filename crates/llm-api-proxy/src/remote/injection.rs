@@ -128,7 +128,7 @@ use futures::future::BoxFuture;
 use super::capture::{AccountEventLine, CaptureSession, CaptureSessionRequest, CaptureSessions};
 use super::selection::{
     BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
-    SelectionSettings, candidate_order_explained, replay_bound,
+    SelectionSettings, candidate_order_admitted, candidate_order_explained, replay_bound,
 };
 use super::switch_coordinator::{PassOnCause, SwitchReason};
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
@@ -1086,6 +1086,23 @@ pub enum InjectionError {
         /// The account name.
         account: String,
     },
+    /// No account passes the five-hour admission gate for a non-interactive
+    /// opening (`specs/Remote-LLM-Proxy-Account-Selection.md` step 4,
+    /// `specs/Credentials-Management.md` § Five-hour admission): answered
+    /// `409 remote_proxy_admission_deferred` with `retry_after_ms` and
+    /// `cause`, which the device's scheduler treats as `Wait`.
+    #[error(
+        "no {agent} account of the proxy host can take another session without hitting its \
+         five-hour limit; retry in {retry_after_ms} ms"
+    )]
+    AdmissionDeferred {
+        /// The agent's CLI name.
+        agent: String,
+        /// When an account would admit the session, milliseconds from now.
+        retry_after_ms: u64,
+        /// Why (`five_hour_admission`).
+        cause: &'static str,
+    },
     /// The session's repository LLM policy permits no account of the proxy
     /// host for the agent, or not the named one (decision Q36). The message
     /// starts with `disjoint-repository-llm-policy` and names the governed
@@ -1175,6 +1192,10 @@ impl InjectionError {
     ///   may find cured.
     pub fn http_status(&self) -> u16 {
         match self {
+            // `409 Conflict`: the opening conflicts with the accounts'
+            // current five-hour state, and a retry after `retry_after_ms` is a
+            // fresh test (`#mas-placement` § Opening protocol).
+            Self::AdmissionDeferred { .. } => 409,
             Self::HeldRefreshUnavailable { .. }
             | Self::GoogleRefreshUnavailable { .. }
             | Self::CursorExchangeUnavailable { .. } => 503,
@@ -1228,6 +1249,7 @@ impl InjectionError {
             Self::CredentialStoreUnavailable
                 | Self::PolicyRefused { .. }
                 | Self::NoInjectionRule { .. }
+                | Self::AdmissionDeferred { .. }
                 | Self::NoAccount { .. }
                 | Self::BoundAccountLost { .. }
                 | Self::InterventionNotRecorded { .. }
@@ -1246,13 +1268,36 @@ impl InjectionError {
             | Self::CursorExchangeUnavailable {
                 retry_after_secs, ..
             } => Some((*retry_after_secs).max(1)),
+            // Rounded up: a retry at once is deferred again.
+            Self::AdmissionDeferred { retry_after_ms, .. } => {
+                Some(retry_after_ms.div_ceil(1_000).max(1))
+            }
             _ => None,
         }
     }
 
-    /// The JSON body `{"error": "<code>", "message": "..."}` of the refusal.
+    /// The `retry_after_ms` and `cause` of a deferral, which its answer
+    /// carries beside the code (`409 remote_proxy_admission_deferred`).
+    pub fn deferral(&self) -> Option<(u64, &'static str)> {
+        match self {
+            Self::AdmissionDeferred {
+                retry_after_ms,
+                cause,
+                ..
+            } => Some((*retry_after_ms, cause)),
+            _ => None,
+        }
+    }
+
+    /// The JSON body `{"error": "<code>", "message": "..."}` of the refusal,
+    /// with `retry_after_ms` and `cause` for a deferral.
     pub fn json_body(&self) -> String {
-        serde_json::json!({ "error": self.code(), "message": self.to_string() }).to_string()
+        let mut body = serde_json::json!({ "error": self.code(), "message": self.to_string() });
+        if let Some((retry_after_ms, cause)) = self.deferral() {
+            body["retry_after_ms"] = retry_after_ms.into();
+            body["cause"] = cause.into();
+        }
+        body.to_string()
     }
 
     /// The stable, machine-readable code of the refusal.
@@ -1287,9 +1332,14 @@ impl InjectionError {
             Self::PolicyRefused { .. } => {
                 ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE
             }
+            Self::AdmissionDeferred { .. } => ADMISSION_DEFERRED,
         }
     }
 }
+
+/// The code of a non-interactive opening no account admits
+/// ([`InjectionError::AdmissionDeferred`]).
+pub const ADMISSION_DEFERRED: &str = "remote_proxy_admission_deferred";
 
 /// What one account choice asks the proxy host for
 /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Which account a session
@@ -1317,6 +1367,10 @@ pub struct SelectionRequest {
     /// A runtime switch: alternates only (no affinity, no load fallback,
     /// never a limited account).
     pub alternates_only: bool,
+    /// The opening's launch class (`launch_class` of the capture-session
+    /// request; interactive when absent): what happens when no account
+    /// passes the five-hour admission gate.
+    pub launch_class: ah_credentials::LaunchClass,
 }
 
 impl SelectionRequest {
@@ -1332,6 +1386,7 @@ impl SelectionRequest {
             live: super::selection::LiveBindings::new(),
             exclude: Vec::new(),
             alternates_only: false,
+            launch_class: ah_credentials::LaunchClass::Interactive,
         }
     }
 }
@@ -1468,6 +1523,12 @@ pub struct RegistryCredentialSource {
     held: Option<Arc<HeldLogins>>,
     google: Option<Arc<GoogleLogins>>,
     cursor: Option<Arc<CursorExchanges>>,
+    /// `C-hat` of each account's 5-hour window by account name, for windows
+    /// that report only a used percentage
+    /// ([`ah_credentials::AdmissionInputs::calibrated_capacity`]). Empty: no
+    /// calibration exists, so such a window is gated in percentage points
+    /// (capacity 100, the operator's ruling of 2026-11-15).
+    five_hour_capacity: Arc<std::collections::HashMap<String, f64>>,
 }
 
 impl RegistryCredentialSource {
@@ -1499,7 +1560,21 @@ impl RegistryCredentialSource {
             held,
             google,
             cursor,
+            five_hour_capacity: Arc::default(),
         }
+    }
+
+    /// Admission reads `capacities` (account name to `C-hat`, in the
+    /// account's units) as the calibrated capacity of the accounts' 5-hour
+    /// windows, in place of the capacity 100 (percentage points) a
+    /// percent-only window is otherwise gated with
+    /// (`specs/Credentials-Management.md` § Five-hour admission, "Inputs").
+    pub fn with_five_hour_capacity(
+        mut self,
+        capacities: std::collections::HashMap<String, f64>,
+    ) -> Self {
+        self.five_hour_capacity = Arc::new(capacities);
+        self
     }
 
     /// Refresh held logins through `endpoints` (for example with the token
@@ -1622,7 +1697,7 @@ impl RegistryCredentialSource {
         book: &LimitBook,
     ) -> Result<SelectedCredential, InjectionError> {
         let agent = request.agent;
-        let (config, order) = match self.ranked(request, book).await? {
+        let (config, order) = match self.ranked(request, book, true).await? {
             Ranked::Named { config, account } => {
                 // A named account is ranked by nobody, but its weekly window
                 // is still the one the binding metric buckets by.
@@ -1674,7 +1749,9 @@ impl RegistryCredentialSource {
             policy: request.policy.clone(),
             ..SelectionRequest::unnamed(request.agent)
         };
-        match self.ranked(&unnamed, book).await? {
+        // Every account the session may use, whatever the gate says now: the
+        // wait-out's earliest release reads them all.
+        match self.ranked(&unnamed, book, false).await? {
             Ranked::Order { order, .. } => {
                 Ok(order.into_iter().map(|(account, _)| (account.agent, account.name)).collect())
             }
@@ -1684,10 +1761,15 @@ impl RegistryCredentialSource {
 
     /// The named account of `request` (checked against the policy), else the
     /// accounts [`super::selection::candidate_order`] ranks for it, in order.
+    /// With `gated` the scored selection passes the five-hour admission
+    /// stage ([`super::selection::candidate_order_admitted`]), the closed-state
+    /// rows it leaves are kept in `book`, and a non-interactive opening that
+    /// nothing admits is [`InjectionError::AdmissionDeferred`].
     async fn ranked(
         &self,
         request: &SelectionRequest,
         book: &LimitBook,
+        gated: bool,
     ) -> Result<Ranked, InjectionError> {
         let agent = request.agent;
         let config = self.config_or_unavailable()?;
@@ -1798,7 +1880,7 @@ impl RegistryCredentialSource {
         // (`MAS-AREQ7`); the per-account targets reach the candidates through
         // `overdue`.
         let weights = settings.weights_for(&agent);
-        let order = candidate_order_explained(&OrderInputs {
+        let inputs = OrderInputs {
             agent,
             accounts: &agent_accounts,
             policy: policy.as_ref(),
@@ -1815,8 +1897,40 @@ impl RegistryCredentialSource {
             overdue: &settings.overdue,
             rotation: &rotation,
             now,
-        })
-        .map_err(|error| policy_error(error.to_string()))?;
+        };
+        let order = if gated {
+            let admission = ah_credentials::AdmissionInputs {
+                gate_states: book.gate_states(
+                    agent_accounts.iter().map(|account| (account.agent, account.name.as_str())),
+                ),
+                // A percent-only window is gated in points (C-hat = 100, the
+                // operator's ruling of 2026-11-15); a capacity this source was
+                // given replaces that (none in production).
+                calibrated_capacity: (*self.five_hour_capacity).clone(),
+                // No `burn_hint` is read yet: the candidate is rung 4.
+                candidate: None,
+                // While an account's gate is unavailable the shipped cap of 2
+                // bounds the configured one (`OD-10`, the manager's decision
+                // of 2026-11-15): an account without admission is not widened.
+                no_telemetry_cap: Some(ah_credentials::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
+                ..ah_credentials::AdmissionInputs::new(request.launch_class)
+            };
+            let admitted = candidate_order_admitted(&inputs, &admission)
+                .map_err(|error| policy_error(error.to_string()))?;
+            book.store_gate_states(&admitted.gate_states, |name| {
+                agent_accounts.iter().find(|account| account.name == name).map(|a| a.agent)
+            });
+            if let Some(wait) = admitted.deferred {
+                return Err(InjectionError::AdmissionDeferred {
+                    agent: agent.cli_arg().to_string(),
+                    retry_after_ms: u64::try_from(wait.retry_after_ms).unwrap_or(1).max(1),
+                    cause: wait.cause,
+                });
+            }
+            admitted.ranked
+        } else {
+            candidate_order_explained(&inputs).map_err(|error| policy_error(error.to_string()))?
+        };
         let order = order
             .into_iter()
             .filter_map(|ranked| {
@@ -2728,6 +2842,7 @@ impl RemoteAccounts {
             live: self.sessions.live_bindings(chrono::Utc::now()),
             exclude: Vec::new(),
             alternates_only: false,
+            launch_class: request.launch_class.unwrap_or(ah_credentials::LaunchClass::Interactive),
         };
         self.source.select(&selection, &self.book).await
     }
@@ -3934,6 +4049,13 @@ impl UpstreamRequestHooks for ConnectionInjection {
     /// records its conversation's account (decision Q119).
     fn manager_feed(&self) -> Option<Arc<crate::manager_feed::FeedStage>> {
         self.session.manager_feed()
+    }
+
+    /// The capture session's prefix-normalization stage: in fleet mode this
+    /// proxy's interception rewrites a Manager fork's prefix details
+    /// (`specs/Active-Proxy.md` § "Prefix normalization (Manager forks)").
+    fn prefix_normalization(&self) -> Option<Arc<crate::prefix_normalization::PrefixNormalizer>> {
+        self.session.prefix_normalization()
     }
 
     /// Step 4 of the shim's sequence, once per request the agent sent (never

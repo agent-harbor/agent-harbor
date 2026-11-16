@@ -83,10 +83,14 @@ impl Drop for ReleaseStub {
 
 /// The stand-in `ah`: it records its start time, environment, argv and pid,
 /// then waits for `go` in its own directory. The pid file is written last, so
-/// its presence means the other records are complete.
+/// its presence means the other records are complete. Asked
+/// `--print-launch-secret-needs` (the executor asks when the server holds a
+/// launch secret), it answers at once that nothing is needed, as a real `ah`
+/// with no credential-bearing or paid Extension does, rather than recording
+/// the question as the launch and waiting out the executor's bound.
 ///
 /// `ah branch create --json ...` (the workspace provisioning the executor runs
-/// before it launches an isolated session) is the one other invocation it
+/// before it launches an isolated session) is the other invocation it
 /// serves: it records its argv in `branch-create-args`, fails when the test
 /// created `fail-branch-create`, and otherwise really creates a git worktree
 /// of `--cwd` under `worktrees/<--branch-id>` and prints the
@@ -104,6 +108,11 @@ fn gated_recording_ah(dir: &Path) -> anyhow::Result<PathBuf> {
         &script,
         "#!/bin/sh\n\
          dir=\"$(dirname \"$0\")\"\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = --print-launch-secret-needs ]; then\n\
+             echo '{\"vault_passphrase\":false,\"platform_token\":false}'; exit 0\n\
+           fi\n\
+         done\n\
          if [ \"$1\" = branch ] && [ \"$2\" = create ]; then\n\
            printf '%s\\n' \"$@\" > \"$dir/branch-create-args\"\n\
            if [ -e \"$dir/fail-branch-create\" ]; then echo 'injected branch create failure' >&2; exit 1; fi\n\
@@ -1379,5 +1388,130 @@ async fn test_session_supervision_rest_launch_records_probed_capability() -> any
             "{name}: the launch proceeds"
         );
     }
+    Ok(())
+}
+
+/// The launch secrets (`ah_proc_contain::launch_secrets`) go through the managed
+/// launch: a launch that needs the vault passphrase gets it on its descriptor,
+/// and neither the value nor the descriptor's variable reaches the durable
+/// supervision record, whose capsule is projected before the descriptor exists.
+///
+/// The stand-in `ah` (a shell script, for the reason the module comment gives)
+/// also answers the executor's `--print-launch-secret-needs` question: it says
+/// the launch needs the passphrase, as a real `ah` does for an effective set
+/// that declares credentials. As the launcher it copies what it reads on
+/// `AH_LAUNCH_SECRETS_FD`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_hands_over_its_secrets_outside_the_capsule()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    const PLANTED_PASSPHRASE: &str = "planted-vault-passphrase-3f8e2d1c9b7a";
+    let _restore = EnvRestore::take(&[
+        "AH_VAULT_PASSPHRASE",
+        "AH_VAULT_PASSPHRASE_FILE",
+        "AH_PLATFORM_TOKEN",
+        "CREDENTIALS_DIRECTORY",
+    ]);
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    // SAFETY: `serial(env)`; restored by `_restore`.
+    unsafe {
+        std::env::set_var("AH_VAULT_PASSPHRASE", PLANTED_PASSPHRASE);
+        std::env::remove_var("AH_VAULT_PASSPHRASE_FILE");
+        std::env::remove_var("AH_PLATFORM_TOKEN");
+        std::env::remove_var("CREDENTIALS_DIRECTORY");
+    }
+    let dir = fixture.launcher_dir.path();
+    std::fs::write(
+        dir.join("ah"),
+        "#!/bin/sh\n\
+         dir=\"$(dirname \"$0\")\"\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = --print-launch-secret-needs ]; then\n\
+             echo '{\"vault_passphrase\":true,\"platform_token\":false}'; exit 0\n\
+           fi\n\
+         done\n\
+         env > \"$dir/env\"\n\
+         if [ -n \"$AH_LAUNCH_SECRETS_FD\" ]; then eval \"cat <&$AH_LAUNCH_SECRETS_FD\" > \"$dir/handed\"; fi\n\
+         echo \"$$\" > \"$dir/pid.partial\" && mv \"$dir/pid.partial\" \"$dir/pid\"\n\
+         while [ ! -e \"$dir/go\" ]; do sleep 0.05; done\n",
+    )?;
+    std::fs::set_permissions(dir.join("ah"), std::fs::Permissions::from_mode(0o755))?;
+
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(dir).await?;
+
+    let child_env = std::fs::read_to_string(dir.join("env"))?;
+    assert!(
+        child_env.contains("AH_LAUNCH_SECRETS_FD="),
+        "vacuity guard: the launch needed something and was given a descriptor\n{child_env}"
+    );
+    let handed = std::fs::read_to_string(dir.join("handed")).unwrap_or_default();
+    assert!(
+        handed.contains(PLANTED_PASSPHRASE),
+        "the managed launch hands the passphrase over on its descriptor: {handed:?}"
+    );
+    assert!(
+        !child_env.contains(PLANTED_PASSPHRASE) && !child_env.contains("AH_VAULT_PASSPHRASE="),
+        "the passphrase is not in the launcher's environment"
+    );
+    let persisted = fixture.persisted_text(&session_id).await?;
+    assert!(
+        !persisted.contains(PLANTED_PASSPHRASE),
+        "a handed-over secret reached the durable supervision record"
+    );
+    assert!(
+        !persisted.contains("AH_LAUNCH_SECRETS_FD"),
+        "the descriptor's variable is set on the process only, after the capsule: {persisted}"
+    );
+    Ok(())
+}
+
+/// The capability probe of a managed launch runs the agent's binary from the
+/// server, before the launch exists, so it removes what the launch removes:
+/// a server secret set in the server's environment never reaches the probed
+/// binary. The stand-in `claude` (the launch's `AH_CLAUDE_BINARY`) records its
+/// environment and answers a version in the tested range.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_probes_its_agent_without_the_servers_secrets()
+-> anyhow::Result<()> {
+    const PLANTED_PASSPHRASE: &str = "planted-vault-passphrase-6a1c0e9f4d2b";
+    let _restore = EnvRestore::take(&["AH_VAULT_PASSPHRASE"]);
+    let agents = tempfile::tempdir()?;
+    let probed_env = agents.path().join("probed-env");
+    let binary = agents.path().join("claude");
+    ah_test_process_tree::write_executable(
+        &binary,
+        format!(
+            "#!/bin/sh\nenv > '{}'\necho '2.1.312 (Claude Code)'\n",
+            probed_env.display()
+        ),
+    )?;
+    let fixture = LaunchFixture::new(vec![(
+        "AH_CLAUDE_BINARY".to_string(),
+        binary.display().to_string(),
+    )])
+    .await?;
+    // SAFETY: `serial(env)`; restored by `_restore`.
+    unsafe { std::env::set_var("AH_VAULT_PASSPHRASE", PLANTED_PASSPHRASE) };
+
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let probed = std::fs::read_to_string(&probed_env)
+        .map_err(|error| anyhow::anyhow!("vacuity guard: the probe ran the binary: {error}"))?;
+    assert!(
+        probed.contains("AH_CLAUDE_BINARY="),
+        "vacuity guard: the probe ran in the launch's environment\n{probed}"
+    );
+    assert!(
+        !probed.contains(PLANTED_PASSPHRASE) && !probed.contains("AH_VAULT_PASSPHRASE="),
+        "the capability probe inherited the server's vault passphrase"
+    );
     Ok(())
 }

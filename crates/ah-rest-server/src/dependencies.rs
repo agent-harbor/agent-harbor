@@ -2111,6 +2111,16 @@ async fn validate_real_hosted_session_delivery_posture(
     for (tenant_table, request_privileges, request_sequence_privileges) in
         REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES
     {
+        // The executor gateway's compute-order definers read and update the
+        // approval requests as the schema owner.
+        let access = if tenant_table == "login_requests" {
+            RelationAccess {
+                owner: Some(LOGIN_REQUESTS_OWNER_ACCESS),
+                worker: None,
+            }
+        } else {
+            RelationAccess::default()
+        };
         validate_real_hosted_signed_request_tenant_relation(
             pool,
             names,
@@ -2118,7 +2128,7 @@ async fn validate_real_hosted_session_delivery_posture(
             TenantRelation::keyed_by_org_id(tenant_table),
             request_privileges,
             request_sequence_privileges,
-            RelationAccess::default(),
+            access,
         )
         .await?;
     }
@@ -2187,6 +2197,7 @@ async fn validate_real_hosted_session_delivery_posture(
                 policy_using: &ledger_policy_using,
                 table_privileges: "SELECT",
                 column_privileges: "",
+                update_policy: None,
             }),
             worker: None,
         },
@@ -2886,8 +2897,9 @@ const REAL_HOSTED_COMMANDS_GATEWAY_PRIVILEGES: &str = "DELETE,SELECT";
 ///   platform audits), exactly the gateway's own constant-true policy applies
 ///   to it, and it holds exactly SELECT, DELETE and UPDATE of the
 ///   claim/result columns;
-/// * the presence resolver's SECURITY DEFINER hardening, and the gateway's
-///   session-placement predicate's (executable by the gateway alone).
+/// * the presence resolver's SECURITY DEFINER hardening, and that of the
+///   gateway's session-placement predicate and compute-order listing and
+///   match recorder (each executable by the gateway alone).
 ///
 /// A drift here could let one organization read or forge another's executor
 /// enrollment or connection routing, or leave the gateway unable to run. The
@@ -3191,6 +3203,43 @@ async fn validate_real_hosted_executor_gateway_control_plane(
         gateway_role,
         &[names.request.as_str(), delivery_worker_role],
     )
+    .await?;
+
+    // The gateway's compute-order definers (AQ8): the same hardening,
+    // executable by the gateway login alone.
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "executor-gateway compute-order listing",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION,
+            arguments: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENTS,
+            result: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_RESULT,
+            search_path: ah_local_db::HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_BODY,
+            language: "sql",
+            volatility: "s",
+        },
+        gateway_role,
+        &[names.request.as_str(), delivery_worker_role],
+    )
+    .await?;
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "executor-gateway compute-order match recorder",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION,
+            arguments: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENTS,
+            result: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_RESULT,
+            search_path: ah_local_db::HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_BODY,
+            language: "plpgsql",
+            volatility: "v",
+        },
+        gateway_role,
+        &[names.request.as_str(), delivery_worker_role],
+    )
     .await
 }
 
@@ -3340,6 +3389,9 @@ struct OwnerAccess<'a> {
     /// The owner's exact direct column privileges, as sorted comma-separated
     /// `column:PRIVILEGE` entries.
     column_privileges: &'a str,
+    /// The owner-only, UPDATE-only policy a function writes through, if any:
+    /// both its `USING` and `WITH CHECK` are [`OwnerAccess::policy_using`].
+    update_policy: Option<&'a str>,
 }
 
 /// Normalize a policy expression for comparison with its deparsed catalog
@@ -3363,6 +3415,7 @@ const SHARE_GRANTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
     policy_using: "true",
     table_privileges: "SELECT",
     column_privileges: "",
+    update_policy: None,
 };
 
 /// The schema owner's posture on `resource_branches`, for the resource-ledger
@@ -3374,6 +3427,19 @@ const RESOURCE_BRANCHES_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
     policy_using: "",
     table_privileges: "DELETE,SELECT",
     column_privileges: "last_seen:UPDATE",
+    update_policy: None,
+};
+
+/// The schema owner's posture on `login_requests`, for the executor gateway's
+/// compute-order definers (AQ8): SELECT through the listing's constant-`true`
+/// read policy, and UPDATE of `approval` alone through the recorder's
+/// constant-`true` update policy. The definers' bodies are the boundary.
+const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
+    policy: Some(ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY),
+    policy_using: "true",
+    table_privileges: "SELECT",
+    column_privileges: "approval:UPDATE",
+    update_policy: Some(ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY),
 };
 
 /// Assert one relation of [`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`] carries
@@ -3392,8 +3458,10 @@ const RESOURCE_BRANCHES_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// directly and without grant option (unless it owns the relation), and the
 /// relation carries exactly one more policy when [`OwnerAccess::policy`] names
 /// one: SELECT-only (no WITH CHECK), scoped to that role alone, with the
-/// expected `USING` expression. Without it the role holds nothing and no
-/// third policy is allowed.
+/// expected `USING` expression; and one more again when
+/// [`OwnerAccess::update_policy`] names one: UPDATE-only, scoped to that role
+/// alone, with that expression as both `USING` and `WITH CHECK`. Without it
+/// the role holds nothing and no third policy is allowed.
 ///
 /// With `access.worker`, the product background login (`delivery_worker_role`) holds
 /// exactly [`WorkerAccess::table_privileges`] directly and without grant
@@ -3464,6 +3532,17 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                      pg_get_expr(policy.polqual, policy.polrelid), \
                      '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $14 \
                AND policy.polwithcheck IS NULL)) \
+             AND (NOT $21 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+               WHERE policy.polrelid = relation.oid \
+                 AND policy.polname = $22 \
+                 AND policy.polcmd = 'w' AND policy.polpermissive \
+                 AND policy.polroles = ARRAY[($10::name)::regrole::oid] \
+                 AND regexp_replace(regexp_replace( \
+                       pg_get_expr(policy.polqual, policy.polrelid), \
+                       '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $14 \
+                 AND regexp_replace(regexp_replace( \
+                       pg_get_expr(policy.polwithcheck, policy.polrelid), \
+                       '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $14)) \
              AND (NOT $17 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
                WHERE policy.polrelid = relation.oid \
                  AND policy.polname = $18 \
@@ -3474,6 +3553,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                        '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $19 \
                  AND policy.polwithcheck IS NULL)), \
            (SELECT COUNT(*) = 2 + CASE WHEN $8 THEN 1 ELSE 0 END \
+                                + CASE WHEN $21 THEN 1 ELSE 0 END \
                                 + CASE WHEN $17 THEN 1 ELSE 0 END \
               FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid), \
@@ -3594,6 +3674,8 @@ async fn validate_real_hosted_signed_request_tenant_relation(
         normalize_owner_policy_expression(worker.policy_using)
     }))
     .bind(worker.map_or("", |worker| worker.table_privileges))
+    .bind(owner.and_then(|owner| owner.update_policy).is_some())
+    .bind(owner.and_then(|owner| owner.update_policy).unwrap_or(""))
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;

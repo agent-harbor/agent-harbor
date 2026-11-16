@@ -39,8 +39,11 @@ pub use ah_domain_types::account_standing::{
 
 use crate::config::CredentialsConfig;
 use crate::error::{Error, Result};
-use crate::storage::{load_registry, save_registry};
+use crate::storage::{
+    check_registry_as_loaded, edit_registry_document, load_registry, registry_document_account_mut,
+};
 use crate::types::{Account, AccountStatus, AgentSoftware};
+use crate::validation::is_stale_account;
 
 /// The account's standing record; the default (`active`, no source) when it
 /// has none.
@@ -121,9 +124,18 @@ pub struct StandingWrite {
 /// every device, or the device that wrote it would show a state no other
 /// device or the hub keeps.
 ///
-/// Refused (the registry unchanged): an unknown account
-/// ([`Error::AccountNotFound`]), a retired one, and a detail
-/// [`normalize_standing_detail`] refuses ([`Error::Validation`]).
+/// Refused (the registry unchanged): an unknown account, including one
+/// [`load_registry`]'s stale-account cleanup drops
+/// ([`Error::AccountNotFound`]); a retired one, a detail
+/// [`normalize_standing_detail`] refuses, and a registry [`load_registry`]
+/// refuses ([`Error::Validation`]).
+///
+/// The read, the decision and the write happen under the registry lock
+/// (`storage::edit_registry_document`), so a concurrent registry writer (another
+/// `ah` process, the daemon) neither loses its update to this one nor
+/// overwrites it with a stale copy. Only the account's `standing` table is
+/// rewritten; every other byte of `accounts.toml` is kept, and a no-op or a
+/// refusal writes nothing at all.
 pub async fn set_standing(
     config: &CredentialsConfig,
     name: &str,
@@ -132,44 +144,95 @@ pub async fn set_standing(
     now_ms: i64,
 ) -> Result<StandingWrite> {
     let detail = normalize_standing_detail(&change.detail)?;
-    let mut registry = load_registry(config).await?;
-    let account = registry
-        .accounts
-        .iter_mut()
-        .find(|account| account.name == name && account.agent == agent)
-        .ok_or_else(|| Error::AccountNotFound(format!("{}:{name}", agent.cli_arg())))?;
-    if account.status == AccountStatus::Retired {
-        return Err(Error::Validation(format!(
-            "{}:{name} is retired; a retired account has no standing to change (it comes back \
-             only through a new login)",
-            agent.cli_arg()
-        )));
-    }
-    let account_id = standing_account_id(agent, name);
-    let previous = standing_of(account);
-    if previous.state == change.state && previous.detail == detail {
-        return Ok(StandingWrite {
+    let not_found = || Error::AccountNotFound(format!("{}:{name}", agent.cli_arg()));
+    let edited = edit_registry_document(config, |registry, document| {
+        // Refuse what `load_registry` refuses, and treat an account its
+        // stale-account cleanup drops as absent: a record written to it
+        // could never be read back (`standing_of` reads loaded registries).
+        check_registry_as_loaded(registry)?;
+        let index = registry
+            .accounts
+            .iter()
+            .position(|account| {
+                account.name == name && account.agent == agent && !is_stale_account(account)
+            })
+            .ok_or_else(not_found)?;
+        let account = &registry.accounts[index];
+        if account.status == AccountStatus::Retired {
+            return Err(Error::Validation(format!(
+                "{}:{name} is retired; a retired account has no standing to change (it comes \
+                 back only through a new login)",
+                agent.cli_arg()
+            )));
+        }
+        let account_id = standing_account_id(agent, name);
+        let previous = standing_of(account);
+        if previous.state == change.state && previous.detail == detail {
+            return Ok(StandingWrite {
+                account_id,
+                current: previous.clone(),
+                previous,
+                changed: false,
+            });
+        }
+        let current = AccountStanding {
+            state: change.state,
+            detail,
+            since_ms: now_ms.max(previous.since_ms.saturating_add(1)),
+            source: Some(change.source),
+            actor: change.actor,
+        };
+        write_standing(document, index, &current)?;
+        Ok(StandingWrite {
             account_id,
-            current: previous.clone(),
             previous,
-            changed: false,
-        });
-    }
-    let current = AccountStanding {
-        state: change.state,
-        detail,
-        since_ms: now_ms.max(previous.since_ms.saturating_add(1)),
-        source: Some(change.source),
-        actor: change.actor,
-    };
-    account.standing = Some(current.clone());
-    save_registry(config, &registry).await?;
-    Ok(StandingWrite {
-        account_id,
-        previous,
-        current,
-        changed: true,
+            current,
+            changed: true,
+        })
     })
+    .await?;
+    // No registry file: no account to write.
+    edited.unwrap_or_else(|| Err(not_found()))
+}
+
+/// Replace the `standing` table of the `index`-th account of an
+/// `accounts.toml` document with `standing`, for an
+/// [`edit_registry_document`] edit. Fails without touching the document when
+/// the entry is missing or not a table.
+fn write_standing(
+    document: &mut toml_edit::Document,
+    index: usize,
+    standing: &AccountStanding,
+) -> Result<()> {
+    let item = standing_item(standing)?;
+    let account = registry_document_account_mut(document, index).ok_or_else(|| {
+        Error::Config(format!(
+            "accounts.toml: account entry {index} is not a table; its standing cannot be written"
+        ))
+    })?;
+    account.insert("standing", item);
+    Ok(())
+}
+
+/// `standing` as the `[accounts.standing]` table a typed save writes: the
+/// serde serialization (field order and spellings included), re-read as
+/// format-preserving values. The table is built fresh rather than taken
+/// from the parsed text, because a parsed table carries its position in
+/// *that* text, and `toml_edit` orders tables by position when it prints a
+/// document: a fresh table has none and prints right after its account.
+fn standing_item(standing: &AccountStanding) -> Result<toml_edit::Item> {
+    let text = toml::to_string(standing)?;
+    let parsed: toml_edit::Document = text
+        .parse()
+        .map_err(|error| Error::Config(format!("re-read a standing record: {error}")))?;
+    let mut table = toml_edit::Table::new();
+    for (key, item) in parsed.iter() {
+        let value = item.clone().into_value().map_err(|_| {
+            Error::Config(format!("a standing record's `{key}` is not a TOML value"))
+        })?;
+        table.insert(key, toml_edit::Item::Value(value));
+    }
+    Ok(toml_edit::Item::Table(table))
 }
 
 /// Put the account `(name, agent)` back to `active`, with no detail, from
@@ -254,6 +317,12 @@ pub enum Sharing {
 /// ignored, and so is one whose detail [`normalize_standing_detail`]
 /// refuses (the hub validates what it stores, but the answer is read as
 /// untrusted).
+///
+/// The registry lock is not held across the exchange (a slow or stalled hub
+/// would make every other registry writer time out): the records are read,
+/// the exchange runs unlocked, and the answer is merged under the lock
+/// (`storage::edit_registry_document`) into the registry as it is then, so a write
+/// made meanwhile is merged with, not lost.
 pub async fn share_standings(config: &CredentialsConfig, hub: &dyn StandingHub) -> Result<Sharing> {
     let registry = load_registry(config).await?;
     let records: Vec<AccountStandingRecord> = registry
@@ -271,30 +340,55 @@ pub async fn share_standings(config: &CredentialsConfig, hub: &dyn StandingHub) 
         Ok(answer) => answer,
         Err(HubUnavailable(reason)) => return Ok(Sharing::NotYetShared { reason }),
     };
-    // Read again: a write made during the exchange is merged, not lost.
-    let mut registry = load_registry(config).await?;
-    let mut updated = Vec::new();
-    for record in &answer.records {
-        let storable = normalize_standing_detail(&record.standing.detail)
-            .is_ok_and(|detail| detail == record.standing.detail);
-        if !storable {
-            tracing::warn!(
-                account = %record.account_id,
-                "the hub answered a standing whose detail is not storable; ignored"
-            );
-            continue;
-        }
-        for account in registry.accounts.iter_mut().filter(|account| {
-            standing_account_id(account.agent, &account.name) == record.account_id
-        }) {
-            if apply_vault_standing(account, Some(&record.standing)) {
-                updated.push(record.account_id.clone());
+    let storable: Vec<&AccountStandingRecord> = answer
+        .records
+        .iter()
+        .filter(|record| {
+            let storable = normalize_standing_detail(&record.standing.detail)
+                .is_ok_and(|detail| detail == record.standing.detail);
+            if !storable {
+                tracing::warn!(
+                    account = %record.account_id,
+                    "the hub answered a standing whose detail is not storable; ignored"
+                );
+            }
+            storable
+        })
+        .collect();
+    if storable.is_empty() {
+        return Ok(Sharing::Shared {
+            updated: Vec::new(),
+        });
+    }
+    let edited = edit_registry_document(config, |registry, document| {
+        // As in `set_standing`: refuse what `load_registry` refuses, and skip
+        // the accounts its cleanup drops (they were not shared either).
+        check_registry_as_loaded(registry)?;
+        let mut updated = Vec::new();
+        for (index, account) in registry.accounts.iter().enumerate() {
+            if is_stale_account(account) {
+                continue;
+            }
+            let account_id = standing_account_id(account.agent, &account.name);
+            let merged = storable
+                .iter()
+                .filter(|record| record.account_id == account_id)
+                .fold(account.standing.clone(), |merged, record| {
+                    merge_standing(merged.as_ref(), Some(&record.standing))
+                });
+            if merged == account.standing {
+                continue;
+            }
+            if let Some(merged) = &merged {
+                write_standing(document, index, merged)?;
+                updated.push(account_id);
             }
         }
-    }
-    if !updated.is_empty() {
-        save_registry(config, &registry).await?;
-    }
+        Ok::<_, Error>(updated)
+    })
+    .await?;
+    // No registry file: nothing to merge into.
+    let updated = edited.transpose()?.unwrap_or_default();
     Ok(Sharing::Shared { updated })
 }
 

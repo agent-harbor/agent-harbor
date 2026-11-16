@@ -1028,6 +1028,7 @@ impl CommonAgentFlags {
         };
 
         Ok(AgentStartArgs {
+            print_launch_secret_needs: false,
             sandbox_mode: self.sandbox_mode.unwrap_or(crate::sandbox::SandboxModeArg::Dynamic),
             session_state_dir: None,
             agent: effective_agent,

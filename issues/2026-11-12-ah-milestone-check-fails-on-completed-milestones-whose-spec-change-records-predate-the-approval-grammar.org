@@ -26,6 +26,18 @@
   - =milestones/2026-11-04-Session-Routing.milestones.org=
   - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=
     (FM0 and FM1P, whose records are plain =- =specs/...= (§...)= bullets)
+  - =milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org=
+    (added 2026-11-16): M5's =approval: approved 2026-11-12 by operator,
+    relayed by fm-mgr= uses a comma where the grammar wants
+    =(relayed by fm-mgr)=, and M6's four records carry free text in the
+    parentheses (=(decision given in session; the new names are a
+    proposal)=, =(the ah enroll to ah login decision; this applies it)=,
+    =(Fleet-Observability decisions)=). M5 is not a pre-grammar record:
+    it landed in =9179bdc723= ("feat(electron): login-first onboarding
+    wizard with vault sync") the same afternoon as the gate (=0d90ad801e=),
+    on a parallel branch that did not have the gate yet. The relay it
+    records is real, so its fix is the grammar's own form, =approved
+    2026-11-12 by operator (relayed by fm-mgr)=.
 
   The =milestone-lint= hook runs =ah lint=, not =ah milestone check=, and the
   agent loops run =ah milestone complete= only on their target milestone, so
@@ -51,6 +63,25 @@
   after implementing it (review notes, 2026-11-12). The gate and its tests are
   =test_milestone_per_entry_spec_approval_gate= in
   =crates/ah-cli/src/milestone.rs= and =crates/ah-cli/tests/milestone_spec_approval.rs=.
+
+  Login-First plan, measured 2026-11-16 at agent-harbor =45a1b0231a=
+  (=agents=) with the installed =ah 0.6.17-dev (channel release)=:
+
+  #+begin_example
+  $ ah milestone check milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org
+    [4/4] Per-entry specification approval... FAIL
+      milestone M5 Spec Changes entry 1 (specs/User-Onboarding.md): malformed spec approval "approved 2026-11-12 by operator, relayed by fm-mgr"
+      milestone M6 Spec Changes entry 1 (specs/CLI/login.md): malformed spec approval "approved 2026-11-04 by operator (decision given in session; the new names are a proposal)"
+  Error: Milestone verification failed
+  #+end_example
+
+  The gate stops at the first malformed entry of each milestone, so M6's
+  entries 2 to 4 are not printed. The source agrees with the binary:
+  =is_valid_approved_record()= in =crates/ah-cli/src/milestone.rs=
+  (lines 1044-1061) splits =approved <date> by <rest>= and then requires
+  =<rest>= to end in =)= and to contain =" (feedback "= or
+  =" (relayed by "=; =classify_spec_approval()= (lines 1021-1040) bails
+  with "malformed spec approval" on anything else.
 
 * Related
 

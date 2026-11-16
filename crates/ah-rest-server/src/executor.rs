@@ -1174,7 +1174,9 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// baseline conversation, from the agent entry's `managerFeed` setting
 /// (`specs/Manager-Agent.md` § "the proxy-fed baseline host"): `--session-id
 /// S` to start it, `--resume S` to feed it, `--resume S --fork-session` to
-/// fork it, after the launcher's `--`. Empty for every other launch. They go
+/// fork it, after the launcher's `--`, then `--strict-mcp-config`, so each
+/// launch of the conversation has the same MCP servers (FM-AREQ38). Empty for
+/// every other launch. They go
 /// last on the launcher's command line, since everything after `--` is the
 /// agent's.
 ///
@@ -1215,6 +1217,11 @@ fn manager_feed_cli_args(
     let spec = launch.to_feed_spec()?;
     let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
     args.extend(launch.cli_args());
+    // Every launch of the conversation starts with its MCP servers fixed
+    // (FM-AREQ38): only those of the `--mcp-config` file the launcher writes
+    // for the session, never a user-level or project server, which could
+    // join partway through and rewrite the whole cache.
+    args.push("--strict-mcp-config".to_string());
     Ok(args)
 }
 
@@ -1812,6 +1819,22 @@ fn configure_llm_provider_env_vars(
     llm_provider: &LlmProviderConfig,
     env_vars: &mut Vec<(String, String)>,
 ) -> Result<bool> {
+    configure_llm_provider_env_vars_with(
+        agent_software,
+        llm_provider,
+        env_vars,
+        &llm_credentials::exported_in_process_env,
+    )
+}
+
+/// [`configure_llm_provider_env_vars`], with `operator_env` answering what the
+/// operator exported (the process environment, for a launch on this host).
+fn configure_llm_provider_env_vars_with(
+    agent_software: &AgentSoftware,
+    llm_provider: &LlmProviderConfig,
+    env_vars: &mut Vec<(String, String)>,
+    operator_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<bool> {
     // Copilot BYOK has no meaningful model default: without an explicit model
     // it refuses to launch. Validate at the production TaskExecutor boundary,
     // before any environment mutation, so an inherited COPILOT_MODEL cannot
@@ -1842,7 +1865,7 @@ fn configure_llm_provider_env_vars(
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.trim().to_string())
                 .filter(|value| !value.is_empty())
-                .or_else(|| llm_credentials::exported_in_process_env(name))
+                .or_else(|| operator_env(name))
         },
     );
     let base_url = llm_provider.base_url.as_str();
@@ -1964,6 +1987,69 @@ fn configure_llm_provider_env_vars(
     let released = credential_env.iter().any(|(_, value)| Some(value.as_str()) != placeholder);
     env_vars.extend(credential_env);
     Ok(released)
+}
+
+/// The environment a cloud VM guest's agent gets from the session's own LLM
+/// provider: the same endpoint and credential variables a launch on this host
+/// gets ([`configure_llm_provider_env_vars`]), built from the session's
+/// configured key alone.
+///
+/// CVA-AREQ2 (`specs/Cloud-VM-Adapters.md`, operator decision 2026-11-15): a
+/// REST `cloud-vm-image` launch sends the guest only the session's provider
+/// key, and never the operator's own credentials. So the operator's
+/// environment is never consulted here, and a provider whose key is only a
+/// placeholder (which on this host resolves to the operator's own
+/// credential) is refused, as is one whose configured key is not in hand
+/// (read back after a restart; the caller fills it from the session's vault
+/// first). An agent whose provider contract needs the command line
+/// (`--llm-api-key`, or Muse's `--llm-api` endpoint) is refused too: a cloud
+/// VM session launch carries environment variables to the agent, not
+/// arguments. Each error names what cannot be carried, so the caller can
+/// refuse the launch before anything is booted.
+pub fn cloud_guest_llm_provider_env(
+    agent_software: &AgentSoftware,
+    llm_provider: &LlmProviderConfig,
+) -> Result<Vec<(String, String)>> {
+    let agent = agent_software.cli_arg();
+    if llm_provider.api_key_is_placeholder {
+        anyhow::bail!(
+            "the session's LLM provider ({}) carries no key of its own, only a placeholder \
+             for the operator's own credential, which is never sent to a cloud VM",
+            llm_provider.base_url
+        );
+    }
+    if crate::models::llm_provider_credential_not_retained(llm_provider) {
+        anyhow::bail!(
+            "the session's LLM provider ({}) key is not in hand",
+            llm_provider.base_url
+        );
+    }
+    if rest_provider_credential_transport(agent_software)
+        == RestProviderCredentialTransport::CompatibilityArgv
+    {
+        anyhow::bail!(
+            "agent `{agent}` takes its LLM provider key only on the command line \
+             (`--llm-api-key`), which a cloud VM session launch does not carry"
+        );
+    }
+    if *agent_software == AgentSoftware::Muse {
+        anyhow::bail!(
+            "agent `{agent}` takes its LLM provider endpoint only on the command line \
+             (`--llm-api`), which a cloud VM session launch does not carry"
+        );
+    }
+    let mut env_vars = Vec::new();
+    let released =
+        configure_llm_provider_env_vars_with(agent_software, llm_provider, &mut env_vars, &|_| {
+            None
+        })?;
+    if !released {
+        anyhow::bail!(
+            "the session's LLM provider ({}) yielded no key for agent `{agent}`",
+            llm_provider.base_url
+        );
+    }
+    Ok(env_vars)
 }
 
 fn opencode_model_parts(model: Option<&str>) -> (String, String) {
@@ -3261,10 +3347,17 @@ impl TaskExecutor {
             });
         };
 
-        let records = store
+        let mut records = store
             .list_by_repo(repo_url)
             .await
             .with_context(|| format!("query starting points for {repo_url}"))?;
+        // CVA-AREQ1 (`specs/Cloud-VM-Adapters.md`, operator decision
+        // 2026-11-15): automatic selection never picks a cloud VM image,
+        // because every launch of one costs money. Only an exact selection
+        // (`resolve_specific_starting_point` above) reaches one. The runtime
+        // selectors already map no runtime to a cloud image; this keeps the
+        // rule independent of how they grow.
+        records.retain(|record| !record_is_cloud_vm_image(record));
 
         let mode = normalized_selector.unwrap_or("auto");
         let selection = match mode {
@@ -4545,9 +4638,12 @@ impl TaskExecutor {
         // the restored session). An agent that cannot resume is restored by
         // prompt replay (`ah_core::agent_restore_support`): it starts fresh
         // with the replayed turns as its initial prompt.
+        let launch_secrets = self
+            .launch_secrets_for(&agent_type, &launch_config.workspace_path, &env_vars)
+            .await;
         let handle = match self
             .agent_executor
-            .spawn_agent_process_with_env_scrubbed(
+            .spawn_agent_process_observed(
                 session_id,
                 &agent_type,
                 &model,
@@ -4561,6 +4657,8 @@ impl TaskExecutor {
                 env_remove,
                 extra_cli_args,
                 true,
+                None,
+                launch_secrets,
             )
             .await
         {
@@ -5022,6 +5120,53 @@ impl TaskExecutor {
             })?;
         }
         result
+    }
+
+    /// What this launch needs handed to it, of what this server holds
+    /// ([`ah_proc_contain::launch_secrets`]). `ah agent start` is asked, with the
+    /// launch's own environment, because its effective Extension set is resolved
+    /// from layers this server does not read. A failed answer hands over nothing:
+    /// the launch then refuses with its own reason.
+    async fn launch_secrets_for(
+        &self,
+        agent_type: &str,
+        cwd: &std::path::Path,
+        env_vars: &[(String, String)],
+    ) -> ah_proc_contain::launch_secrets::LaunchSecrets {
+        use ah_proc_contain::launch_secrets::{LaunchSecretNeeds, LaunchSecrets};
+        if !LaunchSecrets::server_holds_any() {
+            return LaunchSecrets::default();
+        }
+        let Ok(ah_path) = ah_core::agent_executor::ah_full_path() else {
+            return LaunchSecrets::default();
+        };
+        let mut command = workspace_command(&ah_path, &self.agent_env_overrides);
+        command
+            .args([
+                "agent",
+                "start",
+                "--print-launch-secret-needs",
+                "--agent",
+                agent_type,
+            ])
+            .arg("--cwd")
+            .arg(cwd)
+            .envs(env_vars.iter().map(|(name, value)| (name, value)))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let asked = tokio::time::timeout(Duration::from_secs(60), command.output()).await;
+        let needs = match asked {
+            Ok(Ok(output)) if output.status.success() => {
+                serde_json::from_slice::<LaunchSecretNeeds>(&output.stdout).ok()
+            }
+            _ => None,
+        };
+        let Some(needs) = needs else {
+            warn!(agent = %agent_type, "could not learn what the launch needs; handing over nothing");
+            return LaunchSecrets::default();
+        };
+        LaunchSecrets::from_server_environment(needs)
     }
 
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
@@ -6524,6 +6669,13 @@ impl TaskExecutor {
             return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
         }
 
+        let launch_secrets = self
+            .launch_secrets_for(
+                &agent_type,
+                std::path::Path::new(&internal_session.session.workspace.mount_path),
+                &env_vars,
+            )
+            .await;
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
         // The only start of the agent launcher: the redacted launch capsule is
         // committed and the one-shot launch fence consumed before the process
@@ -6543,6 +6695,7 @@ impl TaskExecutor {
             env_remove,
             extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             headless: true, // REST API execution has no terminal
+            secrets: launch_secrets,
         };
         // From the spawn until the process is registered in `running_tasks` the
         // launch is not cancellable: it runs in a task of its own, which
@@ -8057,8 +8210,7 @@ impl TaskExecutor {
         .await;
 
         // Build the branch-create command (M17: supersedes `agent workspace prepare`)
-        let mut cmd = tokio::process::Command::new(&ah_path);
-        apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
+        let mut cmd = workspace_command(&ah_path, &self.agent_env_overrides);
         cmd.env("AH_BRANCH_EPHEMERAL_OWNER", "1");
         // The obligation above went to THIS server's ledger, which is the
         // daemon's default database only when this is the daemon's own server.
@@ -8577,8 +8729,7 @@ impl TaskExecutor {
             let ah_path = ah_core::agent_executor::ah_full_path().map_err(|error| {
                 anyhow::anyhow!("find 'ah' binary for workspace cleanup: {error}")
             })?;
-            let mut command = tokio::process::Command::new(ah_path);
-            apply_agent_env_overrides(&mut command, &self.agent_env_overrides);
+            let mut command = workspace_command(&ah_path, &self.agent_env_overrides);
             if let Some(cache_home) = cleanup.workspace_cache_home.as_ref() {
                 command.env("AH_CACHE_HOME", cache_home);
             }
@@ -10983,6 +11134,19 @@ async fn ingest_event_frame(
 /// agent itself is launched. Both processes must see the same overrides: state
 /// roots, explicit daemon sockets, and other execution-scoped settings are part
 /// of one task environment rather than process-global server configuration.
+/// An `ah` command that provisions or releases a workspace. A branch's hooks are
+/// the repository's code and run under it, so it inherits none of the server's
+/// secrets ([`ah_core::server_secrets`]).
+fn workspace_command(
+    ah_path: impl AsRef<std::ffi::OsStr>,
+    agent_env_overrides: &[(String, String)],
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(ah_path);
+    ah_core::server_secrets::scrub_tokio(&mut command);
+    apply_agent_env_overrides(&mut command, agent_env_overrides);
+    command
+}
+
 fn apply_agent_env_overrides(
     command: &mut tokio::process::Command,
     agent_env_overrides: &[(String, String)],
@@ -11964,10 +12128,9 @@ fn validate_exact_launch_image_record(
 /// starting-point id). A local-runtime session may name a local VM image, and
 /// (NSP10) a cloud VM image, which the `cloud-vm-image` route launches in the
 /// cloud (`specs/Cloud-VM-Adapters.md` § "Cloud VM image starting points").
-/// Only an exact selection reaches a cloud image: automatic selection maps
-/// no runtime to one. Whether it ever should (a cloud launch costs money) is
-/// pending a manager decision (`specs/Cloud-VM-Adapters.md` § "Cloud VM image
-/// starting points").
+/// Only an exact selection reaches a cloud image: automatic selection never
+/// picks one (CVA-AREQ1, `specs/Cloud-VM-Adapters.md`; a cloud launch costs
+/// money), which `resolve_session_starting_point_launch` enforces.
 fn exact_launch_runtime_selectors(session: &Session) -> Vec<StartingPointRuntimeSelector> {
     let mut selectors = session_runtime_selector(session).into_iter().collect::<Vec<_>>();
     if session.runtime.runtime_type == RuntimeType::Local {
@@ -12248,6 +12411,16 @@ async fn dirty_source_only_delta_launch(
                 .to_string(),
         ),
     })
+}
+
+/// Whether `record`'s artifact is a cloud VM image, which automatic
+/// selection never picks (CVA-AREQ1). A record whose artifact metadata does
+/// not parse is not one; the launch paths report that metadata themselves.
+fn record_is_cloud_vm_image(record: &StartingPointRecord) -> bool {
+    matches!(
+        starting_point_record_artifact(record),
+        Ok(Some(artifact)) if artifact.kind == StartingPointArtifactKind::CloudVmImage
+    )
 }
 
 fn starting_point_record_artifact(

@@ -14,7 +14,13 @@ root-dir := justfile_directory()
 
 # Ensure flake-related experimental features are available regardless of how
 # Nix was installed (classic vs Determinate installer).
-nix := "nix --extra-experimental-features 'nix-command flakes'"
+#
+# AH_NIX_ARGS adds global nix options. The Linux arm64 release jobs set it to
+# `--max-jobs 1 --cores 1` (see their `env:` in release.yml): their guests have
+# 4 vCPUs and ~12 GB of RAM, and the release Rust build peaks at 15.7 GiB with
+# four rustc at once (one crate alone needs 10.1 GiB), so the kernel OOM killer
+# took `nix` in release dry run 43771904139 (exit 137).
+nix := "nix --extra-experimental-features 'nix-command flakes' " + env("AH_NIX_ARGS", "")
 
 set shell := ["./scripts/nix-env.sh", "-c"]
 # Windows recipes run inside the Reprobuild dev environment, which provisions
@@ -195,6 +201,14 @@ CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-poin
 # ah-cli` failed with "ah-sudo-broker binary not found ... build it first" while
 # a `--workspace` run passed by accident. Unix-only, like the tests.
 CARGO_BUILD_AH_SUDO_BROKER := "-p ah-sudo-broker"
+# `llm-api-proxy`'s M20 broker-process test
+# (`t_m20_credential_broker_process.rs`) runs `ah-credential-broker`'s
+# `ah-credential-broker-isolation-probe` binary from `target/debug`.
+# `llm-api-proxy` uses that crate only as a library, which does not produce
+# the binary, so `just test-rust-package llm-api-proxy` failed with "the M18
+# isolation probe must be built alongside this test". Same gap and fix as
+# `ah-sudo-broker` above; Unix-only, like the crate and the test.
+CARGO_BUILD_AH_CREDENTIAL_BROKER := "-p ah-credential-broker"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
@@ -294,6 +308,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_LLM_API_PROXY + " " + \
   CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_AH_SUDO_BROKER + " " + \
+  CARGO_BUILD_AH_CREDENTIAL_BROKER + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
 # Windows builds the AgentHarborFS test surface that applies there: the WinFSP
@@ -901,6 +916,12 @@ check-cache-substitution report publisher="unknown" summary="" outputs="":
 # The cache-substitution verdict's tests, three real build reports included.
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
+
+# The Manager fork measurement script's tests: what its production-stage
+# mechanism (`proxy-fed-baseline-prod`) hands the proxy and reads back
+# (specs/Manager-Agent.md FM-AREQ36).
+test-measure-manager-fork-live:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_measure_manager_fork_live
 
 # The app-icon master's tests: rendering, the WCAG contrast measurement and
 # the Dock-size legibility of the icon (specs/Brand-Style-Guide.md).
@@ -4872,6 +4893,15 @@ test-bump-nixpkgs-package:
 # timeout, platform and version checks).
 test-verify-fork-package-darwin-contract:
     @bash "{{root-dir}}/tests/verify-fork-package-darwin-contract-test"
+
+# Evaluate every package the aarch64 portable release job builds, and pin each
+# musl package's Rust target to its own architecture (evaluation only).
+test-portable-linux-aarch64-eval:
+    @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
+
+# Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
+test-arm64-release-parallelism-contract:
+    @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
 
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.

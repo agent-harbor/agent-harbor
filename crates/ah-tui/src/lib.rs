@@ -17,6 +17,7 @@ pub mod dashboard_loop;
 pub mod error;
 pub mod event;
 pub mod follower_updates;
+pub mod frame_pacer;
 pub mod golden;
 pub mod inline_prompt;
 pub mod lineage;

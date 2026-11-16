@@ -34,11 +34,16 @@
         else
           "/lib64/ld-linux-x86-64.so.2";
       remoteSessionDaemonArtifact = "ah-remote-session-daemon-${pkgs.stdenv.hostPlatform.system}";
-      remoteSessionDaemonRustTarget =
+      # The static musl Rust target for the package's own architecture. Every
+      # `*-musl` package below builds for it, so the aarch64 portable release
+      # job (build-portable-linux-aarch64) gets aarch64 binaries instead of a
+      # hardcoded x86_64 target that cannot even be evaluated on aarch64.
+      muslRustTarget =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "aarch64-unknown-linux-musl"
         else
           "x86_64-unknown-linux-musl";
+      remoteSessionDaemonRustTarget = muslRustTarget;
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -188,10 +193,17 @@
         outputHashes = gitDepHashes;
       };
 
+      # The aarch64 release guests cannot compile the big crates (ah-rest-server)
+      # with the release profile's codegen-units = 1; see
+      # workspace-rust-platform.nix. x86_64 keeps the profile's value.
+      releaseCodegenUnits =
+        if pkgs.stdenv.hostPlatform.isAarch64 && pkgs.stdenv.hostPlatform.isLinux then 16 else null;
+
       workspaceRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs) rustPlatform fetchurl;
         inherit (pkgs.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };
 
       # The `oq` CLI (https://github.com/agent-harbor/oq), which the TypeScript
@@ -281,6 +293,7 @@
         inherit (pkgs.pkgsStatic) rustPlatform;
         inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
         inherit (pkgs.pkgsStatic.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };
 
       # The upstream claude-agent-acp npm package, as nix/package-sets/tools.nix
@@ -1893,7 +1906,7 @@
           doCheck = false;
 
           # Force static linking where possible
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_TARGET = muslRustTarget;
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
 
           nativeBuildInputs = with staticPkgs; [
@@ -1910,7 +1923,10 @@
           meta = with pkgs.lib; {
             description = "AgentHarborFS FUSE filesystem host (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 
@@ -1937,7 +1953,7 @@
           doCheck = false;
 
           # Force static linking
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_TARGET = muslRustTarget;
           # -C target-feature=+crt-static: Link CRT statically
           # -C link-arg=-static: Tell linker to produce static binary
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
@@ -1980,7 +1996,10 @@
           meta = with pkgs.lib; {
             description = "Agent Harbor CLI (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 
@@ -2376,7 +2395,7 @@
           doCheck = false;
 
           # Force static linking
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_TARGET = muslRustTarget;
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
 
           nativeBuildInputs = with staticPkgs; [
@@ -2393,7 +2412,10 @@
           meta = with pkgs.lib; {
             description = "Agent Harbor filesystem snapshots daemon (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 
@@ -2470,7 +2492,7 @@
           doCheck = false;
 
           # Force static linking
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_TARGET = muslRustTarget;
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
 
           nativeBuildInputs = with staticPkgs; [
@@ -2502,7 +2524,10 @@
           meta = with pkgs.lib; {
             description = "LLM API proxy (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 

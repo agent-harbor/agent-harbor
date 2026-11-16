@@ -29,7 +29,14 @@ tracing = { workspace = true }
 # `Url::from_file_path` percent-encodes the path correctly on every platform.
 url = { workspace = true }
 
+[features]
+# `test_support`: fixtures and assertions for the tests of crates that read
+# foreign stores (see `src/test_support.rs`). Only dev-dependencies enable it.
+test-support = []
+
 [dev-dependencies]
+# This crate's own integration tests use `test_support` too.
+ah-foreign-sqlite = { path = ".", features = ["test-support"] }
 uuid = { workspace = true }
 
 # The tests run on the engine production links. Every binary that opens a

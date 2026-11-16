@@ -96,6 +96,58 @@ Rules for every milestone:
 - *Progress markers:* print =FSA<ID> DONE=, =FSA<ID> BLOCKED: <reason>=, and
   =<host> QUEUE DONE= when the host's queue is finished.
 
+* Decisions on the fsa-corpus driver's open questions (2026-11-16)
+
+The nixos-ci-bare-002 driver (workspace =~/ah/fsa-corpus=, queue FSA1 FSA2
+FSA7 FSA7b, its window closed about 2026-11-06) left three questions for the
+operator. The operator asked the gpu-server-002 driver to decide them by the
+specs:
+
+- *Install the repro-managed git hooks in that checkout: yes, done.* The
+  root AGENTS.md says Git hooks are owned by =repro hooks ensure --vcs=, and
+  the shared agent instructions make the pre-push hook the reproducibility
+  gate. The checkout had only the dev shell's prek hooks, so its pushes
+  published no lock records. The driver held back because the change affects
+  the whole workspace, but no other session used that workspace.
+  =direnv exec . repro hooks ensure --vcs= ran on 2026-11-16, with the
+  workspace's pinned =repro=. The root, =agent-harbor= and =infra= now have
+  the managed pre-commit, pre-push, post-commit, post-merge and post-checkout
+  hooks. In =agent-harbor= the dev shell's prek hooks remain, chained as
+  =.repro-local=. The record store =.repro/records= was already checked out
+  (2026-10-26).
+- *Publish a lock from that checkout with =repro ws lock=: no.* A lock
+  records the sibling revisions for the commit that publishes it, under
+  =locks/<project>/<repo>/=, and CI resolves siblings from the newest lock
+  (root AGENTS.md, "Locking and pinning"). That checkout's =infra= and
+  =nixpkgs= are older than the published lock. Publishing from it would make
+  the newest agent-harbor lock pin stale siblings for every workspace. The
+  driver's commits have long been superseded on =agents= by commits whose
+  pushes published current locks, so no record is missing. Future pushes from
+  that checkout pass the gate, which publishes their locks.
+- *May a repository's config set the =[credentials]= registry keys? No, for
+  the security-relevant ones.* These are =storage-path=,
+  =[credentials.crypto]= (the Argon2id cost) and =[credentials.minting]=,
+  from
+  =issues/2026-10-27-repository-configuration-can-redirect-the-credential-registry-and-weaken-its-encryption.org=.
+  Configuration.md § "Security-critical keys and the monotonic policy floor"
+  lets an untrusted scope (a repository's =.agents/config.toml=) only narrow
+  security-critical keys, and its list says "at least". A key that redirects
+  where credentials are written, or lowers their encryption cost, is
+  security-critical by that rule's purpose.
+  Vault-Account-Credentials-Operations.md mints only for accounts listed in
+  "this device's user configuration". Decided:
+  - the three keys are honoured only from trusted scopes;
+  - a value from an untrusted scope is ignored and reported by
+    =ah config --explain-security=, as untrusted routing tables are;
+  - the Argon2id parameters may only be raised by a lower-trust scope;
+  - =default-accounts=, =selection-strategy=, =proxy-auto-switch= and
+    =[credentials.auto-verify]= stay ordinary preferences.
+
+  Implementing it amends Configuration.md's security-critical list and
+  changes =CredentialsConfig::from_resolved_config= to read the keys from the
+  trusted layers. That is credentials work outside the FSA milestones, so it
+  is recorded on the issue for the operator to assign.
+
 * Milestones
 
 ** FSA0: Plan and spec reconciliation
@@ -6590,6 +6642,14 @@ the ah-rest-server selection of the review, PostgreSQL included, 319 of 319;
 ah-cli =session_search_server=, =session_import_upload= and
 =session_import_load= 23 of 23 (the load test passes its bound); clippy
 =-D warnings= on the three crates with tests; =cargo fmt --check=.
+
+*Hub upgraded (2026-11-16, operator).* The hub on macbook-2012 runs dotfiles
+pin 21 (agent-harbor =0957d4d60c=), which contains FSA13's landing
+=0548aafc7ed6=. The =NEEDS-OPERATOR= hub step is done. What remains in FSA13:
+the memory deliverable (a heap profile of the hub during a throttled run).
+The throttled check of introspection under a backfill belongs to FSA8, which
+waits for SDS3 (operator decision, 2026-11-12). FSA13 stays =in_progress=
+until the memory deliverable is met.
 
 ** FSA10b: FSA10's hosted backfill moves into ah-migrate
 :PROPERTIES:

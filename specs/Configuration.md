@@ -1126,8 +1126,8 @@ Examples:
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
 - `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
-- `editor-open-command`: string — click-to-open command template (`{file}`/`{line}`/`{col}`); see `[editor].open-command` in the [Example TOML](#example-toml-partial).
-- `editor-placement`: string — where the editor opens under a multiplexer.
+- `open.<kind>.command`: string — the command template that opens an identifier of kind `<kind>` (`file`, `commit`, `milestone`, `issue`, `requirement`, `session`, `url`; placeholders such as `{file}`/`{line}`/`{col}`); see the [Example TOML](#example-toml-partial) and [Clickable-Identifiers.md](Clickable-Identifiers.md#opening).
+- `open.<kind>.placement`: enum — where it opens: `side-split`, `new-window` or `full-screen`.
 - `default-agents`: array — default agent selections for task creation, and
   the agent [`ah session new`](CLI/session.md#ah-session-new) runs. Each entry
   is an `AgentChoice` (`{ agent = { software, version }, model, count }`); the
@@ -1647,7 +1647,18 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   forks) must run them all on one
   ([Manager-Agent.md → the proxy-fed baseline host](Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22)).
   Default: none. Each launch then relies on the proxy keeping a continuation on its
-  conversation's account.
+  conversation's account. The daemon reads it from the host's layers; a value that is
+  blank or not a string, in any layer, is logged naming its layer, and no account is
+  named. Nothing uses it until the daemon starts a Manager session.
+- ☐ Proposed: `manager.acp-command`: **ENV** `AH_MANAGER_ACP_COMMAND`. The command of the
+  ACP agent the Manager runs when `manager.agent` is `acp`, as `--acp-agent-cmd` names one:
+  `claude-code-acp`, or `agy acp` (agent-upgrades, 2026-11-16;
+  [Manager-Agent.md → The long-lived ACP agent host](Manager-Agent.md)). Read only when
+  `manager.agent` is `acp`, and ignored otherwise. Default: none; `manager.agent = "acp"`
+  without it, or with a command whose program is neither `claude-code-acp` nor `agy`, has no
+  Manager mechanism and is refused at install, logged and shown by the Manager status as an
+  uninstalled agent is. Its layers are read as `manager.account`'s are: a value that is blank or
+  not a string is logged naming its layer and skipped.
 - **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
   With neither key set and no installed `default-agents` entry there is no Manager session, and
   the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is
@@ -3189,6 +3200,45 @@ runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`, `AH_INBOUND_EMAIL_REVOKED_K
 `AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH`; see Communication-Channels.md). A relay
 provider's endpoint is enabled by its secret.
 
+### `[captcha-solver]` Section
+
+The captcha-solver provider `ah browser` may use for an agent session that
+holds the captcha capability (`CaptchaSolverSection`,
+`crates/ah-config-types/src/captcha_solver.rs`; `deny_unknown_fields`). The
+behaviour is specified in
+[Browser-Command.md §"Solving a captcha"](Browser-Automation/Browser-Command.md#solving-a-captcha).
+**No provider is configured by default**: without the section, or without
+`provider`, every captcha goes to the person. Only the user's, the
+organization's, the system's, the environment's and the command line's layers
+may set it; a repository or workspace layer's section is ignored and
+reported. A later layer's section replaces an earlier one as a whole.
+
+| Key                                       | Type    | Purpose                                                                                                 | Default |
+| ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------- | ------- |
+| `captcha-solver.provider`                 | string  | The provider's name (letters, digits, `-`, `_`, `.`); names it in the audit and the spend ledger        | none    |
+| `captcha-solver.adapter`                  | enum    | `http`, the generic HTTP wire format (the only adapter); required with `provider`                       | none    |
+| `captcha-solver.url`                      | string  | The solve endpoint: `https://`, or `http://` to a loopback host only; no credentials, query or fragment | none    |
+| `captcha-solver.credential`               | string  | `vault:<name>`, a vault service credential sent as `Authorization: Bearer`; never a value               | none    |
+| `captcha-solver.currency`                 | string  | ISO 4217 currency of the cap and of the costs the provider reports                                      | none    |
+| `captcha-solver.monthly-cap-minor`        | integer | The most spent per calendar month (UTC), in minor units; required                                       | none    |
+| `captcha-solver.max-cost-per-solve-minor` | integer | Reserved against the cap before each solve, from 1 to the cap; required                                 | none    |
+| `captcha-solver.timeout-secs`             | integer | How long one solve may take (1 to 600)                                                                  | 120     |
+
+```toml
+[captcha-solver]
+provider = "example-solver"
+adapter = "http"
+url = "https://solver.example.invalid/v1/solve"
+credential = "vault:example-solver"
+currency = "USD"
+monthly-cap-minor = 2000
+max-cost-per-solve-minor = 300
+```
+
+A configured provider with a missing cap, a reservation above the cap, a URL
+that is not allowed or a credential that is not a vault reference is an error
+(the captcha then goes to the person), never a provider without a cap.
+
 ### `[workspace-feed]` Section (server)
 
 Tunes the REST server's workspace feed commit sweep
@@ -3256,7 +3306,7 @@ string.
 
 Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 `crates/ah-config-types/src/ui.rs`): `session-viewer.click-to-open` (bool, on),
-`session-viewer.file-open-split-mode` (SplitMode; inherits `default-split-mode`),
+`session-viewer.side-split-direction` (SplitMode values; inherits `default-split-mode`),
 `session-viewer.view-switcher` (bool). See the [Example TOML](#example-toml-partial).
 
 ### `[tui.status-bar]` Section
@@ -4110,28 +4160,31 @@ editor = "nvim"
 # `sh -c` on Unix, `%ComSpec% /C` on Windows.
 command-execution-shell-windows = ['C:\Program Files\Git\bin\sh.exe', '-c']
 
-# Click-to-open-file (see Click-To-Open-File.md). `open-command` is the single
-# template a user overrides to change what runs; `placement` decides where the
-# file opens (existing editor / new pane / new window / split). When Agent Harbor
-# runs under its own multiplexer or none, the split opens as an in-viewer view.
-[editor]
-open-command = "nvim +{line} {file}"   # placeholders: {file} {line} {col}
-placement = "new-pane"                   # existing | new-pane | new-window | split-horizontal | split-vertical
+# Clickable identifiers (see Clickable-Identifiers.md). Each kind has its own open
+# command, and `placement` decides where it opens. Side splits go through the one
+# split routine: under an external multiplexer that can split it splits through it,
+# otherwise the built-in multiplexer lays the view out inside the viewer.
+editor = "nvim"
+
+[open.file]
+command = "nvim +{line} {file}"          # placeholders: {file} {line} {col}
+placement = "side-split"                 # side-split | new-window | full-screen
+
+[open.commit]
+command = "git show {commit}"            # placeholders: {commit} {repo}
 
 # New session windows opened from the TUI dashboard use this split mode
 # (SplitMode: none | horizontal | vertical | auto; `none` = new full window).
 default-split-mode = "auto"
 
-# Session viewer + Agent Harbor built-in multiplexer behavior. These apply when a
-# file opens inside the viewer (the `ah` built-in multiplexer, or no external
-# multiplexer); under an external multiplexer, `editor.placement` governs instead.
+# Session viewer + Agent Harbor built-in multiplexer behavior. These apply to views
+# opened through the split routine.
 [session-viewer]
-click-to-open = "on"                     # on | off — clickable file paths in the terminal viewer
-# Reuses the same SplitMode algorithm as dashboard windows. When unset it
-# INHERITS `default-split-mode` (above); set it only to override for file-opens.
-# `none` opens the file full-screen; horizontal/vertical/auto open a split.
-# file-open-split-mode = "vertical"      # none | horizontal | vertical | auto (default: inherit default-split-mode)
-view-switcher = "on"                     # on | off — status-bar switcher between session views and opened files
+click-to-open = "on"                     # on | off — clickable identifiers in the terminal viewer
+# Direction in which the side split is subdivided by later views. When unset it
+# INHERITS `default-split-mode` (above).
+# side-split-direction = "vertical"      # horizontal | vertical | auto (default: inherit default-split-mode)
+view-switcher = "on"                     # on | off — status-bar switcher between session views and opened views
 focus-new-view = true                    # move focus to a newly opened split/full-screen view
 
 service-base-url = "https://ah.office-1.corp/api"  # WebUI fetch base; browser calls this URL

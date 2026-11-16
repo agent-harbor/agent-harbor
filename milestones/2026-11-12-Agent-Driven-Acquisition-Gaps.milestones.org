@@ -483,7 +483,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   resuming on the same page.
 - [X] Handoff measurements per site: challenge to takeover, person's minutes,
   completion; visible in the request and exportable.
-- [ ] A pluggable captcha-solver provider interface with a monthly spend cap
+- [X] A pluggable captcha-solver provider interface with a monthly spend cap
   and audit, used only when the session holds the captcha capability (AQ2);
   no provider configured by default, and no real provider account in tests.
 - [X] Per-site modes in the profile configuration: agent, read-only,
@@ -500,7 +500,8 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   status: passing 2026-11-13; same run
 - test_name: captcha_solver_used_only_with_capability
   description: On a fixture captcha page, a session without the capability hands off to the person; with it, a fake solver provider is called once and its cost counted against the cap; past the cap it hands off.
-  status: pending
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-16 (review rerun); just test-rust-package-focused ah-cli --lib --test browser_handoff --test browser_durable_instance --test browser_instance --test browser_profile_email_names_e2e --test browser_script_sandbox --test browser_site_modes: 4150 run, 4145 passed, 7 skipped (pre-existing ignores), the captcha test then fixed and rerun alone, 1 passed; the other failures are in code this change does not touch: native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path (issues/2026-11-13-the-in-vm-grok-replay-test-finds-only-a-session-header-and-loses-the-assistant-record.org), integration_test_codex_sandbox (issues/2026-10-18-integration-test-codex-sandbox-cannot-exec-a-homebrew-codex-on-macos.org) and the_launched_host_is_told_about_the_sessions_display_or_about_no_display fail on origin/agents c102b44f27 too; integration_test_codex_git_isolation timed out under load and passes alone; after the rebase the ah-rest-server executor tests cancelling_/stopping_a_session_does_not_wait_for_its_version_probe failed once under load (the known version-probe load flake) and pass alone (real daemon, real ah browser internal-run helpers, real Electron host, loopback fixture site and fixture solver); mutations shown, each failing a test and restored: the cap check in SpendLedger::reserve off (this test and two browser_captcha unit tests), the site-mode check in decide off (site_modes_session_and_provider_are_checked_before_any_spend), the daemon-hosted check of HandoffContext::from_env off (this test: the terminal run reaches the solver), the grant check in reserve_captcha_cover off and its materialized defaults off (captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window), the site-key check and the page-changed check of ah.solveCaptcha off (the binding case of automation-rpc.test.ts)
 - test_name: operator_only_site_refused
   file: crates/ah-cli/tests/browser_site_modes.rs
   description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
@@ -690,6 +691,71 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
     session can write; whole-site entries are the granularity (a named site
     on any port but the always-refused ones).
 
+- Item 0 (2026-11-15): a kept instance never has more network than its
+  session now has. A narrowing stops the session's kept instances before it
+  is answered (=503= when they cannot be stopped within 60 s, and the launch
+  does not start its agent), and the run watch and the reaper stop runs and
+  instances of a session whose browser network became none, also when its
+  record no longer allows the network. Tests:
+  =a_narrowed_sessions_kept_instance_and_running_run_are_stopped=,
+  =a_narrowing_whose_instances_cannot_be_stopped_fails=,
+  =a_session_whose_record_loses_the_network_has_its_browser_stopped=
+  (ah-rest-server notification_session_handoff; with the ah-rest-server lib,
+  approval_requests and the notification_* targets: 1836 passed, 0 failed,
+  2026-11-16). Mutations shown, each failing a test and restored: the stop of
+  the kept instances in =browser_network::narrow= off (the first), the
+  reaper's stop of a session whose network is none off (the third).
+
+- Part 3 (2026-11-15): the captcha solver. A script calls
+  =ah.solveCaptcha(opts)=; the Electron host asks the =ah browser= that runs
+  the browser (=solveCaptcha= host request), which for a session is the
+  daemon's browser host, started with the session's id. A provider solves it
+  only on an =agent=-mode site, for an agent session, with a provider
+  configured (=[captcha-solver]=, none by default, only from the user's or
+  organization's layers, secret from the vault), under the session's own
+  =solve_captcha= grant with no cancel window
+  (=reserve_captcha_cover=, which records each attempt on the grant), while
+  the provider's monthly cap has room (=browser-captcha-spend.json= beside the
+  daemon's database, checked and reserved under one lock, settled to the
+  cost the provider reports); otherwise the page goes to the person as a
+  =captcha= handoff and the script gets ={ via: 'person', reason }=. Every
+  attempt, refusal and cap hit is audited (=ah_audit= events
+  =captcha_solve_*=, =captcha_spend_cap_reached=, and the grant's trail).
+  The provider interface is =CaptchaSolverProvider=; the only adapter is the
+  generic HTTP wire format (Browser-Command.md § Solving a captcha), tested
+  against a loopback fixture. Tests: the =browser_captcha= unit tests (ah-cli
+  lib), the =captcha_solver= unit tests (ah-config-types),
+  =captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window=
+  (ah-rest-server approval_requests), the =ah.solveCaptcha= case of
+  =automation-rpc.test.ts=; =browser_handoff_is_answered_only_by_the_person=
+  now expects =solveCaptcha= among the =ah= global's methods. Review
+  (2026-11-16): a workspace default =solve_captcha= grant now covers a solve
+  (=reserve_captcha_cover= materializes the defaults as any granted step
+  does); =captcha_solver_used_only_with_capability= also runs a person's
+  terminal =ah browser= that names the granted session (handed to the
+  person, =no_session=) and a script that names another page URL (ignored).
+  What goes to the solver is bound to the page: a token captcha's =site_key=
+  must be on the page (a frame URL or an attribute, read in an isolated
+  world; =site_key_not_on_page=), an image captcha's image is read by the
+  host from the element the script names (=image_selector=; a script can no
+  longer pass =image_base64=; =image_not_on_page=), and a solution is handed
+  back only while the top-level page is on the site it was asked for
+  (=page_changed=); each attempt's audit names the site key. Test: the
+  binding case of =automation-rpc.test.ts=
+  (=ah.solveCaptcha sends the solver only what is on the page, and only for
+  the page asked=).
+
+- Decided (2026-11-15, coordinator default; confirmed by the manager
+  2026-11-16; resolves the three QUESTIONs part 3 raised):
+  - APR-AREQ4: a captcha solve cannot wait out a cancel window, so a
+    =solve_captcha= grant covers a solve only with =cancelWindowSeconds: 0=;
+    a grant with a window hands the captcha to the person (=cancel_window=).
+  - APR-AREQ4: a grant with amount caps does not cover a solve (a captcha
+    states no amount before the provider answers); the provider's monthly
+    cap bounds the spend.
+  - BRW-AREQ3: a =read-only= site gets no solver, as an =operator-only= one
+    (a solve is an outward step taken to act on the site).
+
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
 :status: planned
@@ -758,6 +824,67 @@ Serves FBAL-AREQ9 (the Fleet Balance specs are on =agents= since agent-harbor#69
   file: crates/ah-cli/tests/executor_gateway_org_lease.rs
   status: passing 2026-11-15; just test-rust-package-focused ah-cli --test executor_gateway_org_lease: 12 passed, 0 failed (the whole file, its hosted PostgreSQL tests included); mutation shown with -E 'test(compute_order_verified_through_the_gateway)': with the gateway handing every admitted executor =Some(Utc::now())= as its enrollment instant (every connection a new machine, as the first version's inventory check made every reconnection) it fails at the assertion "an old or unknown machine verifies nothing" (=exec-old= and =exec-unknown= matched and the order verified); restored, it passes
   falsifying_mutation: Treating every admitted executor as newly enrolled makes this test fail.
+- test_name: hosted_gateway_verifies_its_own_organizations_compute_order_only
+  description: On a converged hosted PostgreSQL catalog, a gateway on the restricted executor-gateway login verifies organization A's approved order when A's executor (enrolled after the approval) connects, through its two SECURITY DEFINER functions; B's matching approved order stays unmatched, naming B's request under A records nothing, A's listing holds A's order only, and the gateway login holds no privilege on login_requests (its own read and update are denied).
+  file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+  status: passing 2026-11-16 (follow-up to AQ8 on =origin/agents= =48c74a51e=); just test-rust-package-focused ah-cli --test executor_gateway_org_lease: 14 passed, 0 failed (the whole file, its hosted PostgreSQL tests included); mutations shown with -E 'test(hosted_gateway_verifies_its_own_organizations_compute_order_only)': with =report_enrollment= sending a PostgreSQL gateway down the signed-store path again, as before this change (=if false && db.backend() == ...=), it fails at "org A's machine verifies org A's order on a hosted gateway" (=([], false)=), which reproduces the issue; with the recorder's =AND request.org_id = p_org_id= dropped from its locked read (the body ah-migrate converges) it fails at "org B's request named under org A records nothing" (=Some(true)=); restored, it passes
+  falsifying_mutation: A hosted gateway that does not go through its definers, or a recorder that does not bind the request to the named organization, makes this test fail.
+- test_name: hosted_recorder_counts_one_executor_once_across_concurrent_orders
+  description: Added in the review. On a converged hosted PostgreSQL catalog, the gateway login records one executor on one approved order of org A inside a transaction it holds open; a second recording of the same executor on another approved order of org A, on another connection, waits for it and then records nothing, so the machine counts on one order only. The recorder takes a transaction-scoped advisory lock keyed by the organization before its checks: its row lock covers only the order it writes, while the "no order holds the executor" check reads every order of the organization.
+  file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+  status: passing 2026-11-16 (review), in the whole-file run: just test-rust-package-focused ah-cli --test executor_gateway_org_lease: 15 passed, 0 failed; mutation shown with -E 'test(hosted_recorder_counts_one_executor_once_across_concurrent_orders)': with the advisory lock removed from the recorder's body it fails at "the second recording waits for the first organization-wide" (its log: first_recorded=true waited=false second_recorded=true, and both orders verified by exec-twice); restored, it passes
+  falsifying_mutation: A recorder that does not serialize an organization's recordings lets one executor verify two orders and makes this test fail.
+- test_name: an_executor_reports_its_size_and_verifies_a_cpu_and_memory_line
+  description: An executor whose Hello carries this host's own os probe feature reaches the gateway's inventory with its logical cores and memory (MiB), and verifies an order whose line expects this host's OS, architecture, cores and the memory it is sold with (its reported memory rounded up to the next GiB); an earlier order for twice the cores takes no place.
+  file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+  status: passing 2026-11-16; same run (on this host the probe reported 32 cores and 128565 MiB, and the stored os.linux feature carried both); mutation shown with -E 'test(an_executor_reports_its_size_and_verifies_a_cpu_and_memory_line)': with =ExecutorFacts::from_hello= ignoring the feature's =cpu_cores= and =memory_mib= (=.filter(|_| false)=) it fails at "a machine of the line's size verifies the order" (=([], false)=); restored, it passes
+  falsifying_mutation: Not reading the size an executor reports in its os feature makes this test fail.
+- test_name: a_real_shaped_executor_matches_a_cpu_and_memory_line
+  description: Facts built from the os feature as the probe reports it (a 64-core server reporting 257672 MiB, a laptop reporting 15663 MiB) match a line for their size, not one for more cores or more memory; a 240 GiB machine does not match a 256 GiB line; a cpu resource takes precedence and a zero is no size.
+  file: crates/ah-rest-server/src/compute_orders.rs
+  status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'binary(compute_orders) | test(/compute_orders::tests/) | binary(hosted_rls_boot) | binary(approval_requests)': 57 passed, 0 failed (10 unit tests of compute_orders.rs, 3 of binary(compute_orders), 10 of binary(approval_requests), 34 of binary(hosted_rls_boot)); mutation shown with --lib -E 'test(/compute_orders::tests/)': with the memory allowance removed (=100 - 0 * MEMORY_RESERVE_ALLOWANCE_PERCENT=) it fails at =expectation_matches(&line(64, 256), &server)=; restored, it passes
+  falsifying_mutation: Comparing a machine's reported memory with the line's GiB exactly makes this test fail.
+- test_name: reports_the_host_size
+  description: The os probe reports the host's logical CPUs and total memory as JSON numbers; on Linux they equal the processors of /proc/cpuinfo and MemTotal of /proc/meminfo in MiB.
+  file: crates/ah-executor-features/src/probes/os.rs
+  status: passing 2026-11-16; just test-rust-package-focused ah-executor-features: see the package run below; mutation shown with the same command: with the probe reporting no size (=HostSize::default()= in place of =HostSize::read()=) it fails (53 run, 52 passed, 1 failed: this test); restored, it passes
+  falsifying_mutation: A probe that does not report the host's cores and memory makes this test fail.
+- test_name: hosted_server_refuses_drifted_executor_gateway_control_plane
+  description: Extended for this change: EXECUTE on either compute-order definer for PUBLIC or the request role, or none for the gateway, a schema-owner UPDATE of another login_requests column, or the owner's update policy dropped, each refuses the real hosted boot naming what drifted; the reverted catalog boots.
+  file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+  status: passing 2026-11-15, in the ah-rest-server run above (and every other test of binary(hosted_rls_boot), whose boots now check the owner's policies and privileges on login_requests and the two definers); mutation shown in the review with just test-rust-package-focused ah-rest-server -E 'test(hosted_server_refuses_drifted_executor_gateway_control_plane)': with the boot check's inspection of the match recorder dropped (=validate_real_hosted_executor_gateway_control_plane= returning after the listing's) it fails at the drift "GRANT EXECUTE ON FUNCTION public.compute_order_record_enrollment(text, text, bigint, integer, text) TO <request role>" must refuse startup; restored, it passes
+  falsifying_mutation: A boot posture check that does not inspect the compute-order definers or the owner's access to login_requests makes this test fail.
+
+Also run and passing for the follow-up (2026-11-15/16, not named above):
+=just test-rust-package-focused ah-executor-features=: 53 passed (the os
+probe's =an_unreadable_size_is_not_reported= among them);
+=just test-rust-package-focused ah-migrate=: 7 passed;
+=just test-rust-package-focused ah-local-db --lib=: 555 passed.
+=cargo clippy --locked -p ah-local-db -p ah-migrate -p ah-rest-server -p ah-executor-features -p ah-cli --all-targets -- -D warnings=:
+clean. =prek run --files <every changed file>= in the dev shell: clippy
+(the whole workspace, =--all-features=), cspell, the Markdown and milestone
+linters, cargo-sort, taplo and the SPDX check passed; prettier and rustfmt
+reformatted and passed on the re-run.
+
+Review (2026-11-16), re-run on the reviewed tree (the recorder's
+organization lock and the =min_memory_gib= note added):
+=just test-rust-package-focused ah-cli --test executor_gateway_org_lease=:
+15 passed; =just test-rust-package-focused ah-rest-server -E
+'binary(compute_orders) | test(/compute_orders::tests/) |
+binary(hosted_rls_boot) | binary(approval_requests)'=: 57 passed;
+=ah-executor-features=: 53 passed; =ah-migrate=: 7 passed; =ah-local-db
+--lib=: 555 passed. Mutations re-shown: the recorder without its
+organization check (both its locked read and its UPDATE) fails
+=hosted_gateway_verifies_its_own_organizations_compute_order_only= at "org
+B's request named under org A records nothing" (=Some(true)=);
+=from_hello= ignoring the os feature's size fails
+=an_executor_reports_its_size_and_verifies_a_cpu_and_memory_line= (=([],
+false)=) and =a_real_shaped_executor_matches_a_cpu_and_memory_line=
+(=(None, None)=); the boot check without the recorder's inspection fails
+=hosted_server_refuses_drifted_executor_gateway_control_plane=. =cargo
+clippy --locked= (the five crates and =ah-rest-api-contract=,
+=--all-targets -- -D warnings=) and =prek run --files= on every changed file
+passed.
 
 Also run and passing 2026-11-15 (not named above):
 - =compute_order_needs_the_organizations_acquisition_document= (no document:
@@ -855,18 +982,50 @@ Also run and passing 2026-11-15 (not named above):
   inventory on every disconnect, so any matching machine that reconnected
   after an approval would have verified it. The AQ8 review replaced it with
   the issuance instant and added the gateway test above.
-- Limits. (1) Executors report no cores or memory today, so a line that
-  expects a minimum of either cannot match a real executor yet:
-  =issues/2026-11-14-an-enrolling-executor-reports-no-cpu-or-memory-so-a-compute-order-s-machine-expectation-cannot-match.org=.
-  The architecture is read from the =arch= label or the =os= feature, the
-  family from the =os= label. (2) On hosted PostgreSQL the gateway login has
-  no access to =login_requests=, so a hosted gateway cannot record a match
-  (derived from the grants in =crates/ah-migrate/src/lib.rs=, not run):
-  =issues/2026-11-15-a-hosted-executor-gateway-cannot-verify-a-compute-order.org=.
-  (3) The compute-order routes have no OpenAPI path entry (the approval routes
+- What an enrolling executor reports: the =os= probe of
+  =ah-executor-features= (=crates/ah-executor-features/src/probes/os.rs=)
+  adds the host's logical CPUs (=cpu_cores=) and total memory in MiB
+  (=memory_mib=), read through =sysinfo= (=/proc= on Linux, =sysctl= on
+  macOS, =GlobalMemoryStatusEx= on Windows), to the =os.*= feature's family
+  and architecture. The enrollment pool sends that feature in its =Hello=
+  already; =ah agent enroll= (=crates/ah-cli/src/agent/enroll.rs=) now sends
+  it too. =ExecutorFacts::from_hello= reads them (a =cpu= or =memory_mib=
+  resource takes precedence). A line names the memory a machine is sold
+  with and the OS reports a few percent less, so a machine matches a
+  line's =minMemoryGib= when it reports at least 94% of it
+  (=MEMORY_RESERVE_ALLOWANCE_PERCENT=; a 240 GiB machine does not match a
+  256 GiB line). Not specified in Compute-Remedies.md; chosen here, and
+  stated on =ExecutorExpectation.min_memory_gib=
+  (=crates/ah-rest-api-contract/src/compute_orders.rs=). The guide
+  =ah-lib/guides/Acquiring-Compute.md= does not describe matching.
+- Hosted PostgreSQL: the gateway runs on the dedicated executor-gateway
+  login, which cannot sign an organization context and holds nothing on
+  =login_requests=, so =report_enrollment= goes through two SECURITY DEFINER
+  functions executable by that login alone (=ah_local_db= =executor_gateways.rs=,
+  converged by =ah-migrate=, checked at hosted boot by =dependencies.rs=):
+  =compute_orders_for_enrollment(p_org_id)= lists the SVID-proven
+  organization's approved orders (request id, approval instant, order only)
+  and =compute_order_record_enrollment(...)= records one executor on one line
+  of one of them, re-checking on the locked row that the order is that
+  organization's, approved and unverified, that the line names a machine
+  and still wants one and that no order of the organization holds the
+  executor, and writing only the order's =verification=; it first takes a
+  transaction-scoped advisory lock keyed by the organization, so one machine
+  recorded concurrently on two orders counts on one (added in the review,
+  shown by =hosted_recorder_counts_one_executor_once_across_concurrent_orders=).
+  Their owner reads
+  =login_requests= through an owner-only SELECT policy and updates the
+  =approval= column alone through an owner-only UPDATE policy
+  (Hosted-Tenant-Isolation.md, security definer resolvers). Before this
+  change the hosted path went through =LoginRequestStore=, whose
+  =Database::begin_tenant_tx= refuses on PostgreSQL without an
+  org-context provider, which the gateway's database never has (read from
+  =crates/ah-local-db/src/connection.rs=; the hosted test below shows the
+  order left unverified with that path restored).
+- Limits. (1) The compute-order routes have no OpenAPI path entry (the approval routes
   have none either) and no JS client wrapper:
   =issues/2026-11-14-compute-order-routes-have-no-openapi-paths-and-no-js-client-wrapper.org=.
-  (4) The surface-driven completion (the person on the prepared page, the
+  (2) The surface-driven completion (the person on the prepared page, the
   vault fill under a grant) is AQ4's: its real-Chromium tests do not pass on this host, on a clean
   =origin/agents= tree too (reproduced 2026-11-15:
   =ah-approval-surface= 8 of 27 and =binary(approval_surfaces)= 4 of 4 fail

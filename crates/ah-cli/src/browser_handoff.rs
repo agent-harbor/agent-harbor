@@ -55,7 +55,10 @@ pub(crate) const HANDOFF_EVENT: &str = "handoffEvent";
 pub(crate) const HANDOFF_OUTCOME: &str = "handoffOutcome";
 /// What `sessionEvalScript` tells the host this process can answer, so a
 /// script under an older `ah` fails at once instead of waiting forever.
-pub(crate) const HOST_REQUESTS_CAPABILITY: &[&str] = &[HOST_REQUEST_HUMAN_ATTENTION];
+pub(crate) const HOST_REQUESTS_CAPABILITY: &[&str] = &[
+    HOST_REQUEST_HUMAN_ATTENTION,
+    crate::browser_captcha::HOST_REQUEST_SOLVE_CAPTCHA,
+];
 
 /// `payload.extras` key holding a handoff's measurements.
 pub(crate) const HANDOFF_EXTRAS_KEY: &str =
@@ -337,7 +340,7 @@ impl HandoffParams {
 }
 
 /// The page's host and its URL without query or fragment.
-fn page_site(page_url: Option<&str>) -> (String, String) {
+pub(crate) fn page_site(page_url: Option<&str>) -> (String, String) {
     let Some(parsed) = page_url.and_then(|raw| url::Url::parse(raw).ok()) else {
         return (String::new(), String::new());
     };
@@ -442,6 +445,9 @@ pub(crate) struct HandoffContext {
     /// (`ah_notification_routing::session_handoff::check_session_handoff_quota`).
     /// `None` for a person's `ah browser` at the terminal.
     pub raised_for_session: Option<String>,
+    /// The profile's site modes, for `ah.solveCaptcha`
+    /// (`crate::browser_captcha`): `None` gives no site to a solver.
+    pub site_policy: Option<agent_browser_profiles::SitePolicy>,
 }
 
 impl HandoffContext {
@@ -461,7 +467,14 @@ impl HandoffContext {
                 .clone()
                 .filter(|_| crate::browser::daemon_hosted_run()),
             agent_session_id,
+            site_policy: None,
         })
+    }
+
+    /// This context with the profile's site modes.
+    pub fn with_site_policy(mut self, policy: agent_browser_profiles::SitePolicy) -> Self {
+        self.site_policy = Some(policy);
+        self
     }
 }
 
@@ -535,6 +548,8 @@ struct BrokerState {
     /// JSON-RPC responses for the host, in order.
     ready: Vec<Value>,
     finalized: bool,
+    /// The `ah.solveCaptcha` decisions under way, stopped at the run's end.
+    captcha_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl BrokerState {
@@ -590,6 +605,9 @@ impl HandoffBroker {
     /// unknown method or invalid parameters), or `None` when the answer will
     /// come from [`Self::take_responses`] once the person is done.
     pub fn on_host_request(&self, id: Value, method: &str, params: Value) -> Option<Value> {
+        if method == crate::browser_captcha::HOST_REQUEST_SOLVE_CAPTCHA {
+            return self.on_solve_captcha(id, params);
+        }
         if method != HOST_REQUEST_HUMAN_ATTENTION {
             return Some(rpc_error(
                 id,
@@ -669,6 +687,58 @@ impl HandoffBroker {
                     Some("HANDOFF_UNAVAILABLE"),
                 ))
             }
+        }
+    }
+
+    /// `ah.solveCaptcha`: decide, off the Electron worker thread, whether a
+    /// solver provider solves the captcha (`crate::browser_captcha`), and
+    /// answer the host with the solution or the reason it goes to the
+    /// person. A run that ends first drops the decision (the spend ledger
+    /// keeps a reservation made, erring on spending less).
+    fn on_solve_captcha(&self, id: Value, params: Value) -> Option<Value> {
+        if self.lock().finalized {
+            return Some(rpc_error(
+                id,
+                -32602,
+                "ah.solveCaptcha: the run is over",
+                Some("INVALID_ARGUMENT"),
+            ));
+        }
+        let HandoffChannel::Store(database) = &self.context.channel;
+        let context = self.context.clone();
+        let database = database.clone();
+        let state = self.state.clone();
+        let rpc_id = id.clone();
+        let spawned = self.spawn(async move {
+            let provider = tokio::task::spawn_blocking(crate::browser_captcha::configured_provider)
+                .await
+                .unwrap_or_else(|error| Err(format!("loading the configuration: {error}")));
+            let captcha = crate::browser_captcha::CaptchaContext {
+                session_id: context.raised_for_session.clone(),
+                org_id: context.org_id.clone(),
+                database,
+                site_policy: context.site_policy.clone(),
+                provider,
+            };
+            let decision = crate::browser_captcha::decide(&captcha, &params).await;
+            let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.finalized {
+                state.ready.push(rpc_result(rpc_id, decision.to_json()));
+            }
+        });
+        match spawned {
+            Ok(task) => {
+                self.lock().captcha_tasks.push(task);
+                None
+            }
+            Err(error) => Some(rpc_result(
+                id,
+                crate::browser_captcha::CaptchaDecision::HandOff {
+                    reason: crate::browser_captcha::HandOffReason::ProviderUnavailable,
+                    message: format!("{error:#}"),
+                }
+                .to_json(),
+            )),
         }
     }
 
@@ -765,6 +835,9 @@ impl HandoffBroker {
                 return state.handoffs.iter().map(|h| h.record.clone()).collect();
             }
             state.finalized = true;
+            for task in state.captcha_tasks.drain(..) {
+                task.abort();
+            }
             let now = Utc::now();
             let mut pending = Vec::new();
             for handoff in &mut state.handoffs {
@@ -1456,6 +1529,7 @@ mod tests {
             org_id: "org-test".to_string(),
             agent_session_id: None,
             raised_for_session: None,
+            site_policy: None,
         }
     }
 
