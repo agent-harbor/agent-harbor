@@ -14,7 +14,13 @@ root-dir := justfile_directory()
 
 # Ensure flake-related experimental features are available regardless of how
 # Nix was installed (classic vs Determinate installer).
-nix := "nix --extra-experimental-features 'nix-command flakes'"
+#
+# AH_NIX_ARGS adds global nix options. The Linux arm64 release jobs set it to
+# `--max-jobs 1 --cores 1` (see their `env:` in release.yml): their guests have
+# 4 vCPUs and ~12 GB of RAM, and the release Rust build peaks at 15.7 GiB with
+# four rustc at once (one crate alone needs 10.1 GiB), so the kernel OOM killer
+# took `nix` in release dry run 43771904139 (exit 137).
+nix := "nix --extra-experimental-features 'nix-command flakes' " + env("AH_NIX_ARGS", "")
 
 set shell := ["./scripts/nix-env.sh", "-c"]
 # Windows recipes run inside the Reprobuild dev environment, which provisions
@@ -4877,6 +4883,10 @@ test-verify-fork-package-darwin-contract:
 # musl package's Rust target to its own architecture (evaluation only).
 test-portable-linux-aarch64-eval:
     @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
+
+# Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
+test-arm64-release-parallelism-contract:
+    @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
 
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
