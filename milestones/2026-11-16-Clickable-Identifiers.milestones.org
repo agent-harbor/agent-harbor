@@ -52,13 +52,13 @@
 
 | Host | OS | Workspace / Window | Milestone Queue (in order) |
 | --- | --- | --- | --- |
-| =xps-nixos= | Linux (NixOS) | =~/ah/clickable-identifiers= (=clickable-identifiers@clk-mgr=) | =CLK1=, =CLK2=, =CLK3=, =CLK4=, =CLK5=, =CLK6=, =CLK8=, =CLK9=, =CLK10= |
+| =nixos-ci-bare-004= | Linux (NixOS, ZFS) | =~/ah/clickable-identifiers= (=clickable-identifiers@clk-mgr=) | =CLK1=, =CLK2=, =CLK3=, =CLK4=, =CLK5=, =CLK6=, =CLK7=, =CLK8=, =CLK9=, =CLK10= |
 | =m4= | macOS (Apple Silicon) | =~/ah/clickable-identifiers= (=clickable-identifiers@clk-mgr=) | =CLK11= (started after =CLK10= is completed) |
 
   The Linux host takes every platform-neutral milestone; =m4= is kept for the one milestone that
-  needs macOS. Only =xps-nixos= had capacity when the campaign was planned (2026-11-16); the
-  manager may move =CLK3= to another Linux host when one has room, because it depends only on
-  =CLK1=.
+  needs macOS. The Linux host is =nixos-ci-bare-004=: it has a ZFS home with ample free space, which
+  a campaign that builds a large Rust workspace needs. The manager may move =CLK3= to another Linux
+  host when one has room, because it depends only on =CLK1=.
 
   **External steps.** None of the milestones releases, bumps a pin in another repository, creates a
   repository or applies configuration to a machine.
