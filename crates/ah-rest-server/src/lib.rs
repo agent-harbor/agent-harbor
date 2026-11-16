@@ -14,6 +14,7 @@ pub mod account_limits;
 pub mod account_limits_facts;
 pub mod acp;
 pub mod acp_bridge;
+pub mod acp_bridge_terminals;
 pub mod admission;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
