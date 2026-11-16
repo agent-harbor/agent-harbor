@@ -1,0 +1,59 @@
+#+TITLE: The session resource sampler runs only on Linux, so macOS and Windows sessions export no CPU or I/O metrics
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor =agents= @ 45a1b0231a; code reading
+  :area: crates/ah-recorder/src/resource_sampler.rs (=ResourceSampler::for_session=), crates/ah-hang-diag/src/progress/macos/
+  :related: [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]] § "The session resource sampler", [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M7]]
+  :END:
+
+* Observed
+
+  =ResourceSampler::for_session= starts a sampler only under
+  =#[cfg(target_os = "linux")]=. Its =#[cfg(not(target_os = "linux"))]= arm
+  returns =None= (=crates/ah-recorder/src/resource_sampler.rs:913-940=), and
+  the only =ProcessReader= is =LinuxProcessReader= (=/proc=). So a session
+  recorded on macOS or Windows exports neither =ah.session.cpu.utilization=
+  nor =ah.session.io.bytes=. It does not export them as zero either: the
+  metrics are simply absent.
+
+  The spec records this as a limitation
+  (=specs/OpenTelemetry-Observability-Export.md:646-648=: "Linux only. On
+  macOS and Windows the recorder starts no sampler and a session exports
+  neither metric"). So does the milestone file (M7's "Platform scope": the
+  macOS progress sampler =MacosProgressSampler= has CPU and combined I/O
+  bytes but no process-tree walk and no read/write split, which
+  =ah.session.io.bytes= needs per =ah.io.direction=). This issue tracks
+  closing it.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "OpenTelemetry Metrics"
+  lists both instruments with no platform qualifier. The sampler subsection
+  scopes them to Linux, as quoted above.
+
+  Not specified. Proposed: a macOS reader (process tree from
+  =proc_listchildpids= / =sysctl KERN_PROC=; CPU time and disk bytes read
+  and written from =proc_pid_rusage= =RUSAGE_INFO_V4=, which reports
+  =ri_diskio_bytesread= and =ri_diskio_byteswritten= separately) and a Windows
+  reader (a Job Object over the session's process tree;
+  =JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION= gives CPU time and I/O
+  read and write bytes). Each would satisfy the sampler's existing
+  =ProcessReader= contract and keep its never-decrease, never-double-count
+  guarantees. The tmpfs-write component has no direct equivalent on either
+  platform, and the spec would have to say what replaces it there.
+
+* Evidence
+
+  #+begin_src sh
+  grep -n 'target_os' crates/ah-recorder/src/resource_sampler.rs
+  #+end_src
+
+* Related
+
+  - =issues/2026-11-14-the-per-process-cpu-io-ratio-has-no-production-caller.org=:
+    the per-process ratio, which is a different metric.
+  - =specs/OpenTelemetry-Observability-Export.md= § "The session resource
+    sampler", which links here.

@@ -9,7 +9,9 @@ Threat model: [Credential-Threat-Model.md](Credential-Threat-Model.md).
 ## 1. Goal
 
 One person runs the **OSS edition** of the Agent Harbor server (single-user:
-SQLite, API-key authentication) on one of their machines and owns a mixed set
+SQLite, or, when the operator selects it, the same single-owner server on PostgreSQL
+([One-Click-Cloud-Launchers.md](One-Click-Cloud-Launchers.md) § Database Profile Selection);
+API-key authentication) on one of their machines and owns a mixed set
 of other machines — macOS, Linux and Windows workstations, headless servers.
 The product must let them:
 

@@ -1,0 +1,299 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The single-owner PostgreSQL deployment mode of `ah-local-db`
+//! (`specs/One-Click-Cloud-Launchers.md` § Database Profile Selection →
+//! Single-owner PostgreSQL mode), against a real PostgreSQL.
+//!
+//! No mocks: every test creates its own database (and, where the point is the
+//! connection's privileges, its own ordinary non-superuser role) in the cluster
+//! `DATABASE_URL` names, which is the throwaway cluster
+//! `scripts/with-ephemeral-postgres.sh` starts. That is also why the tests
+//! refuse to pass when `DATABASE_URL` is unset instead of skipping.
+//!
+//! * `single_owner_mode_migrates_and_serves_tenant_transactions_as_an_ordinary_owner`:
+//!   the mode opens an empty database as a plain owner role (not a superuser,
+//!   no `BYPASSRLS`), migrates it, and tenant transactions run without any org
+//!   context.
+//! * `a_postgres_url_alone_keeps_the_multi_tenant_fail_closed_behaviour`: the
+//!   existing path is unchanged; `Database::open` on the same URL gives no
+//!   org-context provider, and `begin_tenant_tx` still refuses.
+//! * `single_owner_mode_refuses_a_hosted_database_without_touching_it`: a
+//!   database with the hosted security layer is refused before any migration.
+//! * `single_owner_mode_reopens_a_current_database_and_keeps_its_rows` and
+//!   `single_owner_mode_refuses_a_non_postgres_or_unreachable_database`: the
+//!   restart and failure behaviours.
+
+use ah_local_db::{Database, PoolConfig};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{ConnectOptions, Connection, Row};
+use std::str::FromStr;
+
+fn admin_url() -> String {
+    std::env::var("DATABASE_URL").expect(
+        "DATABASE_URL must name a real PostgreSQL (scripts/with-ephemeral-postgres.sh); refusing \
+         a vacuous pass",
+    )
+}
+
+async fn admin() -> sqlx::PgConnection {
+    PgConnectOptions::from_str(&admin_url())
+        .expect("parse DATABASE_URL")
+        .connect()
+        .await
+        .expect("connect as the cluster superuser")
+}
+
+/// A database named `name` owned by a fresh ordinary role of the same name, and
+/// the URL that connects as that role.
+struct OwnedDatabase {
+    name: String,
+    url: String,
+}
+
+impl OwnedDatabase {
+    async fn create(prefix: &str) -> Self {
+        let name = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+        let mut connection = admin().await;
+        sqlx::query(&format!("CREATE ROLE {name} LOGIN NOSUPERUSER NOBYPASSRLS"))
+            .execute(&mut connection)
+            .await
+            .expect("create the owner role");
+        sqlx::query(&format!("CREATE DATABASE {name} OWNER {name}"))
+            .execute(&mut connection)
+            .await
+            .expect("create the database");
+        connection.close().await.expect("close");
+        let base = PgConnectOptions::from_str(&admin_url()).expect("parse DATABASE_URL");
+        let url = format!(
+            "postgres://{name}@{}:{}/{name}",
+            base.get_host(),
+            base.get_port()
+        );
+        Self { name, url }
+    }
+
+    /// The same database as the cluster superuser, for inspection and for
+    /// preparing the states a test refuses.
+    async fn as_superuser(&self) -> sqlx::PgConnection {
+        PgConnectOptions::from_str(&admin_url())
+            .expect("parse DATABASE_URL")
+            .database(&self.name)
+            .connect()
+            .await
+            .expect("connect to the test database")
+    }
+
+    async fn drop(self) {
+        let mut connection = admin().await;
+        let _ = sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ))
+        .execute(&mut connection)
+        .await;
+        let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {}", self.name))
+            .execute(&mut connection)
+            .await;
+    }
+}
+
+fn pool() -> PoolConfig {
+    PoolConfig {
+        max_connections: 2,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn single_owner_mode_migrates_and_serves_tenant_transactions_as_an_ordinary_owner() {
+    let database = OwnedDatabase::create("so_open").await;
+
+    let db = Database::open_single_owner_postgres(&database.url, &pool())
+        .await
+        .expect("open in single-owner mode");
+    assert!(db.is_single_owner_postgres());
+
+    // The role the hub connects as is an ordinary owner: the mode does not rely
+    // on a superuser or BYPASSRLS to see its own rows.
+    let role = sqlx::query(
+        "SELECT rolsuper, rolbypassrls, current_user::text AS name \
+         FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("read the connection role");
+    assert!(!role.get::<bool, _>("rolsuper"));
+    assert!(!role.get::<bool, _>("rolbypassrls"));
+    assert_eq!(role.get::<String, _>("name"), database.name);
+
+    // The schema is the current one, created in this database by that role.
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema() \
+         AND tablename IN ('sessions', 'executor_gateways', 'issued_svids')",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("count the hub tables");
+    assert_eq!(
+        tables, 3,
+        "the migrated hub schema is in the hub's database"
+    );
+
+    // A tenant-store transaction runs with no org context established.
+    let mut tx = db
+        .begin_tenant_tx("00000000-0000-0000-0000-000000000000")
+        .await
+        .expect("a single-owner tenant transaction");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read sessions as the owner");
+    assert_eq!(rows, 0);
+    tx.commit().await.expect("commit");
+
+    // There is no row-level security anywhere in the schema it created.
+    let policies: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_policies WHERE schemaname = current_schema()")
+            .fetch_one(db.pool())
+            .await
+            .expect("count policies");
+    assert_eq!(policies, 0, "single-owner mode has no row-level security");
+
+    db.close().await;
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn a_postgres_url_alone_keeps_the_multi_tenant_fail_closed_behaviour() {
+    let database = OwnedDatabase::create("so_plain").await;
+
+    // `Database::open` on a PostgreSQL URL is the existing, unselected path.
+    let db = Database::open(&database.url, &pool())
+        .await
+        .expect("open on a plain PostgreSQL URL");
+    assert!(
+        !db.is_single_owner_postgres(),
+        "a PostgreSQL URL alone must never select single-owner mode"
+    );
+    assert!(
+        !db.has_tenant_transaction_context(),
+        "no org-context provider is attached by a URL"
+    );
+    let refusal = db
+        .begin_tenant_tx("00000000-0000-0000-0000-000000000000")
+        .await
+        .expect_err("a PostgreSQL tenant transaction without a provider is refused");
+    assert!(
+        refusal.to_string().contains("no explicit org-context provider"),
+        "unexpected refusal: {refusal}"
+    );
+
+    db.close().await;
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn single_owner_mode_refuses_a_hosted_database_without_touching_it() {
+    // The two marks of the hosted layer, each in its own database.
+    for (label, setup) in [
+        ("so_sec", "CREATE SCHEMA ah_security"),
+        (
+            "so_pol",
+            "CREATE TABLE tenant_rows (org_id text); \
+             ALTER TABLE tenant_rows ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY by_org ON tenant_rows USING (org_id = 'a')",
+        ),
+    ] {
+        let database = OwnedDatabase::create(label).await;
+        let mut connection = database.as_superuser().await;
+        for statement in setup.split(';') {
+            sqlx::query(statement)
+                .execute(&mut connection)
+                .await
+                .expect("prepare the hosted-looking database");
+        }
+        // The owner must own what it would be asked to serve.
+        sqlx::query(&format!("ALTER SCHEMA public OWNER TO {}", database.name))
+            .execute(&mut connection)
+            .await
+            .expect("hand the public schema to the owner");
+
+        let refusal = Database::open_single_owner_postgres(&database.url, &pool())
+            .await
+            .expect_err("a hosted database must be refused in single-owner mode");
+        assert!(
+            refusal.to_string().contains("hosted multi-tenant"),
+            "the refusal must name the cause, got: {refusal}"
+        );
+
+        // Refused before anything was migrated.
+        let migrated: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_tables WHERE tablename = 'sessions' \
+             AND schemaname = 'public'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .expect("look for migrated tables");
+        assert_eq!(migrated, 0, "a refused database is left untouched");
+        connection.close().await.expect("close");
+        database.drop().await;
+    }
+}
+
+#[tokio::test]
+async fn single_owner_mode_reopens_a_current_database_and_keeps_its_rows() {
+    let database = OwnedDatabase::create("so_reopen").await;
+    {
+        let db = Database::open_single_owner_postgres(&database.url, &pool())
+            .await
+            .expect("first open");
+        sqlx::query("CREATE TABLE hub_probe (note text)")
+            .execute(db.pool())
+            .await
+            .expect("create a probe table");
+        sqlx::query("INSERT INTO hub_probe VALUES ('survives a restart')")
+            .execute(db.pool())
+            .await
+            .expect("insert");
+        db.close().await;
+    }
+    // A restart: the same open against the current database migrates nothing,
+    // refuses nothing and loses nothing.
+    let db = Database::open_single_owner_postgres(&database.url, &pool())
+        .await
+        .expect("second open");
+    let note: String = sqlx::query_scalar("SELECT note FROM hub_probe")
+        .fetch_one(db.pool())
+        .await
+        .expect("the row is still there");
+    assert_eq!(note, "survives a restart");
+    db.close().await;
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn single_owner_mode_refuses_a_non_postgres_or_unreachable_database() {
+    let sqlite = Database::open_single_owner_postgres("sqlite::memory:", &pool())
+        .await
+        .expect_err("SQLite is not a PostgreSQL URL");
+    assert!(
+        sqlite.to_string().contains("requires a PostgreSQL URL"),
+        "{sqlite}"
+    );
+
+    // Nothing listens on port 1: the hub must not start from this.
+    let unreachable = Database::open_single_owner_postgres(
+        "postgres://hub@127.0.0.1:1/hub?connect_timeout=2",
+        &PoolConfig {
+            connect_timeout: 2,
+            ..pool()
+        },
+    )
+    .await
+    .expect_err("an unreachable database is an error, never an empty hub");
+    assert!(
+        unreachable.to_string().contains("could not connect"),
+        "unexpected: {unreachable}"
+    );
+}

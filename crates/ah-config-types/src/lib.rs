@@ -16,6 +16,7 @@ pub mod ask;
 pub mod branch;
 pub mod breakage_reports;
 pub mod bundles;
+pub mod captcha_solver;
 pub mod command_execution;
 pub mod credential_storage;
 pub mod custom_llm_providers;

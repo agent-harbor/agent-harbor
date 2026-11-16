@@ -49,6 +49,7 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         entered_at: now(),
         question: None,
         cache_warmth: None,
+        budget: None,
         server: server.map(str::to_string),
     }
 }

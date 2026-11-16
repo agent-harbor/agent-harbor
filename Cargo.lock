@@ -1382,6 +1382,7 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-active-proxy",
  "ah-agent-activity",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
@@ -1544,6 +1545,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper-util",
+ "ignore",
  "jsonwebtoken 10.4.0",
  "keyring-core",
  "libc",
@@ -2530,6 +2532,7 @@ dependencies = [
 name = "ah-foreign-sqlite"
 version = "0.6.17"
 dependencies = [
+ "ah-foreign-sqlite",
  "libc",
  "libsqlite3-sys",
  "rusqlite",
@@ -11691,6 +11694,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ignore"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12857,6 +12876,7 @@ name = "llm-api-proxy"
 version = "0.6.17"
 dependencies = [
  "ah-account-limits",
+ "ah-active-proxy",
  "ah-agents",
  "ah-breakage-report",
  "ah-cmdtrace-allowlist",

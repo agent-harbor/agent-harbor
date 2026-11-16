@@ -408,6 +408,13 @@ ah-account-limits = { workspace = true }
 ah-account-limits-hub = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
+# Department SaaS Connectors M7f: the launch resolves the union of its
+# connectors' `shield_patterns` in the department registry
+# (`ah_active_proxy::shield::resolve_patterns`), so an unknown name refuses the
+# launch, and the Connector Tool Gateway recognises an `[AH_TKN_…]` token in a
+# tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
+# features only; `llm-api-proxy`, which ah-cli already links, links it too.
+ah-active-proxy = { workspace = true }
 ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
@@ -635,6 +642,10 @@ glob = { workspace = true }
 ah-proxy-ca-custody = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
+# `ah spec bootstrap-index` honours each repository's Git ignore rules
+# (`.gitignore`, `$GIT_DIR/info/exclude`, `core.excludesFile`) with ripgrep's
+# gitignore matcher; every crate it depends on is already in Cargo.lock.
+ignore = "0.4.25"
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =
 # { keychain = … }` secrets in the OS keystore when a default store is reachable,
 # reusing the same pure `keyring-core` API `ah-vault` uses for its OS-keystore
@@ -704,6 +715,7 @@ shell-words = "1.1"
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
+  "postgres",
   "any",
 ] }
 syn = { workspace = true }
@@ -779,6 +791,10 @@ ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 # Department SaaS Connectors M3: the gateway and proposal tests drive a local
 # stub MCP server and the connector manifests (`ah_extensions::test_support`).
 ah-extensions = { workspace = true, features = ["test-support"] }
+# `validate_sqlite_cookie_store`'s test drives the importer's source-store check
+# over a WAL-mode store in every side-file state and asserts the profile
+# directory is left untouched.
+ah-foreign-sqlite = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }

@@ -1,0 +1,410 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The captcha-solver provider of `ah browser` (`[captcha-solver]`;
+//! `specs/Browser-Automation/Browser-Command.md` § "Solving a captcha",
+//! BRW-AREQ3).
+//!
+//! ```toml
+//! [captcha-solver]
+//! provider = "example-solver"          # a name for the audit and the spend ledger
+//! adapter = "http"                     # the generic HTTP wire format (the only adapter)
+//! url = "https://solver.example.invalid/v1/solve"
+//! credential = "vault:example-solver"  # optional: a vault service credential, never a value
+//! currency = "USD"
+//! monthly-cap-minor = 2000             # the most spent per calendar month (UTC), minor units
+//! max-cost-per-solve-minor = 300       # reserved against the cap before each solve
+//! timeout-secs = 120
+//! ```
+//!
+//! **Nothing by default.** Without the section, or without `provider`, no
+//! provider is configured and every captcha goes to the person (the handoff
+//! of BRW-AREQ2). A provider is used only for a session that holds the
+//! captcha capability (`solve_captcha`, APR-AREQ4); that check is the
+//! daemon's browser host's, not this module's.
+//!
+//! **Who may configure it.** Only a layer that may widen a data-source key
+//! ([`crate::policy_floor::data_source_layer_may_widen`]: the user's, the
+//! organization's, the system's, the environment's and the command line's),
+//! never a repository or workspace layer: a provider a repository named would
+//! be a service chosen by the repository, receiving the pages the agent
+//! browses and the organization's money. A section from another layer is
+//! ignored and reported ([`CaptchaSolverResolution::ignored`]).
+//!
+//! **Fail-closed values.** Every key is checked once, here: a cap that does not
+//! parse, a reservation larger than the cap, a URL with credentials, a query
+//! or plain `http` to a non-loopback host, or a credential that is not a
+//! vault reference is an error, never a provider without a cap.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::data_sources::endpoints::CredentialReference;
+use crate::policy_floor::{ScopeRef, data_source_layer_may_widen};
+
+/// The configuration key of the section.
+pub const CAPTCHA_SOLVER_KEY: &str = "captcha-solver";
+/// The longest provider name (it names the spend ledger's entries).
+pub const MAX_PROVIDER_NAME_LEN: usize = 64;
+/// The longest `timeout-secs`.
+pub const MAX_TIMEOUT_SECS: u64 = 600;
+/// The default `timeout-secs`.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// `adapter`: how Agent Harbor talks to the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptchaSolverAdapter {
+    /// The generic HTTP wire format of Browser-Command.md § "Solving a
+    /// captcha": one JSON `POST` per challenge, answered with the solution
+    /// and the cost the provider charged.
+    Http,
+}
+
+/// `[captcha-solver]` as authored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CaptchaSolverSection {
+    /// The provider's name; absent: no provider (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The adapter; required with `provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<CaptchaSolverAdapter>,
+    /// The provider's solve endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// `vault:<name>`: the secret sent as `Authorization: Bearer <secret>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    /// The currency of the caps and of the costs the provider reports (ISO
+    /// 4217).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    /// The monthly spend cap, in minor units of `currency`; required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_cap_minor: Option<u64>,
+    /// The most one solve may cost, reserved against the cap before the
+    /// provider is called; required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_per_solve_minor: Option<u64>,
+    /// How long one solve may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// A configured provider, validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptchaSolverConfig {
+    pub provider: String,
+    pub adapter: CaptchaSolverAdapter,
+    pub url: String,
+    pub credential: Option<CredentialReference>,
+    pub currency: String,
+    pub monthly_cap_minor: u64,
+    pub max_cost_per_solve_minor: u64,
+    pub timeout_secs: u64,
+}
+
+/// The provider the layers configure, if any, and the sections ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptchaSolverResolution {
+    /// `None`: no provider (the default).
+    pub config: Option<CaptchaSolverConfig>,
+    /// One message per layer whose section was ignored (a repository or
+    /// workspace layer), for the caller to report.
+    pub ignored: Vec<String>,
+}
+
+impl CaptchaSolverSection {
+    /// Validate the section. `Ok(None)`: no provider.
+    ///
+    /// # Errors
+    ///
+    /// Any invalid or missing key of a configured provider; the message
+    /// never repeats a credential value.
+    pub fn validate(&self) -> Result<Option<CaptchaSolverConfig>, String> {
+        let Some(provider) = self.provider.as_deref().map(str::trim) else {
+            if self != &Self::default() {
+                return Err(format!(
+                    "[{CAPTCHA_SOLVER_KEY}] sets provider keys without `provider`; name the \
+                     provider or remove the section"
+                ));
+            }
+            return Ok(None);
+        };
+        let name_ok = !provider.is_empty()
+            && provider.len() <= MAX_PROVIDER_NAME_LEN
+            && provider
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !name_ok {
+            return Err(format!(
+                "[{CAPTCHA_SOLVER_KEY}] provider must be 1 to {MAX_PROVIDER_NAME_LEN} letters, \
+                 digits, `-`, `_` or `.`"
+            ));
+        }
+        let adapter = self
+            .adapter
+            .ok_or_else(|| format!("[{CAPTCHA_SOLVER_KEY}] adapter is required (\"http\")"))?;
+        let url = self
+            .url
+            .as_deref()
+            .ok_or_else(|| format!("[{CAPTCHA_SOLVER_KEY}] url is required"))?;
+        validate_url(url)?;
+        let credential = self
+            .credential
+            .as_deref()
+            .map(|raw| {
+                CredentialReference::parse(raw)
+                    .map_err(|why| format!("[{CAPTCHA_SOLVER_KEY}] credential: {why}"))
+            })
+            .transpose()?;
+        let currency = self
+            .currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| c.len() == 3 && c.chars().all(|c| c.is_ascii_alphabetic()))
+            .ok_or_else(|| {
+                format!("[{CAPTCHA_SOLVER_KEY}] currency is required (three letters, ISO 4217)")
+            })?
+            .to_ascii_uppercase();
+        let cap = self.monthly_cap_minor.ok_or_else(|| {
+            format!("[{CAPTCHA_SOLVER_KEY}] monthly-cap-minor is required: a provider has a cap")
+        })?;
+        let per_solve = self.max_cost_per_solve_minor.ok_or_else(|| {
+            format!(
+                "[{CAPTCHA_SOLVER_KEY}] max-cost-per-solve-minor is required: it is reserved \
+                 against the cap before each solve"
+            )
+        })?;
+        if per_solve == 0 || per_solve > cap {
+            return Err(format!(
+                "[{CAPTCHA_SOLVER_KEY}] max-cost-per-solve-minor must be from 1 to \
+                 monthly-cap-minor ({cap})"
+            ));
+        }
+        let timeout_secs = self.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
+        if timeout_secs == 0 || timeout_secs > MAX_TIMEOUT_SECS {
+            return Err(format!(
+                "[{CAPTCHA_SOLVER_KEY}] timeout-secs must be from 1 to {MAX_TIMEOUT_SECS}"
+            ));
+        }
+        Ok(Some(CaptchaSolverConfig {
+            provider: provider.to_string(),
+            adapter,
+            url: url.to_string(),
+            credential,
+            currency,
+            monthly_cap_minor: cap,
+            max_cost_per_solve_minor: per_solve,
+            timeout_secs,
+        }))
+    }
+}
+
+/// `https://`, or `http://` to a loopback host only (a self-hosted solver or
+/// a test fixture on this machine); no credentials, query or fragment.
+fn validate_url(url: &str) -> Result<(), String> {
+    let invalid = |why: &str| Err(format!("[{CAPTCHA_SOLVER_KEY}] url: {why}"));
+    let (scheme, rest) = match url.split_once("://") {
+        Some(parts) => parts,
+        None => return invalid("must be an http(s) URL"),
+    };
+    if url.contains(['?', '#']) || url.chars().any(char::is_whitespace) {
+        return invalid("must not carry a query, a fragment or whitespace");
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        return invalid("must not carry credentials; use `credential`");
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() {
+        return invalid("has no host");
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" => Ok(()),
+        "http"
+            if matches!(
+                host.to_ascii_lowercase().as_str(),
+                "127.0.0.1" | "localhost" | "::1"
+            ) =>
+        {
+            Ok(())
+        }
+        "http" => invalid("plain http is allowed only to a loopback host; use https"),
+        _ => invalid("must be an http(s) URL"),
+    }
+}
+
+/// The provider the configuration layers name, lowest precedence first, as
+/// `(scope, document)` pairs. A layer's `[captcha-solver]` replaces the one
+/// before it as a whole (a provider's keys belong together); a layer that may
+/// not widen is ignored and reported.
+///
+/// # Errors
+///
+/// The winning section does not parse or validate; a provider that is not
+/// valid is an error, never "no cap".
+pub fn resolve_captcha_solver<'a>(
+    layers: impl IntoIterator<Item = (ScopeRef, &'a Value)>,
+) -> Result<CaptchaSolverResolution, String> {
+    let mut winner: Option<(String, &Value)> = None;
+    let mut ignored = Vec::new();
+    for (scope, document) in layers {
+        let Some(section) = document.get(CAPTCHA_SOLVER_KEY) else {
+            continue;
+        };
+        if !data_source_layer_may_widen(&scope) {
+            ignored.push(format!(
+                "[{CAPTCHA_SOLVER_KEY}] in the {} layer is ignored: only the user's or the \
+                 organization's configuration may name a captcha solver",
+                scope.tag
+            ));
+            continue;
+        }
+        winner = Some((scope.tag.clone(), section));
+    }
+    let config = match winner {
+        None => None,
+        Some((tag, section)) => {
+            let section: CaptchaSolverSection = serde_json::from_value(section.clone())
+                .map_err(|error| format!("[{CAPTCHA_SOLVER_KEY}] in the {tag} layer: {error}"))?;
+            section.validate().map_err(|why| format!("{why} (in the {tag} layer)"))?
+        }
+    };
+    Ok(CaptchaSolverResolution { config, ignored })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy_floor::ConfigScopeTier;
+    use serde_json::json;
+
+    fn section() -> Value {
+        json!({
+            "provider": "fixture-solver",
+            "adapter": "http",
+            "url": "https://solver.example.invalid/v1/solve",
+            "credential": "vault:fixture-solver",
+            "currency": "usd",
+            "monthly-cap-minor": 1000,
+            "max-cost-per-solve-minor": 200,
+        })
+    }
+
+    fn user(document: &Value) -> (ScopeRef, &Value) {
+        (ScopeRef::new("user", ConfigScopeTier::Configured), document)
+    }
+
+    #[test]
+    fn no_section_or_no_provider_is_no_provider() {
+        let empty = json!({});
+        let resolved = resolve_captcha_solver([user(&empty)]).unwrap();
+        assert_eq!(resolved.config, None);
+        let no_provider = json!({ CAPTCHA_SOLVER_KEY: {} });
+        assert_eq!(
+            resolve_captcha_solver([user(&no_provider)]).unwrap().config,
+            None
+        );
+        let half = json!({ CAPTCHA_SOLVER_KEY: { "url": "https://x.example.invalid/" } });
+        assert!(resolve_captcha_solver([user(&half)]).is_err());
+    }
+
+    #[test]
+    fn a_valid_provider_resolves_with_its_cap() {
+        let document = json!({ CAPTCHA_SOLVER_KEY: section() });
+        let config = resolve_captcha_solver([user(&document)]).unwrap().config.unwrap();
+        assert_eq!(config.provider, "fixture-solver");
+        assert_eq!(config.currency, "USD");
+        assert_eq!(config.monthly_cap_minor, 1000);
+        assert_eq!(config.max_cost_per_solve_minor, 200);
+        assert_eq!(config.timeout_secs, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(config.credential.unwrap().name, "fixture-solver");
+    }
+
+    #[test]
+    fn a_repository_layer_cannot_name_a_provider() {
+        let document = json!({ CAPTCHA_SOLVER_KEY: section() });
+        for scope in [
+            ScopeRef::new("repo", ConfigScopeTier::Configured),
+            ScopeRef::new("workspace-file", ConfigScopeTier::Untrusted),
+            ScopeRef::new("user", ConfigScopeTier::Untrusted),
+        ] {
+            let resolved = resolve_captcha_solver([(scope, &document)]).unwrap();
+            assert_eq!(resolved.config, None);
+            assert_eq!(resolved.ignored.len(), 1);
+        }
+    }
+
+    #[test]
+    fn invalid_values_are_errors_not_an_uncapped_provider() {
+        let mut cases = Vec::new();
+        for (key, value) in [
+            ("monthly-cap-minor", Value::Null),
+            ("max-cost-per-solve-minor", Value::Null),
+            ("max-cost-per-solve-minor", json!(2000)),
+            ("max-cost-per-solve-minor", json!(0)),
+            ("currency", json!("dollars")),
+            ("credential", json!("sk-live-secret-value")),
+            ("url", json!("http://solver.example.invalid/solve")),
+            ("url", json!("https://user:pw@solver.example.invalid/solve")),
+            ("url", json!("https://solver.example.invalid/solve?key=x")),
+            ("url", json!("ftp://solver.example.invalid/")),
+            ("adapter", json!("other")),
+            ("timeout-secs", json!(0)),
+            ("unknown-key", json!(1)),
+        ] {
+            let mut section = section();
+            if value.is_null() {
+                section.as_object_mut().unwrap().remove(key);
+            } else {
+                section[key] = value;
+            }
+            cases.push((key, json!({ CAPTCHA_SOLVER_KEY: section })));
+        }
+        for (key, document) in &cases {
+            let error = resolve_captcha_solver([user(document)])
+                .expect_err(&format!("{key} must be refused"));
+            assert!(!error.contains("sk-live-secret-value"), "{error}");
+        }
+    }
+
+    #[test]
+    fn plain_http_is_allowed_to_loopback_only() {
+        for url in [
+            "http://127.0.0.1:4100/solve",
+            "http://localhost/solve",
+            "http://[::1]:9/solve",
+        ] {
+            assert!(validate_url(url).is_ok(), "{url}");
+        }
+        assert!(validate_url("http://10.0.0.1/solve").is_err());
+    }
+
+    #[test]
+    fn a_later_layer_replaces_the_section_as_a_whole() {
+        let first = json!({ CAPTCHA_SOLVER_KEY: section() });
+        let mut other = section();
+        other["provider"] = json!("other-solver");
+        other["monthly-cap-minor"] = json!(500);
+        let second = json!({ CAPTCHA_SOLVER_KEY: other });
+        let config = resolve_captcha_solver([
+            user(&first),
+            (
+                ScopeRef::new("command-line", ConfigScopeTier::InvokingUser),
+                &second,
+            ),
+        ])
+        .unwrap()
+        .config
+        .unwrap();
+        assert_eq!(config.provider, "other-solver");
+        assert_eq!(config.monthly_cap_minor, 500);
+    }
+}

@@ -105,6 +105,7 @@ use std::time::Duration;
 use ah_credentials::remote_policy::PortableRepoLlmPolicy;
 use ah_domain_types::AgentSoftware;
 use ah_domain_types::manager_feed::ManagerFeedSpec;
+use ah_domain_types::prefix_normalization::PrefixNormalizationSpec;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -247,6 +248,12 @@ pub struct CaptureSessionRequest {
     /// replaced by this proxy's own ([`MANAGER_FEED_DIR`]).
     #[serde(default)]
     pub manager_feed: Option<ManagerFeedSpec>,
+    /// The Manager forks' prefix-normalization stage for this session
+    /// (`specs/Active-Proxy.md` § "Prefix normalization (Manager forks)"):
+    /// in fleet mode this proxy's interception rewrites the rules' details
+    /// before forwarding, each rewrite recorded in the session's ledger.
+    #[serde(default)]
+    pub prefix_normalization: Option<PrefixNormalizationSpec>,
     /// The launch's class (`interactive`, `scheduled` or `automated`;
     /// interactive when absent): a non-interactive opening that no account
     /// admits is answered `409 remote_proxy_admission_deferred`
@@ -300,6 +307,10 @@ pub struct CaptureSessionRecord {
     /// that lost it would forward its feed turns to the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_feed: Option<ManagerFeedSpec>,
+    /// The session's prefix-normalization spec, so a session reloaded after
+    /// a restart keeps its stage (its rules' memory starts afresh).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_normalization: Option<PrefixNormalizationSpec>,
     /// When the session was issued.
     pub created_at: DateTime<Utc>,
 }
@@ -412,9 +423,17 @@ pub struct CaptureSession {
     conversations: Mutex<HashMap<String, String>>,
     /// Told when the session closes.
     observer: Arc<ClosedObserverSlot>,
-    /// The Manager feed stage the session was issued with, if any
-    /// ([`Self::manager_feed`]).
+    /// The Manager stages the session was issued with
+    /// ([`Self::manager_feed`], [`Self::prefix_normalization`]).
+    stages: SessionStages,
+}
+
+/// The Manager request stages a capture session was issued with, built by
+/// [`CaptureSessions`] from the session's request (or its stored record).
+#[derive(Debug, Default, Clone)]
+struct SessionStages {
     manager_feed: Option<Arc<crate::manager_feed::FeedStage>>,
+    prefix_normalization: Option<Arc<crate::prefix_normalization::PrefixNormalizer>>,
 }
 
 /// One line of `requests.jsonl`.
@@ -513,7 +532,7 @@ impl CaptureSession {
         limits: CaptureSessionLimits,
         last_used: DateTime<Utc>,
         observer: Arc<ClosedObserverSlot>,
-        manager_feed: Option<Arc<crate::manager_feed::FeedStage>>,
+        stages: SessionStages,
     ) -> Self {
         let binding = Binding {
             account: record.account.clone(),
@@ -530,7 +549,7 @@ impl CaptureSession {
             append: Mutex::new(()),
             conversations: Mutex::new(HashMap::new()),
             observer,
-            manager_feed,
+            stages,
         }
     }
 
@@ -539,7 +558,17 @@ impl CaptureSession {
     /// capture-session request enabled one: the interception of every
     /// connection of the session applies it.
     pub fn manager_feed(&self) -> Option<Arc<crate::manager_feed::FeedStage>> {
-        self.manager_feed.clone()
+        self.stages.manager_feed.clone()
+    }
+
+    /// The session's prefix-normalization stage (`specs/Active-Proxy.md` §
+    /// "Prefix normalization (Manager forks)"), when its capture-session
+    /// request enabled one: the interception of every connection of the
+    /// session applies it, so one stage sees a baseline and its forks.
+    pub fn prefix_normalization(
+        &self,
+    ) -> Option<Arc<crate::prefix_normalization::PrefixNormalizer>> {
+        self.stages.prefix_normalization.clone()
     }
 
     /// The session id.
@@ -1290,7 +1319,34 @@ impl CaptureSessions {
                 )
             })?);
         }
+        if let Some(spec) = request.prefix_normalization.take() {
+            request.prefix_normalization = Some(spec.validated().map_err(|_| {
+                CaptureSessionError::InvalidRequest(
+                    "invalid prefix_normalization: name at least one rule, each once",
+                )
+            })?);
+        }
         Ok(request)
+    }
+
+    /// The prefix-normalization stage of a session whose spec is `spec`,
+    /// recording in the session's own ledger
+    /// (`<session dir>/synthesized-turns.jsonl`).
+    fn prefix_normalization_stage(
+        spec: &PrefixNormalizationSpec,
+        session_dir: &Path,
+    ) -> Result<Arc<crate::prefix_normalization::PrefixNormalizer>, CaptureSessionError> {
+        let ledger = crate::monitor_bootstrap::SynthesizedTurnLedger::open(
+            &session_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+        )
+        .map_err(|error| CaptureSessionError::Storage(std::io::Error::other(error)))?;
+        // The spec was validated by `parse_request` (or when the session was
+        // first issued), so a failure here is this proxy's storage.
+        crate::prefix_normalization::PrefixNormalizer::new(spec.clone(), Arc::new(ledger))
+            .map(Arc::new)
+            .map_err(|error| {
+                CaptureSessionError::Storage(std::io::Error::other(format!("{error:#}")))
+            })
     }
 
     /// The Manager feed stage of a session of `device_id` whose spec is
@@ -1387,6 +1443,7 @@ impl CaptureSessions {
             account_source: Some(reason.as_str().to_string()),
             llm_policy: request.llm_policy.clone().filter(PortableRepoLlmPolicy::restricts),
             manager_feed: None,
+            prefix_normalization: request.prefix_normalization.clone(),
             created_at: now,
         };
         let dir = self.root.join(&id);
@@ -1394,6 +1451,11 @@ impl CaptureSessions {
         // The feed stage is built before the record is written: a baseline
         // whose stage cannot be built is not issued, since its feed turns
         // would otherwise reach the model.
+        let prefix_normalization = request
+            .prefix_normalization
+            .as_ref()
+            .map(|spec| Self::prefix_normalization_stage(spec, &dir))
+            .transpose()?;
         let (record, manager_feed) = match &request.manager_feed {
             Some(spec) => {
                 let (stored, stage) = self.manager_feed_stage(&record.device_id, spec, &dir)?;
@@ -1419,7 +1481,10 @@ impl CaptureSessions {
             self.limits,
             now,
             Arc::clone(&self.observer),
-            manager_feed,
+            SessionStages {
+                manager_feed,
+                prefix_normalization,
+            },
         ));
         let mut sessions = self.lock();
         self.sweep_expired(&mut sessions, now);
@@ -1480,6 +1545,11 @@ impl CaptureSessions {
                     Some(spec) => Some(self.manager_feed_stage(&record.device_id, spec, &dir)?.1),
                     None => None,
                 };
+                let prefix_normalization = record
+                    .prefix_normalization
+                    .as_ref()
+                    .map(|spec| Self::prefix_normalization_stage(spec, &dir))
+                    .transpose()?;
                 let session = Arc::new(CaptureSession::new(
                     record,
                     agent,
@@ -1487,7 +1557,10 @@ impl CaptureSessions {
                     self.limits,
                     last_used,
                     Arc::clone(&self.observer),
-                    manager_feed,
+                    SessionStages {
+                        manager_feed,
+                        prefix_normalization,
+                    },
                 ));
                 session.touch_at(now)?;
                 self.make_room(&mut sessions, &device.identity.device_id, now);
@@ -2000,6 +2073,87 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("invalid manager_feed"), "{error}");
+    }
+
+    /// `specs/Active-Proxy.md` § "Prefix normalization": a capture session
+    /// issued with `prefix_normalization` carries the stage, recording in the
+    /// session's own ledger, and keeps it across a reload; a session without
+    /// one has none; a spec without rules, or naming an unknown rule, is
+    /// refused naming the field.
+    #[test]
+    fn a_prefix_normalization_session_carries_its_stage_across_a_reload() {
+        use ah_domain_types::prefix_normalization::PrefixRule;
+        let state = tempfile::tempdir().expect("tempdir");
+        let body = serde_json::json!({
+            "ah_session_id": "agy-manager", "agent": "agy",
+            "prefix_normalization": {"rules": ["agy_conversation_id", "agy_fork_notice"]}
+        });
+        let request = CaptureSessions::parse_request(body.to_string().as_bytes()).expect("parses");
+        let owner = device("device-a", "aa");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let session = sessions
+            .issue(&owner, &request, "alpha", SelectionReason::Policy)
+            .expect("issue");
+        let stage = session.prefix_normalization().expect("a prefix-normalization stage");
+        assert_eq!(
+            stage.spec(),
+            &PrefixNormalizationSpec::agy_in_process_fork(),
+        );
+        assert!(
+            session.manager_feed().is_none(),
+            "the two stages are independent"
+        );
+        // The stage records in the session's own ledger.
+        let mut notice = serde_json::json!({"request": {"contents": [
+            {"role": "user", "parts": [{"text": "q"}]},
+            {"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE><fork_notice>x</fork_notice></SYSTEM_MESSAGE>"}]}
+        ]}});
+        let outcome = stage.normalize(&mut notice);
+        assert_eq!(outcome.rewrote, [PrefixRule::AgyForkNotice]);
+        stage.record("/v1internal:streamGenerateContent", &outcome).expect("recorded");
+        let ledger = std::fs::read_to_string(
+            state
+                .path()
+                .join(CAPTURE_SESSIONS_DIR)
+                .join(session.id())
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+        );
+        assert!(
+            ledger.as_deref().is_ok_and(|text| text.contains("agy_fork_notice")),
+            "{ledger:?}"
+        );
+        let id = session.id().to_string();
+        drop(sessions);
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        let reloaded = reopened.bind(&id, &owner).expect("bind after reopen");
+        assert_eq!(
+            reloaded.prefix_normalization().map(|stage| stage.spec().clone()),
+            Some(PrefixNormalizationSpec::agy_in_process_fork()),
+            "the stage survives a reload"
+        );
+        let plain = reopened
+            .issue(
+                &owner,
+                &request_with_no_feed(),
+                "alpha",
+                SelectionReason::Policy,
+            )
+            .expect("issue");
+        assert!(plain.prefix_normalization().is_none());
+
+        let parse = |rules: serde_json::Value| {
+            let body = serde_json::json!({
+                "ah_session_id": "agy-bad", "agent": "agy",
+                "prefix_normalization": {"rules": rules}
+            });
+            CaptureSessions::parse_request(body.to_string().as_bytes()).map(|_| ())
+        };
+        let error = parse(serde_json::json!([])).unwrap_err().to_string();
+        assert!(error.contains("prefix_normalization"), "{error}");
+        // A rule this proxy does not know is refused as a malformed request.
+        assert!(parse(serde_json::json!(["codex_item_id"])).is_err());
     }
 
     /// A fork's capture session that the proxy reloads after a restart

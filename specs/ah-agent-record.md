@@ -1389,10 +1389,10 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 
 ### 7.7 Line Numbering and the Scrollback Cap
 
-`TerminalState` keeps a bounded scrollback above the screen (1,000,000 lines in
-the live recorder). Once it is full, every new line drops the oldest one off
-the top, so the number of lines **held** stops growing while the session keeps
-producing output. Lines therefore have two numberings:
+`TerminalState` keeps a bounded scrollback above the screen (10,000 lines in
+the live recorder, `LIVE_SCROLLBACK_LINES`). Once it is full, every new line
+drops the oldest one off the top, so the number of lines **held** stops growing
+while the session keeps producing output. Lines therefore have two numberings:
 
 - the **absolute** `LineIndex`, counting every line the session has output
   since the terminal was created; it never shifts, and moments (§6.0.1) are
@@ -1401,6 +1401,26 @@ producing output. Lines therefore have two numberings:
   held. An absolute index is the in-memory index plus the number of lines that
   have dropped off the top; an absolute line older than the oldest held one has
   no content.
+
+The cap bounds the recorder's memory, not only its line count. The parser keeps
+every cell of a held line with its attributes, a few kilobytes per line at a
+wide terminal: under the former cap of 1,000,000 lines a session printing 500
+lines a second grew by about a gigabyte in seven minutes, toward several
+gigabytes per session. At 10,000 lines what the cap holds is tens of megabytes.
+The same cap holds wherever a live session is held in memory for as long as it
+runs: the live recorder, the scrollback it prints when the agent exits (so a
+dead pane scrolls back through the last 10,000 lines), and a viewer following
+or sharing a session. The follower recording RPCs replay with it too (below),
+so a follower agrees with the leader on which lines are held.
+
+The lines that drop off are not lost: the recording keeps every byte of output.
+A replay that shows or prints a finished recording (the replay viewer,
+`ah agent replay --fast`, the LLM traffic view's Terminal tab, branch points,
+the session's terminal logs) holds up to 1,000,000 lines,
+`REPLAY_SCROLLBACK_LINES`: it runs on demand and ends when its output is
+produced, so it can afford the larger cap, and it is where a long session's
+older output is read. The absolute numbering does not depend on the cap, so a
+moment has the same line in every replay as in the live recorder.
 
 The frames a full-screen agent leaves in the frame scrollback (7.2, "Alternate
 screen") are lines above the screen too, and the same cap holds them together
@@ -1455,7 +1475,7 @@ viewer keeps following the agent's screen, scrolling and `End` keep working,
 and input that reaches the agent shows on screen for the life of the session.
 
 Replay for `branch-points` (3) follows the same rule: it replays the
-recording through a `TerminalState` with the live recorder's cap, walks the
+recording through a `TerminalState` with the replay cap, walks the
 held lines in the absolute numbering, and prints each moment immediately
 before the line it was recorded at, so a moment recorded after the cap is
 printed next to its own line's text. A moment whose line has dropped off the
