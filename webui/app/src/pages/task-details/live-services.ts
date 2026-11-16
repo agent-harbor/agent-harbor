@@ -159,6 +159,10 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
         return () => source.close();
       },
     },
+    contextBreakdown: {
+      fetchBreakdown: (sessionId, query) => apiClient.getContextBreakdown(sessionId, query),
+      now: () => Date.now(),
+    },
     router: {
       routeId: () => params['id'],
       navigate: path => navigate(path),

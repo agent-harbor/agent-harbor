@@ -1606,7 +1606,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        let (manager_agent, inbox_claims) = configured_manager();
+        let (manager_agent, inbox_claims, manager_account) = configured_manager();
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1632,6 +1632,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
             manager_agent: Some(manager_agent),
+            manager_account,
             inbox_claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
@@ -1705,10 +1706,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         server_config.platform.apply_executor_env_overrides();
 
         startup.step("REST server dependencies (database, background workers)");
-        let deps =
-            ah_rest_server::dependencies::DefaultServerDependencies::new(server_config.clone())
-                .await
-                .context("constructing REST server dependencies")?;
+        // NSP10: the task executor's `cloud-vm-image` route launches through a
+        // backend installed once the cloud VM session launcher exists (below,
+        // just before the REST server is built).
+        let cloud_vm_image_backend =
+            ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
+        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+            server_config.clone(),
+            cloud_vm_image_backend.clone(),
+        )
+        .await
+        .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
         // retained listener. Publish the same port through AppState so task
@@ -2727,6 +2735,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         local_session_store = Some(Arc::clone(&state.session_store));
         idle_session_controller = state.task_controller.clone();
         idle_executor_presence = Some(state.executor_presence.clone());
+        // NSP10: REST tasks whose selected artifact is an `aws-ec2` cloud image
+        // launch through the cloud launcher installed above, by the same path
+        // as `vm-sessions/launch`. The backend holds this (final) state.
+        cloud_vm_image_backend.install(
+            crate::agent::cloud_image_task_backend::DaemonCloudImageTaskBackend::new(
+                state.clone(),
+                crate::agent::cloud_image_task_backend::DaemonEndpoints::PidFile(
+                    pid_file_path.clone(),
+                ),
+            ),
+        );
         startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await

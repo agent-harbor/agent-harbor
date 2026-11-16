@@ -278,6 +278,74 @@ pub struct TurnSettlement {
     pub crossings: Vec<SpendCrossing>,
 }
 
+/// The reservation one dispatch asks the budget to hold: the work about to
+/// start (a `spawnSession`, an `ask` or a Manager tool call) estimated per unit.
+///
+/// The estimate is the role's, priced at the model the work will run
+/// (`specs/Task-Orchestration-SDK.md` §"Spend budget": "the reservation is the
+/// role's token estimate priced at the session's model"). It is held against
+/// every scope the work falls under until it finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleReservation {
+    /// The organization role the work runs as (`implementation`, `reviewer`,
+    /// `ask`, ...). Named in refusals; not itself a cap.
+    pub role: String,
+    /// The model the work will run, as the request names it. Named in the
+    /// unpriced refusal.
+    pub model: String,
+    /// The estimate in USD microdollars at the model's rates. `None` when the
+    /// model is not priced: under a USD cap that is refused, never guessed.
+    pub usd_microdollars: Option<u64>,
+    /// The token estimate.
+    pub tokens: u64,
+}
+
+/// The spend a dispatch is weighed against: the committed spend of every
+/// scope and window the work falls under, and the reservations of the work
+/// already admitted and not yet finished.
+///
+/// Both slices hold [`ScopeSpend`] rows. In `reserved` the `spent_*` fields
+/// carry the reserved amounts, not spend. A key with no row has nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DispatchScope<'a> {
+    /// Committed spend, read from the ledger's window rollups.
+    pub committed: &'a [ScopeSpend],
+    /// Active sub-session reservations, in the same shape.
+    pub reserved: &'a [ScopeSpend],
+}
+
+/// The admission decision for one dispatch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum DispatchAdmission {
+    /// The work may start: it fits every cap after committed spend and
+    /// in-flight reservations are counted.
+    Admitted,
+    /// The work must not start. Nothing in flight is affected.
+    Refused(DispatchRefusal),
+}
+
+impl DispatchAdmission {
+    /// Whether the work may start.
+    pub fn is_admitted(&self) -> bool {
+        matches!(self, DispatchAdmission::Admitted)
+    }
+}
+
+/// Why a dispatch is refused, with the numbers the caller must report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchRefusal {
+    /// The refusal: the most used cap that the work would exceed, or the
+    /// unpriced-model refusal.
+    pub refusal: SpendRefusal,
+    /// What active reservations hold against that cap, in its unit.
+    pub reserved: u64,
+    /// What the work needs, in its unit.
+    pub required: u64,
+}
+
 /// The committed spend of `limit`'s scope in its window, if any row holds it.
 fn spend_row<'s>(spend: &'s [ScopeSpend], limit: &SpendLimit) -> Option<&'s ScopeSpend> {
     spend.iter().find(|row| {
@@ -485,6 +553,108 @@ impl<'a> SpendEnforcer<'a> {
         }
     }
 
+    /// Decide whether a dispatch of `role_reservation` may start, given the
+    /// committed spend and the in-flight reservations of the scopes it falls
+    /// under (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 1:
+    /// `remaining - reserved >= required`).
+    ///
+    /// For every limit and every unit it configures, the work fits when
+    /// `committed + reserved + required` stays at or below the cap's
+    /// effective hard threshold, `cap * hard_limit_percent / 100`. The
+    /// comparison is exact, in `u128`. A limit whose threshold the work would
+    /// exceed refuses it; when several do, the most used one is reported.
+    ///
+    /// A USD cap refuses a dispatch whose model is unpriced
+    /// (`role_reservation.usd_microdollars` is `None`), under the same
+    /// `unpriced_model_policy` the turn gate applies. Nothing is cancelled to
+    /// make room: an admitted dispatch runs to completion, and only the next
+    /// dispatch is refused.
+    pub fn check_dispatch_admission(
+        &self,
+        scope: &DispatchScope<'_>,
+        role_reservation: &RoleReservation,
+    ) -> DispatchAdmission {
+        // The most used tripped cap so far: its utilization, the exact total
+        // the work would bring it to, and the figures the refusal reports.
+        // Compared by `total / cap` through cross-multiplication, as
+        // `SpendUtilization::more_used_than` does.
+        let mut worst: Option<(SpendUtilization, u128, u64, u64)> = None;
+        for limit in &self.limits {
+            let committed_row = spend_row(scope.committed, limit);
+            let reserved_row = spend_row(scope.reserved, limit);
+            let units = [
+                (
+                    SpendUnit::Usd,
+                    limit.usd_microdollars,
+                    committed_row.map_or(0, |row| row.spent_microdollars),
+                    reserved_row.map_or(0, |row| row.spent_microdollars),
+                    role_reservation.usd_microdollars,
+                ),
+                (
+                    SpendUnit::Tokens,
+                    limit.tokens,
+                    committed_row.map_or(0, |row| row.spent_tokens),
+                    reserved_row.map_or(0, |row| row.spent_tokens),
+                    Some(role_reservation.tokens),
+                ),
+            ];
+            for (unit, cap, committed, reserved, required) in units {
+                // An unpriced dispatch has no USD figure to weigh. It is
+                // refused below, not skipped here, so a USD cap cannot be
+                // bypassed by an unpriced model.
+                let (Some(cap), Some(required)) = (cap, required) else {
+                    continue;
+                };
+                let total = u128::from(committed) + u128::from(reserved) + u128::from(required);
+                let threshold = u128::from(cap) * u128::from(limit.hard_limit_percent);
+                if total * 100 <= threshold {
+                    continue;
+                }
+                let utilization = SpendUtilization {
+                    scope_kind: limit.scope_kind,
+                    scope_id: limit.scope_id.clone(),
+                    window: limit.window,
+                    unit,
+                    limit: cap,
+                    spent: committed,
+                };
+                let more_used = match &worst {
+                    None => true,
+                    Some((worst_utilization, worst_total, _, _)) => {
+                        total * u128::from(worst_utilization.limit) > *worst_total * u128::from(cap)
+                    }
+                };
+                if more_used {
+                    worst = Some((utilization, total, reserved, required));
+                }
+            }
+        }
+        if let Some((utilization, _, reserved, required)) = worst {
+            return DispatchAdmission::Refused(DispatchRefusal {
+                refusal: SpendRefusal::BudgetExhausted(utilization),
+                reserved,
+                required,
+            });
+        }
+
+        if role_reservation.usd_microdollars.is_none()
+            && self.limits.iter().any(|limit| limit.usd_microdollars.is_some())
+        {
+            if let Some(refusing) = self.unpriced_refusing_scope() {
+                return DispatchAdmission::Refused(DispatchRefusal {
+                    refusal: SpendRefusal::UnpricedModelUnderUsdBudget {
+                        model: role_reservation.model.clone(),
+                        scope_kind: refusing.scope_kind,
+                        scope_id: refusing.scope_id.clone(),
+                    },
+                    reserved: 0,
+                    required: 0,
+                });
+            }
+        }
+        DispatchAdmission::Admitted
+    }
+
     /// The USD-capped limit that refuses an unpriced request, if any:
     /// under `refuse`, the first USD-capped limit; under
     /// `allow_if_token_capped`, the first USD-capped limit whose scope has no
@@ -501,5 +671,240 @@ impl<'a> SpendEnforcer<'a> {
                 })
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    //! Pure decisions over exact integers: no mock stands in for the price
+    //! table or the ledger, and the caps are the ones the test writes.
+    //! `PriceTable::builtin` is the table the daemon itself uses.
+
+    use super::*;
+
+    fn role_limit(window: SpendWindowKind, tokens: Option<u64>, usd: Option<u64>) -> SpendLimit {
+        SpendLimit {
+            scope_kind: SpendScopeKind::Role,
+            scope_id: "implementation".to_string(),
+            window,
+            usd_microdollars: usd,
+            tokens,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+        }
+    }
+
+    fn row(kind: SpendScopeKind, id: &str, window: SpendWindowKind, tokens: u64) -> ScopeSpend {
+        ScopeSpend {
+            scope_kind: kind,
+            scope_id: id.to_string(),
+            window,
+            spent_microdollars: 0,
+            spent_tokens: tokens,
+        }
+    }
+
+    fn reservation(tokens: u64, usd: Option<u64>) -> RoleReservation {
+        RoleReservation {
+            role: "implementation".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            usd_microdollars: usd,
+            tokens,
+        }
+    }
+
+    #[test]
+    fn dispatch_fits_exactly_at_the_hard_threshold() {
+        let prices = PriceTable::builtin().expect("built-in price table");
+        let enforcer = SpendEnforcer::new(
+            &prices,
+            SpendEnforcerPolicy::default(),
+            vec![role_limit(SpendWindowKind::Daily, Some(100_000), None)],
+        );
+        // 30,000 committed + 40,000 reserved + 30,000 required = the cap.
+        let committed = [row(
+            SpendScopeKind::Role,
+            "implementation",
+            SpendWindowKind::Daily,
+            30_000,
+        )];
+        let reserved = [row(
+            SpendScopeKind::Role,
+            "implementation",
+            SpendWindowKind::Daily,
+            40_000,
+        )];
+        let admission = enforcer.check_dispatch_admission(
+            &DispatchScope {
+                committed: &committed,
+                reserved: &reserved,
+            },
+            &reservation(30_000, None),
+        );
+        assert_eq!(admission, DispatchAdmission::Admitted);
+    }
+
+    #[test]
+    fn dispatch_refused_one_token_past_the_threshold_reports_the_numbers() {
+        let prices = PriceTable::builtin().expect("built-in price table");
+        let enforcer = SpendEnforcer::new(
+            &prices,
+            SpendEnforcerPolicy::default(),
+            vec![role_limit(SpendWindowKind::Daily, Some(100_000), None)],
+        );
+        let committed = [row(
+            SpendScopeKind::Role,
+            "implementation",
+            SpendWindowKind::Daily,
+            30_000,
+        )];
+        let reserved = [row(
+            SpendScopeKind::Role,
+            "implementation",
+            SpendWindowKind::Daily,
+            40_000,
+        )];
+        let admission = enforcer.check_dispatch_admission(
+            &DispatchScope {
+                committed: &committed,
+                reserved: &reserved,
+            },
+            &reservation(30_001, None),
+        );
+        let DispatchAdmission::Refused(refusal) = admission else {
+            panic!("one token past the threshold must be refused, got {admission:?}");
+        };
+        assert_eq!(refusal.reserved, 40_000);
+        assert_eq!(refusal.required, 30_001);
+        let SpendRefusal::BudgetExhausted(utilization) = refusal.refusal else {
+            panic!("a tripped token cap is budget_exhausted");
+        };
+        assert_eq!(utilization.scope_id, "implementation");
+        assert_eq!(utilization.unit, SpendUnit::Tokens);
+        assert_eq!(utilization.limit, 100_000);
+        assert_eq!(
+            utilization.spent, 30_000,
+            "the refusal names committed spend"
+        );
+    }
+
+    #[test]
+    fn in_flight_reservations_count_against_the_cap_not_only_committed_spend() {
+        let prices = PriceTable::builtin().expect("built-in price table");
+        let enforcer = SpendEnforcer::new(
+            &prices,
+            SpendEnforcerPolicy::default(),
+            vec![role_limit(
+                SpendWindowKind::PerCampaign,
+                Some(100_000),
+                None,
+            )],
+        );
+        // Nothing committed yet: the cap would admit 20,000 on its own, but a
+        // sibling's 90,000 reservation leaves no room.
+        let reserved = [row(
+            SpendScopeKind::Role,
+            "implementation",
+            SpendWindowKind::PerCampaign,
+            90_000,
+        )];
+        let admission = enforcer.check_dispatch_admission(
+            &DispatchScope {
+                committed: &[],
+                reserved: &reserved,
+            },
+            &reservation(20_000, None),
+        );
+        assert!(
+            matches!(admission, DispatchAdmission::Refused(ref r) if r.reserved == 90_000),
+            "the sibling's reservation must be counted: {admission:?}"
+        );
+        let alone = enforcer.check_dispatch_admission(
+            &DispatchScope {
+                committed: &[],
+                reserved: &[],
+            },
+            &reservation(20_000, None),
+        );
+        assert_eq!(alone, DispatchAdmission::Admitted);
+    }
+
+    #[test]
+    fn the_most_used_tripped_cap_is_reported() {
+        let prices = PriceTable::builtin().expect("built-in price table");
+        let org = SpendLimit {
+            scope_kind: SpendScopeKind::Org,
+            scope_id: "org".to_string(),
+            window: SpendWindowKind::Daily,
+            usd_microdollars: None,
+            tokens: Some(1_000_000),
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+        };
+        let enforcer = SpendEnforcer::new(
+            &prices,
+            SpendEnforcerPolicy::default(),
+            vec![org, role_limit(SpendWindowKind::Daily, Some(100_000), None)],
+        );
+        let committed = [
+            row(SpendScopeKind::Org, "org", SpendWindowKind::Daily, 999_000),
+            row(
+                SpendScopeKind::Role,
+                "implementation",
+                SpendWindowKind::Daily,
+                90_000,
+            ),
+        ];
+        let admission = enforcer.check_dispatch_admission(
+            &DispatchScope {
+                committed: &committed,
+                reserved: &[],
+            },
+            &reservation(20_000, None),
+        );
+        let DispatchAdmission::Refused(refusal) = admission else {
+            panic!("both caps are exceeded, so the dispatch is refused");
+        };
+        let SpendRefusal::BudgetExhausted(utilization) = refusal.refusal else {
+            panic!("expected budget_exhausted");
+        };
+        // 110,000 / 100,000 (role) is more used than 1,019,000 / 1,000,000 (org).
+        assert_eq!(utilization.scope_kind, SpendScopeKind::Role);
+    }
+
+    #[test]
+    fn an_unpriced_dispatch_is_refused_under_a_usd_cap_and_admitted_without_one() {
+        let prices = PriceTable::builtin().expect("built-in price table");
+        let capped = SpendEnforcer::new(
+            &prices,
+            SpendEnforcerPolicy::default(),
+            vec![role_limit(SpendWindowKind::Daily, None, Some(1_000_000))],
+        );
+        let admission = capped.check_dispatch_admission(
+            &DispatchScope {
+                committed: &[],
+                reserved: &[],
+            },
+            &reservation(1_000, None),
+        );
+        assert!(
+            matches!(
+                admission,
+                DispatchAdmission::Refused(DispatchRefusal {
+                    refusal: SpendRefusal::UnpricedModelUnderUsdBudget { .. },
+                    ..
+                })
+            ),
+            "an unpriced model under a usd cap is refused, never guessed: {admission:?}"
+        );
+
+        let priced = capped.check_dispatch_admission(
+            &DispatchScope {
+                committed: &[],
+                reserved: &[],
+            },
+            &reservation(1_000, Some(400_000)),
+        );
+        assert_eq!(priced, DispatchAdmission::Admitted);
     }
 }

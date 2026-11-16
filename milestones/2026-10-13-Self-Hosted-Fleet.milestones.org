@@ -1686,3 +1686,22 @@
       description: Live, after the rollout: from every fleet host =curl --fail https://macbook-2012.home.arpa/api/v1/version= and =ah executor list --server macbook-2012= succeed, from a host away from home the NetBird address does too, and every enrolled executor is listed connected.
       file: recorded in this milestone
       status: pending (not written yet)
+
+** M22: Named API key files held to the shared key file's rule
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+   =AH_API_KEY_FILE= is refused unless it is a regular file its server's user owns and neither its group nor others can access. The per-client keys of =AH_API_KEYS_DIR=, added by M3, are read with no such check: a world-readable or another user's key is accepted (issue =issues/2026-10-31-named-api-key-files-have-no-permission-check.org=).
+*** Deliverables
+    - [ ] =NamedApiKeys::load_dir= holds every key file, and the directory itself, to the rule =read_private_key_file= applies, naming the file it refuses and never its content; every harness that provisions the directory writes its keys 0600; the NixOS fleet-hub module's key directory is checked against it.
+*** Verification
+    - test_name: test_named_api_key_files_must_be_private_and_owned
+      file: crates/ah-rest-server/src/auth/named_api_keys.rs
+      description: A key file its group or others can access, one another user owns (by the decision, as =an_api_key_file_owned_by_another_user_is_refused=), a symbolic link to such a file and a directory its group can enter are each refused at load, so the server does not start with them; 0600 files in a 0700 directory load
+      status: pending
+      falsifying_mutation: The check removed from =load_dir= makes it red.
+

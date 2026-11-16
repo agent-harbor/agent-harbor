@@ -560,6 +560,19 @@ pub struct ApprovalDocument {
     /// A granted step waiting out its cancel window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_grant: Option<PendingGrant>,
+    /// Categories a decider must hold besides `category` (a lease needs
+    /// `legal.approve` besides `spend.approve`). One person holding all of
+    /// them decides; a request with any is never covered by a capability
+    /// grant, since a grant is for one category.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_requires: Vec<String>,
+    // Boxed: most requests carry no order, and the document is held across
+    // awaits by many request futures, whose size an inline order would grow
+    // by hundreds of bytes each (it overflowed a test thread's stack).
+    /// The prepared compute order this request carries (FBAL-AREQ9), and
+    /// whether its machines have enrolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Box<crate::compute_orders::PreparedOrder>>,
     /// The append-only audit trail.
     #[serde(default)]
     pub audit: Vec<ApprovalAuditEntry>,

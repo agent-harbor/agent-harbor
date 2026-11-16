@@ -14,7 +14,9 @@ pub mod account_limits;
 pub mod account_limits_facts;
 pub mod acp;
 pub mod acp_bridge;
+pub mod acp_bridge_terminals;
 pub mod admission;
+mod spawn_audit;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
 // trait-based surface.
@@ -44,6 +46,7 @@ pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
+pub mod compute_orders;
 pub mod config;
 pub mod connected_servers;
 pub mod context_asks;
@@ -105,6 +108,7 @@ pub mod linear_inbound;
 pub mod local_vm_image_launcher;
 pub mod manager_channel_handler;
 pub mod manager_fresh_spawn;
+pub mod manager_proxy_fed;
 pub mod manager_session;
 pub mod matrix_inbound;
 pub mod middleware;
@@ -168,6 +172,7 @@ pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
+pub(crate) mod spend_dispatch;
 pub mod starting_point_image_launcher;
 pub mod startup_reconciliation;
 pub mod state;

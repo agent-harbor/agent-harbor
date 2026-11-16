@@ -802,6 +802,12 @@ SECURITY DEFINER predicate, `executor_session_placement_is_live()`, which
 answers only whether that session is placed on that SVID-proven executor of
 that organization and still live
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
+It reads and writes no login request either: to verify a compute order when a
+machine the order bought enrolls (FBAL-AREQ9) it executes two SECURITY
+DEFINER functions, `compute_orders_for_enrollment()`, which lists the
+SVID-proven organization's approved orders, and
+`compute_order_record_enrollment()`, which records that executor on one line
+of one of them.
 `executor_gateways` is control plane, keyed by `(cell_id, executor_id, org_id)`: `org_id` is the
 organization the connection's validated SVID authorizes, copied from
 `issued_svids.tenant` of the exact serial the gateway validated (never a

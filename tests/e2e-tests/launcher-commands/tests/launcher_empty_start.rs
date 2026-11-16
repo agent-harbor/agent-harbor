@@ -864,11 +864,11 @@ fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
 /// exited non-zero, which the operator decisions of 2026-11-12 read as a crash
 /// (`specs/Session-Activity-States.md` § "How an execution ends (operator
 /// decisions, 2026-11-12)", decision 2). An `interrupted` session keeps its
-/// failure reason, so the report and `ah session show` still carry it; the
-/// concise report's next line says "it failed" only of a `failed` outcome
-/// (`SessionReport::next_action`), so here it names the log instead of an
-/// empty `--detail`, and does not state the reason
-/// (`issues/2026-11-14-the-concise-report-of-an-interrupted-run-hides-its-recorded-failure.org`).
+/// failure reason, so the report and `ah session show` still carry it, and the
+/// concise report's next line states it as the end of an execution that can be
+/// resumed, not as "it failed" (`SessionReport::next_action`). It used to say
+/// "nothing beyond the exit status was recorded" and leave the reason to the
+/// log.
 ///
 /// @tag ah-cli
 /// @tag cli
@@ -938,10 +938,16 @@ fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
     let text = combined(&text);
     assert!(
         text.contains(&format!("claude {session_id} interrupted"))
-            && text.contains("--artifacts has the run's log")
+            && text.contains("next: it was interrupted and can be resumed; ")
+            && text.contains(&format!("{failure:?}"))
+            && text.contains(&format!(
+                "ah session report {session_id} --artifacts has the run's full log"
+            ))
+            && !text.contains("nothing beyond the exit status")
             && !text.contains("--detail"),
-        "the concise report leads with the verdict and sends the reader to the run's log \
-         instead of a --detail with nothing in it:\n{}",
+        "the concise report leads with the verdict, states the recorded reason as an \
+         interruption rather than a failure, and sends the reader to the run's log instead of \
+         a --detail with nothing in it:\n{}",
         indent(&text)
     );
     let artifacts = report["artifacts"].as_array().cloned().unwrap_or_default();

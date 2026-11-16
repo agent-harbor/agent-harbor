@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `legal-suite` Department Preset
+# (specs/Department-SaaS-Connectors.md, "Department Preset Bundles";
+# milestone M6).
+#
+# `--with legal-suite` enables the three Legal, Ops & Knowledge connectors.
+# Unlike `finance-suite` and `marketing-suite` (operator decision K), the
+# spec names no practice for this preset, so every dependency is an Extension
+# that exists. All three are read-only until operator decision O, so a
+# launch is not refused under decision C.
+name = "legal-suite"
+version = "1.0.0"
+title = "Legal & Knowledge Department Connectors"
+description = "Enables the DocuSign/PandaDoc legal, Google Docs/Drive/Sheets and Notion knowledge connectors together."
+readme = "README.md"
+categories = ["department-preset"]
+depends_on = [
+  "docusign-pandadoc-legal",
+  "google-workspace-docs",
+  "notion-knowledge",
+]

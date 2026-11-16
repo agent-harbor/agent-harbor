@@ -3026,6 +3026,15 @@
           }
         }
       },
+      "AcquisitionKind": {
+        "type": "string",
+        "description": "What the review recommends doing with the money.",
+        "enum": [
+          "buy",
+          "colocate",
+          "lease"
+        ]
+      },
       "ActiveProxyAvailability": {
         "type": "string",
         "description": "No enabled/approved variant exists while the host/approval runtime is absent.",
@@ -4762,6 +4771,13 @@
           "step"
         ],
         "properties": {
+          "alsoRequires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Categories a decider must hold besides `category` (a lease needs\n`legal.approve` besides `spend.approve`). One person holding all of\nthem decides; a request with any is never covered by a capability\ngrant, since a grant is for one category."
+          },
           "audit": {
             "type": "array",
             "items": {
@@ -4797,6 +4813,17 @@
               "$ref": "#/components/schemas/ApprovalEvidence"
             },
             "description": "What the agent gathered."
+          },
+          "order": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PreparedOrder",
+                "description": "The prepared compute order this request carries (FBAL-AREQ9), and\nwhether its machines have enrolled."
+              }
+            ]
           },
           "pendingGrant": {
             "oneOf": [
@@ -7131,6 +7158,216 @@
           "fragmentName": {
             "type": "string",
             "description": "The owning subsystem's fragment name (e.g. `extras`)."
+          }
+        }
+      },
+      "ConnectorAccessModeNode": {
+        "type": "object",
+        "description": "The access-policy mode (`read-only` or `write-gated`) a connector's\n`ah-mcp-connector` server is started with: the value of its `--mode`\nargument.",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mode a launch uses when no option overrides it: the literal\nargument, or the default of the option it references. Absent when it\nreferences an option that declares no default."
+          },
+          "option": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `[[options]]` key the argument references (`access_mode`), when the\nmode is selectable; absent when the manifest fixes it."
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The modes that can be selected: the option's `enum` values, or the one\nfixed mode."
+          }
+        }
+      },
+      "ConnectorCatalogExtension": {
+        "type": "object",
+        "description": "A `saas-connector` or `department-preset` Extension.",
+        "required": [
+          "name",
+          "version",
+          "description",
+          "categories",
+          "source",
+          "dependsOn"
+        ],
+        "properties": {
+          "accessMode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ConnectorAccessModeNode",
+                "description": "The access-policy mode of its connector server; absent when no\n`ah-mcp-connector` server of the manifest takes a `--mode` argument."
+              }
+            ]
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Extension's categories."
+          },
+          "connectorPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ConnectorPolicyNode",
+                "description": "The connector policy; present for a `saas-connector`, absent for a\n`department-preset`."
+              }
+            ]
+          },
+          "dependsOn": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Extensions it depends on, in declaration order (a preset's\nmembers)."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line description."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name (`--with <name>`)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ExtensionCatalogSource",
+            "description": "Built in or installed."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display title."
+          },
+          "version": {
+            "type": "string",
+            "description": "Extension version."
+          }
+        }
+      },
+      "ConnectorCatalogResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions?category=saas-connector|department-preset`.",
+        "required": [
+          "extensions",
+          "problems"
+        ],
+        "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorCatalogExtension"
+            },
+            "description": "The Extensions of the category, sorted by name (an installed Extension\nshadows a built-in of its name)."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line per Extension whose manifest could not be read (reported,\nnever dropped)."
+          }
+        }
+      },
+      "ConnectorPolicyNode": {
+        "type": "object",
+        "description": "The `[connector_policy]` of a `saas-connector` Extension, as written.",
+        "required": [
+          "department",
+          "allowedEgressHosts",
+          "shieldPatterns",
+          "readOnlyTools",
+          "writeGatedTools",
+          "forbiddenTools"
+        ],
+        "properties": {
+          "allowedEgressHosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The exact hosts its credentials may be sent to."
+          },
+          "department": {
+            "type": "string",
+            "description": "The department the connector serves (`finance`, `legal`, …)."
+          },
+          "forbiddenTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tools refused regardless of grants (`*`: every tool not read-only)."
+          },
+          "readOnlyTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tools that run without interruption."
+          },
+          "shieldPatterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The outbound shielding pattern names applied to its data."
+          },
+          "writeGatedTools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorWriteGatedToolNode"
+            },
+            "description": "Tools held as approval proposals."
+          }
+        }
+      },
+      "ConnectorWriteGatedToolNode": {
+        "type": "object",
+        "description": "One `write_gated_tools` rule of a connector's `[connector_policy]`.",
+        "required": [
+          "tool",
+          "approvalCategory",
+          "artifactDir"
+        ],
+        "properties": {
+          "amountField": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The argument path carrying the amount checked against spend envelopes\n(`$.amount_usd`), when the tool has one."
+          },
+          "approvalCategory": {
+            "type": "string",
+            "description": "The request category whose escalation chain approves a proposal of it\n(`spend.approve`, `publication.approve`, `legal.approve`)."
+          },
+          "artifactDir": {
+            "type": "string",
+            "description": "The workspace-relative directory proposal artifacts are written to."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The tool name (`stripe.refunds.create`)."
           }
         }
       },
@@ -10763,6 +11000,30 @@
           }
         }
       },
+      "EnrollmentMatch": {
+        "type": "object",
+        "description": "An executor that enrolled and was matched to a line of an order.",
+        "required": [
+          "executorId",
+          "line",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When the match was recorded (ISO 8601)."
+          },
+          "executorId": {
+            "type": "string",
+            "description": "The executor that enrolled."
+          },
+          "line": {
+            "type": "integer",
+            "description": "The index of the order line it matched.",
+            "minimum": 0
+          }
+        }
+      },
       "Entrypoint": {
         "type": "object",
         "description": "One platform's package-relative executable with exact argv and content.",
@@ -11399,6 +11660,44 @@
           "owned-by-another-principal"
         ]
       },
+      "ExecutorExpectation": {
+        "type": "object",
+        "description": "What an executor must report for an enrolling machine to count as this\nline's. Every field that is set must hold; an executor that does not report\na field the line sets does not match.",
+        "properties": {
+          "arch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "CPU architecture (`x86_64`, `aarch64`)."
+          },
+          "minCpuCores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The least number of logical CPU cores.",
+            "minimum": 0
+          },
+          "minMemoryGib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The least memory, in GiB, as a machine is sold with it. An operating\nsystem reports a few percent less (what firmware and the kernel\nreserve), so an enrolling executor matches when it reports at least\n94% of it (`ah_rest_server::compute_orders::MEMORY_RESERVE_ALLOWANCE_PERCENT`).",
+            "minimum": 0
+          },
+          "os": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operating system family, lowercase (`linux`, `macos`, `windows`)."
+          }
+        }
+      },
       "ExecutorSummaryResponse": {
         "type": "object",
         "description": "Compact executor summary for dashboard badge display.\n\nReturned by `GET /api/v1/executors/summary`. Designed to be lightweight\nenough that the WebUI can poll it frequently for badge updates.",
@@ -11487,6 +11786,19 @@
           "built-in",
           "installed"
         ]
+      },
+      "ExtensionCategoryCatalogResponse": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/WorkspaceTemplateCatalogResponse",
+            "description": "`category=workspace-template`."
+          },
+          {
+            "$ref": "#/components/schemas/ConnectorCatalogResponse",
+            "description": "`category=saas-connector` or `category=department-preset`."
+          }
+        ],
+        "description": "The answer of `GET /api/v1/extensions?category=…`: its shape is the\nrequested category's. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
       },
       "ExtraCredentialInfo": {
         "type": "object",
@@ -16291,6 +16603,81 @@
           "hibernated"
         ]
       },
+      "OrderLine": {
+        "type": "object",
+        "description": "One line of a prepared order.",
+        "required": [
+          "description",
+          "quantity",
+          "unitPriceMinor",
+          "lineTotalMinor",
+          "priceSource",
+          "priceAsOf"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What is ordered."
+          },
+          "expect": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExecutorExpectation",
+                "description": "The machine the line adds, when it adds one."
+              }
+            ]
+          },
+          "lineTotalMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`quantity` times `unit_price_minor`.",
+            "minimum": 0
+          },
+          "priceAsOf": {
+            "type": "string",
+            "description": "The date the price was read (`YYYY-MM-DD`)."
+          },
+          "priceSource": {
+            "type": "string",
+            "description": "Where the price came from."
+          },
+          "quantity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many.",
+            "minimum": 0
+          },
+          "unitPriceMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The price of one, in minor units.",
+            "minimum": 0
+          }
+        }
+      },
+      "OrderVerification": {
+        "type": "object",
+        "description": "Whether the machines an order bought have enrolled.",
+        "properties": {
+          "matches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnrollmentMatch"
+            },
+            "description": "The executors matched to lines so far."
+          },
+          "verifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set when every machine line has all its executors: the order is\nverified (ISO 8601)."
+          }
+        }
+      },
       "OrgAutonomyMode": {
         "type": "string",
         "description": "How a workspace is operated (`workspace_template.autonomy_mode`).\n\nThe wire twin of `ah_org_context::AutonomyMode`, which this leaf crate\ncannot name (`ah-org-context` depends on it); the projection builder maps\none to the other.",
@@ -16900,6 +17287,85 @@
           "org",
           "workspace"
         ]
+      },
+      "PreparedOrder": {
+        "type": "object",
+        "description": "The prepared order an approval request carries (FBAL-AREQ9).",
+        "required": [
+          "reviewId",
+          "kind",
+          "vendor",
+          "currency",
+          "lines",
+          "totalMinor",
+          "document",
+          "expiresAt",
+          "requires"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string",
+            "description": "The currency of every price."
+          },
+          "delivery": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalDetail"
+            },
+            "description": "Delivery details from the compute acquisition document (a purchase)."
+          },
+          "document": {
+            "type": "string",
+            "description": "The acquisition document the details came from (its file name)."
+          },
+          "expiresAt": {
+            "type": "string",
+            "description": "When the order lapses unless approved (ISO 8601)."
+          },
+          "hosting": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalDetail"
+            },
+            "description": "Hosting details from the compute acquisition document (colocation or a\nlease)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AcquisitionKind",
+            "description": "Buy, colocate or lease."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderLine"
+            },
+            "description": "The lines."
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The categories a person needs to complete it (`spend.approve`, and\n`legal.approve` for a contract or a lease)."
+          },
+          "reviewId": {
+            "type": "string",
+            "description": "The acquisition review whose recommendation this is."
+          },
+          "totalMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The sum of the lines, in minor units.",
+            "minimum": 0
+          },
+          "vendor": {
+            "$ref": "#/components/schemas/Vendor",
+            "description": "From whom."
+          },
+          "verification": {
+            "$ref": "#/components/schemas/OrderVerification",
+            "description": "Whether the machines it buys have enrolled."
+          }
+        }
       },
       "PreviewClosure": {
         "type": "object",
@@ -21939,29 +22405,6 @@
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/SessionSpendWarningEvent",
-                "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\")."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "type"
-                ],
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "enum": [
-                      "spend_warning"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\")."
-          },
-          {
-            "allOf": [
-              {
                 "$ref": "#/components/schemas/SessionDispatcherRestartedEvent",
                 "description": "Objective: the loop driver respawned a fresh dispatcher to continue a\ncampaign (Prevented-Halts source)."
               },
@@ -22625,6 +23068,29 @@
               }
             ],
             "description": "Badge attribution: the private message digest of the commit the\npreceding `SessionGitCommitAttributed` named\n(`specs/Public-Telemetry-Badges.md`). Appended last so every earlier\nSSZ union index is unchanged; a reader that does not know it drops it\nand keeps the commit."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionSpendWarningEvent",
+                "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\").\nAppended last so every earlier SSZ union index is unchanged: it was\nfirst declared between `ProxyRateLimitAbsorbed` and\n`DispatcherRestarted`, which moved the selector of every variant from\n`DispatcherRestarted` on by one against the fleet's pin."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "spend_warning"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\").\nAppended last so every earlier SSZ union index is unchanged: it was\nfirst declared between `ProxyRateLimitAbsorbed` and\n`DispatcherRestarted`, which moved the selector of every variant from\n`DispatcherRestarted` on by one against the fleet's pin."
           }
         ]
       },
@@ -29624,6 +30090,24 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "Vendor": {
+        "type": "object",
+        "description": "The seller or host.",
+        "required": [
+          "name",
+          "site"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The vendor's name, as the order and the payee's grant name it."
+          },
+          "site": {
+            "type": "string",
+            "description": "The vendor's site: the host (or URL) the payment is made on."
           }
         }
       },

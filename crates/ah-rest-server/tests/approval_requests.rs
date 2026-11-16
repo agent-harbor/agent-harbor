@@ -847,6 +847,8 @@ async fn approval_request_expires_and_withdraws() {
                 decision: None,
                 covered_by: None,
                 pending_grant: None,
+                also_requires: vec![],
+                order: None,
                 audit: vec![],
             })
             .unwrap(),

@@ -485,6 +485,34 @@ impl<'a> TaskStore<'a> {
         Ok(scope)
     }
 
+    /// The department key of every team-owned task of the tenant: the slug of
+    /// the task's owning team, keyed by task id.
+    ///
+    /// A department's spend caps are written `[spend.departments.<slug>]`
+    /// (`specs/Spend-Circuit-Breakers.md` §"Declarative Budget Configuration")
+    /// and the spend ledger keys the department scope by that same slug, while
+    /// a task stores its team by id. One query maps every task, so a dispatch
+    /// that weighs the in-flight work of the whole organization does not look
+    /// each task's team up on its own. An org-level task is absent.
+    pub async fn department_keys(&self) -> crate::Result<HashMap<String, String>> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            SELECT CAST(k.id AS TEXT), t.slug
+            FROM tasks k
+            JOIN teams t ON CAST(t.id AS TEXT) = CAST(k.team_id AS TEXT)
+            WHERE CAST(k.org_id AS TEXT) = ? AND k.team_id IS NOT NULL
+            "#,
+        );
+        let rows = sqlx::query_as::<_, (String, String)>(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Update a task with the given parameters.
     ///
     /// Only updates the task if it belongs to the current tenant.
@@ -7918,6 +7946,43 @@ mod tests {
         assert!(!store.compare_and_set_status(&id, &observed, "completed").await.unwrap());
         assert_eq!(store.get(&id).await.unwrap().unwrap().status, "failed");
         log.record("stale terminal reconciliation did not overwrite operator outcome");
+    }
+
+    /// `department_keys` maps a team-owned task to its team's slug and leaves
+    /// an org-level task out, so a spend dispatch keys the department by the
+    /// `[spend.departments.<slug>]` name rather than by the team's id.
+    #[tokio::test]
+    async fn task_department_keys_map_team_owned_tasks_to_their_team_slug() {
+        let mut log = TestLog::new("task-department-keys");
+        let db = Database::open_in_memory().await.unwrap();
+        insert_test_task(&db, "team-task").await;
+        insert_test_task(&db, "org-task").await;
+        let tenant = TenantContext::default();
+        let team = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, ?, ?, 'active')",
+        )
+        .bind(team)
+        .bind(tenant.org_id().as_str())
+        .bind("Platform Engineering")
+        .bind("platform-engineering")
+        .execute(db.pool())
+        .await
+        .expect("insert the team");
+        sqlx::query("UPDATE tasks SET team_id = ? WHERE id = ?")
+            .bind(team)
+            .bind("team-task")
+            .execute(db.pool())
+            .await
+            .expect("assign the task to the team");
+        log.record("one team-owned task and one org-level task");
+
+        let keys = TaskStore::new(db.pool(), &tenant).department_keys().await.unwrap();
+        assert_eq!(
+            keys,
+            HashMap::from([("team-task".to_string(), "platform-engineering".to_string())]),
+            "the team-owned task maps to its team's slug; the org-level task is absent"
+        );
     }
 
     #[tokio::test]

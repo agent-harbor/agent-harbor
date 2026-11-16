@@ -146,17 +146,29 @@ fn action_of(req: &CapturedRequest) -> Option<String> {
 /// The recording EC2 endpoint, dispatching on the parsed `Action`.
 fn start_ec2() -> MockServer {
     let server = MockServer::start();
-    server.route(Method::Post, "/", |req: &CapturedRequest| match action_of(req).as_deref() {
-        Some("DescribeImages") => CannedResponse::ok_xml(
-            "<DescribeImagesResponse><imagesSet><item><imageId>ami-0nsp9</imageId>\
-             <rootDeviceName>/dev/xvda</rootDeviceName></item></imagesSet></DescribeImagesResponse>",
-        ),
-        Some("RunInstances") => CannedResponse::ok_xml(
-            "<RunInstancesResponse><instancesSet><item><instanceId>i-0nsp9cb</instanceId>\
+    server.route(
+        Method::Post,
+        "/",
+        |req: &CapturedRequest| match action_of(req).as_deref() {
+            // The AH base image, tagged as the launcher selects it (NSP10,
+            // `specs/Cloud-VM-Adapters.md` § "Base image lookup").
+            Some("DescribeImages") => CannedResponse::ok_xml(
+                "<DescribeImagesResponse><imagesSet><item><imageId>ami-0nsp9</imageId>\
+             <architecture>x86_64</architecture>\
+             <rootDeviceName>/dev/xvda</rootDeviceName><tagSet>\
+             <item><key>ah-name</key><value>agent-harbor-base-x86_64</value></item>\
+             <item><key>ah-arch</key><value>x86_64</value></item>\
+             <item><key>ah-channel</key><value>stable</value></item>\
+             <item><key>ah-version</key><value>2026.11.01</value></item>\
+             </tagSet></item></imagesSet></DescribeImagesResponse>",
+            ),
+            Some("RunInstances") => CannedResponse::ok_xml(
+                "<RunInstancesResponse><instancesSet><item><instanceId>i-0nsp9cb</instanceId>\
              </item></instancesSet></RunInstancesResponse>",
-        ),
-        _ => CannedResponse::ok_xml("<Response/>"),
-    });
+            ),
+            _ => CannedResponse::ok_xml("<Response/>"),
+        },
+    );
     server
 }
 

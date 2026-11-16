@@ -2166,3 +2166,394 @@ mod marketing_connector_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod legal_connector_tests {
+    //! The three built-in Legal, Ops & Knowledge connector Extensions and the
+    //! `legal-suite` preset of milestone M6 (`specs/Department-SaaS-Connectors.md`
+    //! § "Legal, Ops & Knowledge Connectors" and § "Department Preset
+    //! Bundles"), as shipped: the manifests and payloads embedded in the
+    //! binary, read through the real catalog, the real schema validation, the
+    //! real tool-tier decision, the real `--with` expansion and the real
+    //! launch refusal. Nothing is mocked; the only fixture is an empty
+    //! installed-Extension store in a tempdir, so that what resolves is the
+    //! built-in.
+
+    use super::*;
+    use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
+    use crate::gateway_launch::refuse_cleartext_write_gated_credentials;
+    use crate::schema::{DEPARTMENT_PRESET_CATEGORY, FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY};
+    use crate::store::DirExtensionStore;
+    use crate::with_selection::expand_connector_selection_in;
+
+    /// The three connector ids, the `ah-mcp-connector` handler each serves
+    /// its MCP server with, and its department.
+    const LEGAL_CONNECTORS: [(&str, &str, &str); 3] = [
+        ("docusign-pandadoc-legal", "docusign-pandadoc", "legal"),
+        ("google-workspace-docs", "google-workspace", "legal"),
+        ("notion-knowledge", "notion", "ops"),
+    ];
+
+    /// The write tools whose approval category waits on operator decision O
+    /// (the catalog's conditional or two-category wording, or, for Notion, a
+    /// category no row states), per connector.
+    const UNCLASSIFIED: [(&str, &[&str]); 3] = [
+        (
+            "google-workspace-docs",
+            &["gdocs.comments.reply", "gdocs.suggestions.create"],
+        ),
+        (
+            "docusign-pandadoc-legal",
+            &[
+                "pandadoc.documents.create_from_template",
+                "docusign.envelopes.create_draft",
+                "pandadoc.documents.send",
+                "docusign.envelopes.send",
+            ],
+        ),
+        (
+            "notion-knowledge",
+            &["notion.pages.update", "notion.databases.create_row"],
+        ),
+    ];
+
+    fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
+        let cache = tempfile::tempdir().unwrap();
+        let catalog = BuiltinCatalog::discover(&AhLib::embedded())
+            .with_cache_root(cache.path().to_path_buf());
+        (catalog, cache)
+    }
+
+    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtraManifest {
+        &catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in")).manifest
+    }
+
+    fn policy<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c crate::schema::ConnectorPolicy {
+        manifest(catalog, name)
+            .connector_policy
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} declares [connector_policy]"))
+    }
+
+    /// Each package resolves from the embedded tier, validates, is a
+    /// `saas-connector` of its department that is not enabled by default,
+    /// starts exactly `ah-mcp-connector <handler> --mode <mode>`, injects
+    /// every credential as an environment variable, lists only exact egress
+    /// hosts, and ships the README and skills its manifest names (their
+    /// option references resolve); the payload loader accepts the
+    /// materialized copy.
+    #[test]
+    fn test_legal_connector_packages_load_and_validate() {
+        let (catalog, _cache) = catalog();
+        assert_eq!(catalog.problems(), &[] as &[String]);
+        for (name, handler, department) in LEGAL_CONNECTORS {
+            let entry = catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in"));
+            assert_eq!(entry.tier, AssetTier::Embedded, "{name}");
+            let manifest = &entry.manifest;
+            manifest.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(manifest.has_category(SAAS_CONNECTOR_CATEGORY), "{name}");
+            assert_eq!(manifest.default_enabled, None, "{name} is opt-in");
+            let policy = policy(&catalog, name);
+            assert_eq!(policy.department, department, "{name}");
+            for host in &policy.allowed_egress_hosts {
+                assert!(
+                    ah_domain_types::egress_host::validate_egress_host(host).is_ok(),
+                    "{name}: {host} is an exact host"
+                );
+            }
+            assert_eq!(manifest.mcp_servers.len(), 1, "{name}");
+            let server = &manifest.mcp_servers[0];
+            assert_eq!(
+                server.command.as_deref(),
+                Some("ah-mcp-connector"),
+                "{name}"
+            );
+            let args = server.args.clone().unwrap_or_default();
+            assert_eq!(
+                args.len(),
+                3,
+                "{name}: exactly the closed grammar: {args:?}"
+            );
+            assert_eq!(
+                (args[0].as_str(), args[1].as_str()),
+                (handler, "--mode"),
+                "{name}"
+            );
+            assert!(
+                !manifest.credentials.is_empty(),
+                "{name} declares its credentials"
+            );
+            for credential in &manifest.credentials {
+                assert!(
+                    matches!(credential.inject_as, crate::schema::InjectTarget::Env(_)),
+                    "{name}: {}",
+                    credential.name
+                );
+            }
+            let dir = catalog.materialized_dir(name).unwrap().unwrap();
+            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(loaded.name(), name);
+            assert!(dir.join("README.md").is_file(), "{name} ships its README");
+            assert!(!manifest.skills.is_empty(), "{name} ships a skill");
+            let values = manifest.resolve_options(&BTreeMap::new()).unwrap();
+            for skill in &manifest.skills {
+                let text = std::fs::read_to_string(dir.join(&skill.path))
+                    .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
+                assert!(text.starts_with("---\nname: "), "{name}: {}", skill.path);
+                crate::schema::interpolate_options(&text, &values)
+                    .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
+            }
+        }
+    }
+
+    /// The tool tiers as M6 packages them. None of the three connectors has
+    /// a write tier yet (every write tool waits on decision O), so each mode
+    /// is fixed at `read-only` with no `access_mode` option, and none forbids
+    /// `"*"`: the catch-all would classify the decision-O tools as forbidden
+    /// rather than leave them undecided.
+    #[test]
+    fn test_legal_connector_tiers_and_fixed_read_only_modes() {
+        let (catalog, _cache) = catalog();
+        type Tiers<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+        let expected: [Tiers<'_>; 3] = [
+            (
+                "docusign-pandadoc-legal",
+                &[
+                    "pandadoc.documents.list",
+                    "pandadoc.documents.details",
+                    "docusign.envelopes.list",
+                    "legal.clauses.diff",
+                ],
+                &["pandadoc.documents.delete", "docusign.envelopes.delete"],
+            ),
+            (
+                "google-workspace-docs",
+                &[
+                    "gdrive.files.list",
+                    "gdocs.documents.markdown",
+                    "gdocs.comments.list",
+                    "gsheets.values.get",
+                ],
+                &[
+                    "gdrive.files.delete",
+                    "gdrive.files.trash",
+                    "gdrive.permissions.create",
+                ],
+            ),
+            (
+                "notion-knowledge",
+                &[
+                    "notion.search",
+                    "notion.pages.get",
+                    "notion.pages.markdown",
+                    "notion.databases.query",
+                ],
+                &["notion.pages.archive", "notion.blocks.delete"],
+            ),
+        ];
+        for (name, read, forbidden) in expected {
+            let policy = policy(&catalog, name);
+            assert_eq!(policy.read_only_tools, read, "{name}");
+            assert!(
+                policy.write_gated_tools.is_empty(),
+                "{name} has no write tier while decision O is open"
+            );
+            assert_eq!(policy.forbidden_tools, forbidden, "{name}");
+            assert!(
+                !policy.forbidden_tools.iter().any(|t| t == FORBID_ALL_TOOLS),
+                "{name}"
+            );
+            for tool in read {
+                assert_eq!(
+                    evaluate_connector_tool(policy, tool),
+                    ConnectorToolDecision::ReadOnly,
+                    "{name}: {tool}"
+                );
+            }
+            for tool in forbidden {
+                assert!(
+                    matches!(
+                        evaluate_connector_tool(policy, tool),
+                        ConnectorToolDecision::Forbidden(ForbiddenReason::Listed)
+                    ),
+                    "{name}: {tool}"
+                );
+            }
+            let manifest = manifest(&catalog, name);
+            assert!(manifest.option("access_mode").is_none(), "{name}");
+            assert_eq!(
+                manifest.mcp_servers[0].args.as_ref().unwrap()[2],
+                "read-only",
+                "{name}"
+            );
+        }
+    }
+
+    /// Operator decision O: the Google Docs suggestions and comment replies
+    /// ("`legal.approve` for legal folders") and the DocuSign and PandaDoc
+    /// drafts and sends (the column "`legal.approve` /
+    /// `publication.approve`") have conditional categories, and the Notion
+    /// writes a category no row states. No tier names any of them, so the
+    /// gateway refuses each as unclassified (fail closed, `Unlisted`, not
+    /// `CatchAll`); the clause diff, which sends nothing, is a read tool.
+    #[test]
+    fn test_legal_decision_o_tools_are_unclassified() {
+        let (catalog, _cache) = catalog();
+        for (name, tools) in UNCLASSIFIED {
+            let policy = policy(&catalog, name);
+            for tool in tools {
+                assert!(
+                    !policy.read_only_tools.iter().any(|t| t == tool)
+                        && !policy.write_gated_tools.iter().any(|rule| rule.tool == *tool)
+                        && !policy.forbidden_tools.iter().any(|t| t == tool),
+                    "{name} classifies {tool}"
+                );
+                assert!(
+                    matches!(
+                        evaluate_connector_tool(policy, tool),
+                        ConnectorToolDecision::Forbidden(ForbiddenReason::Unlisted)
+                    ),
+                    "{name}: {tool}"
+                );
+            }
+        }
+        assert_eq!(
+            evaluate_connector_tool(
+                policy(&catalog, "docusign-pandadoc-legal"),
+                "legal.clauses.diff"
+            ),
+            ConnectorToolDecision::ReadOnly
+        );
+    }
+
+    /// The egress hosts are the fixed hosts of each handler's compile-time
+    /// bases; DocuSign's per-account base URI host is not declared (the
+    /// tenant host template is pending), only the fixed `account.docusign.com`.
+    #[test]
+    fn test_legal_egress_hosts_are_the_fixed_documented_hosts() {
+        let (catalog, _cache) = catalog();
+        for (name, hosts) in [
+            (
+                "docusign-pandadoc-legal",
+                &["api.pandadoc.com", "account.docusign.com"][..],
+            ),
+            (
+                "google-workspace-docs",
+                &[
+                    "www.googleapis.com",
+                    "docs.googleapis.com",
+                    "sheets.googleapis.com",
+                ][..],
+            ),
+            ("notion-knowledge", &["api.notion.com"][..]),
+        ] {
+            assert_eq!(policy(&catalog, name).allowed_egress_hosts, hosts, "{name}");
+        }
+    }
+
+    /// Every `shield_patterns` name resolves in the Outbound Secret Shielding
+    /// department registry, and both legal-department connectors shield
+    /// `contract_signatory_pii`.
+    #[test]
+    fn test_legal_shield_patterns_resolve_in_the_department_registry() {
+        let (catalog, _cache) = catalog();
+        for (name, _, _) in LEGAL_CONNECTORS {
+            let names = &policy(&catalog, name).shield_patterns;
+            assert!(!names.is_empty(), "{name}");
+            let resolved = ah_active_proxy::shield::resolve_patterns(names)
+                .unwrap_or_else(|unknown| panic!("{name}: {unknown}"));
+            assert_eq!(resolved.len(), names.len(), "{name}");
+        }
+        for name in ["docusign-pandadoc-legal", "google-workspace-docs"] {
+            assert!(
+                policy(&catalog, name)
+                    .shield_patterns
+                    .iter()
+                    .any(|p| p == "contract_signatory_pii"),
+                "{name}"
+            );
+        }
+    }
+
+    /// `--with` resolves each legal connector to itself, and the packaged
+    /// `legal-suite` preset (a `department-preset` depending on exactly the
+    /// three, with no practice dependency, so decision K does not apply) to
+    /// itself and the three in declaration order; a duplicate is folded.
+    #[test]
+    fn test_with_expands_each_legal_connector_and_the_legal_suite() {
+        let (catalog, _cache) = catalog();
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed = DirExtensionStore::new(vec![installed_root.path().to_path_buf()]);
+        let store = LayeredExtensionStore::new(&installed, &catalog);
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (name, _, _) in LEGAL_CONNECTORS {
+            assert_eq!(
+                expand_connector_selection_in(&strings(&[name]), &store).unwrap(),
+                [name]
+            );
+        }
+        let suite = manifest(&catalog, "legal-suite");
+        suite.validate().unwrap();
+        assert!(suite.has_category(DEPARTMENT_PRESET_CATEGORY));
+        assert_eq!(
+            suite.depends_on,
+            [
+                "docusign-pandadoc-legal",
+                "google-workspace-docs",
+                "notion-knowledge"
+            ]
+        );
+        assert!(suite.connector_policy.is_none() && suite.mcp_servers.is_empty());
+        assert_eq!(
+            expand_connector_selection_in(&strings(&["legal-suite", "notion-knowledge"]), &store)
+                .unwrap(),
+            [
+                "legal-suite",
+                "notion-knowledge",
+                "docusign-pandadoc-legal",
+                "google-workspace-docs"
+            ]
+        );
+        assert_eq!(
+            expand_connector_selection_in(&strings(&["legal-suite"]), &store).unwrap(),
+            [
+                "legal-suite",
+                "docusign-pandadoc-legal",
+                "google-workspace-docs",
+                "notion-knowledge"
+            ]
+        );
+    }
+
+    /// Operator decision C, as it stands until credential brokering (M7d),
+    /// refuses a credentialed connector with a write tier. None of the three
+    /// legal connectors has one while decision O is open, so each launches,
+    /// and so does `legal-suite`'s stack.
+    #[test]
+    fn test_decision_c_lets_the_read_only_legal_connectors_launch() {
+        let (catalog, _cache) = catalog();
+        let legal = manifest(&catalog, "docusign-pandadoc-legal");
+        let docs = manifest(&catalog, "google-workspace-docs");
+        let notion = manifest(&catalog, "notion-knowledge");
+        for (name, manifest) in [
+            ("docusign-pandadoc-legal", legal),
+            ("google-workspace-docs", docs),
+            ("notion-knowledge", notion),
+        ] {
+            assert!(!manifest.credentials.is_empty(), "{name} is credentialed");
+            assert_eq!(
+                refuse_cleartext_write_gated_credentials([(name, manifest)]),
+                Ok(()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            refuse_cleartext_write_gated_credentials([
+                ("google-workspace-docs", docs),
+                ("docusign-pandadoc-legal", legal),
+                ("notion-knowledge", notion),
+            ]),
+            Ok(())
+        );
+    }
+}

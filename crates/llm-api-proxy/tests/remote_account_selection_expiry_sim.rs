@@ -209,6 +209,7 @@ fn proxy_order(
         limited: &inputs.limited,
         limits: &inputs.snapshots,
         weights,
+        overdue: &ah_credentials::OverdueBoostSettings::default(),
         rotation: view.rotation,
         now: view.now,
     })

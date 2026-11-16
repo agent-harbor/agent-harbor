@@ -73,6 +73,12 @@ pub(super) struct ManagedSpawn {
     pub env_remove: Vec<String>,
     pub extra_cli_args: Vec<String>,
     pub headless: bool,
+    /// What the launch is handed on a descriptor when it needs it (the vault
+    /// passphrase, the platform token: `ah_proc_contain::launch_secrets`). Only
+    /// the spawn reads it: the capsule's projection, the launch intent and the
+    /// attestation are built from the other fields, so no secret value is
+    /// committed, compared or logged.
+    pub secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
 }
 
 /// Why a managed launch did not produce a handle, and what that means for the
@@ -240,6 +246,7 @@ impl TaskExecutor {
             env_remove,
             extra_cli_args,
             headless,
+            secrets,
         } = spawn;
         let start = |observer: Option<ah_core::agent_executor::SpawnObserver>| async {
             self.agent_executor
@@ -258,6 +265,7 @@ impl TaskExecutor {
                     extra_cli_args,
                     headless,
                     observer,
+                    secrets,
                 )
                 .await
         };
@@ -516,9 +524,12 @@ async fn probe_admission_capability(spawn: &ManagedSpawn) -> Result<AdmissionCap
     let session = &spawn.session;
     let software = session.agent.agent.software;
     let backend = launch_backend(session);
+    // The probe runs the agent binary (or the ACP adapter, which starts the
+    // agent) from this server, so it removes what the launch removes,
+    // including the server's own secrets the spawn scrubs.
     let environment = ah_agents::recovery_probe::LaunchEnvironment {
         set: spawn.env_vars.clone(),
-        removed: spawn.env_remove.clone(),
+        removed: ah_core::agent_executor::with_server_only_env_vars(spawn.env_remove.clone()),
     };
     let outcome = match ah_recovery_capability::registry().probe_plan(software, backend) {
         Ok(spec) => Ok(ah_agents::recovery_probe::probe(

@@ -1,0 +1,59 @@
+#+TITLE: An FM0 spec commit deleted the monitor delivery-record rules that the code still implements
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor 5a40a92b80e (FM0 of milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org); still so at b9004a85309
+  :area: specs/Agent-Notification-Channel.md (ah agent monitor delivery records); specs/Long-Horizon-Task-Execution.md (Future Work)
+  :END:
+
+* Observed
+
+  FM0's commit =5a40a92b80e= ("unify 3-part Manager context …") rewrote parts
+  of =specs/Agent-Notification-Channel.md= and, beyond what FM0 planned,
+  deleted two rules that earlier commits had added together with their code:
+
+  - =abbdb9fd5ad= (fix(agent-monitor): write nothing when the delivery record
+    is unconfirmed): a delivery record the monitor cannot confirm (the
+    endpoint failed or refused, or the write lock stayed held past the busy
+    timeout) writes nothing; the monitor keeps its position, records again at
+    its next poll, and gives up on those events, with an error, only once the
+    session has ended and 30 seconds of retries failed. Only a monitor that
+    no route can ever record for streams on the note's position on its own.
+  - =a26a630748d= (fix(monitor): warn while delivery records stay
+    unconfirmed): a run of unconfirmed records is =warn= at its first record
+    and at most once a minute while it lasts, with the events withheld, how
+    long, and the attempts since the previous warning; other retries are
+    =debug=, and a record confirmed again after a warning is =info=.
+
+  Neither rule is in the spec at HEAD, and no later commit restores them. The
+  code from those two commits is still in the tree, so the spec no longer
+  describes how =ah agent monitor= behaves when a delivery record cannot be
+  confirmed.
+
+  The same commit removed the Future Work bullet on distributed
+  multi-machine execution from =specs/Long-Horizon-Task-Execution.md=. That
+  content is still stated in =specs/Self-Hosted-Fleet.md= and
+  =specs/Multi-OS-Testing.md=, so nothing is lost there; only the
+  cross-reference is gone.
+
+  (It also removed the "Account Limits Page" section of =specs/WebUI-PRD.md=;
+  a later merge restored it.)
+
+* Expected
+
+  A spec rewrite keeps the rules that govern implemented behaviour, or
+  removes them together with the behaviour. FM0's Spec Changes record for
+  =specs/Agent-Notification-Channel.md= did not list these removals.
+
+* Decision needed (operator)
+
+  - (a) Restore the two delivery-record rules in
+    =specs/Agent-Notification-Channel.md= as they read before =5a40a92b80e=,
+    adapted to the current section, as a Spec Changes entry for approval.
+  - (b) Confirm the removal was intended, and remove or change the behaviour
+    of =abbdb9fd5ad= and =a26a630748d= to match.
+
+  Whether to restore the Long-Horizon cross-reference is part of the same
+  decision.

@@ -1110,7 +1110,7 @@ impl acp::Client for RestAcpClient {
         };
 
         // Build the command
-        let mut cmd = Command::new(&args.command);
+        let mut cmd = terminal_create_command(&args.command);
         // cwd and `$PWD` together: `terminal/create` commands are agent-authored
         // and are usually shell invocations, so the two must agree or the child
         // reports a working directory it is not actually in. See
@@ -1416,10 +1416,26 @@ impl acp::Client for RestAcpClient {
     }
 }
 
+/// An agent-authored `terminal/create` command: none of the server's secrets.
+fn terminal_create_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    ah_core::server_secrets::scrub_tokio(&mut command);
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use acp::Client; // Import the Client trait to use its methods
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_terminal_create_command_inherits_no_server_secret() {
+        let command = terminal_create_command("sh");
+        assert!(ah_core::server_secrets::command_is_scrubbed(
+            command.as_std()
+        ));
+    }
     use std::sync::Arc;
     use tempfile::TempDir;
 

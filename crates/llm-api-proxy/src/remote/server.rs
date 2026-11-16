@@ -254,7 +254,7 @@ pub struct RemoteProxyConfig {
     /// Resolves a capture session's account selection to the credential
     /// injected upstream.
     pub credentials: Arc<dyn UpstreamCredentialSource>,
-    /// Bounds of the capture-session table (idle TTL, maximum age,
+    /// Bounds of the capture-session table (idle TTL, optional maximum age,
     /// per-device cap; `super::capture` § Bounds).
     pub capture_session_limits: CaptureSessionLimits,
     /// How often the state directory is checked for a rotated CA even when
@@ -541,6 +541,9 @@ struct Shared {
     live_tokens: Arc<LiveTokens>,
     /// Who may read the admin surface.
     admin: Arc<AdminAuth>,
+    /// The unspent-limits-loss counters of the metrics exposition
+    /// (`super::loss_metrics`, milestone LSM2).
+    loss: super::loss_metrics::LossFeed,
 }
 
 /// The device tokens of open connections, by SHA-256, with how many
@@ -621,6 +624,7 @@ impl Shared {
                 accounts: &self.accounts,
                 live_tokens: self.live_tokens.counts(),
                 verifier: self.verifier.status(),
+                loss: &self.loss,
             },
             chrono::Utc::now(),
         )
@@ -782,6 +786,7 @@ impl RemoteProxyServer {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
+            bindings: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
         });
@@ -827,6 +832,7 @@ impl RemoteProxyServer {
                 current: RwLock::new(Arc::new(generation)),
                 ca_change_sink: std::sync::OnceLock::new(),
                 admin: config.admin,
+                loss: super::loss_metrics::LossFeed::default(),
             }),
             generated_ca,
             ca_watch_interval: config.ca_watch_interval,
@@ -865,6 +871,18 @@ impl RemoteProxyServer {
         reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
     ) -> bool {
         self.shared.accounts.book.set_reporter(reporter)
+    }
+
+    /// Read the hub's limit history from `source` for the unspent-limits-loss
+    /// counters (LOSS-AREQ1; `ah_llm_proxy_account_unspent_limit_loss_ratio_total`
+    /// and `ah_llm_proxy_account_windows_ended_total`). Without it the
+    /// families are exported empty. Set once; a second call is ignored and
+    /// returns `false`.
+    pub fn set_limit_history_source(
+        &self,
+        source: Arc<dyn ah_credentials::unspent_loss::LimitHistorySource>,
+    ) -> bool {
+        self.shared.loss.set_history_source(source)
     }
 
     /// Emit the usage record of every inference request of a capture session,
@@ -1353,6 +1371,9 @@ struct Refusal {
     message: String,
     /// `Retry-After`, in seconds.
     retry_after_secs: Option<u64>,
+    /// `retry_after_ms` and `cause` of a `409 remote_proxy_admission_deferred`,
+    /// added to the body.
+    deferral: Option<(u64, &'static str)>,
 }
 
 impl Refusal {
@@ -1363,11 +1384,13 @@ impl Refusal {
             reason: match status {
                 503 => "Service Unavailable",
                 403 => "Forbidden",
+                409 => "Conflict",
                 _ => "Bad Gateway",
             },
             code: error.code(),
             message: error.to_string(),
             retry_after_secs: error.retry_after_secs(),
+            deferral: error.deferral(),
         }
     }
 
@@ -1383,6 +1406,7 @@ impl Refusal {
             code: error.code(),
             message: error.to_string(),
             retry_after_secs: None,
+            deferral: None,
         }
     }
 
@@ -1390,7 +1414,12 @@ impl Refusal {
     where
         W: AsyncWrite + Unpin,
     {
-        let body = serde_json::json!({ "error": self.code, "message": self.message }).to_string();
+        let mut body = serde_json::json!({ "error": self.code, "message": self.message });
+        if let Some((retry_after_ms, cause)) = self.deferral {
+            body["retry_after_ms"] = retry_after_ms.into();
+            body["cause"] = cause.into();
+        }
+        let body = body.to_string();
         let retry_after = self.retry_after_secs.map(|seconds| seconds.to_string());
         let mut headers = vec![("content-type", "application/json")];
         if let Some(seconds) = &retry_after {
@@ -1420,6 +1449,7 @@ fn bound_session(
                       (Proxy-Authorization: Basic base64(<capture-session-id>:<token>))"
                 .to_string(),
             retry_after_secs: None,
+            deferral: None,
         });
     };
     shared.capture_sessions.bind(session_id, device).map_err(|error| {
@@ -1452,6 +1482,7 @@ fn ca_rotation_required(host: &str) -> Refusal {
              `llm-api-proxy serve-remote rotate-ca` on the proxy host, then launch again"
         ),
         retry_after_secs: None,
+        deferral: None,
     }
 }
 
@@ -1592,6 +1623,7 @@ where
         }
     };
     let credential = selected.credential;
+    let decision = selected.decision;
     let placeholder = credential.placeholder().cloned();
     if let Some(missing) = placeholder.as_ref().and_then(|placeholder| {
         placeholder
@@ -1611,7 +1643,7 @@ where
         return ca_rotation_required(missing).send(&mut stream).await;
     }
     let account = credential.account_name().to_string();
-    let session = match shared.capture_sessions.issue(device, &body, &account, selected.reason) {
+    let session = match shared.capture_sessions.issue(device, &body, &account, decision.reason) {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(
@@ -1630,12 +1662,15 @@ where
         .capture_sessions
         .record_affinity(selection.agent, &body.ah_session_id, &account);
     drop(selection_turn);
+    // `MAS-AREQ7`: count the binding by decision reason and the days to its
+    // account's weekly reset, and record it as the account's latest binding.
+    shared.accounts.record_binding(&credential, &decision).await;
     session.record_event(&AccountEventLine {
         at: chrono::Utc::now(),
         event: "account_selected".to_string(),
         account: account.clone(),
         from_account: None,
-        reason: selected.reason.as_str().to_string(),
+        reason: decision.reason.as_str().to_string(),
         reset_at_ms: None,
         wait_seconds: None,
     });
@@ -1646,7 +1681,7 @@ where
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
         account = %account,
-        selection_reason = %selected.reason.as_str(),
+        selection_reason = %decision.reason.as_str(),
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
@@ -1660,7 +1695,7 @@ where
         ah_session_id: record.ah_session_id.clone(),
         agent: record.agent.clone(),
         account: record.account.clone(),
-        selection_reason: Some(selected.reason.as_str().to_string()),
+        selection_reason: Some(decision.reason.as_str().to_string()),
         created_at: record.created_at,
         placeholder,
     };
@@ -1776,6 +1811,7 @@ fn shim_refusal(status: u16, reason: &'static str, code: &'static str, message: 
         code,
         message: message.to_string(),
         retry_after_secs: None,
+        deferral: None,
     }
 }
 
@@ -2053,6 +2089,7 @@ where
                 code: CONNECT_UNROUTED,
                 message: "CONNECT target is not a provider host routed by this proxy".to_string(),
                 retry_after_secs: None,
+                deferral: None,
             }
             .send(&mut stream)
             .await
@@ -2070,6 +2107,7 @@ where
                 code: CONNECT_BAD_TARGET,
                 message: "CONNECT target is not host:port".to_string(),
                 retry_after_secs: None,
+                deferral: None,
             }
             .send(&mut stream)
             .await

@@ -215,11 +215,14 @@ pub const PROFILES: &[ProviderProfile] = &[
         default_scopes: &[
             "https://www.googleapis.com/auth/drive.readonly",
             "https://www.googleapis.com/auth/documents.readonly",
+            // The `google-workspace-docs` connector also reads Sheets ranges.
+            "https://www.googleapis.com/auth/spreadsheets.readonly",
         ],
         default_egress_hosts: &[
             "www.googleapis.com",
             "docs.googleapis.com",
             "drive.googleapis.com",
+            "sheets.googleapis.com",
         ],
         tenant_host_hint: None,
         extra_authorize_params: &[("access_type", "offline"), ("prompt", "consent")],

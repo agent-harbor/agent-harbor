@@ -191,6 +191,12 @@ pub fn marketing_fixtures(file: &str) -> ah_mcp_connector::test_support::Fixture
     fixtures("marketing", file)
 }
 
+/// The hand-authored legal and knowledge fixtures in
+/// `tests/fixtures/legal/<file>` ([`fixtures`]).
+pub fn legal_fixtures(file: &str) -> ah_mcp_connector::test_support::FixtureSet {
+    fixtures("legal", file)
+}
+
 /// The hand-authored fixtures in `tests/fixtures/<group>/<file>`.
 ///
 /// Each entry is a [`ah_mcp_connector::test_support::Fixture`] plus two
@@ -227,17 +233,34 @@ pub fn fixtures(group: &str, file: &str) -> ah_mcp_connector::test_support::Fixt
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
-/// The `[connector_policy]` tiers of the packaged Extension
-/// `ah-lib/extensions/<extension>/extension.toml`: read-only tools,
-/// write-gated tool names, forbidden tools.
-pub fn manifest_tiers(extension: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+/// The packaged Extension manifest
+/// `ah-lib/extensions/<extension>/extension.toml`, as TOML.
+fn packaged_manifest(extension: &str) -> toml::Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../ah-lib/extensions")
         .join(extension)
         .join("extension.toml");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-    let manifest: toml::Value = toml::from_str(&text).expect("the manifest is TOML");
+    toml::from_str(&text).expect("the manifest is TOML")
+}
+
+/// The arguments the packaged Extension starts its (single) MCP server
+/// with, as its manifest gives them.
+pub fn manifest_server_args(extension: &str) -> Vec<String> {
+    packaged_manifest(extension)["mcp_servers"][0]["args"]
+        .as_array()
+        .expect("the manifest gives the server's arguments")
+        .iter()
+        .map(|arg| arg.as_str().expect("each argument is a string").to_string())
+        .collect()
+}
+
+/// The `[connector_policy]` tiers of the packaged Extension
+/// `ah-lib/extensions/<extension>/extension.toml`: read-only tools,
+/// write-gated tool names, forbidden tools.
+pub fn manifest_tiers(extension: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let manifest = packaged_manifest(extension);
     let policy = &manifest["connector_policy"];
     let names = |key: &str| -> Vec<String> {
         policy

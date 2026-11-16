@@ -149,7 +149,12 @@ let
   layoutScript = pkgs.writeShellScript "ah-hub-enforce-layout" ''
     set -euo pipefail
     ${lib.optionalString (volume && cfg.dataVolume.requireSeparateMount) ''
-      if ! ${pkgs.util-linux}/bin/mountpoint -q ${lib.escapeShellArg cfg.stateDir}; then
+      # Ask PID 1's mount table, not this process's: the unit's sandbox
+      # (ProtectSystem=strict + ReadWritePaths=<stateDir>) bind-mounts
+      # <stateDir> onto itself inside the unit's own mount namespace, which
+      # `mountpoint` run here would then report as a mountpoint even when the
+      # volume never attached (observed in the ah-fleet-hub-volume-test VM test).
+      if ! ${pkgs.util-linux}/bin/findmnt --task 1 --noheadings --mountpoint ${lib.escapeShellArg cfg.stateDir} >/dev/null; then
         echo "ah-fleet-hub: ${cfg.stateDir} is not a separate mountpoint; refusing to start"              "so the hub's state does not land on the replaceable root volume." >&2
         exit 1
       fi
@@ -262,6 +267,12 @@ let
   '';
 in
 {
+  # The `postgresql` database profile configures services.agent-harbor.postgresql,
+  # so its options must exist wherever this module is imported (a definition of
+  # an undeclared option fails evaluation even under a false mkIf). Imported by
+  # path so that a host importing ah-postgresql.nix as well declares it once.
+  imports = [ ./ah-postgresql.nix ];
+
   options.services.agent-harbor.fleet-hub = {
     enable = lib.mkEnableOption "the Agent Harbor OSS fleet hub (REST + fleet QUIC listener)";
 

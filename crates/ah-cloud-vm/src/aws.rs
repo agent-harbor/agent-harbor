@@ -12,10 +12,10 @@
 //!   with [`ah_cloud_bootstrap::Platform::Aws`]. (The daemon's cloud
 //!   launcher refuses a launch without a server TLS pin before it reaches
 //!   the adapter: `ah_cli::agent::cloud_callbacks`.)
-//! - Resolves `image_ref` against EC2's `DescribeImages` filtered by
-//!   `ah-name` / `ah-channel` / `ah-version` tags
-//!   (per `Cloud-VM-Base-Images.md §4`), and by architecture when one is
-//!   configured.
+//! - Resolves an AH base image reference against EC2's `DescribeImages`
+//!   by the `ah-name` / `ah-arch` / `ah-channel` / `ah-version` tags and
+//!   EC2's own `architecture` attribute, newest version first
+//!   ([`crate::aws_images`], `Cloud-VM-Base-Images.md §4`).
 //! - Sets the `RunInstances` launch parameters (subnet, security groups, key
 //!   pair, IAM instance profile, root volume size and encryption, instance
 //!   type, IMDSv2, public IP) from [`AwsEc2Config::launch`] overlaid with
@@ -69,6 +69,7 @@ pub use crate::aws_credentials::{
     AwsCredentialOrigin, AwsCredentialProvider, AwsCredentials, AwsEnvironment,
     DEFAULT_REFRESH_MARGIN,
 };
+use crate::aws_images::{BaseImageRequest, Ec2Image, select_base_image};
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 use crate::creds::{CloudCredentials, CredentialSource, CredentialsError};
 use crate::images::{ImageQuery, ImageRecord, resolve_image_ref};
@@ -330,13 +331,6 @@ pub struct Ec2Instance {
     pub tags: BTreeMap<String, String>,
 }
 
-/// The parts of a `DescribeImages` item the adapter uses.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Ec2Image {
-    image_id: String,
-    root_device_name: Option<String>,
-}
-
 impl AwsEc2Orchestrator {
     /// Construct an orchestrator from explicit credentials + config. The
     /// credentials are used as given and never re-resolved.
@@ -409,31 +403,48 @@ impl AwsEc2Orchestrator {
         Self::with_provider(Arc::new(provider), config)
     }
 
-    /// Resolve the AH base image to a concrete AMI by querying
-    /// DescribeImages for self-owned images carrying the `ah-name` tag (and
-    /// of the configured architecture, when one is set). The CLI passes the
-    /// `default` sentinel (or an AH-canonical name); real EC2 and strict
-    /// mocks validate ImageId, so the name must be resolved before
-    /// RunInstances.
-    fn resolve_base_image(&self, architecture: Option<&str>) -> Result<Ec2Image, VmError> {
-        let mut params = vec![
+    /// Resolve an AH base image reference (the CLI's `default` sentinel or an
+    /// `agent-harbor-base-<arch>[-<version>][@<channel>]` name) to a concrete
+    /// AMI: `DescribeImages` for the account's own images carrying the
+    /// `ah-name` tag, then [`select_base_image`] by architecture, channel and
+    /// version (`crate::aws_images`). Real EC2 and strict mocks validate
+    /// `ImageId`, so the reference must be resolved before `RunInstances`.
+    /// Only the `ah-name` tag key and the architecture are filtered on the
+    /// server; channel and version are selected here, so a refusal lists
+    /// every AH image of that architecture with the reason it did not match.
+    fn resolve_base_image(
+        &self,
+        image_ref: &str,
+        architecture: Option<&str>,
+    ) -> Result<Ec2Image, VmError> {
+        let request = BaseImageRequest::from_image_ref(image_ref, architecture)?;
+        // EC2 calls `aarch64` `arm64`.
+        let ec2_architecture = if request.arch == "aarch64" {
+            "arm64"
+        } else {
+            request.arch.as_str()
+        };
+        let params = vec![
             ("Owner.1".to_string(), "self".to_string()),
             ("Filter.1.Name".to_string(), "tag-key".to_string()),
-            ("Filter.1.Value.1".to_string(), "ah-name".to_string()),
+            (
+                "Filter.1.Value.1".to_string(),
+                crate::aws_images::TAG_AH_NAME.to_string(),
+            ),
+            ("Filter.2.Name".to_string(), "architecture".to_string()),
+            ("Filter.2.Value.1".to_string(), ec2_architecture.to_string()),
         ];
-        if let Some(arch) = architecture {
-            params.push(("Filter.2.Name".to_string(), "architecture".to_string()));
-            params.push(("Filter.2.Value.1".to_string(), arch.to_string()));
-        }
         let body = self.call_owned("DescribeImages", params)?;
-        parse_images(&body)?.into_iter().next().ok_or_else(|| {
-            VmError::OperationFailed(format!(
-                "no AH base image found: DescribeImages (tag-key=ah-name, owner=self{}) \
-                 returned no AMI. Register and tag the agent-harbor base image in this \
-                 account/region first.",
-                architecture.map(|a| format!(", architecture={a}")).unwrap_or_default()
-            ))
-        })
+        let image = select_base_image(&request, parse_images(&body)?)?;
+        tracing::info!(
+            image_ref,
+            image_id = %image.image_id,
+            arch = %request.arch,
+            channel = %request.channel,
+            version = ?image.tags.get(crate::aws_images::TAG_AH_VERSION),
+            "resolved the AH base image"
+        );
+        Ok(image)
     }
 
     /// `DescribeImages` for one AMI.
@@ -974,11 +985,11 @@ impl AwsEc2Orchestrator {
             } else {
                 Ec2Image {
                     image_id: opts.image.to_string(),
-                    root_device_name: None,
+                    ..Ec2Image::default()
                 }
             }
         } else {
-            self.resolve_base_image(launch.architecture.as_deref())?
+            self.resolve_base_image(opts.image, launch.architecture.as_deref())?
         };
         let image_id = image.image_id.clone();
 
@@ -1271,9 +1282,19 @@ fn parse_images(body: &str) -> Result<Vec<Ec2Image>, VmError> {
     {
         for item in set.children().filter(|c| c.is_element() && c.tag_name().name() == "item") {
             if let Some(image_id) = child_text(item, "imageId") {
+                let mut tags = BTreeMap::new();
+                for tag in items(item, "tagSet") {
+                    if let Some(key) = child_text(tag, "key") {
+                        tags.insert(key, child_text(tag, "value").unwrap_or_default());
+                    }
+                }
                 out.push(Ec2Image {
                     image_id,
                     root_device_name: child_text(item, "rootDeviceName"),
+                    architecture: child_text(item, "architecture"),
+                    creation_date: child_text(item, "creationDate"),
+                    deprecation_time: child_text(item, "deprecationTime"),
+                    tags,
                 });
             }
         }
@@ -1536,7 +1557,16 @@ mod tests {
                     r#"<?xml version="1.0"?>
                     <DescribeImagesResponse>
                       <imagesSet>
-                        <item><imageId>ami-resolved</imageId></item>
+                        <item>
+                          <imageId>ami-resolved</imageId>
+                          <architecture>x86_64</architecture>
+                          <tagSet>
+                            <item><key>ah-name</key><value>agent-harbor-base-x86_64</value></item>
+                            <item><key>ah-arch</key><value>x86_64</value></item>
+                            <item><key>ah-channel</key><value>stable</value></item>
+                            <item><key>ah-version</key><value>2026.11.01</value></item>
+                          </tagSet>
+                        </item>
                       </imagesSet>
                     </DescribeImagesResponse>"#,
                 )

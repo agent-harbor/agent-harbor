@@ -3791,6 +3791,15 @@ pub struct SessionView {
     /// origin; `None` for every other session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<DirectSessionOrigin>,
+    /// Whether the session's durable row already holds the terminal status
+    /// `status` reports. While a row is not terminal the API reports the latest
+    /// status event, and a session's end reaches its event log before the
+    /// server has torn the session down and written the row
+    /// ([Session-Lifecycle.md](specs/Session-Lifecycle.md)). A client that keeps
+    /// a record of the finished session (its conversation export, say) waits
+    /// for this. Only `GET /api/v1/sessions/{id}` resolves it; `false` elsewhere.
+    #[serde(default, rename = "terminalStatusPersisted")]
+    pub terminal_status_persisted: bool,
 }
 
 /// What a server knows of the machine that registered a direct session
@@ -3874,7 +3883,15 @@ impl SessionView {
             liveness,
             account_affinity: None,
             origin: None,
+            terminal_status_persisted: false,
         }
+    }
+
+    /// Record whether the durable row holds the terminal status reported.
+    #[must_use]
+    pub fn with_terminal_status_persisted(mut self, persisted: bool) -> Self {
+        self.terminal_status_persisted = persisted;
+        self
     }
 
     /// Record the session's account affinity (`RAR6`).
@@ -7430,9 +7447,6 @@ pub enum SessionEvent {
     /// Objective: the proxy absorbed a 429/529 throttle transparently
     /// (Prevented-Halts source).
     ProxyRateLimitAbsorbed(SessionProxyRateLimitAbsorbedEvent),
-    /// Spend circuit-breaker: a limit reached its soft threshold for the first
-    /// time in its window (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
-    SpendWarning(SessionSpendWarningEvent),
     /// Objective: the loop driver respawned a fresh dispatcher to continue a
     /// campaign (Prevented-Halts source).
     DispatcherRestarted(SessionDispatcherRestartedEvent),
@@ -7564,6 +7578,13 @@ pub enum SessionEvent {
     /// SSZ union index is unchanged; a reader that does not know it drops it
     /// and keeps the commit.
     SessionGitCommitMessageDigest(SessionGitCommitMessageDigestEvent),
+    /// Spend circuit-breaker: a limit reached its soft threshold for the first
+    /// time in its window (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
+    /// Appended last so every earlier SSZ union index is unchanged: it was
+    /// first declared between `ProxyRateLimitAbsorbed` and
+    /// `DispatcherRestarted`, which moved the selector of every variant from
+    /// `DispatcherRestarted` on by one against the fleet's pin.
+    SpendWarning(SessionSpendWarningEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
