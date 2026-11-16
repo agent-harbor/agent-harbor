@@ -522,23 +522,23 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "SessionStatus::PausedByBudget" (M5 status paragraph)
       summary: The spec left the following undecided, and it now says each of them. PausedByBudget is not terminal, is dormant, and projects onto TaskState::Paused. BudgetPauseState is camelCase on the wire, with amounts in the ledger's integer units. suggested_top_up = max(spent - limit, 0) + ceil(limit / 4), at least one unit. The pause is persisted as the payload of BudgetCircuitBreakerTripped in the session's event log. The recorder writes that event from the proxy's breaker signal, both when a settled turn arms the breaker and when the gate refuses a turn. The server moves the session to PausedByBudget (the row and a status event) unless the session ended or a later approval or resume released the trip. The BudgetOverrideApproved fields are listed. Round A does not stop the agent process.
-      commits: (set by reviewer)
+      commits: 9e9cdb62ffd
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 1 item 1 (the refusal's recorder signal)
       summary: The spec now says which signal a refused turn sends: the breaker-armed signal of the refused USD or token cap, with that limit's thresholds. A subscription-window or unpriced-model refusal sends none. The signal is forwarded on every base-URL route (Anthropic Messages, Chat Completions, Gemini, Cursor, Responses) and on the MITM HTTP/1.1, HTTP/2 and WebSocket paths. The non-Responses base-URL routes had not forwarded any spend signal before this change.
-      commits: (set by reviewer)
+      commits: 9e9cdb62ffd
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Smart Inbox Escalation & Notification Routing" items 1 and 2 (M5 status paragraphs)
       summary: Consolidation. The sessions paused on one cap are one item. The cap's key is its scope and window, plus the branch for per_branch and the campaign for per_campaign, so a calendar window of a role, department or org spans campaigns. The earliest paused session stands for the item: its id, its wait start and its warmth. The item is urgent when any of its sessions is, else high. InboxItem.budget carries the pause, campaignId, pausedSessions and cacheExpiresInSecs. The release rule is stated.
       Routing. "Remaining" authority is the envelope minus this month's USD approvals from spend_budget_overrides. A token top-up is covered only by an unlimited envelope: specs/Organizational-Context.md § "Escalation and spend-envelope consumption" already says a fixed-amount envelope defers to a human when the amount is unspecified, which MonthlyUsd::covers(None) implements, so this states an existing rule rather than deciding a new one. The primary approver is the first covering person bound to an account, and the page goes to that account. It is kind QuotaExceeded with extras.type budget_approval_required, urgency high (critical for an urgent session), one page per pause episode. Nobody is paged in a solo workspace, when nobody in the chain covers, or when no notification store is wired.
-      commits: (set by reviewer)
+      commits: 9e9cdb62ffd
       approval: pending
     - spec: specs/Inbox-Prioritization.md
       sections: § "Inbox Items"
       summary: Adds the "Budget approval required" item kind (paused by budget, cache at risk) and extends the cache-warmth and recency boosts to every kind but the async feedback request.
-      commits: (set by reviewer)
+      commits: 9e9cdb62ffd
       approval: pending
 
 *** Outstanding Tasks
