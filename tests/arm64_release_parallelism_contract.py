@@ -13,7 +13,9 @@ fetch-step.org, "Measured: what the release build needs").
 
 This contract reads the real workflow and Justfile, and pins that each of the
 three Linux arm64 jobs sets CARGO_BUILD_JOBS=1 (cargo, run directly by the
-Electron job) and AH_NIX_ARGS with `--max-jobs 1 --cores 1` (nix builds, run
+Electron job, which also sets CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 because
+one rustc at codegen-units=1 was still killed; the Nix jobs get 16 units from
+nix/workspace-rust-platform.nix, checked in portable-linux-aarch64-eval-test) and AH_NIX_ARGS with `--max-jobs 1 --cores 1` (nix builds, run
 through the Justfile's `nix` variable). It then re-runs the same check on
 mutated copies (a cap removed, raised, or the Justfile hook dropped) and
 requires each mutation to be rejected, so the check cannot pass vacuously.
@@ -46,6 +48,12 @@ def violations(workflow: dict, justfile: str) -> list[str]:
         for flag in ("--max-jobs", "--cores"):
             if flag not in args or args[args.index(flag) + 1 : args.index(flag) + 2] != ["1"]:
                 found.append(f"{job}: AH_NIX_ARGS must contain `{flag} 1`, is {env.get('AH_NIX_ARGS')!r}")
+    electron = (workflow.get("jobs", {}).get("build-electron-linux-arm64") or {}).get("env") or {}
+    if str(electron.get("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")) != "16":
+        found.append(
+            "build-electron-linux-arm64: CARGO_PROFILE_RELEASE_CODEGEN_UNITS must be \"16\", is "
+            f"{electron.get('CARGO_PROFILE_RELEASE_CODEGEN_UNITS')!r}"
+        )
     if 'env("AH_NIX_ARGS"' not in justfile:
         found.append("Justfile: the `nix` variable does not read AH_NIX_ARGS")
     return found
@@ -59,6 +67,9 @@ def mutations(workflow: dict, justfile: str):
         raised = copy.deepcopy(workflow)
         raised["jobs"][job]["env"]["AH_NIX_ARGS"] = "--max-jobs 4 --cores 4"
         yield f"{job} with raised nix parallelism", raised, justfile
+    no_cgu = copy.deepcopy(workflow)
+    del no_cgu["jobs"]["build-electron-linux-arm64"]["env"]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"]
+    yield "build-electron-linux-arm64 without 16 codegen units", no_cgu, justfile
     yield "Justfile ignoring AH_NIX_ARGS", workflow, justfile.replace('env("AH_NIX_ARGS"', 'env("OTHER"')
 
 
