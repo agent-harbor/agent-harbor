@@ -1226,8 +1226,8 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
   `ah session resume <server-session-id> --agent claude-code|codex
 [--executor local|<executor-id>]`.
   It fetches the AHR and writes a native session for the target agent
-  through its `AgentSessionWriter`. Claude Code and Codex use the import
-  mode `native`; the other agents use `structured_context`.
+  through its `AgentSessionWriter`. Claude Code, Codex and Grok Build use
+  the import mode `native`; the other agents use `structured_context`.
   `AhrImportCapability` is the contract of Agent-Session-Supervision.md
   §7.3 (`crates/ah-agents/src/ahr_import.rs`). The agent is then launched
   with its resume flag, under `ah agent record`, so the continuation is
@@ -1360,9 +1360,12 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     same operation, for an AHR file on this machine: steps 2 to 4, and no
     registration (the continuation's recording is written beside the AHR, or
     to `--record-to`). It takes every agent with a capability: for a
-    `structured_context` agent (goose, opencode, Gemini CLI, Qwen Code, Grok
-    Build) it writes the agent's session file to `--output` and launches
-    nothing. `ah session resume --agent` takes only the two `native` agents.
+    `structured_context` agent (goose, opencode, Gemini CLI, Qwen Code) it
+    writes the agent's session file to `--output` and launches nothing; Grok
+    Build's `native` session is installed in `$GROK_HOME` and its resume
+    command printed, not launched, because `ah agent record` follows only
+    Claude Code's and Codex's transcripts. `ah session resume --agent` takes
+    only Claude Code and Codex.
 - **Native session in place:**
   `ah session resume --native <agent>:<native-id> --executor <e> --non-interactive --message <turn>`,
   where `<agent>` is `claude-code` or `codex`. It resumes a native session

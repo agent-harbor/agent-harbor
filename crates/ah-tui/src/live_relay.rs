@@ -299,6 +299,11 @@ impl LiveRelay {
         self.deferred
     }
 
+    /// Whether the terminal has not yet taken everything queued.
+    pub fn terminal_busy(&self) -> bool {
+        !self.output.is_idle()
+    }
+
     /// Notified when the terminal has taken everything queued.
     pub fn drained(&self) -> Arc<tokio::sync::Notify> {
         self.output.drained()

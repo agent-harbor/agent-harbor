@@ -108,8 +108,8 @@ inside its own pane either way, so it never composites over an outer multiplexer
 needs no fallback. The overlay/popup is therefore a new **`ah-mux-ah` building block**
 (a floating-overlay pane type + render helper), not a new method on the low-level
 trait. An outer multiplexer is used only as a destination for **new top-level
-panes/windows** (see the AH adapter and `editor.placement` in
-[Click-To-Open-File.md](../Click-To-Open-File.md)).
+panes/windows** (see the AH adapter and the split routine in
+[Clickable-Identifiers.md](../Clickable-Identifiers.md#split-routine)).
 
 Design choices and rationale
 

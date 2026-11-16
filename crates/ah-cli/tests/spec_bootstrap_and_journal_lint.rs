@@ -10,8 +10,13 @@
 //! existing standing state survives a refresh, and `ah lint` in the same
 //! workspace accepts valid journal entries and milestone files, rejects their
 //! invalid twins with the schema diagnostics, and does not judge the generated
-//! standing state as an entry. The contract is `specs/Spec-Index-Agent.md`
-//! § "Workspace Index" and § "ah spec bootstrap-index".
+//! standing state as an entry. The fixture also carries what the operator's
+//! 2026-11-15 bootstrap-index decisions govern: Git ignore rules from a
+//! `.gitignore`, `.git/info/exclude` and the (isolated) global excludes file,
+//! a bare repository, `.markdown` and `.MD` specs, a `.git` symlink repository,
+//! and READMEs that are linked but not read. The contract is
+//! `specs/Spec-Index-Agent.md` § "Workspace Index" and § "ah spec
+//! bootstrap-index".
 //!
 //! No mocks: the production binary, configuration loader, ah-lib loader and oq
 //! engine run over real files in a temporary directory. Inherited `AH_*`
@@ -33,9 +38,50 @@ const FIXTURE_SPECS: &[&str] = &[
     "specs/Workspace-Overview.md",
     "ah-lib/specs/Shared Schema (v2).md",
     "product/specs/Architecture.md",
+    "product/specs/Design.markdown",
     "product/specs/api/Endpoints.md",
     "product/ah-lib/specs/Loops.md",
     "infra/specs/Runbooks.md",
+    "infra/specs/CHECKLIST.MD",
+];
+
+/// The specification of the `.git`-symlink repository, which exists only
+/// where the fixture can create symlinks.
+#[cfg(unix)]
+const SYMLINK_REPOSITORY_SPECS: &[&str] = &["legacy/specs/Legacy.md"];
+#[cfg(not(unix))]
+const SYMLINK_REPOSITORY_SPECS: &[&str] = &[];
+
+/// Every specification the first run must link.
+fn expected_specs() -> Vec<&'static str> {
+    FIXTURE_SPECS.iter().chain(SYMLINK_REPOSITORY_SPECS).copied().collect()
+}
+
+/// The repositories of the fixture: the root, `product`, `infra`, `empty`,
+/// and `legacy` where it can be created.
+fn expected_repositories() -> usize {
+    4 + SYMLINK_REPOSITORY_SPECS.len()
+}
+
+/// Files and names the fixture plants that must never reach the index.
+const NEVER_INDEXED: &[&str] = &[
+    "Dependency.md",
+    "Build-Output.md",
+    "Guide.md",
+    "diagram.svg",
+    // Excluded by the root `.gitignore`, `.git/info/exclude` and the global
+    // excludes file.
+    "Generated.md",
+    "Notes.scratch.md",
+    "Draft.wip.md",
+    "Tool.md",
+    "out/tool",
+    // A bare repository and the would-be repository inside it.
+    "mirror.git",
+    "Hidden.md",
+    // READMEs that are linked but not read.
+    "Product org title",
+    "Org prose",
 ];
 
 const VALID_ENTRY: &str = "\
@@ -164,6 +210,60 @@ impl Workspace {
         self.git_init("empty");
         self.write("node_modules/dep/specs/Dependency.md", "# Dependency\n");
         self.write("product/target/specs/Build-Output.md", "# Build output\n");
+
+        // Markdown in any case, and the `.markdown` extension.
+        self.write(
+            "product/specs/Design.markdown",
+            "# Design\n\nLong extension.\n",
+        );
+        self.write(
+            "infra/specs/CHECKLIST.MD",
+            "# Checklist\n\nUpper-case extension.\n",
+        );
+        // Git ignore rules: an ignored spec directory, an ignored directory
+        // hiding a repository, `.git/info/exclude`, and the global excludes
+        // file of the isolated home (`$XDG_CONFIG_HOME/git/ignore`).
+        self.write(".gitignore", "/specs/generated/\n/out/\n");
+        self.write("specs/generated/Generated.md", "# Generated\n");
+        self.git_init("out/tool");
+        self.write("out/tool/specs/Tool.md", "# Tool\n");
+        let exclude = self.path(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().expect("a parent")).expect("mkdir info");
+        let mut rules = std::fs::read_to_string(&exclude).unwrap_or_default();
+        rules.push_str("*.scratch.md\n");
+        std::fs::write(&exclude, rules).expect("write info/exclude");
+        self.write("specs/Notes.scratch.md", "# Scratch\n");
+        let global = self.home.path().join("xdg/git/ignore");
+        std::fs::create_dir_all(global.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(&global, "*.wip.md\n").expect("write the global excludes");
+        self.write("product/specs/Draft.wip.md", "# Draft\n");
+        // A bare repository is an object store and is never traversed, so
+        // the repository planted inside it is not discovered.
+        let output = Command::new("git")
+            .args(["init", "--bare", "--quiet", "mirror.git"])
+            .current_dir(self.root.path())
+            .reliable_output()
+            .expect("git runs");
+        self.log.output("git init --bare mirror.git", &output);
+        assert!(output.status.success(), "git init --bare failed");
+        self.git_init("mirror.git/hidden");
+        self.write("mirror.git/hidden/specs/Hidden.md", "# Hidden\n");
+        // READMEs other than `README` and `README.md` are linked, not read.
+        self.write(
+            "product/README.org",
+            "#+TITLE: Product org title\n\nOrg prose.\n",
+        );
+        std::fs::write(self.path("infra/README.pdf"), b"%PDF-1.7\n\xFF\xFE binary")
+            .expect("write README.pdf");
+        // A `.git` symlink (the retired repo tool's layout) marks a
+        // repository without being followed.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(self.path("legacy")).expect("mkdir legacy");
+            std::os::unix::fs::symlink("../.repo/projects/legacy.git", self.path("legacy/.git"))
+                .expect("symlink .git");
+            self.write("legacy/specs/Legacy.md", "# Legacy\n\nRepo-tool layout.\n");
+        }
     }
 
     /// Run the real `ah` with `args` from the workspace root.
@@ -245,9 +345,14 @@ fn e2e_cli_spec_bootstrap_index_and_ah_lint_journal() {
     // First run: both files are created.
     let (output, stdout) = ws.ah(&["spec", "bootstrap-index"]);
     assert!(output.status.success(), "bootstrap-index failed: {stdout}");
+    let specs = expected_specs();
     assert!(
         stdout.contains("Workspace Index created: ")
-            && stdout.contains("(4 repositories, 6 specifications)")
+            && stdout.contains(&format!(
+                "({} repositories, {} specifications)",
+                expected_repositories(),
+                specs.len()
+            ))
             && stdout.contains("Standing state created: "),
         "{stdout}"
     );
@@ -271,8 +376,8 @@ fn e2e_cli_spec_bootstrap_index_and_ah_lint_journal() {
     // Vacuity guard: every fixture spec is linked exactly once in Part 2 and
     // every link resolves from the index's directory.
     let linked = destinations(part2);
-    assert_eq!(linked.len(), FIXTURE_SPECS.len(), "{part2}");
-    for spec in FIXTURE_SPECS {
+    assert_eq!(linked.len(), specs.len(), "{part2}");
+    for spec in &specs {
         let destination = format!("../{spec}");
         assert_eq!(
             linked.iter().filter(|d| **d == destination).count(),
@@ -296,14 +401,27 @@ fn e2e_cli_spec_bootstrap_index_and_ah_lint_journal() {
         part1.contains("## `empty`\n\n- README: none\n- Specifications: none\n"),
         "{part1}"
     );
-    for unowned in [
-        "Dependency.md",
-        "Build-Output.md",
-        "Guide.md",
-        "diagram.svg",
-    ] {
+    for unowned in NEVER_INDEXED {
         assert!(!index.contains(unowned), "{unowned} must not be indexed");
     }
+    // Only README and README.md are summarised; the others are linked.
+    assert!(
+        part1.contains(
+            "## `product`\n\n**Product** — The product repository.\n\n\
+             - README: [`product/README.md`](../product/README.md), \
+             [`product/README.org`](../product/README.org)\n"
+        ),
+        "{part1}"
+    );
+    assert!(
+        part1.contains(
+            "## `infra`\n\nInfrastructure source of truth.\n\n\
+             - README: [`infra/README`](../infra/README), [`infra/README.pdf`](../infra/README.pdf)\n"
+        ),
+        "{part1}"
+    );
+    #[cfg(unix)]
+    assert!(part1.contains("## `legacy`\n"), "{part1}");
     assert!(
         !index.contains(&*ws.root.path().to_string_lossy()),
         "the index must not contain a host path"
@@ -395,7 +513,11 @@ fn e2e_cli_spec_bootstrap_index_and_ah_lint_journal() {
     assert!(output.status.success(), "refresh failed: {stdout}");
     assert!(
         stdout.contains("Workspace Index refreshed: ")
-            && stdout.contains("(4 repositories, 7 specifications)")
+            && stdout.contains(&format!(
+                "({} repositories, {} specifications)",
+                expected_repositories(),
+                specs.len() + 1
+            ))
             && stdout.contains("Standing state retained: "),
         "{stdout}"
     );
@@ -410,11 +532,31 @@ fn e2e_cli_spec_bootstrap_index_and_ah_lint_journal() {
     );
     // The journal entries written in between are untouched.
     assert_eq!(ws.read(valid_entry), VALID_ENTRY.as_bytes());
+
+    // An index written under a spec directory is never indexed: a rerun
+    // counts the same specifications and the index does not link itself.
+    for run in ["created", "refreshed"] {
+        let (output, stdout) =
+            ws.ah(&["spec", "bootstrap-index", "--output", "specs/Self-Index.md"]);
+        assert!(output.status.success(), "{run} run failed: {stdout}");
+        assert!(
+            stdout.contains(&format!("Workspace Index {run}: "))
+                && stdout.contains(&format!("{} specifications)", specs.len() + 1)),
+            "{stdout}"
+        );
+    }
+    let self_index = String::from_utf8(ws.read("specs/Self-Index.md")).expect("UTF-8");
+    assert!(!self_index.contains("Self-Index.md"), "{self_index}");
+    assert!(
+        self_index.contains("[`specs/Workspace-Overview.md`](../specs/Workspace-Overview.md)"),
+        "{self_index}"
+    );
 }
 
-/// Rejection twins through the compiled CLI: an invalid `--workspace` and an
-/// index output symlink fail with a nonzero status naming the path, and the
-/// existing index keeps its bytes.
+/// Rejection twins through the compiled CLI: an invalid `--workspace`, an
+/// output whose `:REFS:` coordinate would contain a comma, and an index output
+/// symlink fail with a nonzero status naming the path, nothing is written,
+/// and the existing index keeps its bytes.
 ///
 /// @tag spec
 /// @tag ah-cli
@@ -440,6 +582,17 @@ fn e2e_cli_spec_bootstrap_index_rejects_invalid_workspace_and_symlink_output() {
         "{stderr}"
     );
     assert!(!missing.exists());
+
+    // An output whose :REFS: coordinate would contain a comma is refused
+    // naming the path, and nothing is written.
+    let (output, _) = ws.ah(&["spec", "bootstrap-index", "--output", "specs,v2/index.md"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success(), "a comma output was accepted");
+    assert!(
+        stderr.contains("contains a comma") && stderr.contains("specs,v2/index.md"),
+        "{stderr}"
+    );
+    assert!(!ws.path("specs,v2").exists());
 
     #[cfg(unix)]
     {

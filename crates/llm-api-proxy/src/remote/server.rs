@@ -254,7 +254,7 @@ pub struct RemoteProxyConfig {
     /// Resolves a capture session's account selection to the credential
     /// injected upstream.
     pub credentials: Arc<dyn UpstreamCredentialSource>,
-    /// Bounds of the capture-session table (idle TTL, maximum age,
+    /// Bounds of the capture-session table (idle TTL, optional maximum age,
     /// per-device cap; `super::capture` § Bounds).
     pub capture_session_limits: CaptureSessionLimits,
     /// How often the state directory is checked for a rotated CA even when
@@ -1403,6 +1403,9 @@ struct Refusal {
     message: String,
     /// `Retry-After`, in seconds.
     retry_after_secs: Option<u64>,
+    /// `retry_after_ms` and `cause` of a `409 remote_proxy_admission_deferred`,
+    /// added to the body.
+    deferral: Option<(u64, &'static str)>,
 }
 
 impl Refusal {
@@ -1413,11 +1416,13 @@ impl Refusal {
             reason: match status {
                 503 => "Service Unavailable",
                 403 => "Forbidden",
+                409 => "Conflict",
                 _ => "Bad Gateway",
             },
             code: error.code(),
             message: error.to_string(),
             retry_after_secs: error.retry_after_secs(),
+            deferral: error.deferral(),
         }
     }
 
@@ -1433,6 +1438,7 @@ impl Refusal {
             code: error.code(),
             message: error.to_string(),
             retry_after_secs: None,
+            deferral: None,
         }
     }
 
@@ -1440,7 +1446,12 @@ impl Refusal {
     where
         W: AsyncWrite + Unpin,
     {
-        let body = serde_json::json!({ "error": self.code, "message": self.message }).to_string();
+        let mut body = serde_json::json!({ "error": self.code, "message": self.message });
+        if let Some((retry_after_ms, cause)) = self.deferral {
+            body["retry_after_ms"] = retry_after_ms.into();
+            body["cause"] = cause.into();
+        }
+        let body = body.to_string();
         let retry_after = self.retry_after_secs.map(|seconds| seconds.to_string());
         let mut headers = vec![("content-type", "application/json")];
         if let Some(seconds) = &retry_after {
@@ -1470,6 +1481,7 @@ fn bound_session(
                       (Proxy-Authorization: Basic base64(<capture-session-id>:<token>))"
                 .to_string(),
             retry_after_secs: None,
+            deferral: None,
         });
     };
     shared.capture_sessions.bind(session_id, device).map_err(|error| {
@@ -1502,6 +1514,7 @@ fn ca_rotation_required(host: &str) -> Refusal {
              `llm-api-proxy serve-remote rotate-ca` on the proxy host, then launch again"
         ),
         retry_after_secs: None,
+        deferral: None,
     }
 }
 
@@ -1830,6 +1843,7 @@ fn shim_refusal(status: u16, reason: &'static str, code: &'static str, message: 
         code,
         message: message.to_string(),
         retry_after_secs: None,
+        deferral: None,
     }
 }
 
@@ -2107,6 +2121,7 @@ where
                 code: CONNECT_UNROUTED,
                 message: "CONNECT target is not a provider host routed by this proxy".to_string(),
                 retry_after_secs: None,
+                deferral: None,
             }
             .send(&mut stream)
             .await
@@ -2124,6 +2139,7 @@ where
                 code: CONNECT_BAD_TARGET,
                 message: "CONNECT target is not host:port".to_string(),
                 retry_after_secs: None,
+                deferral: None,
             }
             .send(&mut stream)
             .await

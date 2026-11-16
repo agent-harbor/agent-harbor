@@ -154,7 +154,7 @@
   },
   "key": "cursor-cli/native_cli@2026.9.28..=2026.9.28",
   "program": "cursor-agent",
-  "revision_id": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20",
+  "revision_id": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r2+sha256:d7346645a700e806232f6e344a9323819d8f4c2b730fec354b7612b2ac505b31",
   "version_boundaries": {
     "above_max": {
       "refused": {
@@ -165,11 +165,11 @@
       "version": "2026.9.29"
     },
     "at_max": {
-      "selected": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20",
+      "selected": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r2+sha256:d7346645a700e806232f6e344a9323819d8f4c2b730fec354b7612b2ac505b31",
       "version": "2026.9.28"
     },
     "at_min": {
-      "selected": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20",
+      "selected": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r2+sha256:d7346645a700e806232f6e344a9323819d8f4c2b730fec354b7612b2ac505b31",
       "version": "2026.9.28"
     },
     "below_min": {

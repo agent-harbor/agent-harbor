@@ -19,11 +19,20 @@
 # PATH has no perl, and adding it here keeps every caller from having to know
 # which of its binaries reach `ah-local-db`. Callers pass attribute sets (not
 # `finalAttrs` functions), which is what the merge below requires.
+#
+# `releaseCodegenUnits` (null by default, so every derivation is unchanged)
+# sets CARGO_PROFILE_RELEASE_CODEGEN_UNITS for the package's cargo build. The
+# aarch64 release guests have ~12 GiB and no swap, and with the release
+# profile's `codegen-units = 1` the single rustc of ah_rest_server needed more
+# than that even with one job at a time (release dry run 43873969697, after the
+# parallelism cap). Sixteen units cut each LLVM module, and so the peak, at some
+# cost in speed; the Windows release jobs already build with 16.
 {
   lib,
   rustPlatform,
   fetchurl,
   perl,
+  releaseCodegenUnits ? null,
 }:
 let
   cratesIoApiPrefix = "https://crates.io/api/v1/crates/";
@@ -57,6 +66,14 @@ in
   buildRustPackage =
     args:
     (rustPlatform.buildRustPackage.override { inherit importCargoLock; }) (
-      args // { nativeBuildInputs = (args.nativeBuildInputs or [ ]) ++ [ perl ]; }
+      args
+      // {
+        nativeBuildInputs = (args.nativeBuildInputs or [ ]) ++ [ perl ];
+      }
+      //
+        lib.optionalAttrs (releaseCodegenUnits != null && !(args ? CARGO_PROFILE_RELEASE_CODEGEN_UNITS))
+          {
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = toString releaseCodegenUnits;
+          }
     );
 }

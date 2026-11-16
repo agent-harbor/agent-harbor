@@ -2975,3 +2975,91 @@ fn codex_synchronized_output_detected_as_frame_boundary() {
         common::format_log_hint(&log_path, &mut log)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Render work per frame does not grow with the session's age
+//
+// The live viewer draws a frame for every burst of agent output. A
+// session that has run for hours holds far more history than a new one;
+// drawing a frame must cost the same in both, or a long session slows
+// until it cannot keep up with its agent.
+// ---------------------------------------------------------------------------
+
+/// The time to draw a batch of frames at the bottom of the view's history,
+/// each after the agent printed one more styled line: the fastest of ten
+/// batches of `frames / 10`, so a host busy with other tests during one batch
+/// does not count (contention only ever slows a batch down).
+fn time_frames(
+    view_model: &mut SessionViewerViewModel,
+    frames: usize,
+    line_no: &mut usize,
+) -> std::time::Duration {
+    (0..10)
+        .map(|_| time_frame_batch(view_model, frames / 10, line_no))
+        .min()
+        .unwrap_or_default()
+}
+
+fn time_frame_batch(
+    view_model: &mut SessionViewerViewModel,
+    frames: usize,
+    line_no: &mut usize,
+) -> std::time::Duration {
+    use ah_tui::view::HitTestRegistry;
+    let theme = Theme::default();
+    let backend = ratatui::backend::TestBackend::new(160, 50);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..frames {
+        feed_lines(
+            view_model,
+            &[&format!(
+                "\x1b[32m{:08}\x1b[0m output line with padding text to a realistic width",
+                *line_no
+            )],
+        );
+        *line_no += 1;
+        let mut hits = HitTestRegistry::new();
+        terminal
+            .draw(|frame| {
+                ah_tui::view::session_viewer::render_session_viewer(
+                    frame, view_model, &mut hits, &theme,
+                );
+            })
+            .unwrap();
+    }
+    started.elapsed()
+}
+
+#[test]
+fn drawing_a_frame_costs_the_same_in_a_long_session_as_in_a_new_one() {
+    let (mut log, log_path) = common::create_test_log("frame_cost_vs_session_age");
+    use std::io::Write;
+    let mut view_model = create_test_view_model(160, 50, 1_000_000);
+    let mut line_no = 0usize;
+    // Fill the screen first so the frames compared are all full ones.
+    time_frames(&mut view_model, 200, &mut line_no);
+    let young = time_frames(&mut view_model, 200, &mut line_no);
+    // Age the session: a day of output at the stand-in agent's pace is far
+    // more; 60,000 lines of history is enough to show growth.
+    {
+        let mut state = view_model.recording_terminal_state.borrow_mut();
+        for _ in 0..60_000 {
+            state.process_data(
+                format!(
+                    "\x1b[32m{:08}\x1b[0m history line with padding text to a realistic width\r\n",
+                    line_no
+                )
+                .as_bytes(),
+            );
+            line_no += 1;
+        }
+    }
+    let old = time_frames(&mut view_model, 200, &mut line_no);
+    writeln!(log, "young={young:?} old={old:?}").unwrap();
+    assert!(
+        old < young * 3,
+        "20 frames took {old:?} after 60,000 lines of history, against {young:?} when new; log: {}",
+        log_path.display()
+    );
+}

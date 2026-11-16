@@ -145,23 +145,74 @@ Cursor CLI supports session management:
 - **Persistence**: Sessions are tracked and can be listed
 - **Limitations**: Exact resumption command and session format to be determined through testing
 
+**Conversation state on the wire (read from the 2026.09.28-64d2043 bundle).**
+Cursor keeps a conversation as content-addressed blobs in the client's chat
+store, and its service drives that store over the agent stream
+(`agent.v1.AgentService/RunSSE`, client messages over
+`aiserver.v1.BidiService/BidiAppend`). The protobuf-es descriptors in the
+bundle's `index.js` give these fields:
+
+- `AgentServerMessage.conversation_checkpoint_update` (field 3) carries a
+  `ConversationStateStructure`; its `turns` (field 8) are the blob ids of
+  `ConversationTurnStructure` blobs.
+- `AgentServerMessage.kv_server_message` (field 4) carries a
+  `KvServerMessage { 1: id, 2: get_blob_args { 1: blob_id }, 3: set_blob_args
+{ 1: blob_id, 2: blob_data } }`. The client answers on
+  `AgentClientMessage.kv_client_message` (field 3) with
+  `KvClientMessage { 1: id, 2: get_blob_result { 1: blob_data, 2: error },
+3: set_blob_result { 1: error } }`.
+- `ConversationTurnStructure.agent_conversation_turn` (field 1) is an
+  `AgentConversationTurnStructure { 1: user_message, 2: steps, 3: request_id }`:
+  the blob id of a `UserMessage { 1: text, 2: message_id }` and the blob ids of
+  `ConversationStep { 1: assistant_message { 1: text }, 2: tool_call,
+3: thinking_message }` blobs.
+- `AgentRunRequest.conversation_state` (field 1) is the
+  `ConversationStateStructure` the client resumes.
+
+A blob id is the SHA-256 of the blob's bytes. The client's KV handler stores a
+`set_blob_args` blob under the id it is given and answers `get_blob_args` from
+its store. On a checkpoint it stores the serialized `ConversationStateStructure`
+under its SHA-256 and records that id as the chat's `latestRootBlobId`; the
+chat's `meta.json` reports `hasConversation` when that id is set. A checkpoint
+that arrives after `turn_ended` is marked `ineligible_terminal_turn`, so a
+server sends it before `turn_ended`. On `--resume <id>` the client reloads the
+structure from the chat's store and sends it as the run request's
+`conversation_state`; the turns' contents stay in the client's store until
+the server reads them with `get_blob_args`.
+
+**What Agent Harbor's mocked endpoint serves.** `llm-api-proxy test-server
+--agent-type cursor` (`crates/llm-api-proxy/src/cursor_proto.rs`, driven from
+`src/main.rs`) ends each turn as the service does: it stores the turn's
+`UserMessage` (the prompt), one `ConversationStep` holding the assistant text
+(none when the text is empty) and the `ConversationTurnStructure` with
+`set_blob_args`, waits for each `set_blob_result`, then sends a checkpoint
+listing the run request's prior turns plus the new one, then `turn_ended`.
+Tool steps are not recorded. When the run request names prior turns, the mock
+reads each turn, its user message and its steps back with `get_blob_args`,
+checks that each blob hashes to its id, and replays them as user and
+assistant messages ahead of the new prompt in the model request. It keeps no
+conversation of its own, so a resumed request carries only what the client
+sent back.
+
 **Measured on 2026.09.28-64d2043 (2026-11-15), against the mocked endpoint.**
-A one-turn `cursor-agent --print --output-format json <prompt>` run, pointed
-at Agent Harbor's mocked Cursor endpoint (`llm-api-proxy test-server
---agent-type cursor`) with `--endpoint`, `--agent-endpoint`,
-`--repo-endpoint`, `--http-version 1.1` and `--auth-token`, reports the chat
-id as the result's `session_id` and records the chat as
-`$XDG_CONFIG_HOME/cursor/chats/<md5>/<session_id>/meta.json`. That mock
-serves no conversation state, so the chat is recorded with
-`"hasConversation": false` and no other file. A run with `--resume <session_id>`
-(the id as a separate word) exits 0 under the same id, and the request it
-sends carries only its new prompt. Whether a resumed request carries the
-earlier turns against Cursor's real service is not measured. Source: a
-manual run of the dev shell's binary on 2026-11-15 (Agent Session
-Supervision M2 P6). The Cursor native-id cell of
-`test_session_supervision_native_resume_history_matrix`
-(`tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs`)
-reports it as its gap.
+A one-turn `cursor-agent --print --trust --output-format json <prompt>` run,
+pointed at the mocked endpoint with `--endpoint`, `--agent-endpoint`,
+`--repo-endpoint` and `--http-version 1.1` and authenticated by
+`CURSOR_API_KEY` (exchanged at the mock), reports the chat id as the result's
+`session_id`, stores every blob the mock sets, and records the chat as
+`$XDG_CONFIG_HOME/cursor/chats/<md5>/<session_id>/` (`meta.json` with
+`"hasConversation": true`, and `store.db`). A run with
+`--resume <session_id>` (the id as a separate word) against a fresh mock exits 0
+under the same id; its run request's `conversation_state` lists the recorded
+turn, cursor-agent answers every `get_blob_args` for it, and the first model
+request of the resumed turn carries the recorded turn's user message and
+assistant text, then the new prompt. A newer chat in the same directory does
+not reach it. Whether Cursor's real service reads a resumed conversation the
+same way is not measured. Source: manual runs of the dev shell's binary and
+the Cursor native-id arm
+(`tests/e2e-tests/acp-client-runs-scenario/src/cursor_native_id.rs`, run by
+`tests/cursor_native_id_arm.rs`) on 2026-11-15 (Agent Session Supervision M2
+P7).
 
 ### Where are chat sessions stored?
 

@@ -26,6 +26,16 @@
 //! `RunInstances` were recorded and parsed; every refusal asserts no
 //! `RunInstances` was sent and that the error lists the candidates. Negative
 //! control: a catalog with a single matching image launches that image.
+//!
+//! `test_image_lookup_skips_deprecated_images` serves the same catalog with
+//! some images deprecated (`deprecationTime` in the past, one in the future)
+//! and asserts an unpinned reference never launches a deprecated image
+//! (`Cloud-VM-Base-Images.md` §1.1, "newest non-deprecated"), a pinned
+//! version still does, and a refusal lists the deprecated candidates with
+//! that reason. The endpoint lists deprecated images as EC2 does: always to
+//! their owner (`Owner=self`), otherwise only with `IncludeDeprecated=true`.
+//! Falsifying mutation: ignoring `deprecationTime` in the lookup turns it
+//! red (the default reference then launches the deprecated newest image).
 
 mod support;
 
@@ -47,6 +57,8 @@ struct Ami {
     ec2_arch: &'static str,
     created: &'static str,
     tags: &'static [(&'static str, &'static str)],
+    /// EC2's `deprecationTime`, when the image has one.
+    deprecated: Option<&'static str>,
 }
 
 const fn ami(
@@ -60,7 +72,18 @@ const fn ami(
         ec2_arch,
         created,
         tags,
+        deprecated: None,
     }
+}
+
+/// `catalog()` with `ids` given `deprecationTime` `at`.
+fn deprecating(mut images: Vec<Ami>, ids: &[&str], at: &'static str) -> Vec<Ami> {
+    for image in &mut images {
+        if ids.contains(&image.id) {
+            image.deprecated = Some(at);
+        }
+    }
+    images
 }
 
 /// The account's AH images: two architectures, two channels, several
@@ -213,9 +236,13 @@ fn describe_images_xml(images: &[Ami]) -> String {
             .iter()
             .map(|(k, v)| format!("<item><key>{k}</key><value>{v}</value></item>"))
             .collect();
+        let deprecation = image
+            .deprecated
+            .map(|at| format!("<deprecationTime>{at}</deprecationTime>"))
+            .unwrap_or_default();
         items.push_str(&format!(
             "<item><imageId>{}</imageId><imageState>available</imageState>\
-             <architecture>{}</architecture><creationDate>{}</creationDate>\
+             <architecture>{}</architecture><creationDate>{}</creationDate>{deprecation}\
              <rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/xvda</rootDeviceName>\
              <tagSet>{tags}</tagSet></item>",
             image.id, image.ec2_arch, image.created
@@ -233,9 +260,24 @@ fn describe_images_xml(images: &[Ami]) -> String {
 /// The images EC2 returns for a parsed `DescribeImages` request: the filters
 /// the launcher may send (`tag-key`, `tag:<key>`, `architecture`) applied
 /// with EC2's semantics. Every image here is the caller's own, so `Owner`
-/// leaves them all in.
+/// leaves them all in. Deprecated images (a `deprecationTime` at or before
+/// now) are listed to their owner (`Owner=self`) whatever `IncludeDeprecated`
+/// says, and to anyone else only with `IncludeDeprecated=true`, as the
+/// `DescribeImages` reference describes the parameter.
 fn ec2_filter(images: &[Ami], form: &BTreeMap<String, String>) -> Vec<Ami> {
     let mut out: Vec<Ami> = images.to_vec();
+    let owner_self = (1..)
+        .map_while(|n| form.get(&format!("Owner.{n}")))
+        .any(|owner| owner == "self");
+    let include_deprecated =
+        owner_self || form.get("IncludeDeprecated").is_some_and(|v| v == "true");
+    let now = chrono::Utc::now();
+    out.retain(|image| {
+        include_deprecated
+            || image.deprecated.is_none_or(|at| {
+                chrono::DateTime::parse_from_rfc3339(at).expect("fixture timestamp") > now
+            })
+    });
     for n in 1.. {
         let Some(name) = form.get(&format!("Filter.{n}.Name")) else {
             break;
@@ -533,5 +575,98 @@ fn test_image_lookup_filters_arch_channel_version() {
     assert_eq!(
         launch(&log, single, "default", None).as_deref(),
         Ok("ami-x86-stable-0501")
+    );
+}
+
+#[test]
+fn test_image_lookup_skips_deprecated_images() {
+    let log = TestLog::new("test_image_lookup_skips_deprecated_images");
+    // The two newest stable x86_64 images (the version tie) are deprecated;
+    // the next one is deprecated only in the future, so it is still current.
+    let past = "2026-07-01T00:00:00.000Z";
+    let future = "2099-01-01T00:00:00.000Z";
+    let images = deprecating(
+        deprecating(
+            catalog(),
+            &["ami-x86-stable-0610-1430-a", "ami-x86-stable-0610-1430-b"],
+            past,
+        ),
+        &["ami-x86-stable-0610"],
+        future,
+    );
+    let mut reversed = images.clone();
+    reversed.reverse();
+
+    // Vacuity guard: without deprecation the same catalog launches the
+    // version-tie winner, so the assertions below see the deprecation.
+    assert_eq!(
+        launch(&log, catalog(), "default", None).as_deref(),
+        Ok("ami-x86-stable-0610-1430-b")
+    );
+
+    // The newest non-deprecated image, in either listing order; an image
+    // deprecated in the future is still current.
+    for listed in [images.clone(), reversed] {
+        assert_eq!(
+            launch(&log, listed.clone(), "default", None).as_deref(),
+            Ok("ami-x86-stable-0610"),
+            "log {}",
+            log.path().display()
+        );
+        assert_eq!(
+            launch(&log, listed, "agent-harbor-base-x86_64", None).as_deref(),
+            Ok("ami-x86-stable-0610")
+        );
+    }
+
+    // A pinned version launches its image, deprecated or not.
+    assert_eq!(
+        launch(
+            &log,
+            images.clone(),
+            "agent-harbor-base-x86_64-2026.06.10.1430",
+            None
+        )
+        .as_deref(),
+        Ok("ami-x86-stable-0610-1430-b")
+    );
+
+    // Every stable x86_64 image deprecated: refused, and the refusal lists
+    // the deprecated candidates with the reason.
+    let all_deprecated = deprecating(
+        catalog(),
+        &[
+            "ami-x86-stable-0501",
+            "ami-x86-stable-0610",
+            "ami-x86-stable-0610-1430-a",
+            "ami-x86-stable-0610-1430-b",
+        ],
+        past,
+    );
+    let refused = launch(&log, all_deprecated, "default", None)
+        .expect_err("only deprecated stable images: refused");
+    for expected in [
+        "no AH base image matches",
+        "ami-x86-stable-0501",
+        "ami-x86-stable-0610-1430-b",
+        &format!("deprecated since {past}"),
+    ] {
+        assert!(
+            refused.contains(expected),
+            "the refusal names `{expected}`: {refused}"
+        );
+    }
+
+    // A malformed deprecationTime never puts an image back into the choice.
+    let malformed = deprecating(
+        catalog(),
+        &["ami-x86-stable-0610-1430-a", "ami-x86-stable-0610-1430-b"],
+        "not-a-time",
+    );
+    // The endpoint itself cannot parse it, so serve it to the owner only
+    // (which the launcher is): `ec2_filter` keeps every image for Owner=self.
+    assert_eq!(
+        launch(&log, malformed, "default", None).as_deref(),
+        Ok("ami-x86-stable-0610")
     );
 }

@@ -1502,18 +1502,6 @@ impl AgentExecutor for ClaudeAgent {
         // `-- <prompt>` below, past which Claude parses nothing as an option.
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
-        // Interactive Claude accepts an initial prompt as a positional argument.
-        // The `--` separator is mandatory for YAML-frontmatter prompts that
-        // begin with `---`; otherwise Claude's CLI parser treats the prompt as
-        // an option. Print-mode prompts are redirected through stdin below so
-        // prompt bodies do not leak through process argv.
-        if let Some(prompt) = &config.prompt {
-            if !prompt.is_empty() && !uses_print_mode {
-                cmd.arg("--");
-                cmd.arg(prompt);
-            }
-        }
-
         // Milestone S4 of specs/Agent-Safety-Prompts.md: the HEADLESS half of
         // the safety-prompt gate.
         //
@@ -1606,6 +1594,20 @@ impl AgentExecutor for ClaudeAgent {
                     None => String::new(),
                 }
             );
+        }
+
+        // Interactive Claude accepts an initial prompt as a positional argument.
+        // The `--` separator is mandatory for YAML-frontmatter prompts that
+        // begin with `---`; otherwise Claude's CLI parser treats the prompt as
+        // an option. Past it Claude parses nothing as an option, so it comes
+        // after every option this launch passes (`--mcp-config` above among
+        // them). Print-mode prompts are redirected through stdin below so
+        // prompt bodies do not leak through process argv.
+        if let Some(prompt) = &config.prompt {
+            if !prompt.is_empty() && !uses_print_mode {
+                cmd.arg("--");
+                cmd.arg(prompt);
+            }
         }
 
         // Install skill files
@@ -5271,6 +5273,93 @@ mod tests {
             cmd_str.contains("mcp-config.json"),
             "Command should reference mcp-config.json file"
         );
+    }
+
+    /// An interactive launch takes its prompt as the last argument, after a
+    /// `--` past which Claude Code parses nothing as an option, so the MCP
+    /// configuration the launcher writes goes before it: after it,
+    /// `--mcp-config <file>` would be prompt text, and a session started with
+    /// `--strict-mcp-config` (the Manager's, FM-AREQ38) would have no MCP
+    /// server at all.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_an_interactive_launch_puts_its_mcp_config_before_the_prompt() {
+        use crate::mcp_config::{McpServerConfig, McpTransportType};
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("the prompt".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
+            api_server: None,
+            model: None,
+            interactive: true,
+            output_config: ah_domain_types::AgentOutputConfig {
+                non_interactive: false,
+                output_format: OutputFormat::Text,
+                ..Default::default()
+            },
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
+            mcp_servers: vec![McpServerConfig {
+                name: "the-session-own-server".to_string(),
+                transport_type: McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://localhost:8080".to_string()),
+                env: None,
+                headers: None,
+                timeout: None,
+                tools: None,
+            }],
+            acp_binary: None,
+            acp_stdio_command: None,
+            task_manager_socket: None,
+            skill_files: vec![],
+            system_prompt: None,
+            compaction: None,
+            notification_hook: None,
+            turn_hooks: None,
+            monitor_bootstrap: None,
+            passthrough_args: vec!["--strict-mcp-config".to_string()],
+            resumed_session_file: None,
+            credential_helpers_disabled: false,
+            allowed_tools: None,
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let separator = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or_else(|| panic!("an interactive prompt follows `--`: {args:?}"));
+        assert_eq!(
+            &args[separator..],
+            ["--", "the prompt"],
+            "the prompt is the last argument: {args:?}"
+        );
+        for option in ["--mcp-config", "--strict-mcp-config"] {
+            let at = args
+                .iter()
+                .position(|arg| arg == option)
+                .unwrap_or_else(|| panic!("no {option} in {args:?}"));
+            assert!(
+                at < separator,
+                "{option} is an option, before `--`: {args:?}"
+            );
+        }
     }
 
     /// Verifies MCP SSE server config written to mcp-config.json.

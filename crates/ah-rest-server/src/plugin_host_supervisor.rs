@@ -274,6 +274,9 @@ impl ProtocolEnvelope {
 /// Build the host launch command (piped stdio, killed with the parent).
 fn build_command(config: &PluginHostConfig) -> Command {
     let mut cmd = host_launcher_command(config);
+    // Plugin code runs in this process tree. No plugin reads a server credential
+    // from its environment, so none is passed.
+    ah_core::server_secrets::scrub_tokio(&mut cmd);
     cmd.env("AH_PLUGIN_HOST_PLUGINS_DIR", &config.plugins_dir)
         // The child host must also see the gate as on (its own routes/relays gate
         // on it). The server only spawns a child when the gate is on, so this is
@@ -728,6 +731,44 @@ pub fn default_plugins_dir_under(root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plugin code runs under the host. The launch inherits no server secret, and
+    /// what it sets itself still arrives. A real process reports its environment;
+    /// the launcher is a script standing where `tsx` stands.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn the_plugin_host_inherits_no_server_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tsx");
+        let report = dir.path().join("env.txt");
+        std::fs::write(&script, format!("#!/bin/sh\nenv > {}\n", report.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = PluginHostConfig {
+            plugins_dir: dir.path().to_path_buf(),
+            tsx_bin: script,
+            serve_entry: dir.path().join("serve.ts"),
+            commercial: false,
+            backoff_base: Duration::from_millis(1),
+            backoff_max: Duration::from_millis(1),
+        };
+        std::env::set_var("AH_JWT_SECRET", "SERVER-SECRET");
+        std::env::set_var("AH_PLUGIN_WEBHOOK_SECRETS_GITHUB", "SERVER-SECRET");
+        std::env::set_var("AH_PLAIN_MARKER", "kept");
+        let status = build_command(&config).status().await;
+        std::env::remove_var("AH_JWT_SECRET");
+        std::env::remove_var("AH_PLUGIN_WEBHOOK_SECRETS_GITHUB");
+        std::env::remove_var("AH_PLAIN_MARKER");
+        assert!(status.unwrap().success());
+        let seen = std::fs::read_to_string(&report).unwrap();
+        assert!(
+            seen.contains("AH_PLAIN_MARKER=kept"),
+            "vacuity guard: {seen}"
+        );
+        assert!(seen.contains("AH_EXPERIMENTAL_PLUGINS=1"), "{seen}");
+        assert!(!seen.contains("SERVER-SECRET"), "{seen}");
+    }
     use ah_plugin_protocol::relay::{
         INBOX_STATE_EVENT, SLOT_FRAME_EVENT, TUI_FRAME_EVENT, WEB_FRAME_EVENT,
     };

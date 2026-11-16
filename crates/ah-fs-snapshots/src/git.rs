@@ -283,6 +283,9 @@ impl GitProvider {
 
     fn git_command() -> Command {
         let mut command = Command::new("git");
+        // `git add` and `git worktree add` read the repository's configuration,
+        // whose filters and hooks are the repository's code.
+        ah_proc_contain::server_secrets::scrub_std(&mut command);
         // Snapshot operations are request-path work. Disable Git's automatic
         // background maintenance so provider calls do not leave detached helper
         // processes behind after the caller has completed.
@@ -2175,6 +2178,15 @@ impl FsSnapshotProvider for GitProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_snapshot_git_inherits_no_server_secret() {
+        let command = super::GitProvider::git_command();
+        assert!(ah_proc_contain::server_secrets::command_is_scrubbed(
+            &command
+        ));
+    }
+
     use super::*;
     use std::ffi::{OsStr, OsString};
     use std::fs::{File, OpenOptions};
