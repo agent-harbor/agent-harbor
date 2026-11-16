@@ -31,7 +31,7 @@
 
 * Expected
 
-  Click-To-Open-File.md § Transport: resolve-path "reuses the executor's
+  Clickable-Identifiers.md § Transport: resolve-path "reuses the executor's
   index … the broker forwards it to the executor that owns the workspace".
   For a direct session that is the origin's daemon, over the reverse stream,
   as for the other file routes. A session with no reachable workspace

@@ -192,6 +192,19 @@ pub async fn load_registry(config: &CredentialsConfig) -> Result<AccountRegistry
     Ok(registry)
 }
 
+/// Check a registry parsed inside an [`edit_registry_document`] edit the way
+/// [`load_registry`] checks what it returns: the schema and semantic checks,
+/// applied after the stale-account cleanup. An edit that writes on behalf of
+/// a registry [`load_registry`] would refuse calls this first, so it refuses
+/// too rather than writing into a file no reader accepts. Accounts the
+/// cleanup drops are the caller's to skip
+/// ([`crate::validation::is_stale_account`]); this does not modify `registry`.
+pub(crate) fn check_registry_as_loaded(registry: &AccountRegistry) -> Result<()> {
+    let mut loaded = registry.clone();
+    cleanup_stale_metadata(&mut loaded);
+    validate_registry_schema(&loaded)
+}
+
 /// Validate registry against JSON schema (with caching for performance)
 fn validate_registry_schema(registry: &AccountRegistry) -> Result<()> {
     use schemars::schema_for;
@@ -325,8 +338,11 @@ pub async fn save_registry(config: &CredentialsConfig, registry: &AccountRegistr
 /// change: comments, layout, and fields this build does not know (written by
 /// a newer Agent Harbor), which a typed round trip would drop. The typed
 /// registry is parsed without [`load_registry`]'s stale-account cleanup, so
-/// `registry.accounts[i]` is the `i`-th `[[accounts]]` entry of the document.
-/// Nothing is written when the document is unchanged.
+/// `registry.accounts[i]` is the `i`-th `[[accounts]]` entry of the document;
+/// an edit that must agree with what readers see applies
+/// [`check_registry_as_loaded`] and skips the accounts
+/// [`crate::validation::is_stale_account`] names. Nothing is written when the
+/// document is unchanged.
 pub(crate) async fn edit_registry_document<T>(
     config: &CredentialsConfig,
     edit: impl FnOnce(&AccountRegistry, &mut toml_edit::Document) -> T,
@@ -356,6 +372,28 @@ pub(crate) async fn edit_registry_document<T>(
         }
     }
     Ok(Some(outcome))
+}
+
+/// The `index`-th account of an `accounts.toml` document, whether the
+/// accounts are written as `[[accounts]]` tables or as an inline array; the
+/// document-side counterpart of `registry.accounts[index]` inside an
+/// [`edit_registry_document`] edit. `None` when there is no such entry or it
+/// is not a table.
+pub(crate) fn registry_document_account_mut(
+    document: &mut toml_edit::Document,
+    index: usize,
+) -> Option<&mut dyn toml_edit::TableLike> {
+    use toml_edit::{Item, TableLike, Value};
+    match document.get_mut("accounts") {
+        Some(Item::ArrayOfTables(tables)) => {
+            tables.get_mut(index).map(|table| table as &mut dyn TableLike)
+        }
+        Some(Item::Value(Value::Array(array))) => array
+            .get_mut(index)
+            .and_then(Value::as_inline_table_mut)
+            .map(|table| table as &mut dyn TableLike),
+        _ => None,
+    }
 }
 
 /// Write `content` to `temp_file` with private permissions and publish it at

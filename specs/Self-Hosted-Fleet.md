@@ -394,7 +394,7 @@ and listener binding, and an API key read from a file.
   names the host of `AH_EXECUTOR_GATEWAY_URL`, so executors can enroll by IP.
 - Clients get their own keys (Credential-Threat-Model.md T7): `AH_API_KEYS_DIR`
   holds one key file per client name, next to the shared `AH_API_KEY` (or
-  `AH_API_KEY_FILE`). A session exchanged for a named key carries the key's name
+  `AH_API_KEY_FILE`, read only if it is a regular file neither its group nor others can access; no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). A session exchanged for a named key carries the key's name
   and a binding to its value; removing the key or replacing its value revokes
   that client's key, sessions and refresh grant only. The server reads its keys
   when it starts, so adding, removing or replacing a key takes effect at the
@@ -1466,3 +1466,64 @@ after this campaign:
      [Session-Leadership-Migration.md](Session-Leadership-Migration.md)) or
      cross-machine / cross-harness transcript and state migration
      (`ah session migrate` in [Native-Session-Migration.md](Native-Session-Migration.md)).
+
+## What a server-launched `ah` receives
+
+The server's secrets stop at the server (`ah_proc_contain::server_secrets`). A process it starts
+inherits no `AH_*` name containing a secret word, none ending in `DATABASE_URL`, and none of the
+list of its other credentials. Two values that a launch of `ah agent start` can need, it is handed:
+
+| Value            | Needed when                                        | From                                                                         |
+| ---------------- | -------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Vault passphrase | the effective Extension set declares credentials   | `AH_VAULT_PASSPHRASE`, its `_FILE`, or the systemd credential, of the server |
+| Platform token   | the effective Extension set holds a paid Extension | `AH_PLATFORM_TOKEN` of the server                                            |
+
+The server asks `ah agent start --print-launch-secret-needs`, with the launch's environment and no
+secret, what the launch needs: its effective set is resolved from layers the server does not read.
+It writes only that to a pipe and passes the read end as an inherited descriptor named by the
+non-secret `AH_LAUNCH_SECRETS_FD`. A launch that needs nothing gets no descriptor. A failed answer
+hands over nothing, and the launch then refuses with its own reason.
+
+The handover is part of the server's one managed launch
+([Agent-Session-Supervision.md](Agent-Session-Supervision.md) § 3.1). The descriptor and its variable are
+set on the spawned process only, after the launch has been projected, so the launch capsule (the
+redacted arguments and the environment's names) records neither the values nor
+`AH_LAUNCH_SECRETS_FD`, and the attestation compares the same projection. A resumed launch asks for the
+launch's needs again and hands them over the same way. The capability probe the managed launch runs first (the agent's
+version command, or the ACP adapter's `initialize`, § 6 there) removes what the launch removes,
+the server's own secrets included, so the probed binary inherits none of them.
+
+Each `ah` reads the descriptor first thing in `main`, closes it, removes the variable and holds the
+values in memory. They are used in-process and never exported. So the agent has neither the values
+in its environment nor the descriptor open. `ah agent record` runs its child on a PTY whose
+descriptors above stderr are closed, so for that one hop it serves the values once over a socket named by
+`AH_LAUNCH_SECRETS_SOCKET` (on Linux an abstract one, so nothing is left on disk; elsewhere in a fresh
+owner-only directory), refusing another user and closing after one read or two minutes. Environment-based unlock is unchanged for a person running
+`ah agent start`. Not available on Windows, where a launch needing these values refuses at the
+unlock or the entitlement check.
+
+Left to the child by name, because `ah` needs them and they open nothing of the server's:
+`AH_CHAT_HISTORY_KEY_FILE` (a path: `ah` hides it from the sandbox) and `AH_SHIELD_SECRET` (the
+values to mask: `ah agent start` hands them to the capture proxy in a 0600 file, in a directory only this user can enter, which the proxy reads once and removes (`--shield-secrets-file`), never on its command line, and removes them from its own environment before the agent
+runs, so the agent's environment holds none). The file does not outlive the launch: a proxy that cannot remove it
+refuses to start, naming the file; a proxy whose command line does not parse removes a file `ah` wrote (one in an
+`ah-shield-*` directory) before it exits; and `ah` removes it, with its directory, when the launch fails before the
+proxy took it (a later launch step fails, the proxy cannot be started, or it exits first).
+
+Every other `AH_*` name the rule removes and a reader in the sources:
+
+| Name                                                                                                                                             | Read by                        | Launched by a server?                                                   | Decision                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ | ----------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `AH_VAULT_PASSPHRASE`, `_FILE`                                                                                                                   | vault unlock                   | yes, `ah agent start`                                                   | handed over when needed; other readers are `ah credentials`, `ah login` |
+| `AH_PLATFORM_TOKEN`                                                                                                                              | entitlement check              | yes, `ah agent start`                                                   | handed over when needed; the other reader is `ah credentials`           |
+| `AH_API_KEY`, `AH_JWT`, `AH_BEARER`                                                                                                              | `ah acp` client, TUI dashboard | no                                                                      | scrubbed                                                                |
+| `AH_CHROME_SAFE_STORAGE_PASSWORD`                                                                                                                | browser import, macOS only     | no: `ah credentials`, `ah browser-profiles`                             | scrubbed; the keychain still answers                                    |
+| `AH_EXECUTOR_BOOTSTRAP_TOKEN`                                                                                                                    | `ah enroll`                    | no                                                                      | scrubbed                                                                |
+| `AH_FLEET_CONNECT_TOKEN`, `_FILE`, `AH_GATEWAY_DATABASE_URL`                                                                                     | `ah agent access-point`        | no                                                                      | scrubbed                                                                |
+| `AH_JWT_SECRET`, `AH_SAFETY_DESCRIPTOR_KEY`, `AH_PLATFORM_BOT_TOKEN`, `_FILE`, `AH_TOKEN_ENCRYPTION_KEY_PATH`, `AH_REST_TOKEN`, `AH_REST_BEARER` | `ah server`, the daemon        | a daemon `ah` auto-starts, which holds none of the server's, by intent  | scrubbed                                                                |
+| `AH_LOGIN_PASSWORD`, `AH_SERVICE_SECRET`, `AH_TOTP_SECRET`, `AH_VAULT_RECOVERY_KEY`                                                              | `ah credentials`, `ah login`   | no                                                                      | scrubbed                                                                |
+| `AH_PROVISION_PASSWORD`                                                                                                                          | `ah-vm-provision`              | no                                                                      | scrubbed                                                                |
+| `AH_REMOTE_PASSWORD`                                                                                                                             | `ah task`                      | no                                                                      | scrubbed                                                                |
+| `AH_SNAPSHOT_CLEANUP_TOKEN`                                                                                                                      | `ah agent fs` under an agent   | set explicitly by the sandbox launcher; cleanup takes `--cleanup-token` | scrubbed from what the server's environment could hold                  |
+| `AH_LAUNCH_SECRETS_FD`, `_SOCKET`                                                                                                                | every `ah`                     | set explicitly for one launch                                           | scrubbed otherwise                                                      |
+| Other `AH_*` server names: the signing, inbound-mail and `*_DATABASE_URL` keys                                                                   | `ah server`                    | no                                                                      | scrubbed                                                                |

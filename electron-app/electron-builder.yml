@@ -24,8 +24,21 @@ asarUnpack:
   - 'node_modules/playwright-core'
 
 # Refuse to package a build missing a preload or renderer the windows load
-# (scripts/check-build-outputs.mjs).
+# (scripts/check-build-outputs.mjs), and a Linux build without our AppImage
+# toolset (APPIMAGE_TOOLS_PATH; see `toolsets` below).
 beforePack: ./build-resources/beforePack.cjs
+
+# The AppImage is built with the static type2-runtime layout of
+# electron-builder-binaries `appimage@1.0.3`, but from OUR toolset: every
+# Linux recipe sets APPIMAGE_TOOLS_PATH to the Nix-built toolset
+# (nix/appimage-runtime.nix), whose runtime is type2-runtime with the teardown
+# fix, so a logout or a service stop cannot leave the image's FUSE mount dead
+# (specs/Agent-Harbor-GUI.md § "Our own AppImage runtime (design D)";
+# specs/Packaging.md § "The AppImage runtime and the electron-builder
+# toolset"). Without the variable electron-builder would download the stock
+# runtime silently, which beforePack.cjs refuses.
+toolsets:
+  appimage: '1.0.3'
 
 # macOS FSKit extension signing — inside-out order (Apple TN2206):
 #   1. afterPack.cjs signs the extension with extension-specific entitlements
@@ -491,19 +504,30 @@ linux:
     create, manage, and monitor agent workspaces with a sandboxed filesystem.
   # Desktop file configuration
   # See: https://specifications.freedesktop.org/desktop-entry-spec/latest/
+  # electron-builder 26 takes the [Desktop Entry] keys under `entry` (its
+  # schema refuses any other key here).
   desktop:
-    # MimeType for handling agent-harbor:// protocol URLs
-    MimeType: x-scheme-handler/agent-harbor
-    # Additional desktop categories
-    Categories: Development;IDE;Utility;
-    # Keywords for desktop search
-    Keywords: agent;harbor;ai;workspace;sandbox;
-    # StartupWMClass helps window managers group windows correctly
-    # M2: Changed from agent-harbor-gui to agent-harbor (unified package)
-    StartupWMClass: agent-harbor
+    entry:
+      # MimeType for handling agent-harbor:// protocol URLs
+      MimeType: x-scheme-handler/agent-harbor
+      # Additional desktop categories
+      Categories: Development;IDE;Utility;
+      # Keywords for desktop search
+      Keywords: agent;harbor;ai;workspace;sandbox;
+      # StartupWMClass helps window managers group windows correctly
+      # M2: Changed from agent-harbor-gui to agent-harbor (unified package)
+      StartupWMClass: agent-harbor
 
 appImage:
   license: ../LICENSE
+  # gzip, as the legacy toolset built it: the static-runtime toolset would
+  # default to zstd. Keeps the image's size and mount timings comparable
+  # (spec fact A11) and readable by every squashfs tool (A12).
+  compression: gzip
+  # The .desktop Exec= line the legacy toolset wrote (`AppRun --no-sandbox
+  # %U`); the static-runtime toolset adds no argument by default.
+  executableArgs:
+    - '--no-sandbox'
   # Use Type=2 AppImage format (better compatibility)
   # artifactName: Agent-Harbor-${version}-${arch}.AppImage
 

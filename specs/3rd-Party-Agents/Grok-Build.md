@@ -651,29 +651,50 @@ File-heavy sessions store full file contents inline (can be large — session `0
 
 **Agent Harbor session forking (M10):** fork writer copies `chat_history.jsonl`, `updates.jsonl`, `summary.json`, and aligned `rewind_points.jsonl` into a synthetic `GROK_HOME`, then launches with `--resume <fork-id>` or pre-seeded files.
 
-**AHR checkpoint resume (M14):** Agent Harbor converts AHR `UserInput`, `Thought`, `ToolUse`, and
-`ToolResult` events into the generic observed-event timeline, then uses `GrokSessionWriter` to
-generate `chat_history.jsonl`. The resume harness writes that file and companion files under:
+**AHR import (native, Agent-Session-Supervision.md §7.3):** `ah session resume-ahr --agent grok`
+reads the AHR into the generic observed-event timeline, writes `chat_history.jsonl` with the
+production `GrokSessionWriter`, and installs it with `GrokSessionStore`
+(`crates/ah-agents/src/grok_session/session_store.rs`) under a fresh UUIDv7:
 
 ```text
 $GROK_HOME/sessions/<url-encoded-cwd>/<session-uuid>/
   chat_history.jsonl
-  updates.jsonl
-  rewind_points.jsonl
   summary.json
 ```
 
-The resumed command must pass the UUID, not the path:
+Measured on grok 0.2.82 (2026-11-15, the dev shell's binary against the mocked LLM):
+
+- `grok --resume <id>` resumes a session directory that holds `chat_history.jsonl` and
+  `summary.json`; without `summary.json` it reports `Session <id> not found locally, restoring
+from remote...` and fails offline.
+- `summary.json` must name `current_model_id`: without it grok reports `Session does not exist`,
+  and the resumed session runs on that model, so a model the configuration does not define is sent
+  to xAI's own endpoint. The import stamps the configured `[models] default` of
+  `$GROK_HOME/config.toml` (else the history's model).
+- The shared index `sessions/session_search.sqlite` is not needed to resume. Grok creates it, and
+  adds a row for every session directory, when it starts (`grok sessions search <term>` does
+  this offline in an empty home, so it is how the installed binary's schema is read). Schema
+  version `3`: tables `meta(key, value)` and `session_docs(session_id, cwd, updated_at, title,
+content, content_hash, last_indexed_offset)`, an FTS5 table `session_docs_fts` over title and
+  content, and triggers that keep it in step. Grok fills `content` from the user turns of
+  `updates.jsonl`, and `last_indexed_offset` is a byte offset into that file.
+- The import inserts the new session's row into an existing index of the installed grok's schema
+  (title and content from the history's prompts, offset `0`), never changes another row, and
+  refuses an index that already names the id. It creates no index.
+
+The resumed command passes the UUID, not the path:
 
 ```bash
 GROK_HOME=/tmp/ah-grok-home \
 GROK_CLI_CHAT_PROXY_BASE_URL=http://127.0.0.1:18081/v1 \
 XAI_API_KEY=xai-test-key \
-grok --resume <session-uuid> -p "Continue from where you left off" --cwd <project>
+grok --always-approve --resume <session-uuid> -p "Continue from where you left off" --cwd <project>
 ```
 
-The M14 `e2e_grok_resume_from_checkpoint` test verifies that the first Grok provider request after
-resume contains the exact AHR-derived history markers from the generated `chat_history.jsonl`.
+The Grok cell of `test_session_supervision_native_resume_history_matrix` runs this end to end:
+the real grok first creates and indexes a session of its own in the same `GROK_HOME`, the
+production import installs the AHR beside it (that session's index row must be unchanged), and
+the first request of the resumed run must carry the AHR history and not the other session's turn.
 
 ### `tool_use_id` extraction for `EventFusionBuffer`
 

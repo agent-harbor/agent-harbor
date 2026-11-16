@@ -53,7 +53,7 @@ agentharborfs-core = { workspace = true }
 # API contracts
 ah-acp-bridge = { workspace = true }
 # `bounded_output`: the bounded `git --version` probe of `git_invocation`.
-ah-proc-contain = { workspace = true }
+ah-proc-contain = { workspace = true, features = ["tokio"] }
 
 # AMPA install placement service (Phase E.2 of AMPA v1.1).  Resolves
 # the required_executor_features set from the bound install's adapter

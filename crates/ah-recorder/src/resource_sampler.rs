@@ -1222,10 +1222,15 @@ pub mod test_support {
     use std::sync::{Arc, Mutex};
 
     /// The registry keeps the most recent samplers only.
+    #[cfg(target_os = "linux")]
     const KEPT: usize = 64;
 
     static STARTED: Mutex<Vec<(u32, Arc<SamplerStats>)>> = Mutex::new(Vec::new());
 
+    /// Record a started sampler. Only Linux starts samplers
+    /// ([`super::ResourceSampler::for_session`]), so only Linux registers
+    /// them; elsewhere [`started_for`] always answers `None`.
+    #[cfg(target_os = "linux")]
     pub(super) fn register(root_pid: u32, stats: &Arc<SamplerStats>) {
         let mut started = STARTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if started.len() >= KEPT {

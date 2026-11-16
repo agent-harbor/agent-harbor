@@ -414,6 +414,12 @@ pub struct CaptureSessionParams {
     /// a request without it is the one a proxy older than Q119 accepts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continues_native_session: Option<String>,
+    /// The Manager's proxy-fed baseline feed stage for this session
+    /// (`specs/Manager-Agent.md` FM-AREQ36): the proxy answers the baseline's
+    /// journal-feed turns itself. Never sent when `None`; a proxy that does
+    /// not take it refuses the request, and the launch fails.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
 }
 
 /// Everything a remote-mode launch needs from the proxy and the server.

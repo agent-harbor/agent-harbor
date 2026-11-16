@@ -1364,6 +1364,151 @@ async fn capture_sessions_expire_and_are_capped_per_device() {
     provider.next_request(&mut log).await;
 }
 
+/// Make the capture session `id` under `state_dir` look issued eight days ago
+/// and last used a minute ago, as a busy agent's session looks after a week:
+/// `session.json`'s `created_at` moves back eight days, and `requests.jsonl`
+/// (whose last write is the session's last use after a restart) gets an
+/// mtime one minute in the past.
+fn age_capture_session(log: &mut TestLog, state_dir: &Path, id: &str) {
+    let dir = state_dir.join("capture-sessions").join(id);
+    let session_path = dir.join("session.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&session_path).expect("read session.json"))
+            .expect("session.json is JSON");
+    let created_at = chrono::Utc::now() - chrono::Duration::days(8);
+    record["created_at"] = serde_json::Value::String(created_at.to_rfc3339());
+    std::fs::write(
+        &session_path,
+        serde_json::to_vec(&record).expect("serialize session.json"),
+    )
+    .expect("write session.json");
+    let requests = dir.join("requests.jsonl");
+    log.check(
+        requests.exists(),
+        "requests.jsonl exists, so a reload takes its last use from it",
+    );
+    std::fs::File::options()
+        .append(true)
+        .open(&requests)
+        .expect("open requests.jsonl")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .expect("set requests.jsonl mtime");
+}
+
+/// Operator decision 2026-11-14 (`specs/LLM-Request-Capture.md` §
+/// Capture-session bounds): a capture session has no maximum age unless
+/// `--capture-session-max-age` sets one. A real `serve-remote` started
+/// without the flag reloads a session issued eight days ago and used a
+/// minute ago and serves it; restarted with a seven-day maximum age, it
+/// refuses the same session with `remote_proxy_capture_session_expired`.
+#[tokio::test]
+async fn a_reloaded_old_session_is_served_when_no_max_age_is_set() {
+    const SEVEN_DAYS_SECS: &str = "604800";
+    let mut log = TestLog::new("a_reloaded_old_session_is_served_when_no_max_age_is_set");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let mut setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    let base_url = format!("/p/{PROVIDER_HOST}/v1/messages");
+
+    // Issue the session and serve one request, so it has a request log.
+    let proxy = setup.start(&mut log, "issue").await;
+    let ca_pem = setup.ca_pem();
+    let response = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
+    )
+    .await;
+    assert_eq!(response.status, 201, "{}", response.body_text());
+    let id = capture_session_id(&response);
+    let auth = basic(&id, VALID_TOKEN);
+    let served = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post_with(&base_url, PUBLIC_NAME, Some(&auth), &[]),
+    )
+    .await;
+    log.check(served.status == 200, "the new session serves");
+    provider.next_request(&mut log).await;
+    let requests = setup.state_dir.join("capture-sessions").join(&id).join("requests.jsonl");
+    wait_for_log_lines(&mut log, &requests, 1).await;
+    drop(proxy);
+
+    // 1. No --capture-session-max-age: the eight-day-old, busy session is
+    //    reloaded and served.
+    age_capture_session(&mut log, &setup.state_dir, &id);
+    let proxy = setup.start(&mut log, "no-max-age").await;
+    let ca_pem = setup.ca_pem();
+    let answer = connect_answer(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{PROVIDER_HOST}:443"),
+        &auth,
+    )
+    .await;
+    log.line(format!(
+        "CONNECT without a maximum age: {} {}",
+        answer.status,
+        answer.body_text()
+    ));
+    log.check(
+        answer.status == 200,
+        "CONNECT naming the reloaded eight-day-old session is answered 200",
+    );
+    let served = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post_with(&base_url, PUBLIC_NAME, Some(&auth), &[]),
+    )
+    .await;
+    log.check(
+        served.status == 200,
+        "a request under the reloaded session is served",
+    );
+    let seen = provider.next_request(&mut log).await;
+    log.check(
+        seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
+        "the reloaded session's request carries the injected key",
+    );
+    wait_for_log_lines(&mut log, &requests, 2).await;
+    drop(proxy);
+
+    // 2. --capture-session-max-age 604800 (seven days): the same session,
+    //    still used a minute ago, is refused for its age.
+    age_capture_session(&mut log, &setup.state_dir, &id);
+    setup.extra_args = vec!["--capture-session-max-age".into(), SEVEN_DAYS_SECS.into()];
+    let proxy = setup.start(&mut log, "seven-day-max-age").await;
+    let ca_pem = setup.ca_pem();
+    let answer = connect_answer(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{PROVIDER_HOST}:443"),
+        &auth,
+    )
+    .await;
+    log.line(format!(
+        "CONNECT with a seven-day maximum age: {} {}",
+        answer.status,
+        answer.body_text()
+    ));
+    log.check(
+        answer.status == 403 && error_code(&answer) == "remote_proxy_capture_session_expired",
+        "with a seven-day maximum age the reloaded session is refused with \
+         remote_proxy_capture_session_expired",
+    );
+    let dir = setup.state_dir.join("capture-sessions").join(&id);
+    log.check(
+        !dir.join("session.json").exists() && dir.join("session.closed.json").exists(),
+        "the session expired for its age is closed on disk",
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.drain().is_empty(),
+        "the refused session reached no provider",
+    );
+}
+
 /// Decision Q111 (`specs/Remote-LLM-Proxy-Held-Logins.md` § Decisions): a
 /// refusal the proxy decides from the proxy host's own registry and
 /// configuration is final and answered `403 Forbidden`, on a capture-session

@@ -1550,6 +1550,8 @@ the machine and its last-seen time).
 
   Response `200 OK`: the session as `GET /api/v1/sessions/{id}` shows it, with `"superseded": true` when the reference was a handle with no live holder: it resolves to the session that held it last, whose binding was released or which has ended. Response `409 Conflict` when it names more than one session: `{ "code": "ambiguous_session_reference", "message", "candidates": [{ "id", "handle" }] }`, each candidate with its full handle. A short handle is ambiguous when two scopes' live sessions hold it; when exactly one live session holds it, that one is the answer even if other scopes held it before. Response `404` when it names nothing the caller may address. Tenant-scoped like the other session routes, and a candidate outside the caller's selected team is left out as the `{id}` routes would refuse it.
 
+  `terminalStatusPersisted` (boolean, this endpoint only): whether the session's durable row already holds the terminal status `status` reports. While a row is not terminal, `status` reports the latest status event, and a session's end reaches its event log about a second before the server has torn the session down and written the row ([Session-Lifecycle.md](../Session-Lifecycle.md)). A client that keeps a record of the finished session (its conversation export) takes it once this is `true`, not at the first terminal status it reads.
+
   **Response includes change statistics for completed sessions:**
 
   ```json
@@ -2224,7 +2226,7 @@ A stop or cancel is honoured at every point of a session's launch, not only once
 
 The release of a provisioned workspace does not depend on the memory of the executor that provisioned it. The executor records the workspace's cleanup token on the session record, in the same write that records the workspace's mount path and before the agent starts (a hand-over to a continuation moves it; a successful release clears it), so a stop or cancel that reaches the server after it restarted still releases the workspace. On start the executor reconciles the records: it finishes the release of every session already `stopped` or `cancelled` whose record still holds a token — a release the restart interrupted — and keeps every other session's token, so a `completed` or `failed` session keeps its workspace across a restart, as it does without one, until a stop or cancel.
 
-Stopping or cancelling a running session ends every process of its launch, the agent included, whether or not the agent is responsive. An ACP agent leads a process group of its own (its ACP client starts it so, because agent wrappers reparent their payloads), which the signals that end its launch do not reach: the executor's retirement of the launch's process group, the recorder's termination of its terminal's process group and the terminal's hang-up all stop at the ACP client. So an ACP client told to terminate (`SIGTERM`, `SIGHUP` or `SIGINT`) first retires its agent's process group, `SIGTERM` to the group, up to one second for the agent to exit and then `SIGKILL` to the group, and only then exits by that signal. An agent that is busy in a tool call or a streaming response, never reads its closed input, or ignores `SIGTERM`, therefore stops with its session. A process that leaves the agent's group (`setsid`, `setpgid`) is outside this guarantee. On Windows the launch runs in a Job object, which the agent inherits, and retiring the launch retires the Job.
+Stopping or cancelling a running session ends every process of its launch, the agent included, whether or not the agent is responsive. An ACP agent leads a process group of its own (its ACP client starts it so, because agent wrappers reparent their payloads), which the signals that end its launch do not reach: the executor's retirement of the launch's process group, the recorder's termination of its terminal's process group and the terminal's hang-up all stop at the ACP client. So an ACP client told to terminate (`SIGTERM`, `SIGHUP` or `SIGINT`) first retires its agent's process group, `SIGTERM` to the group, up to one second for the agent to exit and then `SIGKILL` to the group, and only then exits by that signal. An agent that is busy in a tool call or a streaming response, never reads its closed input, or ignores `SIGTERM`, therefore stops with its session. A process that leaves the agent's group (`setsid`, `setpgid`) is outside this guarantee. On Windows the launch runs in a Job object, which the agent inherits, and retiring the launch retires the Job. An ACP server (the access point) is not an ACP client in this sense; it retires the adapter processes it pools by this escalation, preceded by the closing of the adapter's input and a grace for it, on its own stops, when an adapter goes idle and when it is killed, as [ACP.md § Adapter Process Lifetime](../ACP.md#adapter-process-lifetime) specifies.
 
 Request body (pause):
 
@@ -2586,6 +2588,17 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   SQLite and PostgreSQL alike), never the workspace file, which the requesting
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
+- ☐ **Capabilities (proposed, approval pending, 2026-11-16).** A held call
+  needs one capability, which the server selects from the rule in its own
+  Extension store and the trusted option values (a `capability` in the request
+  is ignored). The `Proposal` gains `capability`, `capability_selection` and
+  `routing.chain_key`, and keeps `approval_category` as the capability's
+  bundle. A person who holds the capability decides it. A session's capability
+  grant of a `draft` capability settles it, and the answer is then
+  `proposal_granted` with `grant_id` and `runs_at`, carrying the tool's result
+  when the cancel window is `0`. `GET /api/v1/proposals` gains `?capability=`,
+  and a new read-only `GET /api/v1/capabilities` serves the registry. See
+  [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Send Prompt to Existing Session
 
@@ -3333,10 +3346,9 @@ Query parameters:
   - `"markdown"` (default): emitted in the JSON envelope below for backward compatibility.
   - `"html"`: emitted as `text/html; charset=utf-8` directly in the response body (no JSON wrapping). The HTML is self-contained with inline CSS so it can be opened in any browser or downloaded as a `.html` file.
   - `"pdf"`: emitted as `application/pdf` directly in the response body. The server renders the HTML output through a headless browser (or equivalent) — `"pdf"` is effectively `"html"` plus a render pass and inherits the same content. Servers without a PDF renderer return `501 Not Implemented`; the WebUI hides the PDF option in that case via `GET /api/v1/platform/capabilities` (`pdfExport`).
-  - `"gherkin"`: emitted in the JSON envelope. Used by scenario-replay tooling; see [Scenario-Format.md](../Scenario-Format.md).
   - `"json"`: emitted in the JSON envelope with the raw event stream as the content.
 
-Response shape for `markdown`, `gherkin`, and `json`:
+Response shape for `markdown` and `json`:
 
 ```json
 {
@@ -6464,8 +6476,71 @@ by an admin removal), surfaced here from the merged configuration.
   returned as written: a `${options.<key>}` reference is not substituted, so a
   client can preview an override. `problems` has one line per Extension whose
   manifest could not be read; it is never silently dropped. A missing
-  `category`, or any category other than `workspace-template`, is `400`. The
-  endpoint reads; it applies nothing.
+  `category`, or a category other than `workspace-template`, `saas-connector`
+  and `department-preset` (below), is `400`. The endpoint reads; it applies
+  nothing.
+
+- `GET /api/v1/extensions?category=saas-connector` and
+  `GET /api/v1/extensions?category=department-preset` → the installed and
+  built-in [Department SaaS Connectors](../Department-SaaS-Connectors.md) and
+  Department Presets, for the WebUI Marketplace **Department Connectors** tab.
+  Any authenticated caller. (M6, agent-proposed, pending human approval.)
+  Response `200 OK`, `ConnectorCatalogResponse`:
+
+  ```json
+  {
+    "extensions": [
+      {
+        "name": "stripe-finance",
+        "title": "Stripe Finance & Billing Connector",
+        "version": "1.0.0",
+        "description": "Read-only Stripe ledger, payouts, invoices, …",
+        "categories": ["saas-connector"],
+        "source": "built-in",
+        "dependsOn": [],
+        "connectorPolicy": {
+          "department": "finance",
+          "allowedEgressHosts": ["api.stripe.com", "files.stripe.com"],
+          "shieldPatterns": ["stripe_live_key", "crm_contact_pii"],
+          "readOnlyTools": ["stripe.balance.get", "stripe.invoices.list"],
+          "writeGatedTools": [
+            {
+              "tool": "stripe.refunds.create",
+              "approvalCategory": "spend.approve",
+              "amountField": "$.amount_usd",
+              "artifactDir": "departments/finance/outbox/refunds"
+            }
+          ],
+          "forbiddenTools": ["stripe.payouts.create"]
+        },
+        "accessMode": {
+          "default": "write-gated",
+          "option": "access_mode",
+          "values": ["read-only", "write-gated"]
+        }
+      }
+    ],
+    "problems": []
+  }
+  ```
+
+  The entries are the Extensions of that category in the layered store
+  `--with` resolves through (an installed Extension shadows a built-in of its
+  name), sorted by name. `connectorPolicy` is the manifest's
+  `[connector_policy]` as written; it is present for a `saas-connector` and
+  absent for a `department-preset`, whose members are its `dependsOn`, in
+  declaration order. `accessMode` is the `--mode` argument of the manifest's
+  first `ah-mcp-connector` server: a literal argument is a fixed mode
+  (`values` is that one mode, no `option`); an argument that is exactly
+  `${options.<key>}` is selectable, with `option` the key, `default` that
+  option's default (absent when it has none) and `values` its `enum` values.
+  It is absent when no `ah-mcp-connector` server takes a `--mode` argument
+  (another server's `--mode` is not read as an access mode). It is the mode
+  a launch uses when no option value overrides it, not the effective value at
+  any scope. The listing reports nothing about credentials: whether a
+  connector's credentials are sealed, expired or missing is not part of it.
+  `problems` is as for the template listing. The endpoint reads; it applies
+  nothing.
 
 - `GET /api/v1/extensions/{name}` → the Extension's full manifest projection: `title`,
   `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required

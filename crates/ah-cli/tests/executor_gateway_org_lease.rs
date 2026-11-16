@@ -716,6 +716,8 @@ struct HostedCell {
     worker: AnyPool,
     /// The raw request login, for signed presence reads.
     request: AnyPool,
+    /// The request login's URL, for a signed [`Database`] on it.
+    request_url: String,
     org_a: String,
     org_b: String,
     instance_id: String,
@@ -773,8 +775,8 @@ impl HostedCell {
             .await
             .expect("the gateway login passes the gateway's startup probe");
         let worker = any_pool(&url_with_login(&url, &worker_role, WORKER_PASSWORD)).await;
-        let request =
-            any_pool(&test_support::prepare_request_login(&admin, &url, &names).await).await;
+        let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+        let request = any_pool(&request_url).await;
 
         let suffix = uniq();
         let mut orgs = Vec::new();
@@ -826,6 +828,7 @@ impl HostedCell {
             gateway,
             worker,
             request,
+            request_url,
             org_a,
             org_b,
             instance_id,
@@ -2540,9 +2543,31 @@ async fn approved_compute_order(
     machines: u32,
     approved_at: chrono::DateTime<chrono::Utc>,
 ) -> ah_local_db::LoginRequestId {
+    approved_compute_order_expecting(
+        database,
+        tenant,
+        machines,
+        approved_at,
+        ah_rest_api_contract::ExecutorExpectation {
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// [`approved_compute_order`] for machines that report what `expect` says.
+async fn approved_compute_order_expecting(
+    database: &Database,
+    tenant: &ah_local_db::TenantContext,
+    machines: u32,
+    approved_at: chrono::DateTime<chrono::Utc>,
+    expect: ah_rest_api_contract::ExecutorExpectation,
+) -> ah_local_db::LoginRequestId {
     use ah_rest_api_contract::{
         AcquisitionKind, AcquisitionRecommendation, ApprovalDecisionRecord, ApprovalDocument,
-        ApprovalOutcome, ExecutorExpectation, RecommendedLine, Vendor,
+        ApprovalOutcome, RecommendedLine, Vendor,
     };
     use ah_rest_server::compute_orders::{AcquisitionDocument, build_order, order_step};
 
@@ -2565,11 +2590,7 @@ async fn approved_compute_order(
             unit_price_minor: 100_000,
             price_source: "listing".into(),
             price_as_of: (approved_at - chrono::Duration::days(1)).format("%Y-%m-%d").to_string(),
-            expect: Some(ExecutorExpectation {
-                os: Some("linux".into()),
-                arch: Some("x86_64".into()),
-                ..Default::default()
-            }),
+            expect: Some(expect),
         }],
         contract: false,
         checkout_url: None,
@@ -2739,4 +2760,328 @@ async fn compute_order_verified_through_the_gateway() {
             true
         )
     );
+}
+
+/// The `os` feature this host's own probe reports, and the logical cores and
+/// memory (MiB) it carries.
+async fn probed_os_feature() -> (FeatureDescriptor, u64, u64) {
+    let feature = ah_executor_features::Probe::run(&ah_executor_features::probes::os::OsProbe)
+        .await
+        .expect("the os probe runs")
+        .expect("the os probe reports this host");
+    let cores = feature.attributes.get("cpu_cores").and_then(|v| v.as_u64());
+    let memory = feature.attributes.get("memory_mib").and_then(|v| v.as_u64());
+    let (Some(cores), Some(memory)) = (cores, memory) else {
+        panic!(
+            "the os probe reports no host size: {:?}",
+            feature.attributes
+        );
+    };
+    (feature, cores, memory)
+}
+
+/// AQ8 (FBAL-AREQ9): an executor whose `Hello` carries this host's own `os` probe feature, as
+/// the enrollment pool and `ah agent enroll` send it, reaches the gateway's
+/// inventory with its logical cores and memory, and verifies an order whose
+/// line expects this host's operating system, architecture, cores and the
+/// memory it is sold with (its reported memory rounded up to the next GiB).
+/// An order for a machine with more cores, approved before it and so visited
+/// first, takes no place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn an_executor_reports_its_size_and_verifies_a_cpu_and_memory_line() {
+    let mut log = TestLog::new("compute-order-host-size");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let tenant = ah_local_db::TenantContext::new(
+        ah_local_db::TenantId::new(LOCAL_TENANT).expect("the local tenant id"),
+    );
+    let (os_feature, cores, memory_mib) = probed_os_feature().await;
+    let line = |min_cores: u64| ah_rest_api_contract::ExecutorExpectation {
+        os: Some(std::env::consts::OS.into()),
+        arch: Some(std::env::consts::ARCH.into()),
+        min_cpu_cores: Some(u32::try_from(min_cores).expect("cores fit")),
+        min_memory_gib: Some(u32::try_from(memory_mib.div_ceil(1024)).expect("memory fits")),
+    };
+    let now = chrono::Utc::now();
+    let bigger = approved_compute_order_expecting(
+        &database,
+        &tenant,
+        1,
+        now - chrono::Duration::minutes(2),
+        line(cores * 2),
+    )
+    .await;
+    let fitting = approved_compute_order_expecting(
+        &database,
+        &tenant,
+        1,
+        now - chrono::Duration::minutes(1),
+        line(cores),
+    )
+    .await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+
+    let svid = issue_leaf(&ca, &executor_spiffe_id("exec-sized"), &[], true);
+    record_svid(&database, &svid, "exec-sized", now.timestamp()).await;
+    // No labels or resources: the size travels in the probe's feature alone.
+    let hello = Hello::new("exec-sized", AuthzContext::new(LOCAL_TENANT))
+        .with_features(vec![os_feature.clone()]);
+    let (executor, _) = Executor::connect_with_hello(&ca, gateway.addr, &svid, hello).await;
+    let executor = executor.expect("the executor is admitted");
+    let stored = ExecutorFeaturesStore::new(database.pool())
+        .list_for_executor_of_org("exec-sized", LOCAL_TENANT)
+        .await
+        .expect("read the gateway's inventory");
+    let stored_os = stored.iter().find(|feature| feature.name == os_feature.name).cloned();
+    executor.close();
+    gateway.wait_finished(1).await;
+    let after_bigger = order_matches(&database, &tenant, bigger).await;
+    let after_fitting = order_matches(&database, &tenant, fitting).await;
+
+    log.record(format!(
+        "probed cores={cores} memory_mib={memory_mib}\nstored={stored_os:?}\nbigger={after_bigger:?}\nfitting={after_fitting:?}"
+    ));
+    let stored_os = stored_os.expect("the gateway's inventory holds the os feature");
+    assert_eq!(
+        (
+            stored_os.attributes.get("cpu_cores").and_then(|v| v.as_u64()),
+            stored_os.attributes.get("memory_mib").and_then(|v| v.as_u64()),
+        ),
+        (Some(cores), Some(memory_mib)),
+        "the reported size reaches the gateway's inventory"
+    );
+    assert_eq!(
+        after_bigger,
+        (vec![], false),
+        "a machine with fewer cores than the line takes no place"
+    );
+    assert_eq!(
+        after_fitting,
+        (vec!["exec-sized".to_string()], true),
+        "a machine of the line's size verifies the order"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Hosted: compute orders verified through the gateway's definers
+// ---------------------------------------------------------------------------
+
+/// The request login's [`Database`], signing each tenant transaction for the
+/// organization it serves, as the hosted REST server's approval routes do.
+#[derive(Debug)]
+struct SignedOrgContext(ah_platform_api::security::OrgContextSigner);
+
+#[async_trait::async_trait]
+impl ah_local_db::connection::TenantTransactionContext for SignedOrgContext {
+    async fn establish(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        ah_platform_api::security::set_org_context(tx, &self.0, org_id).await
+    }
+}
+
+/// AQ8 (FBAL-AREQ9): a gateway on the restricted executor-gateway login of a converged hosted
+/// catalog verifies org A's approved order when org A's executor (enrolled
+/// after the approval) connects, through its SECURITY DEFINER functions, and
+/// touches nothing of org B's: org B's matching approved order stays
+/// unmatched, naming org B's request under org A records nothing, org A's
+/// listing holds no org B request, and the gateway login itself can neither
+/// read nor update a login request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
+async fn hosted_gateway_verifies_its_own_organizations_compute_order_only() {
+    let mut log = TestLog::new("hosted-compute-order");
+    let ca = generate_test_ca();
+    let cell = HostedCell::prepare(&ca, "order").await;
+    let instance = cell.instance_id.clone();
+    let signed = Database::connect_existing_postgres(&cell.request_url, &PoolConfig::default())
+        .await
+        .expect("connect as the request login")
+        .with_tenant_transaction_context(Arc::new(SignedOrgContext(
+            test_support::org_context_signer_for_names(&cell.names),
+        )));
+    let tenant = |org: &str| {
+        ah_local_db::TenantContext::new(ah_local_db::TenantId::new(org).expect("an org id"))
+    };
+    let (tenant_a, tenant_b) = (tenant(&cell.org_a), tenant(&cell.org_b));
+    // Approved before either organization issued the instance its SVID
+    // (`now - 1`), so each order would take that organization's machine.
+    let approved = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let order_a = approved_compute_order(&signed, &tenant_a, 1, approved).await;
+    let order_b = approved_compute_order(&signed, &tenant_b, 1, approved).await;
+    let gateway = Gateway::start(&ca, cell.gateway.clone(), "unused-on-postgres").await;
+
+    let mut hello = Hello::new(&cell.instance_id, AuthzContext::new(&cell.org_a))
+        .with_features(base_features());
+    hello.labels.insert("os".into(), "linux".into());
+    hello.labels.insert("arch".into(), "x86_64".into());
+    let (executor, _) = Executor::connect_with_hello(&ca, gateway.addr, &cell.svid_a, hello).await;
+    executor.expect("org A's executor is admitted").close();
+    gateway.wait_finished(1).await;
+    let after_a = order_matches(&signed, &tenant_a, order_a).await;
+    let b_after_a = order_matches(&signed, &tenant_b, order_b).await;
+
+    // What the gateway login can do on its own.
+    let pool = cell.gateway.pool();
+    let direct_read = sqlx::query("SELECT id FROM login_requests").fetch_all(pool).await;
+    let direct_update =
+        sqlx::query("UPDATE login_requests SET approval = approval").execute(pool).await;
+    let holds_any: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege('login_requests', 'SELECT') \
+             OR has_table_privilege('login_requests', 'UPDATE') \
+             OR has_any_column_privilege('login_requests', 'SELECT, UPDATE')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect the gateway login's privileges on login_requests");
+    let listed_a: Vec<i64> = ah_local_db::hosted_compute_orders_for_enrollment(pool, &cell.org_a)
+        .await
+        .expect("list org A's approved orders")
+        .into_iter()
+        .map(|order| order.request_id)
+        .collect();
+    let cross = ah_local_db::hosted_record_compute_order_enrollment(
+        pool,
+        &cell.org_a,
+        "exec-elsewhere",
+        order_b.0,
+        0,
+        "2026-01-01T00:00:00.000Z",
+    )
+    .await
+    .expect("the recorder answers");
+    let b_after_cross = order_matches(&signed, &tenant_b, order_b).await;
+
+    log.record(format!(
+        "after_a={after_a:?}\nb_after_a={b_after_a:?}\nholds_any={holds_any}\ndirect_read={:?}\ndirect_update={:?}\nlisted_a={listed_a:?} (a={} b={})\ncross={cross:?}\nb_after_cross={b_after_cross:?}",
+        direct_read.as_ref().map(Vec::len).map_err(ToString::to_string),
+        direct_update.as_ref().map(|done| done.rows_affected()).map_err(ToString::to_string),
+        order_a.0,
+        order_b.0,
+    ));
+    signed.pool().close().await;
+    cell.release().await;
+
+    assert_eq!(
+        after_a,
+        (vec![instance], true),
+        "org A's machine verifies org A's order on a hosted gateway"
+    );
+    assert_eq!(b_after_a, (vec![], false), "org B's order is untouched");
+    assert!(
+        !holds_any,
+        "the gateway login holds no privilege on login_requests"
+    );
+    for (what, outcome) in [
+        ("read", direct_read.map(|_| ()).map_err(|e| e.to_string())),
+        (
+            "update",
+            direct_update.map(|_| ()).map_err(|e| e.to_string()),
+        ),
+    ] {
+        assert!(
+            outcome.as_ref().is_err_and(|error| error.contains("permission denied")),
+            "the gateway login's own {what} of login_requests is denied: {outcome:?}"
+        );
+    }
+    assert_eq!(
+        listed_a,
+        vec![order_a.0],
+        "org A's listing holds org A's order only"
+    );
+    assert_eq!(
+        cross, None,
+        "org B's request named under org A records nothing"
+    );
+    assert_eq!(
+        b_after_cross,
+        (vec![], false),
+        "org B's order is still untouched"
+    );
+}
+
+/// AQ8 (FBAL-AREQ9): one executor is one machine even when two connections of
+/// it are recorded at once on two different orders of its organization. The
+/// recorder's row lock covers only the order it writes, so the "no order
+/// holds the executor yet" check is serialized per organization by an
+/// advisory lock. Deterministically: the first recording is held open in a
+/// transaction of the gateway login, the second (on the other order) must
+/// wait for it and then record nothing; without the organization lock it
+/// records at once and the machine counts on both orders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
+async fn hosted_recorder_counts_one_executor_once_across_concurrent_orders() {
+    let mut log = TestLog::new("hosted-compute-order-concurrent");
+    let ca = generate_test_ca();
+    let cell = HostedCell::prepare(&ca, "orderrace").await;
+    let signed = Database::connect_existing_postgres(&cell.request_url, &PoolConfig::default())
+        .await
+        .expect("connect as the request login")
+        .with_tenant_transaction_context(Arc::new(SignedOrgContext(
+            test_support::org_context_signer_for_names(&cell.names),
+        )));
+    let tenant_a = ah_local_db::TenantContext::new(
+        ah_local_db::TenantId::new(&cell.org_a).expect("an org id"),
+    );
+    let approved = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let first = approved_compute_order(&signed, &tenant_a, 1, approved).await;
+    let second = approved_compute_order(&signed, &tenant_a, 1, approved).await;
+    let record_sql = format!(
+        "SELECT recorded, verified FROM {}($1, $2, $3, 0, '2026-01-01T00:00:00.000Z')",
+        ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION
+    );
+
+    // The first recording, on its own gateway connection, left uncommitted.
+    let pool = cell.gateway.pool().clone();
+    let mut held = pool.begin().await.expect("begin the first recording");
+    let (first_recorded, _): (bool, bool) = sqlx::query_as(&record_sql)
+        .bind(&cell.org_a)
+        .bind("exec-twice")
+        .bind(first.0)
+        .fetch_one(&mut *held)
+        .await
+        .expect("the first recording answers");
+    // The second, concurrently, on another connection and the other order.
+    let concurrent = tokio::spawn({
+        let (pool, org, sql) = (pool.clone(), cell.org_a.clone(), record_sql.clone());
+        async move {
+            sqlx::query_as::<_, (bool, bool)>(&sql)
+                .bind(org)
+                .bind("exec-twice")
+                .bind(second.0)
+                .fetch_one(&pool)
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    let waited = !concurrent.is_finished();
+    held.commit().await.expect("commit the first recording");
+    let (second_recorded, _) = tokio::time::timeout(std::time::Duration::from_secs(30), concurrent)
+        .await
+        .expect("the second recording finishes once the first commits")
+        .expect("the second recording's task")
+        .expect("the second recording answers");
+    let after_first = order_matches(&signed, &tenant_a, first).await;
+    let after_second = order_matches(&signed, &tenant_a, second).await;
+
+    log.record(format!(
+        "first_recorded={first_recorded} waited={waited} second_recorded={second_recorded}\nafter_first={after_first:?}\nafter_second={after_second:?}"
+    ));
+    signed.pool().close().await;
+    cell.release().await;
+
+    assert!(first_recorded, "the first recording takes the machine");
+    assert!(
+        waited,
+        "the second recording waits for the first organization-wide"
+    );
+    assert!(
+        !second_recorded,
+        "the same executor is not recorded on a second order"
+    );
+    assert_eq!(after_first, (vec!["exec-twice".to_string()], true));
+    assert_eq!(after_second, (vec![], false));
 }

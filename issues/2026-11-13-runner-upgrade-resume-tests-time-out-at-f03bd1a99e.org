@@ -1,0 +1,32 @@
+#+TITLE: The runner-upgrade resume tests time out at f03bd1a99e
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ f03bd1a99e (clean, and with an unrelated uncommitted change), Linux
+  :area: =crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs= and what it drives (LU-M6)
+  :owner: agent-harbor (Live Upgrades LU-M6)
+  :END:
+
+* Observed
+=just test-rust-package ah-cli --test runner_upgrade_resume_lu_m6= (with 24 other targets),
+in a clean environment: 26 of its tests fail after about 97 s each, for instance
+=a_failed_clear_keeps_the_draft_it_cannot_restore_in_the_headless_runner= and
+=..._in_the_native_runner=, panicking at =runner_upgrade_resume_lu_m6.rs:515= with "timed out
+waiting for the runner to give up on the clear"; the test log the message names is empty. The
+same 26 fail at a clean =f03bd1a99e= build, with the same timing (about 41 minutes of the
+group's 51).
+
+At =327b7acf21= (113 commits earlier) the same target, run the same way, failed none of its
+tests on either tree. Between the two, =b191507c89= ("integration tests collect child output
+through ah-process-output", #681) changed this test file, and =ae513ed9c0=, =439b928ae0= and
+=75ab976cec= changed the upgrade and rollback paths it drives. Which one is the cause was
+not traced.
+
+* Expected
+The tests pass, or fail naming what they waited for, well within their budget.
+
+* Evidence
+The HS-M4 U4 review round 10 runs (codetracer-pm milestones/Self-Healing-Pipeline.milestones.org),
+both trees, and the round 9 runs at 327b7acf21.

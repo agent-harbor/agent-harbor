@@ -365,6 +365,10 @@ fn seal_payload(vault: &mut Vault, payload: &RegistryVaultPayload) -> Result<Sea
     let id = registry_object_id(&payload.account.name, &payload.account.agent);
     let mut payload = payload.clone();
     if let Some(existing) = open_payload(vault, &id)? {
+        // The standing record is merged, never overwritten: a record another
+        // device sealed is kept unless the registry's wins the merge
+        // (`ah_credentials::standing::merge_standing`).
+        payload.absorb_standing(existing.account.standing.as_ref());
         // What the vault records of the account (`entry`, the two-level
         // model's revision, identity and primary credential) is not the
         // registry's to drop: it is compared as the vault has it, and kept

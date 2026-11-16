@@ -164,8 +164,14 @@ pub fn platform_org_from_env() -> Option<String> {
 }
 
 /// Resolve the optional platform bearer token (`AH_PLATFORM_TOKEN`).
+///
+/// A server's launch has no such variable: the token, when a paid Extra needs it,
+/// comes on the launch's descriptor ([`ah_proc_contain::launch_secrets`]).
 pub fn platform_token_from_env() -> Option<String> {
-    std::env::var(PLATFORM_TOKEN_ENV).ok().filter(|v| !v.trim().is_empty())
+    ah_proc_contain::launch_secrets::held()
+        .and_then(|held| held.platform_token.clone())
+        .or_else(|| std::env::var(PLATFORM_TOKEN_ENV).ok())
+        .filter(|v| !v.trim().is_empty())
 }
 
 #[cfg(test)]
