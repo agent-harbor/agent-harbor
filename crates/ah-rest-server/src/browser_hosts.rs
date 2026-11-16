@@ -54,6 +54,15 @@
 //! call starts. The instances a session keeps are stopped when it ends
 //! ([`spawn_session_reaper`]).
 //!
+//! **A narrowed network.** A run or a kept instance keeps the network it
+//! started with (its Electron host reads it once), so when a session's
+//! browser network becomes none (its launch narrowed it,
+//! `crate::browser_network`, or its record no longer allows the network,
+//! as for a resumed session), its running runs are stopped by the same
+//! watch, its kept instances are stopped before the narrowing is answered
+//! ([`stop_kept_instances`]), and the reaper stops any it finds later. No
+//! instance of a session ever has more network than the session has now.
+//!
 //! The implementation lives in the embedding daemon
 //! ([`SessionBrowserHosts`], installed as `AppState::browser_hosts`); these
 //! handlers authenticate, authorize and stream.
@@ -317,6 +326,96 @@ async fn session_has_ended(state: &AppState, session_id: &str) -> Option<bool> {
         .map(|network| network.is_none())
 }
 
+/// Why a session's browser must stop now, if it must: the session ended, or
+/// its browser network is now none (its launch narrowed it, or its record
+/// no longer allows the network). `None` while it may go on browsing, and
+/// on a failed lookup (the watchers try again).
+async fn browser_must_stop(state: &AppState, session_id: &str) -> Option<BrowserStop> {
+    match session_browser_network(state, session_id).await {
+        Ok(None) => Some(BrowserStop::Ended),
+        Ok(Some(SessionBrowserNetwork::None)) => Some(BrowserStop::NoNetwork),
+        Ok(Some(SessionBrowserNetwork::Public)) | Err(_) => None,
+    }
+}
+
+/// Why [`browser_must_stop`] stops a session's browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserStop {
+    /// The session ended.
+    Ended,
+    /// The session's browser network is now none. A run or an instance
+    /// started while it had the public network would otherwise keep it:
+    /// an instance's Electron host takes its network when it starts and
+    /// keeps it for its life.
+    NoNetwork,
+}
+
+impl BrowserStop {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Ended => "session_ended",
+            Self::NoNetwork => "network_narrowed",
+        }
+    }
+}
+
+/// How long [`stop_kept_instances`] waits for a session's running helpers
+/// to be stopped (each has [`SESSION_WATCH_INTERVAL`] to notice and ten
+/// seconds' grace to exit) before it gives up.
+pub const KEPT_INSTANCE_STOP_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Stop every instance session `session_id` keeps, now, in every
+/// organization it has some in, waiting for its running helpers
+/// ([`BrowserHostError::Busy`]) up to [`KEPT_INSTANCE_STOP_DEADLINE`].
+/// Called when the session's browser network is narrowed to none
+/// (`crate::browser_network::narrow`): an instance kept from an earlier turn
+/// was started with the public network and would keep it, so it is stopped
+/// before the narrowing is answered. Without browser hosts there is nothing
+/// to stop.
+pub async fn stop_kept_instances(state: &AppState, session_id: &str) -> Result<(), ServerError> {
+    let Some(hosts) = state.browser_hosts.clone() else {
+        return Ok(());
+    };
+    let deadline = tokio::time::Instant::now() + KEPT_INSTANCE_STOP_DEADLINE;
+    loop {
+        let callers: Vec<BrowserHostCaller> = hosts
+            .sessions_with_instances()
+            .into_iter()
+            .filter(|caller| caller.session_id == session_id)
+            .collect();
+        let mut busy = None;
+        for caller in &callers {
+            match hosts.end_session(caller).await {
+                Ok(()) => {}
+                Err(BrowserHostError::Busy(reason)) => busy = Some(reason),
+                Err(error) => {
+                    return Err(ServerError::ServiceUnavailable(format!(
+                        "could not stop the session's kept browser instances: {error}"
+                    )));
+                }
+            }
+        }
+        let Some(reason) = busy else {
+            if !callers.is_empty() {
+                tracing::info!(
+                    target: "ah_audit",
+                    event = "browser_session_instances_stopped",
+                    session_id = %session_id,
+                    reason = BrowserStop::NoNetwork.reason(),
+                    "stopped a session's kept browser instances: its browser network is now none"
+                );
+            }
+            return Ok(());
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ServerError::ServiceUnavailable(format!(
+                "the session's browser helpers did not stop in time: {reason}"
+            )));
+        }
+        tokio::time::sleep(SESSION_WATCH_INTERVAL).await;
+    }
+}
+
 /// Stop the kept instances of every session that has ended, every
 /// [`SESSION_REAP_INTERVAL`], for as long as the daemon runs (module docs).
 /// The daemon starts it once its browser hosts are installed; without them
@@ -329,15 +428,19 @@ pub fn spawn_session_reaper(state: AppState) -> Option<tokio::task::JoinHandle<(
         loop {
             tick.tick().await;
             for caller in hosts.sessions_with_instances() {
-                if session_has_ended(&state, &caller.session_id).await != Some(true) {
+                // An ended session's instances, and those of a session whose
+                // browser network is now none: an instance keeps the network
+                // it started with ([`BrowserStop::NoNetwork`]).
+                let Some(stop) = browser_must_stop(&state, &caller.session_id).await else {
                     continue;
-                }
+                };
                 match hosts.end_session(&caller).await {
                     Ok(()) => tracing::info!(
                         target: "ah_audit",
                         event = "browser_session_instances_stopped",
                         session_id = %caller.session_id,
-                        "stopped an ended session's browser instances"
+                        reason = stop.reason(),
+                        "stopped a session's browser instances"
                     ),
                     // A helper of the session is still being stopped; the
                     // next look finishes the job.
@@ -500,16 +603,29 @@ pub async fn run(
                 _ = watch_cancel.cancelled() => return,
                 _ = tick.tick() => {}
             }
-            if session_has_ended(&watch_state, &watch_session).await == Some(true) {
-                tracing::info!(
-                    target: "ah_audit",
-                    event = "browser_run_session_ended",
-                    session_id = %watch_session,
-                    "stopped a browser run whose session ended"
-                );
-                watch_cancel.cancel();
-                return;
+            // The run stops when its session ends, and when its browser
+            // network becomes none: it started with the public one.
+            match browser_must_stop(&watch_state, &watch_session).await {
+                Some(BrowserStop::Ended) => {
+                    tracing::info!(
+                        target: "ah_audit",
+                        event = "browser_run_session_ended",
+                        session_id = %watch_session,
+                        "stopped a browser run whose session ended"
+                    );
+                }
+                Some(BrowserStop::NoNetwork) => {
+                    tracing::info!(
+                        target: "ah_audit",
+                        event = "browser_run_network_narrowed",
+                        session_id = %watch_session,
+                        "stopped a browser run whose session's browser network is now none"
+                    );
+                }
+                None => continue,
             }
+            watch_cancel.cancel();
+            return;
         }
     });
     let finished = cancel.clone();

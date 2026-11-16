@@ -453,9 +453,10 @@ answers a turn only of a session launched as a baseline, recognised by that
 launch and the conversation it names, never by the request's content, so a real
 turn is always forwarded; the baseline and all its forks use one account; and a
 feed turn is sent to the provider only to keep the next fork within Anthropic's
-cache lookback. Observed (☐ not yet): through the production proxy, a baseline
-fed and forked as § Results (2026-11-14, part 4) measured it reads and writes
-the cache within run-to-run noise of that table's proxy-fed row.
+cache lookback. Observed (☑ 2026-11-16, § Results (2026-11-16)): through the
+production proxy, a baseline fed and forked as § Results (2026-11-14, part 4)
+measured it reads and writes the cache within run-to-run noise of that table's
+proxy-fed row.
 
 ### FM-AREQ37: claude-code-acp and agy have decided Manager mechanisms
 
@@ -919,8 +920,9 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
 - Baseline and feed sessions carry `ah.manager.role = feed`. They are never inbox items
   and never evaluations, and each is ended once its turn is answered.
 - Every launch names the same account: `settings.account` from `manager.account` when it
-  is set. Otherwise it relies on the conversation record that binds the baseline's
-  account when the capture session is issued (Active Proxy, "One account").
+  is set. Otherwise each launch picks its own, and only the conversation record that
+  binds the baseline's account when the capture session is issued (Active Proxy, "One
+  account"; ☐ pending, below) would hold them to one.
 - Each spawn first brings the baseline up to the seed it was handed, then forks it.
   The baseline is kept while what it was fed (the start, then each item) is the start
   of the new seed's; otherwise (a rolling restart changes the start and drops entries,
@@ -963,33 +965,178 @@ removes it from an agent it copies.
 
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
-`--strict-mcp-config` after the setting's arguments, with the Manager's own
-`--mcp-config` when it configures servers, so no user-level or project server
-joins the conversation partway through. Claude Code keeps a conversation under its working directory, so
+`--strict-mcp-config` after the setting's arguments (`manager_feed_cli_args`),
+so Claude Code loads servers only from the `--mcp-config` file the launcher
+writes for the session (its task's Extensions and Agent Harbor's own servers)
+and no user-level or project server joins the conversation partway through.
+The account is `manager.account` (`specs/Configuration.md` → `[manager]`
+Section), named on every start, feed and fork (above). Claude Code keeps a conversation under its working directory, so
 a resume or a fork launched anywhere else would not find it. A start, feed or
 fork that fails, or a server restart in the middle of a feed, ends that
 baseline. The host starts a new conversation rather than retrying
-`--session-id S`, which Claude Code refuses once S exists. A dormant
-continuation of a baseline or feed session does not carry the setting (☐ Open:
-whether to refuse it). The host ends those sessions once their turn is
-answered, so none should go dormant.
+`--session-id S`, which Claude Code refuses once S exists. The executor
+refuses a dormant continuation of a session that carries the setting, since it
+would be a plain native `--resume`. The host ends those sessions once their
+turn is answered, so none should go dormant.
 
-☐ Pending feed-stage's side (agreed through the Manager's upgrade agent,
-2026-11-15). Until this lands, the setting is accepted but feeding does not
-work: a feed turn is forwarded to the provider, and the host, finding no
-ledger record, ends the baseline. So the host
-(`crates/ah-rest-server/src/manager_proxy_fed.rs`) is built but the server
-does not install it until then, and Claude Code's Manager uses its fresh
-spawn. The parts still to land:
+**Installed for Claude Code** (`crates/ah-rest-server/src/manager_fresh_spawn.rs`,
+`install`). A server that starts a Manager on Claude Code builds this host
+over its fresh-spawn launcher, so the baseline's sessions are made the way a
+fresh spawn's are (caller `manager`, the Manager's fixed directory) and are
+swept on restart the same way. Each conversation's feed state is under the
+`feed_state` directory of the server's Manager configuration. claude-code-acp
+keeps the fresh spawn until the long-lived ACP agent host (below) is built.
 
-- the launcher handing the capture proxy the feed spec
-  (`ah_domain_types::manager_feed::ManagerFeedSpec`, through a hidden
-  `--manager-feed` flag the executor renders from this setting, with
-  `stateDir` as its `state_dir`);
-- the fleet proxy recording the baseline's account from that spec's
-  `baseline_conversation` (Active Proxy, "One account"). This is proposed
-  instead of the launcher sending `continues_native_session` for a
+- The launch needs the capture proxy: the executor renders the setting as the
+  launcher's hidden `--manager-feed` flag, which hands the proxy the feed spec
+  (`ah_domain_types::manager_feed::ManagerFeedSpec`, `stateDir` as its
+  `state_dir`; shown in local mode with the real Claude Code through `ah claude`,
+  2026-11-16,
+  [Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline),
+  "Enabling"). `ah agent start --manager-feed` refuses a launch with no
+  transparent capture wrapper, a remote server, or a devcontainer or VM
+  sandbox. On a host where Claude Code launches are not captured, every feed
+  fails, so every spawn fails. ☐ Open: no other mechanism stands in for the one
+  an agent declares first, so such a host has no working Manager until capture
+  is on.
+- ☐ Pending: the fleet proxy recording the baseline's account from the feed
+  spec's `baseline_conversation` (Active Proxy, "One account"). This is
+  proposed instead of the launcher sending `continues_native_session` for a
   `--session-id` launch, which keeps that field meaning a continuation.
+
+#### The long-lived ACP agent host (claude-code-acp, agy)
+
+Chosen by the Manager's upgrade agent (agent-upgrades, 2026-11-16) under the
+operator's per-agent decisions (`FM-AREQ37`): a single server capability holds
+one long-lived ACP agent process for the Manager, and both claude-code-acp's
+proxy-fed baseline and agy's in-process fork run on it, rather than one process
+per launch. It is how both were measured (§ Results, 2026-11-15), and agy's
+in-process fork needs one running agy instance anyway. ☐ Not approved by a
+human yet: the design below is the agent's and is built as specified, so the
+operator can change it; the questions it raises for the operator are in
+`notes/manager-acp-host-questions.md`.
+
+**What the server owns.** The host (☐ planned:
+`crates/ah-rest-server/src/manager_acp_host.rs`) starts the agent process,
+watches it, restarts it, and shuts it down, and records the Manager session
+and its forks from the ACP stream it is the client of (below, "The Manager
+session and its forks are sessions"). It talks ACP over the process's stdio
+through the multi-session ACP client `ah_agents::agent_fork::acp_host::AcpForkHost`
+(`session/new`, `session/prompt`, `session/fork`, `session/load`), which tests
+already drive against both agents' mocks.
+
+- **Start.** The process is started once, when the first spawn needs it, by
+  `ah agent start` in a long-lived ACP mode (agent-upgrades, 2026-11-16, Q4
+  (a)): one launch path, so the launcher's account projection, capture wrapper
+  (`llm-api-proxy raw-tls-mitm-launch`) and refusals are the ones every launch
+  has. In that mode `ah agent start` runs the agent in the Manager's fixed
+  directory, `in_place`, and hands the agent's ACP stdio to the server, which
+  is its only ACP client; it sends no prompt and serves no terminal. The
+  account is the one `manager.account` names (one process holds one account,
+  so the account is pinned for its life). ☐ The mode's flag and its contract
+  with the server are specified with its implementation. It starts with its MCP
+  servers fixed: `session/new` and `session/fork` name the Manager's servers
+  (none by default) and, for claude-code-acp, carry
+  `_meta.claudeCode.options.strictMcpConfig = true`; agy's equivalent is ☐ to be
+  found, and until it is, agy runs with no user-level MCP configuration in its
+  isolated home (`FM-AREQ38`).
+- **One baseline per conversation.** The baseline is one ACP session of that
+  process. Its first `session/prompt` is the seed's start, and each journal item
+  is a later `session/prompt` on it, as the proxy-fed baseline host feeds Claude
+  Code (the same prefix test: a seed that no longer extends what was fed starts a
+  new baseline session). For claude-code-acp the proxy's feed stage answers
+  those turns; agy's are real model turns, as measured.
+- **Forks through the agent's own fork.** claude-code-acp: ACP `session/fork` of
+  the baseline session, then `session/prompt` with the event. agy:
+  `ForkConversation` on agy's language server at the baseline's last step
+  (`ah_agents::agent_fork::agy`), then `session/load` of the new conversation,
+  `session/set_model` (a loaded conversation starts on agy's default model) and
+  `session/prompt`, with prefix normalization rule 4 dropping agy's fork notice.
+  The production stage is the capture wrapper's `--prefix-normalization`
+  with both agy rules (`{"rules": ["agy_conversation_id", "agy_fork_notice"]}`):
+  rule 4 alone leaves the fork's own conversation id in its system
+  instruction, and every measured parity row ran with both
+  ([Active Proxy → Prefix normalization](Active-Proxy.md#prefix-normalization-manager-forks)).
+  A fork's reply is the text of its turn (`TurnOutcome`); the fork is closed
+  (claude-code-acp `session/close`, agy `DeleteCascadeTrajectory`) once read.
+  Forks of agy may run at once; claude-code-acp refuses a fork of a session with
+  a turn in flight, so its feeds and forks are serialized as the proxy-fed
+  baseline host's are.
+- **Health and restart.** A process that exits, or a request that times out
+  (the feed limit, five minutes, and the fork turn's own limit), ends the
+  process and its baselines. The next spawn starts a new process and rebuilds
+  the baseline from the journal: the seed it is handed is the whole prefix, so
+  nothing else needs saving. A crash while forks are in flight fails those
+  spawns, as any failed spawn fails.
+- **Shutdown.** The server ends the process when it stops and when the Manager
+  is reinstalled; a process left by a previous run is found by its pid file in
+  the feed state directory and ended at install.
+
+**The proxy's side** (agent-upgrades, 2026-11-16, Q3). Two proxy pieces are
+needed and are built by a separate session (proxy-acp-feed), in
+`llm-api-proxy`:
+
+1. Prefix normalization rule 4, dropping agy's fork notice, in production
+   (today test-only: `manager_prefix_norm_poc.rs`, feature `manager-feed-poc`).
+2. One capture wrapper serving a baseline and its forks: the feed stage answers
+   feed turns for the baseline's session id and forwards, while observing, the
+   requests of each fork by its own session id (`X-Claude-Code-Session-Id`), so
+   one long-lived process's baseline and forks share one wrapper.
+
+The host is built against the mocks and the test-only stage meanwhile. The
+interface between the two (how the host names the baseline session to the
+wrapper, and how it learns that a feed turn was answered) is agreed through
+agent-upgrades, and recorded here when it is.
+
+The host registers under `ManagerSessionHost` for `ManagerAgent::ClaudeCodeAcp`
+(mechanism `ProxyFedBaseline`) and `ManagerAgent::Agy` (mechanism
+`AgyInProcessFork`); `manager.agent = "acp"` names its command in
+`manager.acp-command` (**ENV** `AH_MANAGER_ACP_COMMAND`), such as
+`claude-code-acp` or `agy acp`, read only when `manager.agent` is `acp`
+(agent-upgrades, 2026-11-16, Q2 (a); [Configuration.md → `[manager]` Section](Configuration.md)).
+The command's agent picks the mechanism: claude-code-acp's is
+`ManagerAgent::ClaudeCodeAcp`, agy's `ManagerAgent::Agy`; a command naming
+neither is refused at install, as `acp` without a command is. Each spawn's decision is read from
+the fork's turn, recorded as below.
+
+**The Manager session and its forks are sessions** (operator decision,
+2026-11-16, Q1 of `notes/manager-acp-host-questions.md`; it replaces that
+question's options (a) and (b)). In the operator's words: "We should
+definitely be able to show the manager session as a regular session (ACP or
+not, each session produces AHR events, it just lacks native TUI recordings; it
+can be displayed with our session viewer TUI and our session viewer WebUI, the
+task details page). The manager forks can be expressed as regular forked
+sub-agents, something that arises naturally in normal agentic sessions, for
+which we should have suitable UI."
+
+- **The Manager session.** The long-lived agent's baseline is a regular
+  session: a session row, in the session list, shown by the session viewer TUI
+  and the WebUI task details page. Its AHR events are made from the ACP stream
+  (`session/prompt` as the user turn, each `session/update` as the event it
+  maps to, the `session/prompt` response as the turn end), as for every ACP
+  session; it has no native terminal recording, which the viewers already
+  show for a session that lacks one. A feed turn is one of its turns. A new
+  baseline (a seed that no longer extends it, or a restarted process) is a new
+  Manager session, as the journal it holds starts over.
+- **Each fork is a forked sub-agent of it**, through the model every session's
+  sub-agents use, not a Manager special case: a session of its own whose
+  parent is the Manager session (`parentSessionId`, and `parent_session_ids`
+  for the session tree, `FM-AREQ20`), whose events the server also adds to the
+  Manager session wrapped as `SubAgent` events (`SessionStore` fan-out,
+  [AHR-Event-Fusion.md § Sub-Agent Detection via Session Files](AHR-Event-Fusion.md#sub-agent-detection-via-session-files)),
+  and whose relation to its parent is `fork`, the relation an imported fork
+  carries ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+  "Sub-agents and forks"). Its events are its own turn only: the evaluation's
+  prompt, the agent's updates and its turn end. The history it inherits is the
+  parent's, not replayed into it, so its reply is read from its events as any
+  spawn's is (`ManagerSessionHost::events`), and the inbox and the activity
+  state read it as any sub-session ([Session-Activity-States.md](Session-Activity-States.md)).
+  Its session ends when its reply is read, as a fresh spawn's does.
+- ☐ **UI for forked sub-agents.** The viewers show sub-agents, but not that one
+  is a fork, from which point of its parent, or a link from the parent's
+  sub-agent card to the fork's own session. That is its own milestone item
+  (`milestones/2026-10-14-Inbox-Prioritization.milestones.org`, M14), as it
+  serves every session's forks, not only the Manager's.
 
 ☐ Proposed, for the operator: **the order.**
 
@@ -3597,6 +3744,55 @@ From the results above, as relayed by the Manager's upgrade agent:
 These are recorded in the declared-order table of [The seed: fixed order,
 append-only](#the-seed-fixed-order-append-only-fm-areq22). They are built behind the
 per-agent seam after the Claude Code host.
+
+### Results (2026-11-16): the production feed stage at parity
+
+The observation `FM-AREQ36` asks for: the proxy-fed baseline through the
+production feed stage (`crates/llm-api-proxy/src/manager_feed.rs`), measured as
+§ Results (2026-11-14, part 4) measured the test-only one, against a
+continue-forward reference measured the same day on the same account.
+
+**Method.** Claude Code 2.1.322 on `claude-sonnet-5-5`, 12 journal entries,
+four events with two feeds before each later one, on the path
+`scripts/measure_manager_fork_live.py --path fleet-local` with one fleet account
+named by `--account-file` for every run, the runs made one at a time and
+alternating between the two mechanisms. The proxy-fed runs use mechanism
+`proxy-fed-baseline-prod`: a stock `llm-api-proxy` between Claude Code and
+`ah`'s relay, launched with `--manager-feed` and the spec the Manager host
+builds (role `baseline` for the baseline and its feeds, `fork` for each fork,
+one state directory per run, the host's fork margin of 5). Costs are in
+input-token equivalents, priced and split into steady state and total as in
+part 4. Three runs each; a first proxy-fed run on the account, which also wrote
+the system prompt the account had not cached (20,060 tokens on its first
+event), is left out as the account's warm-up.
+
+| Mechanism                              | Events: read share | Per event, steady state | Per event, total | First event written | Later events written |
+| -------------------------------------- | ------------------ | ----------------------- | ---------------- | ------------------- | -------------------- |
+| continue forward (the reference)       | 95.5%              | 4,273                   | 9,993            | 3,629               | 40                   |
+| proxy-fed baseline, production stage   | 87.1%              | 1,949                   | 6,246            | 9,297               | 461                  |
+| proxy-fed baseline, test-only (part 4) | 87%                | 1,951                   | 6,261            | 9,325               | 461                  |
+| continue forward (part 4)              | 96%                | 4,266                   | 9,990            | 3,646               | 40                   |
+
+- **The production stage reproduces the test-only stage's row** to within
+  0.3% per event and 28 tokens on the first event, and the reference reproduces
+  its own part 4 row as closely. The three runs of each mechanism agree to
+  within 16 tokens per event.
+- **So it is at parity with continuing forward** as part 4 found: every
+  journal token is written once (the first fork writes the journal, each later
+  fork the two entries fed since the previous one), and it costs 2.2 times less
+  per event in steady state.
+- **The stage answered all 21 feed turns itself** (the baseline's first turn
+  included) with no model call, and made no warm call: at 12 entries no feed
+  came within the lookback margin. Claude Code sends `claude-sonnet-5-5`
+  requests with adaptive thinking (no budget), so a baseline that does come
+  due is warmed
+  ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
+- **The mechanism itself is shown end to end against the scenario mock**,
+  through `ah claude --manager-feed` as the Manager's executor launches it
+  (`tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs`): each
+  fork carries exactly the fed journal and reproduces the baseline's last fed
+  request, the second fork starts with the first fork's prefix, and a launch
+  that would run without the stage is refused.
 
 ## Comparison with OpenClaw
 

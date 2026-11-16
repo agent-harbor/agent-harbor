@@ -1,0 +1,68 @@
+#+TITLE: A foreground recording is missing from the auto-started daemon's session list (daemon_rest test fails on a clean origin/agents)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 5176e8f358b (origin/agents), host nixos-ci-bare-003, found by the NSP10 operator-decision gate
+  :area: crates/ah-cli/tests/daemon_rest.rs (agent_record_autostarts_daemon_rest_for_session_discovery), the daemon's REST session list for =ah agent record=
+  :END:
+
+* Observed
+
+  =daemon_rest agent_record_autostarts_daemon_rest_for_session_discovery=
+  fails on a clean worktree of =origin/agents= at =5176e8f358b=, run alone
+  six times in a row with
+  =just test-rust-package-focused ah-cli --test daemon_rest -E
+  'test(agent_record_autostarts_daemon_rest_for_session_discovery)'=: 6 of 6
+  runs exit 100, each at =crates/ah-cli/tests/daemon_rest.rs:1505= with
+  "session list should include the foreground recording session:
+  {"items":[],"total":0}". On a tree based on the older =581b22419c3= (plus
+  the NSP10 operator-decision change, which does not touch this path) it
+  failed intermittently: passed in one targeted =ah-cli= run, failed in the
+  next, and failed 1 of 3 isolated runs. It is not in
+  =milestones/2026-11-13-NSP9-ah-cli-baseline-failures.txt=, nor in
+  =issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org=.
+
+* Expected
+
+  The test's own contract (its doc comment): "Foreground recording commands
+  auto-start the unified daemon and publish a REST endpoint that =ah session=
+  can discover without --remote-server", and the session list through that
+  endpoint includes the recording session =record-autospawn-session=. The
+  list is empty instead. Whether the recording is not registered with the
+  auto-started daemon, or registered after the test queries, is not
+  established: the failure rate differs between the two bases (always on
+  =5176e8f358b=, sometimes on =581b22419c3=), which points at timing or at a
+  change between them (24 commits), not yet narrowed down.
+
+* Findings (2026-11-16, NSP10 review)
+
+  - On the NSP10 operator-decision tree (=581b22419c3= plus that change)
+    it now fails every time on this host: 1 of 1 in a targeted =ah-cli=
+    run and 3 of 3 isolated runs (each exit 100, the same assertion, about
+    18 s per run). Host load was high throughout (load average above 100).
+  - It reproduces without the test harness. Run the built =ah agent record
+    --headless ... --task-manager-socket ... true= with an isolated
+    =AH_HOME=, =AH_RECORDINGS_DIR= and runtime dirs, as the test does. The
+    recorder exits 0, the daemon it auto-starts writes
+    =<AH_RECORDINGS_DIR>/<session>/events.ahr= (so the recorder's events
+    reach it), and the REST endpoint is healthy. Even so,
+    =ah --json session list= returns ={"items":[],"total":0}= right after
+    the daemon publishes its REST endpoint. Polled once a second, one
+    probe never showed the session within 54 s. In other probes it was
+    listed when queried 20 s and about 60 s later. Adding the harness's
+    =AH_DAEMON_DB_PATH=, =AH_LOG_FILE= or =AH_REST_PORT=0= made no
+    difference. The test queries the list once, right after REST health.
+    So the test depends on when the recorded session becomes visible in the
+    list, and nothing bounds that.
+  - It is not caused by the NSP9/NSP10 cloud work. That work touches the
+    daemon's startup in two places, and neither does any I/O.
+    =54a6454cce1= installs the =cloud-vm-image= backend slot.
+    =f7a220341b0= hands the fleet listener's leaf certificate to the cloud
+    launcher, whose orchestrator resolver stays lazy. Nothing in it
+    resolves AWS credentials or probes IMDS at daemon start. The recorder,
+    the daemon session client and the session list are untouched.
+  - Seen along the way, not analysed: the probe daemons were started with
+    =--log-file ~/.local/share/agent-harbor/agent-harbor.log= (the real
+    user's log), even with =AH_HOME=, =HOME= and =XDG_DATA_HOME= isolated.

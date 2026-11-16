@@ -803,6 +803,8 @@ impl GitRunner {
     /// runner's environment.
     fn command(&self, dir: Option<&Path>, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
+        // A repository's hooks and configured helpers run under Git.
+        ah_core::server_secrets::scrub_std(&mut command);
         if let Some(dir) = dir {
             command.arg("-C").arg(dir);
         }
@@ -1590,6 +1592,13 @@ fn ref_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_feeds_git_inherits_no_server_secret() {
+        let command = GitRunner::inherited("git").command(None, &["status"]);
+        assert!(ah_core::server_secrets::command_is_scrubbed(&command));
+    }
 
     /// A multi-tenant server fetches anonymous network URLs only: local
     /// paths, `file://`, Windows drives, SSH, other schemes and remote helpers

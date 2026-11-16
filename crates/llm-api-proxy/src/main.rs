@@ -983,9 +983,17 @@ enum Commands {
         #[arg(long = "secret-shield-mode", value_name = "off|on|strict")]
         secret_shield_mode: Option<String>,
 
-        /// Explicit secret value to shield. Repeatable.
+        /// Explicit secret value to shield. Repeatable. On a command line any
+        /// process of the same user can read it, so `ah` uses
+        /// `--shield-secrets-file` instead.
         #[arg(long = "shield-secret", value_name = "VALUE", action = clap::ArgAction::Append)]
         shield_secret: Vec<String>,
+
+        /// A file of secret values to shield, a JSON array of strings, read once
+        /// at start and removed with its directory: the values never appear on a
+        /// command line or in an environment (`shield_secrets_file`).
+        #[arg(long = "shield-secrets-file", value_name = "PATH")]
+        shield_secrets_file: Option<std::path::PathBuf>,
 
         /// File/glob to extract known secret values from. Repeatable.
         #[arg(long = "shield-from", value_name = "PATH|GLOB", action = clap::ArgAction::Append)]
@@ -1192,6 +1200,19 @@ enum Commands {
         #[arg(long = "manager-feed", value_name = "JSON")]
         manager_feed: Option<String>,
 
+        /// The Manager forks' prefix-normalization stage (`FM-AREQ37`;
+        /// specs/Active-Proxy.md § "Prefix normalization (Manager forks)"),
+        /// as the JSON of a `PrefixNormalizationSpec` the Manager host
+        /// resolved for this launch (e.g. `{"rules":["agy_conversation_id",
+        /// "agy_fork_notice"]}`). The rules it names then rewrite the
+        /// session's requests before they are forwarded, each rewrite
+        /// recorded in `<out-dir>/synthesized-turns.jsonl`. A spec that does
+        /// not parse or validate fails the launch: a Manager agent launched
+        /// without its stage would write its forks' prefixes again on every
+        /// event.
+        #[arg(long = "prefix-normalization", value_name = "JSON")]
+        prefix_normalization: Option<String>,
+
         /// The session's Active Proxy response note (Agent Notification
         /// Channel M5, the `proxy-inject` tier), as the JSON of a
         /// `ProxyNoteSpec` the launcher resolved from the agent's capability
@@ -1219,12 +1240,14 @@ enum Commands {
             conflicts_with_all = [
                 "origins", "routes", "upstream_ca_cert", "disable_http2",
                 "shim", "node_connect_shim", "native_hide_preload_skip_count",
-                "populate_command_allowlist", "secret_shield_mode", "shield_secret", "shield_from",
+                "populate_command_allowlist", "secret_shield_mode", "shield_secret",
+                "shield_secrets_file", "shield_from",
                 "shield_env", "agent", "agent_version", "request_log", "plaintext_artifacts",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "account_limits_ingest", "monitor_bootstrap", "manager_feed", "proxy_note",
+                "account_limits_ingest", "monitor_bootstrap", "manager_feed",
+                "prefix_normalization", "proxy_note",
                 "collection_mode",
             ]
         )]
@@ -1525,9 +1548,62 @@ enum Commands {
     },
 }
 
+/// The `--shield-secrets-file` path in a command line that did not parse, when
+/// it names a file in a directory `ah` made for one
+/// ([`llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX`]). Only such a
+/// file is removed: a command line that did not parse may not mean what its
+/// words say, and a file the operator named by hand is theirs.
+fn unparsed_shield_secrets_file(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--shield-secrets-file" {
+            found = args.next().map(PathBuf::from);
+        } else if let Some(value) =
+            arg.to_str().and_then(|arg| arg.strip_prefix("--shield-secrets-file="))
+        {
+            found = Some(PathBuf::from(value));
+        }
+    }
+    found.filter(|path| {
+        path.parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with(llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX)
+            })
+    })
+}
+
+fn remove_unparsed_shield_secrets_file(args: impl IntoIterator<Item = std::ffi::OsString>) {
+    if let Some(path) = unparsed_shield_secrets_file(args) {
+        if let Err(error) = llm_api_proxy::secret_shielding::remove_secrets_file(&path) {
+            // The command line did not parse, so logging is not set up: the
+            // failure goes to stderr, through `Write` so that a closed stderr is
+            // not a panic (specs/Logging-Guidelines.md).
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {error}");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // `ah` wrote a secrets file for `--shield-secrets-file` that this
+            // process was to take; it exits before taking it, so it removes it
+            // here, or the values would stay on disk.
+            remove_unparsed_shield_secrets_file(std::env::args_os());
+            error.exit();
+        }
+    };
     // Kept alive until the process ends; the launches below drop it before
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
@@ -1627,6 +1703,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             populate_command_allowlist,
             secret_shield_mode,
             shield_secret,
+            shield_secrets_file,
             shield_from,
             shield_env,
             shield_patterns,
@@ -1651,6 +1728,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             collection_mode,
             monitor_bootstrap,
             manager_feed,
+            prefix_normalization,
             proxy_note,
             remote_proxy,
             remote_proxy_ca,
@@ -1728,7 +1806,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 populate_command_allowlist,
                 SecretShieldingCliArgs {
                     mode: secret_shield_mode,
-                    secrets: shield_secret,
+                    secrets: {
+                        let mut secrets = shield_secret;
+                        if let Some(path) = shield_secrets_file.as_deref() {
+                            secrets
+                                .extend(llm_api_proxy::secret_shielding::take_secrets_file(path)?);
+                        }
+                        secrets
+                    },
                     from: shield_from,
                     env: shield_env,
                     patterns: shield_patterns,
@@ -1759,6 +1844,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 monitor_bootstrap,
                 manager_feed,
+                prefix_normalization,
                 proxy_note,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
@@ -1954,14 +2040,15 @@ struct ServeRemoteArgs {
     )]
     capture_session_idle_ttl: u64,
 
-    /// Seconds after which a capture session expires however busy it is.
+    /// Seconds after which a capture session expires however busy it is. No
+    /// limit by default: only the idle TTL and the per-device cap end a
+    /// session (`specs/LLM-Request-Capture.md` § Capture-session bounds).
     #[arg(
         long = "capture-session-max-age",
         value_name = "SECONDS",
-        default_value_t = llm_api_proxy::remote::CaptureSessionLimits::DEFAULT_MAX_AGE.as_secs(),
         value_parser = clap::value_parser!(u64).range(1..)
     )]
-    capture_session_max_age: u64,
+    capture_session_max_age: Option<u64>,
 
     /// Most capture sessions one device holds; issuing one more evicts the
     /// device's least recently used session.
@@ -2201,7 +2288,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         credentials: credentials.clone(),
         capture_session_limits: llm_api_proxy::remote::CaptureSessionLimits {
             idle_ttl: Duration::from_secs(args.capture_session_idle_ttl),
-            max_age: Duration::from_secs(args.capture_session_max_age),
+            max_age: args.capture_session_max_age.map(Duration::from_secs),
             max_per_device: usize::try_from(args.capture_sessions_per_device).unwrap_or(usize::MAX),
         },
         ca_watch_interval: optional_interval(args.ca_watch_interval),
@@ -3102,6 +3189,30 @@ fn build_manager_feed(
     Ok(std::sync::Arc::new(stage))
 }
 
+/// The session's prefix-normalization stage from `--prefix-normalization`
+/// (`FM-AREQ37`, specs/Active-Proxy.md § "Prefix normalization"), its ledger
+/// the capture directory's synthesized-turn ledger. An error fails the
+/// launch, as for `--manager-feed`: the Manager asked for the stage, and a
+/// session run without it would pay its forks' prefixes on every event.
+fn build_prefix_normalization(
+    json: &str,
+    out_dir: &FsPath,
+) -> anyhow::Result<std::sync::Arc<llm_api_proxy::prefix_normalization::PrefixNormalizer>> {
+    use anyhow::Context as _;
+    let spec: ah_domain_types::prefix_normalization::PrefixNormalizationSpec =
+        serde_json::from_str(json).context("the --prefix-normalization spec does not parse")?;
+    let ledger = llm_api_proxy::monitor_bootstrap::SynthesizedTurnLedger::open(
+        &out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+    )
+    .context("open the synthesized-turn ledger for --prefix-normalization")?;
+    let stage = llm_api_proxy::prefix_normalization::PrefixNormalizer::new(
+        spec,
+        std::sync::Arc::new(ledger),
+    )
+    .context("the --prefix-normalization spec is invalid")?;
+    Ok(std::sync::Arc::new(stage))
+}
+
 /// The session's response notes from `--proxy-note` (Agent Notification
 /// Channel M5), the ledger defaulting into the capture directory `out_dir`.
 /// `None` — logged — when the spec does not parse, does not validate, or its
@@ -3413,6 +3524,7 @@ async fn run_raw_tls_mitm_launch(
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
     manager_feed_json: Option<String>,
+    prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
@@ -4031,6 +4143,10 @@ async fn run_raw_tls_mitm_launch(
         .as_deref()
         .map(|json| build_manager_feed(json, &out_dir))
         .transpose()?;
+    let prefix_normalization = prefix_normalization_json
+        .as_deref()
+        .map(|json| build_prefix_normalization(json, &out_dir))
+        .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
@@ -4083,6 +4199,10 @@ async fn run_raw_tls_mitm_launch(
     let proxy = proxy.with_overload_policy(overload_policy);
     let proxy = match manager_feed {
         Some(stage) => proxy.with_manager_feed(stage),
+        None => proxy,
+    };
+    let proxy = match prefix_normalization {
+        Some(stage) => proxy.with_prefix_normalization(stage),
         None => proxy,
     };
     // LRC-AREQ4: this process holds the plaintext of a local session's requests,
@@ -14211,6 +14331,76 @@ timeline:
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
+    }
+
+    /// `FM-AREQ37`: `--prefix-normalization` carries the Manager host's
+    /// spec, the stage records into the capture directory's ledger, and a spec
+    /// that does not parse or validate fails the launch. It cannot be combined
+    /// with `--remote-proxy`, whose relay rewrites nothing.
+    #[test]
+    fn raw_mitm_launch_builds_the_prefix_normalization_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = r#"{"rules":["agy_conversation_id","agy_fork_notice"]}"#;
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--prefix-normalization",
+            spec,
+            "--",
+            "agy",
+        ])
+        .expect("raw-tls-mitm-launch should accept --prefix-normalization");
+        let Commands::RawTlsMitmLaunch {
+            prefix_normalization,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(prefix_normalization.as_deref(), Some(spec));
+        let stage = build_prefix_normalization(spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.spec(),
+            &ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork()
+        );
+        assert!(
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+                .exists()
+        );
+        assert!(build_prefix_normalization("{not json", out_dir.path()).is_err());
+        assert!(build_prefix_normalization(r#"{"rules":[]}"#, out_dir.path()).is_err());
+        assert!(
+            build_prefix_normalization(r#"{"rules":["codex_item_id"]}"#, out_dir.path()).is_err()
+        );
+        let relay = |with_stage: bool| {
+            let mut args = vec![
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--remote-proxy",
+                "https://proxy.example:8443",
+                "--remote-proxy-ca",
+                "/tmp/ca.pem",
+                "--remote-proxy-ca-sha256",
+                "00",
+                "--remote-proxy-credential-fifo",
+                "/tmp/fifo",
+            ];
+            if with_stage {
+                args.extend(["--prefix-normalization", spec]);
+            }
+            args.extend(["--", "agy"]);
+            Cli::try_parse_from(args)
+        };
+        assert!(relay(false).is_ok(), "the relay's own arguments parse");
+        assert!(relay(true).is_err(), "the relay applies no local stage");
     }
 
     /// `FM-AREQ36`: `--manager-feed` carries the Manager host's spec, the

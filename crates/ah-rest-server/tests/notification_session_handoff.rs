@@ -104,6 +104,13 @@ struct HostCalls {
     ended: Vec<String>,
     /// The network of each call that reached the host.
     networks: Vec<SessionBrowserNetwork>,
+    /// The sessions with a `wait` run still going, one entry per run.
+    running: Vec<String>,
+    /// As `ah daemon`'s hosts do: `end_session` answers `Busy` while a run of
+    /// the session is still going (set by the tests that need it).
+    busy_while_running: bool,
+    /// `end_session` fails (a host that cannot stop the instances).
+    end_session_fails: bool,
 }
 
 /// A stand-in for `ah daemon`'s browser hosts: answers at once, or, for a
@@ -128,8 +135,13 @@ impl SessionBrowserHosts for FakeHosts {
             .push((caller.session_id.clone(), request.profile.clone()));
         self.calls.lock().unwrap().networks.push(caller.network);
         if request.script == "wait" {
+            self.calls.lock().unwrap().running.push(caller.session_id.clone());
             cancel.cancelled().await;
-            self.calls.lock().unwrap().cancelled += 1;
+            let mut calls = self.calls.lock().unwrap();
+            calls.cancelled += 1;
+            if let Some(index) = calls.running.iter().position(|id| *id == caller.session_id) {
+                calls.running.remove(index);
+            }
             return Err(BrowserHostError::Failed("cancelled".into()));
         }
         Ok(json!({
@@ -183,6 +195,16 @@ impl SessionBrowserHosts for FakeHosts {
 
     async fn end_session(&self, caller: &BrowserHostCaller) -> Result<(), BrowserHostError> {
         let mut calls = self.calls.lock().unwrap();
+        if calls.end_session_fails {
+            return Err(BrowserHostError::Unavailable(
+                "the fake host cannot stop it".into(),
+            ));
+        }
+        if calls.busy_while_running && calls.running.contains(&caller.session_id) {
+            return Err(BrowserHostError::Busy(
+                "a run of the session is still going".into(),
+            ));
+        }
         calls.kept.retain(|kept| kept.session_id != caller.session_id);
         calls.ended.push(caller.session_id.clone());
         Ok(())
@@ -1516,6 +1538,248 @@ async fn an_executor_launch_narrows_its_sessions_browser_network() {
         daemon.hosts.calls.lock().unwrap().networks
             == vec![SessionBrowserNetwork::Public, SessionBrowserNetwork::Public],
         "the host was not asked for the narrowed session",
+    );
+}
+
+/// A resumed session's kept instance keeps the network it started with: an
+/// instance kept from an earlier turn, started while the session's browser
+/// had the public network, must not outlive a narrowing to none (its
+/// Electron host reads the network once, at start). The narrowing route
+/// stops the session's kept instances before it answers, and a run started
+/// with the public network is stopped by the route's watch; another
+/// session's instance is untouched.
+#[tokio::test]
+async fn a_narrowed_sessions_kept_instance_and_running_run_are_stopped() {
+    let log = TestLog::new("a_narrowed_sessions_kept_instance_and_running_run_are_stopped");
+    let daemon = Daemon::start().await;
+    let grant = format!("browser-profile:{GRANTED}");
+    let sandbox = ah_config_types::sandbox::SandboxConfig {
+        allow_network: Some(true),
+        ..Default::default()
+    };
+    let (session_id, token) = daemon.session_with_sandbox(&[&grant], Some(sandbox.clone())).await;
+    let (other_id, other) = daemon.session_with_sandbox(&[&grant], Some(sandbox)).await;
+    // As `ah daemon`'s hosts: a session is not ended while a run of it goes
+    // on, so the narrowing must wait for the watch to stop the run.
+    daemon.hosts.calls.lock().unwrap().busy_while_running = true;
+    for token in [&token, &other] {
+        let created = reqwest::Client::new()
+            .post(format!("{}/api/v1/browser-instances", daemon.session_base))
+            .header("authorization", bearer(token))
+            .json(&json!({ "profile": GRANTED }))
+            .send()
+            .await
+            .expect("instance");
+        log.check(
+            created.status().is_success(),
+            format!("an earlier turn keeps an instance: {}", created.status()),
+        );
+    }
+    // A run of the earlier turn is still going, with its connection open.
+    let running = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-runs", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED, "script": "wait", "timeout_ms": 600000 }))
+        .send()
+        .await
+        .expect("run");
+    log.check(running.status().is_success(), "the run started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.hosts.calls.lock().unwrap().runs.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The resumed launch narrows the session's browser network.
+    let narrowed = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-network", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "network": "none" }))
+        .send()
+        .await
+        .expect("narrow");
+    log.check(
+        narrowed.status().is_success(),
+        format!("narrow: {}", narrowed.status()),
+    );
+    {
+        let calls = daemon.hosts.calls.lock().unwrap();
+        log.line(format!("ended after the narrowing: {:?}", calls.ended));
+        log.check(
+            calls.ended.contains(&session_id),
+            "the narrowed session's kept instance was stopped before the narrowing was answered",
+        );
+        log.check(
+            !calls.ended.contains(&other_id)
+                && calls.kept.iter().any(|kept| kept.session_id == other_id),
+            "another session's instance is untouched",
+        );
+    }
+    let narrowed_at = tokio::time::Instant::now();
+    while daemon.hosts.calls.lock().unwrap().cancelled == 0 {
+        log.check(
+            narrowed_at.elapsed() < Duration::from_secs(5),
+            "a run started with the public network went on after the narrowing",
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = tokio::time::timeout(Duration::from_secs(10), running.text())
+        .await
+        .expect("the stream ends")
+        .unwrap_or_default();
+    log.check(
+        text.contains("\"error\""),
+        "the run's stream ends with an error",
+    );
+}
+
+/// A narrowing whose kept instances cannot be stopped fails (`503`), so the
+/// launch does not start its agent; the narrowing stays recorded, so the
+/// session drives no browser afterwards.
+#[tokio::test]
+async fn a_narrowing_whose_instances_cannot_be_stopped_fails() {
+    let log = TestLog::new("a_narrowing_whose_instances_cannot_be_stopped_fails");
+    let daemon = Daemon::start().await;
+    let grant = format!("browser-profile:{GRANTED}");
+    let sandbox = ah_config_types::sandbox::SandboxConfig {
+        allow_network: Some(true),
+        ..Default::default()
+    };
+    let (session_id, token) = daemon.session_with_sandbox(&[&grant], Some(sandbox)).await;
+    let created = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-instances", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED }))
+        .send()
+        .await
+        .expect("instance");
+    log.check(
+        created.status().is_success(),
+        "an earlier turn keeps an instance",
+    );
+    daemon.hosts.calls.lock().unwrap().end_session_fails = true;
+    let narrowed = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-network", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "network": "none" }))
+        .send()
+        .await
+        .expect("narrow");
+    log.check(
+        narrowed.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        format!(
+            "a narrowing that cannot stop the instance fails: {}",
+            narrowed.status()
+        ),
+    );
+    log.check(
+        !daemon.hosts.calls.lock().unwrap().ended.contains(&session_id),
+        "the fake host stopped nothing",
+    );
+    let browse = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-instances", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED }))
+        .send()
+        .await
+        .expect("instance");
+    log.check(
+        browse.status() == reqwest::StatusCode::FORBIDDEN,
+        format!("the narrowing stays recorded: {}", browse.status()),
+    );
+}
+
+/// A session whose stored record no longer allows the network (a resumed
+/// session's may not) has its running run stopped by the run's watch and its
+/// kept instance stopped by the reaper, with no narrowing report at all.
+#[tokio::test]
+async fn a_session_whose_record_loses_the_network_has_its_browser_stopped() {
+    let log = TestLog::new("a_session_whose_record_loses_the_network_has_its_browser_stopped");
+    let daemon = Daemon::start().await;
+    let grant = format!("browser-profile:{GRANTED}");
+    let sandbox = ah_config_types::sandbox::SandboxConfig {
+        allow_network: Some(true),
+        ..Default::default()
+    };
+    let (session_id, token) = daemon.session_with_sandbox(&[&grant], Some(sandbox)).await;
+    let created = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-instances", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED }))
+        .send()
+        .await
+        .expect("instance");
+    log.check(
+        created.status().is_success(),
+        "the session keeps an instance",
+    );
+    let running = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-runs", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED, "script": "wait", "timeout_ms": 600000 }))
+        .send()
+        .await
+        .expect("run");
+    log.check(running.status().is_success(), "the run started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.hosts.calls.lock().unwrap().running.is_empty() {
+        log.check(
+            tokio::time::Instant::now() < deadline,
+            "the run never reached the host",
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Two reaper rounds pass with the network: nothing is stopped.
+    tokio::time::sleep(ah_rest_server::browser_hosts::SESSION_REAP_INTERVAL * 2).await;
+    log.check(
+        daemon.hosts.calls.lock().unwrap().ended.is_empty()
+            && daemon.hosts.calls.lock().unwrap().cancelled == 0,
+        "a session with the network keeps its browser",
+    );
+
+    let mut stored = daemon
+        .state
+        .session_store
+        .get_session(&session_id)
+        .await
+        .expect("get")
+        .expect("session");
+    stored.session.sandbox = Some(ah_config_types::sandbox::SandboxConfig {
+        allow_network: Some(false),
+        ..Default::default()
+    });
+    daemon
+        .state
+        .session_store
+        .update_session(&session_id, &stored)
+        .await
+        .expect("update");
+
+    let changed_at = tokio::time::Instant::now();
+    loop {
+        let (cancelled, ended) = {
+            let calls = daemon.hosts.calls.lock().unwrap();
+            (calls.cancelled, calls.ended.contains(&session_id))
+        };
+        if cancelled == 1 && ended {
+            break;
+        }
+        log.check(
+            changed_at.elapsed() < Duration::from_secs(10),
+            format!("the run (cancelled={cancelled}) and the instance (ended={ended}) must stop"),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = tokio::time::timeout(Duration::from_secs(10), running.text())
+        .await
+        .expect("the stream ends")
+        .unwrap_or_default();
+    log.check(
+        text.contains("\"error\""),
+        "the run's stream ends with an error",
     );
 }
 

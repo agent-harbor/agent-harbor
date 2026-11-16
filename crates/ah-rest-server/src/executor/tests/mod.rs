@@ -4995,6 +4995,85 @@ async fn a_session_the_recorder_ends_forgets_its_llm_credential() -> anyhow::Res
     Ok(())
 }
 
+/// `ah branch create` and workspace cleanup run a repository's hooks, so they
+/// inherit no server secret; what the launch configures still arrives. A real
+/// process reports its environment; a script stands where `ah` stands.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn workspace_commands_inherit_no_server_secret() -> anyhow::Result<()> {
+    std::env::set_var("AH_API_KEY", "SERVER-SECRET");
+    std::env::set_var("AH_VAULT_PASSPHRASE_FILE", "SERVER-SECRET");
+    std::env::set_var("AH_PLAIN_MARKER", "kept");
+    let output = workspace_command(
+        std::path::Path::new("env"),
+        &[(
+            "AH_SDK_TOKEN".to_string(),
+            "the-launch-set-this".to_string(),
+        )],
+    )
+    .output()
+    .await;
+    std::env::remove_var("AH_API_KEY");
+    std::env::remove_var("AH_VAULT_PASSPHRASE_FILE");
+    std::env::remove_var("AH_PLAIN_MARKER");
+    let seen = String::from_utf8(output?.stdout)?;
+    assert!(
+        seen.contains("AH_PLAIN_MARKER=kept"),
+        "vacuity guard: {seen}"
+    );
+    assert!(seen.contains("AH_SDK_TOKEN=the-launch-set-this"), "{seen}");
+    assert!(!seen.contains("SERVER-SECRET"), "{seen}");
+    Ok(())
+}
+
+/// `terminalStatusPersisted` (`GET /api/v1/sessions/{id}`): a session's terminal
+/// status event reaches its log, and the API, before its row. The store's status
+/// stays the row's until the row is written, so the flag is false in that window
+/// and true after it, on the production store on a real database.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_terminal_status_is_reported_persisted_only_once_it_is_in_the_row() -> anyhow::Result<()>
+{
+    use crate::handlers::sessions::terminal_status_is_persisted;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let id = store.create_session(&make_request()).await?.pop().expect("session");
+    executor.transition_session_status(&id, SessionStatus::Running, None).await?;
+    ah_local_db::SessionEventStore::new(db.pool())
+        .append(
+            &id,
+            "status",
+            Some(r#"{"type":"status","status":"completed","timestamp":1793338925989}"#),
+        )
+        .await?;
+    let reported = SessionStatus::Completed;
+    let stored = store.get_session(&id).await?.expect("session").session.status;
+    assert_eq!(
+        stored,
+        SessionStatus::Running,
+        "vacuity guard: the row lags the event"
+    );
+    assert!(!terminal_status_is_persisted(&reported, Some(&stored)));
+
+    store.publish_recorder_terminal_status(&id, SessionStatus::Completed).await?;
+    let stored = store.get_session(&id).await?.expect("session").session.status;
+    assert!(terminal_status_is_persisted(&reported, Some(&stored)));
+
+    // Not terminal, or another status than the one reported, or no row: false.
+    assert!(!terminal_status_is_persisted(
+        &SessionStatus::Running,
+        Some(&SessionStatus::Running)
+    ));
+    assert!(!terminal_status_is_persisted(
+        &SessionStatus::Failed,
+        Some(&SessionStatus::Stopped)
+    ));
+    assert!(!terminal_status_is_persisted(&reported, None));
+    Ok(())
+}
+
 /// At start the server forgets the kept credential of every session that
 /// ended (or is gone) while it was down, and keeps a Dormant session's.
 #[tokio::test]
@@ -5869,7 +5948,9 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
 /// launcher as Claude Code's own arguments after `--`, which the real
 /// launcher hands the agent verbatim: `--session-id S` to start the
 /// conversation, `--resume S` to feed it and `--resume S --fork-session` to
-/// fork it. Any other launch adds nothing, and a setting on a launch the
+/// fork it, each followed by `--strict-mcp-config`, so no MCP server but the
+/// session's own joins the conversation (FM-AREQ38). Any other launch adds
+/// nothing, and a setting on a launch the
 /// Manager did not make (no `manager` contract: `POST /api/v1/sessions`, an
 /// SDK sub-session), on another agent or beside a branch resume refuses the
 /// launch.
@@ -5894,9 +5975,12 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
     assert!(manager_feed_cli_args(&plain, false, false)?.is_empty());
 
     for (launch, native) in [
-        ("start", vec!["--session-id", ID]),
-        ("resume", vec!["--resume", ID]),
-        ("fork", vec!["--resume", ID, "--fork-session"]),
+        ("start", vec!["--session-id", ID, "--strict-mcp-config"]),
+        ("resume", vec!["--resume", ID, "--strict-mcp-config"]),
+        (
+            "fork",
+            vec!["--resume", ID, "--fork-session", "--strict-mcp-config"],
+        ),
     ] {
         let settings = serde_json::json!({ "managerFeed": {
             "conversation": ID, "launch": launch, "stateDir": "/var/lib/ah/manager-feed",
@@ -16063,5 +16147,150 @@ async fn a_relaunch_of_a_manager_feed_session_is_refused() -> anyhow::Result<()>
         format!("{refusal:#}").contains("managerFeed"),
         "{refusal:#}"
     );
+    Ok(())
+}
+
+/// The parameters of an `aws-ec2` cloud VM image starting point for
+/// `repo_url` at `commit`, as `ah starting-point` records one.
+fn cloud_vm_image_params(
+    repo_url: &str,
+    commit: &str,
+    mode: &str,
+    ami: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> RecordLayer4BranchStartingPointArtifactParams {
+    RecordLayer4BranchStartingPointArtifactParams {
+        artifact_kind: StartingPointArtifactKind::CloudVmImage,
+        provider: "aws-ec2".to_string(),
+        ..layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            mode,
+            ami,
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::CloudVm,
+                name: "aws-ec2".to_string(),
+            },
+            created_at,
+        )
+    }
+}
+
+/// CVA-AREQ1 (`specs/Cloud-VM-Adapters.md`, operator decision 2026-11-15):
+/// automatic starting-point selection never picks a cloud VM image, because
+/// every launch of one costs money; only an exact selection does.
+///
+/// The repository's only starting point, and later its newest one, is an
+/// `aws-ec2` image of exactly the session's repository, branch and commit.
+/// Every automatic selector (`auto`, `clean`, none) passes it over; naming it
+/// exactly selects it (the vacuity guard: the record is a valid, selectable
+/// candidate for this session). Falsifying mutation: letting the automatic
+/// selectors consider cloud images (dropping the guard in
+/// `resolve_session_starting_point_launch` and giving a local runtime the
+/// cloud selector `exact_launch_runtime_selectors` gives it) turns it red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()> {
+    let log_path = m64_log_path("automatic_selection_never_picks_a_cloud_vm_image")?;
+    let mut log = String::new();
+    let repo_url = "https://example.test/cva-areq1.git";
+    let commit = "abc123cvaareq1";
+    let now = chrono::Utc::now();
+    let db = Arc::new(Database::open_in_memory().await?);
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let cloud_clean = store
+        .record_layer4_branch_starting_point_artifact(&cloud_vm_image_params(
+            repo_url,
+            commit,
+            "clean",
+            "ami-0cvaareq1clean",
+            now,
+        ))
+        .await?;
+
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    let resolve = |selector: Option<&str>| {
+        let selector = selector.map(str::to_string);
+        let session_store = Arc::clone(&session_store);
+        let executor = &executor;
+        async move {
+            let ids = session_store
+                .create_session(&m64_request(repo_url, "main", commit, selector))
+                .await?;
+            let internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+            executor.resolve_session_starting_point_launch(&internal.session).await
+        }
+    };
+    let picks_cloud = |launch: &ResolvedStartingPointLaunch, id: &str| match launch {
+        ResolvedStartingPointLaunch::ImageArtifact {
+            selected_starting_point_id,
+            artifact_kind,
+            ..
+        } => {
+            selected_starting_point_id == id
+                || *artifact_kind == StartingPointArtifactKind::CloudVmImage
+        }
+        ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selected_starting_point_id,
+            ..
+        } => selected_starting_point_id.as_deref() == Some(id),
+        other => format!("{other:?}").contains(id),
+    };
+
+    // Vacuity guard: the cloud image is a valid candidate for this session,
+    // selected when it is named exactly.
+    let exact = resolve(Some(cloud_clean.id.as_str())).await?;
+    log.push_str(&format!("exact: {exact:?}\n"));
+    assert!(
+        matches!(
+            &exact,
+            ResolvedStartingPointLaunch::ImageArtifact { selected_starting_point_id, artifact_kind, .. }
+                if *selected_starting_point_id == cloud_clean.id
+                    && *artifact_kind == StartingPointArtifactKind::CloudVmImage
+        ),
+        "an exact selection reaches the cloud image: {exact:?}"
+    );
+
+    // The only candidate: no automatic selector picks it.
+    for selector in [None, Some("auto"), Some("clean")] {
+        let launch = resolve(selector).await?;
+        log.push_str(&format!("only cloud, selector {selector:?}: {launch:?}\n"));
+        assert!(
+            !picks_cloud(&launch, &cloud_clean.id),
+            "selector {selector:?} picked the cloud image: {launch:?}"
+        );
+    }
+
+    // The best candidate: the cloud image is newer than a local-host OCI image
+    // of the same commit; automatic selection takes the OCI image.
+    let oci = store
+        .record_layer4_branch_starting_point_artifact(&layer4_params_created_at(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            "clean",
+            "mock/layer4:cva-areq1-oci",
+            now - chrono::Duration::seconds(600),
+        ))
+        .await?;
+    for selector in [None, Some("auto"), Some("clean")] {
+        let launch = resolve(selector).await?;
+        log.push_str(&format!(
+            "cloud newest, selector {selector:?}: {launch:?}\n"
+        ));
+        assert!(
+            matches!(
+                &launch,
+                ResolvedStartingPointLaunch::ImageArtifact { selected_starting_point_id, .. }
+                    if *selected_starting_point_id == oci.id
+            ),
+            "selector {selector:?} must take the OCI image over the newer cloud image: \
+             {launch:?}"
+        );
+    }
+    std::fs::write(&log_path, log)?;
     Ok(())
 }
