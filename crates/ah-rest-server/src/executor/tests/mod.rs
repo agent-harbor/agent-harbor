@@ -16065,3 +16065,148 @@ async fn a_relaunch_of_a_manager_feed_session_is_refused() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+/// The parameters of an `aws-ec2` cloud VM image starting point for
+/// `repo_url` at `commit`, as `ah starting-point` records one.
+fn cloud_vm_image_params(
+    repo_url: &str,
+    commit: &str,
+    mode: &str,
+    ami: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> RecordLayer4BranchStartingPointArtifactParams {
+    RecordLayer4BranchStartingPointArtifactParams {
+        artifact_kind: StartingPointArtifactKind::CloudVmImage,
+        provider: "aws-ec2".to_string(),
+        ..layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            mode,
+            ami,
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::CloudVm,
+                name: "aws-ec2".to_string(),
+            },
+            created_at,
+        )
+    }
+}
+
+/// CVA-AREQ1 (`specs/Cloud-VM-Adapters.md`, operator decision 2026-11-15):
+/// automatic starting-point selection never picks a cloud VM image, because
+/// every launch of one costs money; only an exact selection does.
+///
+/// The repository's only starting point, and later its newest one, is an
+/// `aws-ec2` image of exactly the session's repository, branch and commit.
+/// Every automatic selector (`auto`, `clean`, none) passes it over; naming it
+/// exactly selects it (the vacuity guard: the record is a valid, selectable
+/// candidate for this session). Falsifying mutation: letting the automatic
+/// selectors consider cloud images (dropping the guard in
+/// `resolve_session_starting_point_launch` and giving a local runtime the
+/// cloud selector `exact_launch_runtime_selectors` gives it) turns it red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()> {
+    let log_path = m64_log_path("automatic_selection_never_picks_a_cloud_vm_image")?;
+    let mut log = String::new();
+    let repo_url = "https://example.test/cva-areq1.git";
+    let commit = "abc123cvaareq1";
+    let now = chrono::Utc::now();
+    let db = Arc::new(Database::open_in_memory().await?);
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let cloud_clean = store
+        .record_layer4_branch_starting_point_artifact(&cloud_vm_image_params(
+            repo_url,
+            commit,
+            "clean",
+            "ami-0cvaareq1clean",
+            now,
+        ))
+        .await?;
+
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    let resolve = |selector: Option<&str>| {
+        let selector = selector.map(str::to_string);
+        let session_store = Arc::clone(&session_store);
+        let executor = &executor;
+        async move {
+            let ids = session_store
+                .create_session(&m64_request(repo_url, "main", commit, selector))
+                .await?;
+            let internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+            executor.resolve_session_starting_point_launch(&internal.session).await
+        }
+    };
+    let picks_cloud = |launch: &ResolvedStartingPointLaunch, id: &str| match launch {
+        ResolvedStartingPointLaunch::ImageArtifact {
+            selected_starting_point_id,
+            artifact_kind,
+            ..
+        } => {
+            selected_starting_point_id == id
+                || *artifact_kind == StartingPointArtifactKind::CloudVmImage
+        }
+        ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selected_starting_point_id,
+            ..
+        } => selected_starting_point_id.as_deref() == Some(id),
+        other => format!("{other:?}").contains(id),
+    };
+
+    // Vacuity guard: the cloud image is a valid candidate for this session,
+    // selected when it is named exactly.
+    let exact = resolve(Some(cloud_clean.id.as_str())).await?;
+    log.push_str(&format!("exact: {exact:?}\n"));
+    assert!(
+        matches!(
+            &exact,
+            ResolvedStartingPointLaunch::ImageArtifact { selected_starting_point_id, artifact_kind, .. }
+                if *selected_starting_point_id == cloud_clean.id
+                    && *artifact_kind == StartingPointArtifactKind::CloudVmImage
+        ),
+        "an exact selection reaches the cloud image: {exact:?}"
+    );
+
+    // The only candidate: no automatic selector picks it.
+    for selector in [None, Some("auto"), Some("clean")] {
+        let launch = resolve(selector).await?;
+        log.push_str(&format!("only cloud, selector {selector:?}: {launch:?}\n"));
+        assert!(
+            !picks_cloud(&launch, &cloud_clean.id),
+            "selector {selector:?} picked the cloud image: {launch:?}"
+        );
+    }
+
+    // The best candidate: the cloud image is newer than a local-host OCI image
+    // of the same commit; automatic selection takes the OCI image.
+    let oci = store
+        .record_layer4_branch_starting_point_artifact(&layer4_params_created_at(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            "clean",
+            "mock/layer4:cva-areq1-oci",
+            now - chrono::Duration::seconds(600),
+        ))
+        .await?;
+    for selector in [None, Some("auto"), Some("clean")] {
+        let launch = resolve(selector).await?;
+        log.push_str(&format!(
+            "cloud newest, selector {selector:?}: {launch:?}\n"
+        ));
+        assert!(
+            matches!(
+                &launch,
+                ResolvedStartingPointLaunch::ImageArtifact { selected_starting_point_id, .. }
+                    if *selected_starting_point_id == oci.id
+            ),
+            "selector {selector:?} must take the OCI image over the newer cloud image: \
+             {launch:?}"
+        );
+    }
+    std::fs::write(&log_path, log)?;
+    Ok(())
+}

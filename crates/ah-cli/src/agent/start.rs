@@ -4807,6 +4807,29 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
         .into_owned()
 }
 
+/// Whether `agent` needs a credential to run non-interactively on a remote
+/// executor (a VM or devcontainer): an LLM key or a login of its own. A
+/// remote launch of such an agent without one is refused before anything
+/// boots, by `ah agent start` and by the REST `cloud-vm-image` route
+/// (`crate::agent::cloud_image_task_backend`).
+pub(crate) fn agent_needs_scoped_credentials(agent: AgentSoftware) -> bool {
+    matches!(
+        agent,
+        AgentSoftware::Claude
+            | AgentSoftware::Codex
+            | AgentSoftware::Gemini
+            | AgentSoftware::Qwen
+            | AgentSoftware::Goose
+            | AgentSoftware::Opencode
+            | AgentSoftware::Grok
+            | AgentSoftware::Muse
+            | AgentSoftware::AntiGravity
+            | AgentSoftware::Copilot
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Cursor
+    )
+}
+
 impl AgentStartArgs {
     /// AQ6 (`specs/Browser-Automation/Browser-Command.md` § "From inside a
     /// sandbox"): start the browser session of a sandboxed launch granted a
@@ -7181,22 +7204,7 @@ impl AgentStartArgs {
             return Ok(());
         }
 
-        let needs_scoped_auth = matches!(
-            agent,
-            AgentSoftware::Claude
-                | AgentSoftware::Codex
-                | AgentSoftware::Gemini
-                | AgentSoftware::Qwen
-                | AgentSoftware::Goose
-                | AgentSoftware::Opencode
-                | AgentSoftware::Grok
-                | AgentSoftware::Muse
-                | AgentSoftware::AntiGravity
-                | AgentSoftware::Copilot
-                | AgentSoftware::CursorCli
-                | AgentSoftware::Cursor
-        );
-        if !needs_scoped_auth
+        if !agent_needs_scoped_credentials(agent)
             || !credential_files.is_empty()
             || Self::remote_credential_env_has_agent_auth(agent, config, credential_env)
         {

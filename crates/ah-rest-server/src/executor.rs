@@ -1812,6 +1812,22 @@ fn configure_llm_provider_env_vars(
     llm_provider: &LlmProviderConfig,
     env_vars: &mut Vec<(String, String)>,
 ) -> Result<bool> {
+    configure_llm_provider_env_vars_with(
+        agent_software,
+        llm_provider,
+        env_vars,
+        &llm_credentials::exported_in_process_env,
+    )
+}
+
+/// [`configure_llm_provider_env_vars`], with `operator_env` answering what the
+/// operator exported (the process environment, for a launch on this host).
+fn configure_llm_provider_env_vars_with(
+    agent_software: &AgentSoftware,
+    llm_provider: &LlmProviderConfig,
+    env_vars: &mut Vec<(String, String)>,
+    operator_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<bool> {
     // Copilot BYOK has no meaningful model default: without an explicit model
     // it refuses to launch. Validate at the production TaskExecutor boundary,
     // before any environment mutation, so an inherited COPILOT_MODEL cannot
@@ -1842,7 +1858,7 @@ fn configure_llm_provider_env_vars(
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.trim().to_string())
                 .filter(|value| !value.is_empty())
-                .or_else(|| llm_credentials::exported_in_process_env(name))
+                .or_else(|| operator_env(name))
         },
     );
     let base_url = llm_provider.base_url.as_str();
@@ -1964,6 +1980,69 @@ fn configure_llm_provider_env_vars(
     let released = credential_env.iter().any(|(_, value)| Some(value.as_str()) != placeholder);
     env_vars.extend(credential_env);
     Ok(released)
+}
+
+/// The environment a cloud VM guest's agent gets from the session's own LLM
+/// provider: the same endpoint and credential variables a launch on this host
+/// gets ([`configure_llm_provider_env_vars`]), built from the session's
+/// configured key alone.
+///
+/// CVA-AREQ2 (`specs/Cloud-VM-Adapters.md`, operator decision 2026-11-15): a
+/// REST `cloud-vm-image` launch sends the guest only the session's provider
+/// key, and never the operator's own credentials. So the operator's
+/// environment is never consulted here, and a provider whose key is only a
+/// placeholder (which on this host resolves to the operator's own
+/// credential) is refused, as is one whose configured key is not in hand
+/// (read back after a restart; the caller fills it from the session's vault
+/// first). An agent whose provider contract needs the command line
+/// (`--llm-api-key`, or Muse's `--llm-api` endpoint) is refused too: a cloud
+/// VM session launch carries environment variables to the agent, not
+/// arguments. Each error names what cannot be carried, so the caller can
+/// refuse the launch before anything is booted.
+pub fn cloud_guest_llm_provider_env(
+    agent_software: &AgentSoftware,
+    llm_provider: &LlmProviderConfig,
+) -> Result<Vec<(String, String)>> {
+    let agent = agent_software.cli_arg();
+    if llm_provider.api_key_is_placeholder {
+        anyhow::bail!(
+            "the session's LLM provider ({}) carries no key of its own, only a placeholder \
+             for the operator's own credential, which is never sent to a cloud VM",
+            llm_provider.base_url
+        );
+    }
+    if crate::models::llm_provider_credential_not_retained(llm_provider) {
+        anyhow::bail!(
+            "the session's LLM provider ({}) key is not in hand",
+            llm_provider.base_url
+        );
+    }
+    if rest_provider_credential_transport(agent_software)
+        == RestProviderCredentialTransport::CompatibilityArgv
+    {
+        anyhow::bail!(
+            "agent `{agent}` takes its LLM provider key only on the command line \
+             (`--llm-api-key`), which a cloud VM session launch does not carry"
+        );
+    }
+    if *agent_software == AgentSoftware::Muse {
+        anyhow::bail!(
+            "agent `{agent}` takes its LLM provider endpoint only on the command line \
+             (`--llm-api`), which a cloud VM session launch does not carry"
+        );
+    }
+    let mut env_vars = Vec::new();
+    let released =
+        configure_llm_provider_env_vars_with(agent_software, llm_provider, &mut env_vars, &|_| {
+            None
+        })?;
+    if !released {
+        anyhow::bail!(
+            "the session's LLM provider ({}) yielded no key for agent `{agent}`",
+            llm_provider.base_url
+        );
+    }
+    Ok(env_vars)
 }
 
 fn opencode_model_parts(model: Option<&str>) -> (String, String) {
@@ -3261,10 +3340,17 @@ impl TaskExecutor {
             });
         };
 
-        let records = store
+        let mut records = store
             .list_by_repo(repo_url)
             .await
             .with_context(|| format!("query starting points for {repo_url}"))?;
+        // CVA-AREQ1 (`specs/Cloud-VM-Adapters.md`, operator decision
+        // 2026-11-15): automatic selection never picks a cloud VM image,
+        // because every launch of one costs money. Only an exact selection
+        // (`resolve_specific_starting_point` above) reaches one. The runtime
+        // selectors already map no runtime to a cloud image; this keeps the
+        // rule independent of how they grow.
+        records.retain(|record| !record_is_cloud_vm_image(record));
 
         let mode = normalized_selector.unwrap_or("auto");
         let selection = match mode {
@@ -11964,10 +12050,9 @@ fn validate_exact_launch_image_record(
 /// starting-point id). A local-runtime session may name a local VM image, and
 /// (NSP10) a cloud VM image, which the `cloud-vm-image` route launches in the
 /// cloud (`specs/Cloud-VM-Adapters.md` § "Cloud VM image starting points").
-/// Only an exact selection reaches a cloud image: automatic selection maps
-/// no runtime to one. Whether it ever should (a cloud launch costs money) is
-/// pending a manager decision (`specs/Cloud-VM-Adapters.md` § "Cloud VM image
-/// starting points").
+/// Only an exact selection reaches a cloud image: automatic selection never
+/// picks one (CVA-AREQ1, `specs/Cloud-VM-Adapters.md`; a cloud launch costs
+/// money), which `resolve_session_starting_point_launch` enforces.
 fn exact_launch_runtime_selectors(session: &Session) -> Vec<StartingPointRuntimeSelector> {
     let mut selectors = session_runtime_selector(session).into_iter().collect::<Vec<_>>();
     if session.runtime.runtime_type == RuntimeType::Local {
@@ -12248,6 +12333,16 @@ async fn dirty_source_only_delta_launch(
                 .to_string(),
         ),
     })
+}
+
+/// Whether `record`'s artifact is a cloud VM image, which automatic
+/// selection never picks (CVA-AREQ1). A record whose artifact metadata does
+/// not parse is not one; the launch paths report that metadata themselves.
+fn record_is_cloud_vm_image(record: &StartingPointRecord) -> bool {
+    matches!(
+        starting_point_record_artifact(record),
+        Ok(Some(artifact)) if artifact.kind == StartingPointArtifactKind::CloudVmImage
+    )
 }
 
 fn starting_point_record_artifact(
