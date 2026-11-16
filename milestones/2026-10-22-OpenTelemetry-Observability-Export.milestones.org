@@ -318,7 +318,7 @@
       bytes land on the commands they close. The headless passthrough recorder
       declines snapshot-service notifications (its snapshots come from its own
       snapshot-moment channel, which carries no usage), so its command spans never
-      carry =ah.snapshot.reclaimable_bytes=. Snapshot names in the bridge are now
+      carry =ah.snapshot.reclaimable_bytes= (tracked by =issues/2026-11-16-a-rest-launched-sessions-command-spans-never-carry-reclaimable-snapshot-bytes.org=). Snapshot names in the bridge are now
       strings (=CommandSnapshotAssociation= ids). Tests:
       =event_fusion::otel_verification::snapshot_service_usage_reaches_the_command_span_over_recorder_ipc=,
       =ipc::tests::snapshot_taken_carries_usage_and_legacy_snapshots_still_parse=,
@@ -571,7 +571,8 @@
     - Known limitations: the loop driver's coordinator, reviewer and supervisor
       launches carry no =AH_TELEMETRY_SESSION= (only its implementation sessions,
       role =implementer=); a foreground =ah <agent>= started from a shell exports
-      only the recorder's own attributes; status files are pruned (24 h) only when
+      only the recorder's own attributes (tracked by =issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org= and
+      =issues/2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org=); status files are pruned (24 h) only when
       =ah telemetry status= reads the directory. At M4 a repository's
       =.agents/config.toml= still configured export for its own sessions —
       endpoint, content switches and the =*_env= / =*_file= / =headers_env=
@@ -736,7 +737,7 @@
       =[telemetry.otel]= table (one cached exporter per distinct table, component
       =ah-server=), never the daemon's host table; nothing for a root without an
       enabled valid table. The loop driver emits none (it propagates no trace
-      context and runs no exporter). A root still running when the daemon stops
+      context and runs no exporter; tracked by =issues/2026-11-16-the-loop-driver-emits-no-campaign-span-and-tags-only-its-implementation-sessions.org=). A root still running when the daemon stops
       is not emitted by the next daemon.
     - End-to-end verification (=crates/ah-rest-server/tests/verification.rs=):
       the real server and executor, =POST /api/v1/tasks= for a Manager
@@ -762,7 +763,8 @@
       and loop driver get =AH_SDK_TOKEN= / =AH_SDK_BASE_URL=), so the test
       mints the Manager's with =manager_sdk_environment_for_session_launch=
       once the task exists and hands it over in a file the command sources
-      (=M5_SDK_ENV=). Residual egress gap: the capture's local MITM tunnels a
+      (=M5_SDK_ENV=; the missing product path is tracked by
+      =issues/2026-11-16-no-product-path-gives-a-rest-launched-agent-session-sdk-access.org=). Residual egress gap: the capture's local MITM tunnels a
       =CONNECT= to a host it has no route for, so a host outside the test's
       list would be reached by Codex. Asserted: one
       trace (the Manager-derived =trace_id=); =ah.campaign= root ->
@@ -1289,7 +1291,8 @@
       (=MacosProgressSampler=) has CPU and combined I/O bytes but no
       process-tree walk and no read/write split, which =ah.session.io.bytes=
       needs per =ah.io.direction=, so the spec scopes the sampler to Linux:
-      macOS and Windows sessions export neither metric.
+      macOS and Windows sessions export neither metric (tracked by
+      =issues/2026-11-16-the-session-resource-sampler-runs-only-on-linux.org=).
 
 *** Key Source Files
     - =crates/ah-recorder/src/resource_sampler.rs= — the session resource sampler, its Linux reader and accumulator

@@ -185,6 +185,11 @@ interface AutomationRpcTestState {
   paintFrameQueue: MockPaintFrame[];
   executeJavaScriptCalls: string[];
   textProbeResults: boolean[];
+  /** What the page's isolated-world probes answer, in order. */
+  isolatedWorldResults: unknown[];
+  isolatedWorldCalls: string[];
+  /** The URLs of the page's frames (`mainFrame.framesInSubtree`). */
+  frameUrls: string[];
   launchPersistentContextCalls: unknown[][];
   // When set, the Playwright mock launches this fake browser (forwarding-setup tests).
   setupLaunch?: (...args: unknown[]) => Promise<unknown>;
@@ -252,6 +257,9 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     paintFrameQueue: [],
     executeJavaScriptCalls: [],
     textProbeResults: [],
+    isolatedWorldResults: [],
+    isolatedWorldCalls: [],
+    frameUrls: [],
     launchPersistentContextCalls: [],
     consoleMessages: [],
     sandboxWindows: [],
@@ -476,6 +484,16 @@ export class BrowserWindow {
         return undefined;
       },
       getURL: () => this.loadedUrls.at(-1) || 'about:blank',
+      isDestroyed: () => this.closed,
+      executeJavaScriptInIsolatedWorld: async (_worldId, scripts) => {
+        state().isolatedWorldCalls.push(scripts.map(script => String(script.code)).join('\\n'));
+        return state().isolatedWorldResults.shift();
+      },
+      mainFrame: {
+        get framesInSubtree() {
+          return state().frameUrls.map(url => ({ url }));
+        },
+      },
       stop: () => {
         this.stopCount += 1;
       },
@@ -3210,6 +3228,167 @@ test.describe('modern browser automation path', () => {
       expect(state.sandboxWindows).toHaveLength(1);
       expect(state.sandboxWindows[0].destroyed).toBe(true);
       expect(state.sandboxWindows[0].loadedUrls[0]).toMatch(/^data:text\/html/);
+    });
+  });
+
+  test('ah.solveCaptcha validates its options and, with no solver to ask, hands the page to the person', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      try {
+        // No `hostRequests`: the calling ah answers neither solveCaptcha nor
+        // requestHumanAttention, so the fallback handoff is unavailable.
+        const outcome = await runSandboxedScript(
+          server,
+          'solve-captcha-profile',
+          `const code = async f => { try { await f(); return 'resolved'; } catch (e) { return e.code ?? 'no code: ' + e.message; } };
+           return {
+             notObject: await code(() => ah.solveCaptcha('x')),
+             badType: await code(() => ah.solveCaptcha({ type: 'audio' })),
+             imageless: await code(() => ah.solveCaptcha({ type: 'image' })),
+             scriptImage: await code(() => ah.solveCaptcha({ type: 'image', image_selector: '#c', image_base64: 'AAAA' })),
+             keyless: await code(() => ah.solveCaptcha({ type: 'token' })),
+             shortKey: await code(() => ah.solveCaptcha({ site_key: 'k' })),
+             longKey: await code(() => ah.solveCaptcha({ site_key: 'k'.repeat(513) })),
+             noSolver: await code(() => ah.solveCaptcha({ type: 'token', site_key: 'key-on-the-page' })),
+           };`,
+          1750,
+        );
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.result).toEqual({
+          notObject: 'INVALID_ARGUMENT',
+          badType: 'INVALID_ARGUMENT',
+          imageless: 'INVALID_ARGUMENT',
+          scriptImage: 'INVALID_ARGUMENT',
+          keyless: 'INVALID_ARGUMENT',
+          shortKey: 'INVALID_ARGUMENT',
+          longKey: 'INVALID_ARGUMENT',
+          noSolver: 'HANDOFF_UNAVAILABLE',
+        });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'captcha_handoff', text: 'solver_unavailable' }),
+          ]),
+        );
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // Issue 2026-11-16 (a captcha solve checked against the page's site but
+  // with a widget the script names): what reaches the solver is bound to
+  // the page. A site key the page does not carry, or an image the host
+  // cannot read from the page, goes to the person without asking the
+  // solver; the image sent is the one the host read; and a solution for a
+  // page that left its site meanwhile is not handed back.
+  test('ah.solveCaptcha sends the solver only what is on the page, and only for the page asked', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer() as unknown as Record<string, unknown>;
+      const asked: Array<Record<string, unknown>> = [];
+      let onAsk: () => void = () => undefined;
+      server.sendHostRequest = async (_id: string, method: string, params: unknown) => {
+        expect(method).toBe('solveCaptcha');
+        asked.push(params as Record<string, unknown>);
+        onAsk();
+        return { solved: true, solution: 'the-solution' };
+      };
+      try {
+        const profilePath = testProfilePath('solve-captcha-bound');
+        const open = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            {
+              profile: profilePath,
+              options: { startUrl: 'about:blank', headless: true, timeout: 300000 },
+            },
+            1900,
+          ),
+          1900,
+        );
+        const page = state.browserWindows[0];
+        page.loadedUrls.push('https://shop.example.invalid/item');
+        state.frameUrls = ['https://widget.example.invalid/anchor?k=frame-site-key-1&co=x'];
+        const run = async (id: number, script: string) => {
+          const response = rpcResponse(
+            await invokeRpc(
+              server,
+              'sessionEvalScript',
+              {
+                instance_id: open.result,
+                profile: { name: 'solve-captcha-bound', root: profilePath },
+                script,
+                options: { timeoutMs: 2000, hostRequests: ['solveCaptcha'] },
+              },
+              id,
+            ),
+            id,
+          );
+          return response.result as { result: unknown; error?: unknown; events?: unknown[] };
+        };
+        const attempt = (opts: string) =>
+          `try { return await ah.solveCaptcha(${opts}); } catch (e) { return { code: e.code ?? String(e.message ?? e) }; }`;
+
+        // A key in a widget frame's URL, and one in the page's DOM, go to the
+        // solver with the top-level page's URL.
+        let outcome = await run(1902, attempt(`{ site_key: 'frame-site-key-1' }`));
+        expect(outcome.error, JSON.stringify(outcome)).toBeUndefined();
+        expect(outcome.result).toEqual({ via: 'solver', solution: 'the-solution' });
+        expect(asked.at(-1)).toMatchObject({
+          type: 'token',
+          site_key: 'frame-site-key-1',
+          pageUrl: 'https://shop.example.invalid/item',
+        });
+        state.isolatedWorldResults.push(true);
+        outcome = await run(1904, attempt(`{ site_key: 'dom-site-key-22' }`));
+        expect(outcome.result).toEqual({ via: 'solver', solution: 'the-solution' });
+        expect(state.isolatedWorldCalls.at(-1)).toContain('"dom-site-key-22"');
+
+        // A key the page does not carry: the person, the solver not asked.
+        const before = asked.length;
+        state.isolatedWorldResults.push(false);
+        outcome = await run(1906, attempt(`{ site_key: 'another-sites-key' }`));
+        expect(outcome.result).toEqual({ code: 'HANDOFF_UNAVAILABLE' });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'captcha_handoff', text: 'site_key_not_on_page' }),
+          ]),
+        );
+        expect(asked.length).toBe(before);
+
+        // An image: the one the host read from the page element, never the
+        // script's; an element it cannot read goes to the person.
+        state.isolatedWorldResults.push({ data: 'UElYRUxT' });
+        outcome = await run(1908, attempt(`{ type: 'image', image_selector: '#captcha-img' }`));
+        expect(outcome.result).toEqual({ via: 'solver', solution: 'the-solution' });
+        expect(asked.at(-1)).toMatchObject({ type: 'image', image_base64: 'UElYRUxT' });
+        expect(state.isolatedWorldCalls.at(-1)).toContain('"#captcha-img"');
+        state.isolatedWorldResults.push({
+          error: 'the page may not read the image (cross-origin)',
+        });
+        outcome = await run(1910, attempt(`{ type: 'image', image_selector: '#elsewhere' }`));
+        expect(outcome.result).toEqual({ code: 'HANDOFF_UNAVAILABLE' });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'captcha_handoff', text: 'image_not_on_page' }),
+          ]),
+        );
+
+        // The page leaves the site while the solver works: no solution.
+        onAsk = () => {
+          page.loadedUrls.push('https://other.example.invalid/');
+        };
+        outcome = await run(1912, attempt(`{ site_key: 'frame-site-key-1' }`));
+        expect(outcome.result).toEqual({ code: 'HANDOFF_UNAVAILABLE' });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'captcha_handoff', text: 'page_changed' }),
+          ]),
+        );
+        expect(JSON.stringify(outcome)).not.toContain('the-solution');
+      } finally {
+        await shutdownServer(server);
+      }
     });
   });
 

@@ -32,6 +32,7 @@ pub mod branch;
 pub mod branch_context;
 pub mod breakage_reports_cmd;
 pub mod browser;
+pub mod browser_captcha;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
 pub mod browser_handoff;

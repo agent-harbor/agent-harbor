@@ -584,3 +584,27 @@
   - A release dry run in which the three Linux arm64 jobs pass. If they still
     fail, BPP-M2j's diagnostic names the cause.
   - Then remove BPP-M2j's diagnostic, its contract and its ci.yml step.
+
+* 2026-11-16: dry runs 43873969697 and 43882771512 after the 20 GiB decision
+
+  Release dry run 43771904139 (agents @ 0b96a40d5) had failed the aarch64
+  portable build at evaluation (=agentharborfs-fuse-musl= and three more musl
+  packages were x86_64-only), the Electron arm64 build with =rustc= signal 9
+  on =ah_rest_server=, and the arm64 Docker build with exit 137 (the job's own
+  diagnostic: 11925 MiB, no swap, =oom_kill 1=).
+
+  - The musl packages now build for their own architecture
+    (=nix/packages.nix=, =muslRustTarget=), pinned by
+    =tests/portable-linux-aarch64-eval-test=.
+  - With =CARGO_BUILD_JOBS=1= and =--max-jobs 1 --cores 1= the Electron
+    arm64 =rustc= for =ah_rest_server= was still killed (run 43873969697): one
+    crate at the release profile's =codegen-units = 1= needs more than the
+    guest has. The arm64 jobs now also build with 16 codegen units
+    (=CARGO_PROFILE_RELEASE_CODEGEN_UNITS= in the Electron job,
+    =nix/workspace-rust-platform.nix= for the Nix builds), which let the
+    aarch64 portable job build all five packages (run 43882771512). Swap was
+    not added, per the 2026-11-15 decision. Both caps can be removed once the
+    20 GiB guests of infra#2349 are the norm; =tests/arm64_release_
+    parallelism_contract.py= pins them until then.
+  - The next failure is a different defect: the guests have no Docker (see
+    [[file:2026-11-16-the-linux-arm64-release-guests-have-no-docker-so-the-portable-verification-and-docker-image-steps-cannot-run.org][the Linux arm64 release guests have no Docker]]).
