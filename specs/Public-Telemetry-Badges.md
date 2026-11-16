@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-11-15
+last_updated: 2026-11-16
 ---
 
 # Public Telemetry Badges
@@ -357,6 +357,16 @@ or `/finalize`:
      5 minutes old) or legacy `X-Gitlab-Token` (the hook's secret token), each compared in
      constant time. A missing or wrong signature is refused with `401` and writes nothing; a body
      over 2 MiB is refused with `413` before the handler runs.
+     On the real-hosted plane the installs are stored in the PostgreSQL relation
+     `chat_org_installs` under the forced tenant floor
+     ([External-Conversation-Routing.md](External-Conversation-Routing.md#hosted-storage)), and
+     no delivery reaches the confirmation there: a multi-tenant server's tenant middleware answers
+     the route `401` before its handler (the route is not tenant-exempt), and the handler's
+     resolution by the URL secret alone, which names no organization, is refused by the hosted
+     install store. How the route is admitted and resolves its install on that plane is an open
+     decision
+     ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#open-decisions)); once it does, the
+     confirmation runs on the badge service pool, which the real-hosted server already opens.
    - **Repository.** Every remote the payload names for the request's repository (GitHub
      `repository.clone_url`, `ssh_url`, `html_url`, `git_url`, the base repository; GitLab
      `project.git_http_url`, `git_ssh_url`, `web_url`, the target project) is canonicalized as
