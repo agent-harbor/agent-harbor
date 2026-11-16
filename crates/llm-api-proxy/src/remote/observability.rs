@@ -28,6 +28,7 @@ use serde::Serialize;
 
 use crate::account_limits::IngestSnapshot;
 use crate::admin::{MetricKind, PrometheusText, Sample, flag};
+use crate::cold_cache_loss::ColdCacheLossSnapshot;
 use crate::mitm::MitmCapture;
 
 /// What the listener counts of the requests it serves.
@@ -250,6 +251,11 @@ pub struct RemoteStatus {
     /// The server verifier's last good answers (decision Q117); `None`
     /// (`null`) with a file verifier.
     pub verifier: Option<super::auth::VerifierStatus>,
+    /// Cold Cache Loss counters (LOSS-AREQ3, milestone LSM4). Empty unless the
+    /// process that renders the exposition fed them from its account cache
+    /// ledger ([`RemoteStatus::with_cold_cache_loss`]).
+    #[serde(skip_serializing_if = "ColdCacheLossSnapshot::is_empty")]
+    pub cold_cache_loss: ColdCacheLossSnapshot,
     /// The unspent-limits-loss counters (LOSS-AREQ1, milestone LSM2); not part
     /// of the status document, only of the metrics exposition.
     #[serde(skip)]
@@ -671,9 +677,68 @@ impl RemoteStatus {
             },
             ingest: accounts.book.ingest_snapshot(),
             verifier: sources.verifier.clone(),
+            cold_cache_loss: ColdCacheLossSnapshot::default(),
             loss,
         }
     }
+}
+
+// --- Cold Cache Loss (LSM4): kept apart from the other exporters' code. ---
+
+impl RemoteStatus {
+    /// This status carrying the cold-cache counters `snapshot` holds.
+    pub fn with_cold_cache_loss(mut self, snapshot: ColdCacheLossSnapshot) -> Self {
+        self.cold_cache_loss = snapshot;
+        self
+    }
+}
+
+/// Render the cold-cache loss counters (LOSS-AREQ3).
+///
+/// Labels are `agent`, `account` and `cause` only; the model enters through
+/// the price-ratio table in [`crate::cold_cache_loss`], never as a label.
+///
+/// Writes nothing while no cold turn has been counted: a process that has no
+/// account cache ledger (today `serve-remote`) must keep its exposition
+/// byte-identical, and `tests/admin_surface.rs` pins the exact set of families
+/// it describes.
+pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLossSnapshot) {
+    if snapshot.is_empty() {
+        return;
+    }
+    let labels = |series: &crate::cold_cache_loss::ColdCacheSeries| {
+        vec![
+            ("agent", series.agent.clone()),
+            ("account", series.account.clone()),
+            ("cause", series.cause.as_str().to_string()),
+        ]
+    };
+    text.family(
+        "cold_cache_turns_total",
+        MetricKind::Counter,
+        "Completed turns that rewrote a prompt cache a cache read would have served, by cause \
+         (gap, account_switch, unknown).",
+        snapshot.series.iter().map(|series| (labels(series), series.turns as f64)),
+    );
+    text.family(
+        "cold_cache_write_tokens_total",
+        MetricKind::Counter,
+        "Prompt-cache tokens written by cold-cache turns, by cause.",
+        snapshot
+            .series
+            .iter()
+            .map(|series| (labels(series), series.write_tokens as f64)),
+    );
+    text.family(
+        "cold_cache_loss_input_token_equivalents_total",
+        MetricKind::Counter,
+        "Prefix cost paid by cold-cache turns minus the cost of a cache read of the same prefix, \
+         in input-token equivalents (read 0.1, 5-minute write 1.25, 1-hour write 2.0), by cause.",
+        snapshot
+            .series
+            .iter()
+            .map(|series| (labels(series), series.loss_input_token_equivalents)),
+    );
 }
 
 /// The body of the public liveness answer: the status and the CA's public
@@ -743,6 +808,7 @@ pub fn render_traffic(text: &mut PrometheusText, traffic: &TrafficStatus) {
 pub fn render_metrics(status: &RemoteStatus) -> String {
     let mut text = PrometheusText::new();
     render_traffic(&mut text, &status.traffic);
+    render_cold_cache_loss(&mut text, &status.cold_cache_loss);
 
     let account_labels = |account: &AccountStatus| {
         vec![
@@ -1034,6 +1100,7 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
     );
 
     super::loss_metrics::render_loss(&mut text, &status.loss);
+    super::loss_metrics::render_at_risk(&mut text, &status.accounts, status.generated_at_ms);
 
     text.single(
         "ca_not_after_timestamp_seconds",
@@ -1059,6 +1126,7 @@ mod tests {
                 commit: "abc1234".to_string(),
             },
             generated_at_ms: 1,
+            cold_cache_loss: ColdCacheLossSnapshot::default(),
             ca: CaStatus {
                 sha256: "ab".repeat(32),
                 not_after,

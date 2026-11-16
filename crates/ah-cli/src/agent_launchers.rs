@@ -864,13 +864,9 @@ pub(crate) fn request_capture_origins(routes: &[String]) -> Vec<SocketAddr> {
 }
 
 pub(crate) fn request_capture_out_dir(agent: AgentSoftware, session_id: &str) -> PathBuf {
-    std::env::var_os("AH_REQUEST_CAPTURE_OUT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // Shared with the relay, which makes it owner-only from the root down
-            // (decision Q115).
-            llm_api_proxy::capture_dir::default_out_dir(agent.cli_arg(), session_id)
-        })
+    // Shared with the relay, which makes it owner-only from the root down
+    // (decision Q115).
+    llm_api_proxy::capture_dir::session_out_dir(agent.cli_arg(), session_id)
 }
 
 fn request_capture_notification_socket(session_id: &str) -> PathBuf {
@@ -927,6 +923,149 @@ fn recording_notification_socket(session_id: &str) -> String {
     })
 }
 
+/// The shield's value lists. Their variables hold the raw values to mask from the
+/// agent, so `ah` takes them out of its environment before anything of the agent
+/// starts ([`withhold_shield_values_from_the_environment`]) and keeps them here.
+static WITHHELD_SHIELD_VALUES: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The variables that hold what the shield must mask.
+pub(crate) const SHIELD_VALUE_VARS: [&str; 3] =
+    ["AH_SHIELD_SECRET", "AH_SHIELD_FROM", "AH_SHIELD_ENV"];
+
+/// The value of the shield variable `var` (one of [`SHIELD_VALUE_VARS`]): the
+/// value withheld from the environment by [`withhold_shield_value`] when there
+/// is one, else the environment's. The proxy's launch flags read the values
+/// through this, so withholding them from the agent does not take them from
+/// the proxy.
+fn shield_values(var: &str) -> Option<String> {
+    let withheld = WITHHELD_SHIELD_VALUES.lock().unwrap_or_else(|poison| poison.into_inner());
+    withheld
+        .iter()
+        .find(|(name, _)| name == var)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var(var).ok())
+}
+
+/// Keep `value` for the proxy's flags, out of this process's environment.
+pub(crate) fn withhold_shield_value(var: &str, value: String) {
+    let mut withheld = WITHHELD_SHIELD_VALUES.lock().unwrap_or_else(|poison| poison.into_inner());
+    withheld.retain(|(name, _)| name != var);
+    withheld.push((var.to_string(), value));
+}
+
+/// Move the shield's value lists out of the environment, so the agent and what it
+/// runs inherit none of them; the proxy still gets them as its flags.
+pub(crate) fn withhold_shield_values_from_the_environment() {
+    for var in SHIELD_VALUE_VARS {
+        if let Ok(value) = std::env::var(var) {
+            withhold_shield_value(var, value);
+        }
+        std::env::remove_var(var);
+    }
+}
+
+/// A secrets file written for the proxy's `--shield-secrets-file`
+/// ([`write_shield_secrets_file`]), removed with its private directory when
+/// this guard is dropped. The proxy normally takes the file as it starts
+/// (`llm_api_proxy::secret_shielding::take_secrets_file`), so the removal is
+/// then a no-op; the guard is what removes the file when the launch fails
+/// before the proxy takes it: a later launch step returns an error, the proxy
+/// cannot be spawned or `exec`ed, or it exits before taking the file. The
+/// launch keeps the guard until its proxy has exited, or `exec`s the proxy in
+/// its place, which replaces this process and so hands the file over.
+#[must_use = "dropping the guard removes the secrets file before the proxy can take it"]
+#[derive(Debug)]
+pub(crate) struct ShieldSecretsFile {
+    path: PathBuf,
+}
+
+impl ShieldSecretsFile {
+    /// The file's path, as the proxy's `--shield-secrets-file` takes it.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stop removing the file: something else now owns it, and removes it.
+    #[cfg(test)]
+    pub(crate) fn hand_over(self) -> PathBuf {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.path.clone()
+    }
+
+    /// Remove the file and its directory, which is what dropping the guard does,
+    /// returning the failure the drop can only log.
+    pub(crate) fn remove(self) -> std::io::Result<()> {
+        let this = std::mem::ManuallyDrop::new(self);
+        remove_shield_secrets_file(&this.path)
+    }
+}
+
+/// Remove the shield's secrets file of a launch that is about to end with
+/// `process::exit`, which skips every `Drop`: the guard's own removal would not
+/// run, and a proxy that ended before taking the file would leave it on disk.
+/// Every spawn-wait-exit path calls this after its command has exited, before
+/// it exits, so the removal is written once.
+pub(crate) fn remove_before_exit(file: Option<ShieldSecretsFile>) {
+    if let Some(file) = file {
+        if let Err(error) = file.remove() {
+            tracing::error!(%error, "the shield's secrets file is left behind");
+        }
+    }
+}
+
+impl Drop for ShieldSecretsFile {
+    fn drop(&mut self) {
+        if let Err(error) = remove_shield_secrets_file(&self.path) {
+            tracing::error!(%error, "the shield's secrets file is left behind");
+        }
+    }
+}
+
+/// Remove `path` and its directory, which [`write_shield_secrets_file`] made for
+/// it alone. What is already gone (the proxy took it) is not an error.
+fn remove_shield_secrets_file(path: &Path) -> std::io::Result<()> {
+    let gone_is_fine = |result: std::io::Result<()>, at: &Path| match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+            error.kind(),
+            format!("could not remove {}: {error}", at.display()),
+        )),
+        _ => Ok(()),
+    };
+    gone_is_fine(std::fs::remove_file(path), path)?;
+    match path.parent() {
+        Some(dir) => gone_is_fine(std::fs::remove_dir(dir), dir),
+        None => Ok(()),
+    }
+}
+
+/// Write `values` for the proxy's `--shield-secrets-file`: a JSON array in a fresh
+/// directory only this user can enter, mode 0600. The proxy reads it once and
+/// removes it with the directory
+/// (`llm_api_proxy::secret_shielding::take_secrets_file`), and the returned
+/// guard removes both if the launch fails before that. A failure while writing
+/// leaves nothing behind either.
+pub(crate) fn write_shield_secrets_file(values: &[String]) -> std::io::Result<ShieldSecretsFile> {
+    // The directory is owned by a `TempDir` until the file is complete, so an
+    // error below removes it with whatever was written into it.
+    let dir = tempfile::Builder::new().prefix("ah-shield-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    let path = dir.path().join("secrets.json");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path)?;
+    std::io::Write::write_all(&mut file, serde_json::to_string(values)?.as_bytes())?;
+    drop(file);
+    let _ = dir.keep();
+    Ok(ShieldSecretsFile { path })
+}
+
 /// Outbound Secret Shielding launch flags for the `raw-tls-mitm-launch`
 /// subcommand, derived from the `AH_SECRET_SHIELD_*` environment the recorder
 /// session exports when secret-shielding is configured (`mode != off`). When
@@ -959,7 +1098,14 @@ fn recording_notification_socket(session_id: &str) -> String {
 ///   shielding-`off` path below where this function returns early. The flag is an
 ///   explicit declaration on top of that, so the launch record says which class
 ///   was intended rather than leaving it to be inferred from the environment.
-fn secret_shielding_launch_args() -> Vec<String> {
+///
+/// # The values to mask
+///
+/// The values of `AH_SHIELD_SECRET` go in a secrets file
+/// ([`write_shield_secrets_file`]), never on the proxy's command line, where any
+/// process of this user could read them. The returned guard is that file: the
+/// caller keeps it until the proxy has taken it (see [`ShieldSecretsFile`]).
+fn secret_shielding_launch_args() -> (Vec<String>, Option<ShieldSecretsFile>) {
     let mode = std::env::var("AH_SECRET_SHIELD_MODE")
         .ok()
         .map(|m| m.trim().to_ascii_lowercase())
@@ -968,7 +1114,7 @@ fn secret_shielding_launch_args() -> Vec<String> {
         Some("on") => "on",
         Some("strict") => "strict",
         // off / unset / unrecognized → shielding inactive.
-        _ => return Vec::new(),
+        _ => return (Vec::new(), None),
     };
 
     let mut args = vec!["--secret-shield-mode".to_string(), mode.to_string()];
@@ -990,12 +1136,34 @@ fn secret_shielding_launch_args() -> Vec<String> {
         // trusted spelling is never emitted.
         ah_config_types::session_trust::ThirdPartyGrantPresence::Absent => {}
     }
+    // The values to mask go in a file the proxy reads and removes, never on its
+    // command line, where any process of this user could read them.
+    let mut secrets_file = None;
+    if let Some(raw) = shield_values("AH_SHIELD_SECRET") {
+        let values: Vec<String> =
+            raw.split('\u{1f}').filter(|e| !e.is_empty()).map(str::to_string).collect();
+        if !values.is_empty() {
+            match write_shield_secrets_file(&values) {
+                Ok(file) => {
+                    args.push("--shield-secrets-file".to_string());
+                    args.push(file.path().to_string_lossy().into_owned());
+                    secrets_file = Some(file);
+                }
+                // Masking fails closed: the proxy is told a file that does not
+                // exist, so it refuses to start rather than run without it.
+                Err(error) => {
+                    tracing::error!(%error, "could not write the shield's secrets file");
+                    args.push("--shield-secrets-file".to_string());
+                    args.push("/nonexistent/ah-shield-secrets-unwritable".to_string());
+                }
+            }
+        }
+    }
     for (var, flag) in [
-        ("AH_SHIELD_SECRET", "--shield-secret"),
         ("AH_SHIELD_FROM", "--shield-from"),
         ("AH_SHIELD_ENV", "--shield-env"),
     ] {
-        if let Ok(raw) = std::env::var(var) {
+        if let Some(raw) = shield_values(var) {
             for entry in raw.split('\u{1f}').filter(|e| !e.is_empty()) {
                 args.push(flag.to_string());
                 args.push(entry.to_string());
@@ -1015,7 +1183,7 @@ fn secret_shielding_launch_args() -> Vec<String> {
     {
         args.push("--shield-patterns".to_string());
     }
-    args
+    (args, secrets_file)
 }
 
 /// The capture proxy's flags for `[monitoring] record-llm-traffic-in-ahr` and
@@ -1833,6 +2001,31 @@ pub(crate) enum CodexCaptureAuth {
     ScenarioKey,
 }
 
+/// The capture wrapper [`wrap_command_with_transparent_request_capture_backend`]
+/// builds: the proxy to run, its arguments (ending in `-- <agent command>`), the
+/// endpoint its notifications leave through (the socket it binds, else the sink
+/// it connects to, else empty), and the secrets file its arguments name, if
+/// any, which the launch keeps until the proxy has taken it.
+#[derive(Debug)]
+pub(crate) struct TransparentCaptureWrapper {
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) notification_endpoint: String,
+    pub(crate) shield_secrets_file: Option<ShieldSecretsFile>,
+}
+
+impl TransparentCaptureWrapper {
+    /// The program, arguments and notification endpoint, handing the secrets file (if any) over
+    /// to the caller's test, which reads and removes it as the proxy would.
+    #[cfg(test)]
+    fn into_parts(self) -> (String, Vec<String>, String) {
+        if let Some(file) = self.shield_secrets_file {
+            file.hand_over();
+        }
+        (self.program, self.args, self.notification_endpoint)
+    }
+}
+
 /// [`wrap_command_with_transparent_request_capture_backend`] with no backend
 /// override and [`CodexCaptureAuth::ScenarioKey`], the shape most wrapper
 /// tests check. Production calls the full form, which `ah agent start` needs
@@ -1855,6 +2048,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         CodexCaptureAuth::ScenarioKey,
         WrapperSandbox::None,
     )
+    .map(TransparentCaptureWrapper::into_parts)
 }
 
 /// The sandbox a wrapper that runs the agent (the capture wrapper, or the
@@ -2141,7 +2335,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     backend_override: Option<&str>,
     codex_auth: CodexCaptureAuth,
     sandbox: WrapperSandbox,
-) -> Option<(String, Vec<String>, String)> {
+) -> Option<TransparentCaptureWrapper> {
     // Whether to wrap at all is decided by the caller, through the one shared
     // predicate (`ah_agents::request_capture::transparent_request_capture_enabled`,
     // asked by `AgentStartArgs::request_capture_should_wrap_agent`). This
@@ -2526,7 +2720,8 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // Outbound Secret Shielding (M1 request + M2 response): thread the resolved
     // secret-shielding launch flags into the proxy so a real session activates
     // the transform end-to-end when `mode != off`.
-    wrapper_args.extend(secret_shielding_launch_args());
+    let (shield_args, shield_secrets_file) = secret_shielding_launch_args();
+    wrapper_args.extend(shield_args);
     wrapper_args.push("--".to_string());
     wrapper_args.push(command);
     wrapper_args.extend(args);
@@ -2538,7 +2733,12 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         .or(notification_sink)
         .map(|endpoint| endpoint.to_string_lossy().to_string())
         .unwrap_or_default();
-    Some((proxy_bin, wrapper_args, notification_endpoint))
+    Some(TransparentCaptureWrapper {
+        program: proxy_bin,
+        args: wrapper_args,
+        notification_endpoint,
+        shield_secrets_file,
+    })
 }
 
 /// What an agent-screen collection (Account Limits Dashboard AL19) needs to
@@ -2684,6 +2884,27 @@ pub(crate) fn with_monitor_bootstrap_args(
         ],
     );
     wrapper_args
+}
+
+/// Add the Manager's feed stage spec (FM-AREQ36) to a transparent-capture
+/// wrapper command line, as `--manager-feed <json>` before the `--` that starts
+/// the child command.
+///
+/// Unlike [`with_monitor_bootstrap_args`] this fails closed: a command line
+/// with nowhere to put the spec is an error, because a baseline launched
+/// without its stage would make model turns.
+pub(crate) fn with_manager_feed_args(
+    mut wrapper_args: Vec<String>,
+    spec: &ah_domain_types::manager_feed::ManagerFeedSpec,
+) -> anyhow::Result<Vec<String>> {
+    let separator = wrapper_args.iter().position(|arg| arg == "--").ok_or_else(|| {
+        anyhow::anyhow!(
+            "the capture wrapper command has no child command to give the Manager feed spec to"
+        )
+    })?;
+    let json = serde_json::to_string(spec)?;
+    wrapper_args.splice(separator..separator, ["--manager-feed".to_string(), json]);
+    Ok(wrapper_args)
 }
 
 /// Add the session's Active Proxy note (Agent Notification Channel M5) to a
@@ -3720,7 +3941,13 @@ impl AgentLaunch {
             .as_ref(),
             &session_id,
             capture_account.as_deref(),
-            crate::agent::remote_llm_proxy::continued_native_session(agent, &self.extra_args),
+            crate::agent::remote_llm_proxy::RecordedContinuation {
+                continues_native_session: crate::agent::remote_llm_proxy::continued_native_session(
+                    agent,
+                    &self.extra_args,
+                ),
+                manager_feed: self.common.manager_feed.clone(),
+            },
         )
         .await?;
         let (llm_proxy, remote_usage) = match llm_proxy {
@@ -6572,7 +6799,8 @@ mod tests {
                 CodexCaptureAuth::ScenarioKey,
                 WrapperSandbox::LinuxNamespace,
             )
-            .expect("wrapper should be configured");
+            .expect("wrapper should be configured")
+            .into_parts();
         assert_ne!(
             sandboxed_socket, socket,
             "a sandboxed wrapper must not bind the recorder's socket"
@@ -6609,7 +6837,8 @@ mod tests {
                 CodexCaptureAuth::ScenarioKey,
                 WrapperSandbox::MacosSeatbelt,
             )
-            .expect("wrapper should be configured");
+            .expect("wrapper should be configured")
+            .into_parts();
         assert!(
             !seatbelt_args.iter().any(|arg| arg == "--notification-socket"),
             "a Seatbelt-sandboxed wrapper binds no notification socket: {seatbelt_args:?}"
@@ -6659,7 +6888,8 @@ mod tests {
             CodexCaptureAuth::ScenarioKey,
             WrapperSandbox::MacosSeatbelt,
         )
-        .expect("the wrapper is still built");
+        .expect("the wrapper is still built")
+        .into_parts();
         assert!(
             !args
                 .iter()
@@ -6934,7 +7164,8 @@ mod tests {
             CodexCaptureAuth::Native,
             WrapperSandbox::None,
         )
-        .expect("wrapper should be configured");
+        .expect("wrapper should be configured")
+        .into_parts();
 
         let templates: Vec<&str> = args
             .windows(2)
@@ -7096,11 +7327,14 @@ mod tests {
             shield.windows(2).any(|p| p[0] == "--secret-shield-mode" && p[1] == "on"),
             "mode flag missing: {args:?}"
         );
+        assert_eq!(
+            handed_shield_values(&args),
+            vec!["supersecretvalue"],
+            "{args:?}"
+        );
         assert!(
-            shield
-                .windows(2)
-                .any(|p| p[0] == "--shield-secret" && p[1] == "supersecretvalue"),
-            "shield-secret flag missing: {args:?}"
+            !args.iter().any(|arg| arg.contains("supersecretvalue")),
+            "a value to mask is on the proxy's command line: {args:?}"
         );
         assert!(
             shield.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
@@ -7139,7 +7373,7 @@ mod tests {
         //    line.
         {
             let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", "1");
-            let args = secret_shielding_launch_args();
+            let (args, _secrets_file) = secret_shielding_launch_args();
             assert!(
                 args.windows(2).any(|p| p[0] == "--session-trust-class" && p[1] == strict),
                 "the strict trust class was not declared: {args:?}"
@@ -7150,7 +7384,7 @@ mod tests {
         //    trusted spelling.
         for absent in ["0", "false", "off", "no", ""] {
             let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", absent);
-            let args = secret_shielding_launch_args();
+            let (args, _secrets_file) = secret_shielding_launch_args();
             assert!(
                 !args.iter().any(|a| a == "--session-trust-class"),
                 "marker {absent:?} must emit no trust-class flag: {args:?}"
@@ -7162,7 +7396,7 @@ mod tests {
         }
         {
             let _grant = EnvGuard::unset("AH_THIRD_PARTY_GRANT");
-            let args = secret_shielding_launch_args();
+            let (args, _secrets_file) = secret_shielding_launch_args();
             assert!(
                 !args.iter().any(|a| a == "--session-trust-class"),
                 "{args:?}"
@@ -7178,12 +7412,53 @@ mod tests {
         // 3. The spellings the pre-M16 one-off read let through.
         for present in ["yes", "on", "enabled", "true", "2", "grant-7"] {
             let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", present);
-            let args = secret_shielding_launch_args();
+            let (args, _secrets_file) = secret_shielding_launch_args();
             assert!(
                 args.windows(2).any(|p| p[0] == "--session-trust-class" && p[1] == strict),
                 "marker {present:?} must be read as a grant in force: {args:?}"
             );
         }
+    }
+
+    /// The values the proxy is handed in its `--shield-secrets-file`, read and
+    /// removed as the proxy would.
+    fn handed_shield_values(args: &[String]) -> Vec<String> {
+        let path = args
+            .windows(2)
+            .find(|pair| pair[0] == "--shield-secrets-file")
+            .map(|pair| std::path::PathBuf::from(&pair[1]))
+            .expect("a secrets file is handed over");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{path:?}");
+        }
+        let values: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+        values
+    }
+
+    /// The values leave the environment, so no child inherits them, and still
+    /// reach the proxy, in its secrets file.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_shield_values_reach_the_proxy_and_leave_the_environment() {
+        let _mode = EnvGuard::set("AH_SECRET_SHIELD_MODE", "on");
+        let _secret = EnvGuard::set("AH_SHIELD_SECRET", "a-value");
+        withhold_shield_values_from_the_environment();
+        assert!(std::env::var_os("AH_SHIELD_SECRET").is_none());
+        let child = ah_process_output::ReliableOutput::reliable_output(
+            &mut std::process::Command::new("env"),
+        )
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&child.stdout).contains("a-value"));
+        let (args, _secrets_file) = secret_shielding_launch_args();
+        WITHHELD_SHIELD_VALUES.lock().unwrap().clear();
+        assert_eq!(handed_shield_values(&args), vec!["a-value"], "{args:?}");
+        assert!(!args.iter().any(|arg| arg.contains("a-value")), "{args:?}");
     }
 
     // `off`/unset mode emits no shielding flags (spec `off` mode).
@@ -7192,9 +7467,11 @@ mod tests {
     fn secret_shielding_launch_args_off_is_empty() {
         let _env = crate::test_env::EnvSnapshot::take();
         let _mode = EnvGuard::unset("AH_SECRET_SHIELD_MODE");
-        assert!(secret_shielding_launch_args().is_empty());
+        let (args, secrets_file) = secret_shielding_launch_args();
+        assert!(args.is_empty() && secrets_file.is_none());
         let _off = EnvGuard::set("AH_SECRET_SHIELD_MODE", "off");
-        assert!(secret_shielding_launch_args().is_empty());
+        let (args, secrets_file) = secret_shielding_launch_args();
+        assert!(args.is_empty() && secrets_file.is_none());
     }
 
     // M6 activation seam: a resolved `[secret-shielding]` config (mode/secrets/
@@ -7242,7 +7519,7 @@ mod tests {
         // Ensure no stale list vars from a prior test leak in.
         let _mode_present = EnvGuard::set("AH_SECRET_SHIELD_MODE", "strict");
 
-        let args = secret_shielding_launch_args();
+        let (args, _secrets_file) = secret_shielding_launch_args();
 
         // Mode threads through.
         assert!(
@@ -7251,9 +7528,9 @@ mod tests {
         );
         // The value with an embedded comma+space survives intact (unit-separator
         // encoding, not comma-split).
-        assert!(
-            args.windows(2)
-                .any(|p| p[0] == "--shield-secret" && p[1] == "super,secret value"),
+        assert_eq!(
+            handed_shield_values(&args),
+            vec!["super,secret value"],
             "shield-secret value mangled: {args:?}"
         );
         assert!(
@@ -8301,7 +8578,7 @@ from-env = ["DATABASE_URL"]
         // proving the start path's env is honored end-to-end.
         let _restore: Vec<EnvGuard> =
             exports.iter().map(|(k, v)| EnvGuard::set_owned(k.clone(), v.clone())).collect();
-        let args = secret_shielding_launch_args();
+        let (args, _secrets_file) = secret_shielding_launch_args();
         assert!(
             args.windows(2).any(|p| p[0] == "--secret-shield-mode" && p[1] == "strict"),
             "proxy mode flag missing: {args:?}"
@@ -8310,5 +8587,40 @@ from-env = ["DATABASE_URL"]
             args.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
             "proxy shield-env flag missing: {args:?}"
         );
+    }
+
+    /// The Manager feed spec goes to the capture wrapper before the child
+    /// command, and a wrapper command line with nowhere to put it is an error:
+    /// a baseline launched without its stage would make model turns.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_manager_feed_goes_to_the_wrapper_and_fails_closed_without_one() {
+        let spec = ah_domain_types::manager_feed::ManagerFeedSpec {
+            role: ah_domain_types::manager_feed::ManagerFeedRole::Baseline,
+            baseline_conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".into(),
+            state_dir: "/var/lib/ah/feed/conv".into(),
+            fork_margin_blocks: 5,
+            never_warm: false,
+        };
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "claude",
+            "--",
+            "--resume",
+            "x",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_manager_feed_args(args.clone(), &spec).expect("spliced");
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--manager-feed");
+        let parsed: ah_domain_types::manager_feed::ManagerFeedSpec =
+            serde_json::from_str(&spliced[4]).expect("JSON");
+        assert_eq!(parsed, spec);
+        assert_eq!(&spliced[5..], &args[3..], "the child command is untouched");
+        assert!(with_manager_feed_args(vec!["raw-tls-mitm-launch".into()], &spec).is_err());
     }
 }

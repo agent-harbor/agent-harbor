@@ -4724,6 +4724,14 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/sync/windows",
             get(handlers::account_limits::sync_account_limit_windows),
         )
+        // The exchange of account standing records (Account-Onboarding.md
+        // § Synchronised, milestone ASC2). `standings` names no account (an
+        // account id always holds `:`), so the static route and the
+        // `{account_id}` pattern never overlap.
+        .route(
+            "/account-limits/standings",
+            post(handlers::account_standings::exchange_account_standings),
+        )
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the
         // ingest's segment names no account (see the handler).

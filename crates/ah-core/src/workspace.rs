@@ -482,8 +482,16 @@ fn load_workspace_config(workspace_root: &Path) -> Result<WorkspaceConfig, Strin
         }
         Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
     };
-    toml::from_str(&content)
-        .map_err(|error| format!("{} is invalid: {}", path.display(), error.message()))
+    parse_workspace_config(&content)
+        .map_err(|message| format!("{} is invalid: {message}", path.display()))
+}
+
+/// Parse the text of a `.ah-workspace` declaration. Exposed so a reader that
+/// must not go through a path (the handle-relative template planner in
+/// `ah-workspace-template`) parses exactly what the detector parses. The error
+/// is the parser's message, without a file name.
+pub fn parse_workspace_config(content: &str) -> Result<WorkspaceConfig, String> {
+    toml::from_str(content).map_err(|error| error.message().to_string())
 }
 
 #[cfg(test)]

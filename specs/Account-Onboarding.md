@@ -337,6 +337,25 @@ the account's vault object, so every device and the hub read the same record
   `since` wins, and on equal `since` the non-`active` state wins (the safe direction). A device
   that cannot reach the hub applies the change locally, prints that it is not yet shared and exits
   with the code below; it syncs on the next contact.
+- **Where the record lives (OB9, decided while implementing ASC2, 2026-11-15).** In the registry it
+  is the account entry's `[accounts.standing]` table; absent means `active` with no source, and
+  the default record is never written, so a registry or vault object from before the record reads
+  unchanged. In the vault it is `account.standing` of the account entry
+  `acct_<name>_<agent>`, which any device may rewrite for the standing alone (as any device may
+  retire an account), so a device that holds no secret of the account still publishes it. The hub
+  is the account-limits sync server the device already names
+  (`credentials.account-limits.sync-server`); it stores the record in its database table
+  `account_standings` and exchanges records through `POST /api/v1/account-limits/standings`: the
+  device sends every non-default record it holds and receives every record the hub stores. Sending
+  every record on every contact (each `ah credentials sync` and each verb) is what makes a change
+  made while the hub was unreachable reach it at the next contact. Every place that meets two
+  copies (the registry reading the vault, a device sealing over the vault's copy, two concurrent
+  vault versions, the hub's row) applies one merge: the later `since`, on an equal `since` the
+  non-`active` state, and beyond that a fixed order over the remaining fields, so every copy
+  converges whatever the order. A write's `since` is the device clock, raised to one millisecond
+  after the record it replaces when that clock reads earlier, so a write always wins against the
+  record it replaced. A device whose configuration names no hub has nothing to share and does not
+  exit with `3`; its record still travels in the vault.
 - **Shown.** `ah accounts list|show` and `ah credentials list|status` print the state and its
   reason (`payment_expired since Nov 14, by operator: card expired`), `--json` adds `standing`
   (`state`, `detail`, `since_ms`, `source`, `actor`). An account whose state is not `active` is never

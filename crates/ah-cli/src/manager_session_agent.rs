@@ -88,6 +88,49 @@ pub fn layered_claim_lifetime(provenance: &Provenance) -> Result<Option<std::tim
         .map(|(_, ClaimLifetime(lifetime))| lifetime))
 }
 
+/// The environment variable that sets `manager.account`.
+pub const MANAGER_ACCOUNT_ENV_VAR: &str = "AH_MANAGER_ACCOUNT";
+
+const MANAGER_ACCOUNT_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_ACCOUNT_ENV_VAR,
+    env_key: "manager-account",
+    env_label: "Manager account",
+    file_key: "manager.account",
+    file_label: "[manager] account",
+    expected: "an account as --account names it",
+};
+
+/// A `manager.account` value: an account name, as `--account` takes it. A
+/// blank one is refused, since it would name no account and leave each launch
+/// of the Manager to pick its own, which is what the key exists to prevent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagerAccount(String);
+
+impl std::str::FromStr for ManagerAccount {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("a Manager account must name an account".to_string());
+        }
+        Ok(Self(name.to_string()))
+    }
+}
+
+/// `manager.account` as the precedence chain resolved it (the `--config`
+/// file, `AH_MANAGER_ACCOUNT`, then the repo-user, repo, user and system
+/// `[manager] account`): the account every launch of the Manager's sessions
+/// names, so a baseline and its forks share one provider prompt cache
+/// (`specs/Configuration.md` → `[manager]` Section). `None` when no layer sets
+/// it. A blank value, or one that is not a string, is an error naming its
+/// layer.
+pub fn layered_manager_account(provenance: &Provenance) -> Result<Option<String>> {
+    Ok(MANAGER_ACCOUNT_SETTING
+        .effective::<ManagerAccount>(provenance)?
+        .map(|(_, ManagerAccount(name))| name))
+}
+
 /// The two keys as the precedence chain resolved them, before the defaults.
 ///
 /// `flag_agent` and `flag_model` are `--manager-agent` and `--manager-model`
@@ -351,6 +394,75 @@ mod tests {
             minutes(20),
             "the environment beats the user file"
         );
+    }
+
+    /// The account's layers through the real loader: the user file's
+    /// `[manager]` body, and `AH_MANAGER_ACCOUNT`.
+    fn account(dir: &Path, user: &str, env: Option<&str>) -> Result<Option<String>> {
+        let paths = config_core::paths::Paths {
+            system: write(dir, "system", &body(None, None)),
+            user: write(dir, "user", user),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let _env = crate::test_env::EnvSnapshot::take();
+        match env {
+            Some(value) => unsafe { std::env::set_var(MANAGER_ACCOUNT_ENV_VAR, value) },
+            None => unsafe { std::env::remove_var(MANAGER_ACCOUNT_ENV_VAR) },
+        }
+        let resolved = config_core::load_all(&paths, None).expect("load layers");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "every layer must load with [manager] account: {:?}",
+            resolved.layer_errors
+        );
+        layered_manager_account(&resolved.provenance)
+    }
+
+    /// `manager.account` is read from the files and the environment, the
+    /// environment above the user file; unset, no account is named.
+    ///
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_the_manager_account_follows_the_precedence_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        assert_eq!(account(dir, &body(None, None), None).unwrap(), None);
+        assert_eq!(
+            account(dir, "[manager]\naccount = \"work\"\n", None).unwrap().as_deref(),
+            Some("work"),
+            "the user file"
+        );
+        assert_eq!(
+            account(dir, "[manager]\naccount = \"work\"\n", Some("home"))
+                .unwrap()
+                .as_deref(),
+            Some("home"),
+            "the environment beats the user file"
+        );
+    }
+
+    /// An account that is not a string, or is empty, is refused, naming its
+    /// layer: an empty `--account` would name no account at all.
+    ///
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_malformed_manager_account_names_its_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        for (user, env, layer) in [
+            ("[manager]\naccount = 3\n", None, "user"),
+            ("[manager]\naccount = \"  \"\n", None, "user"),
+            ("ui = \"tui\"\n", Some(""), "AH_MANAGER_ACCOUNT"),
+        ] {
+            let error = account(dir, user, env).expect_err("refused");
+            let message = format!("{error:#}");
+            assert!(message.contains("account"), "{message}");
+            assert!(message.contains(layer), "{message}");
+        }
     }
 
     /// A zero claim lifetime, or one that is not a duration, is refused,

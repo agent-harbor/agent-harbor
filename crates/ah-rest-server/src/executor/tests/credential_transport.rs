@@ -189,3 +189,74 @@ fn muse_llm_provider_env_uses_meta_api_key_and_keeps_it_out_of_argv() {
         "a placeholder must defer to the operator's META_API_KEY: {resolved:?}"
     );
 }
+
+/// CVA-AREQ2 (`specs/Cloud-VM-Adapters.md`): a cloud VM guest gets the
+/// session's own provider key, mapped as a launch on this host maps it, and
+/// never a value from the operator's environment. The operator's exported
+/// key is set here (serially, under `EnvVarGuard`) so a mapping that
+/// consulted it would show it.
+#[test]
+#[serial_test::serial(env)]
+fn cloud_guest_env_carries_only_the_session_key() {
+    let _operator = EnvVarGuard::set("ANTHROPIC_API_KEY", "operator-exported-key");
+    let _operator_openai = EnvVarGuard::set("OPENAI_API_KEY", "operator-exported-openai-key");
+    let provider = LlmProviderConfig {
+        api_key: "session-key".to_string(),
+        ..test_llm_provider(None)
+    };
+
+    let env = cloud_guest_llm_provider_env(&AgentSoftware::Claude, &provider)
+        .expect("a configured key is carried");
+    let env: BTreeMap<_, _> = env.into_iter().collect();
+    assert_eq!(
+        env.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some("session-key")
+    );
+    assert_eq!(
+        env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+        Some("http://127.0.0.1:18081")
+    );
+    assert!(
+        env.values().all(|value| !value.starts_with("operator-exported")),
+        "no operator value: {env:?}"
+    );
+
+    let env = cloud_guest_llm_provider_env(&AgentSoftware::Codex, &provider)
+        .expect("a configured key is carried");
+    assert!(env.iter().any(|(k, v)| k == "OPENAI_API_KEY" && v == "session-key"));
+    assert!(env.iter().all(|(_, v)| !v.starts_with("operator-exported")));
+}
+
+/// CVA-AREQ2: what cannot be carried is refused with the reason, so the
+/// route refuses before anything boots: a placeholder (which on this host
+/// resolves to the operator's own key, here exported), a key not in hand, an
+/// agent whose key travels only in argv, and Muse, whose endpoint does.
+#[test]
+#[serial_test::serial(env)]
+fn cloud_guest_env_refuses_what_it_cannot_carry() {
+    let _operator = EnvVarGuard::set("ANTHROPIC_API_KEY", "operator-exported-key");
+    let refusal = |agent: AgentSoftware, provider: &LlmProviderConfig| {
+        format!(
+            "{:#}",
+            cloud_guest_llm_provider_env(&agent, provider).expect_err("refused")
+        )
+    };
+    let placeholder = refusal(AgentSoftware::Claude, &test_placeholder_provider(None));
+    assert!(
+        placeholder.contains("placeholder for the operator's own credential"),
+        "{placeholder}"
+    );
+    assert!(!placeholder.contains("operator-exported-key"));
+
+    let not_retained = LlmProviderConfig {
+        api_key: String::new(),
+        ..test_llm_provider(None)
+    };
+    assert!(refusal(AgentSoftware::Claude, &not_retained).contains("key is not in hand"));
+
+    let argv_only = refusal(AgentSoftware::CursorCli, &test_llm_provider(None));
+    assert!(argv_only.contains("`--llm-api-key`"), "{argv_only}");
+
+    let muse = refusal(AgentSoftware::Muse, &test_llm_provider(None));
+    assert!(muse.contains("`--llm-api`"), "{muse}");
+}

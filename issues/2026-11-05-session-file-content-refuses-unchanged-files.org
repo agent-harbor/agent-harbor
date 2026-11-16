@@ -26,7 +26,7 @@
 
 * Expected
 
-  Click-To-Open-File.md § WebUI: "if it is an unmodified file, its content is
+  Clickable-Identifiers.md § WebUI: "if it is an unmodified file, its content is
   fetched and shown read-only", and § Transport: =/files/content/*path=
   resolves "against the executor's workspace"; WebUI-PRD.md, File-path links:
   "read-only content (=GET /api/v1/sessions/{id}/files/content/*path=) for an

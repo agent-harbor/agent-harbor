@@ -103,7 +103,8 @@ pub struct SharedAgentProcess {
     ///
     /// This framed writer sends newline-delimited JSON messages to the agent.
     /// It's serialized through a Mutex to ensure message atomicity across sessions.
-    stdin_writer: Arc<Mutex<FramedWrite<ChildStdin, LinesCodec>>>,
+    /// `None` once [`Self::close_input`] closed the agent's input.
+    stdin_writer: Arc<Mutex<Option<FramedWrite<ChildStdin, LinesCodec>>>>,
 
     /// Set of active session IDs handled by this agent
     ///
@@ -182,7 +183,7 @@ impl SharedAgentProcess {
 
         Self {
             child_handle: Arc::new(Mutex::new(Some(child))),
-            stdin_writer: Arc::new(Mutex::new(stdin_writer)),
+            stdin_writer: Arc::new(Mutex::new(Some(stdin_writer))),
             active_sessions: Arc::new(RwLock::new(HashSet::new())),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             pending_request_tracker: PendingRequestTracker::new(),
@@ -214,13 +215,25 @@ impl SharedAgentProcess {
         use futures::SinkExt;
 
         let mut writer = self.stdin_writer.lock().await;
-        writer.send(message.to_string()).await.context("send message to agent stdin")?;
+        writer
+            .as_mut()
+            .context("the agent's input is closed")?
+            .send(message.to_string())
+            .await
+            .context("send message to agent stdin")?;
         drop(writer);
 
         // Update activity timestamp after successful send
         self.update_activity().await;
 
         Ok(())
+    }
+
+    /// Close the agent's standard input: the end of input an ACP agent may
+    /// take as the client's goodbye. Every later [`Self::send_message`]
+    /// fails. Idempotent.
+    pub async fn close_input(&self) {
+        drop(self.stdin_writer.lock().await.take());
     }
 
     /// Add a session to the active sessions set.
@@ -595,6 +608,26 @@ mod tests {
         let is_last = process.remove_session("session-2").await;
         assert!(is_last);
         assert_eq!(process.session_count().await, 0);
+    }
+
+    /// Verifies that closing the agent's input is idempotent and fails every
+    /// later send.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn closing_the_input_fails_every_later_send() {
+        let mut child = spawn_short_sleep();
+
+        let stdin = child.stdin.take().expect("stdin");
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let process = SharedAgentProcess::new(child, stdin_writer, "test".to_string());
+
+        process.close_input().await;
+        process.close_input().await;
+        let error = process.send_message("{}").await.expect_err("a send after close");
+        assert!(
+            format!("{error:#}").contains("input is closed"),
+            "unexpected error: {error:#}"
+        );
     }
 
     /// Verifies activity timestamp updates correctly.

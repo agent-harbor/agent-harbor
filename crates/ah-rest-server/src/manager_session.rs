@@ -62,6 +62,17 @@ pub const MANAGER_ROLE_LABEL: &str = "ah.manager.role";
 /// evaluation.
 pub const EVALUATION_ROLE: &str = "evaluation";
 
+/// [`MANAGER_ROLE_LABEL`]'s value on a session a proxy-fed baseline is
+/// started or fed by: never an inbox item, and ended by its host once its
+/// turn is answered.
+pub const FEED_ROLE: &str = "feed";
+
+/// Whether a session with these task labels is one of a proxy-fed
+/// baseline's own ([`FEED_ROLE`]).
+pub fn is_feed_session(labels: &HashMap<String, String>) -> bool {
+    labels.get(MANAGER_ROLE_LABEL).map(String::as_str) == Some(FEED_ROLE)
+}
+
 /// One mechanism that makes Manager sessions for an agent: the server's
 /// sessions in production, a scripted stand-in in tests.
 #[async_trait]
@@ -206,56 +217,59 @@ impl SessionSpawnManagerLlm {
         tracing::info!(%agent, %mechanism, "the Manager's sessions are made by this mechanism");
         Ok(Self::new(host, claims, context))
     }
+}
 
-    /// How `session`'s turn went: its events once the turn ended (its
-    /// reply), or the wait it parked on to ask the operator. A session that
-    /// ends without parking did not reply. The wait is read as the inbox
-    /// reads it ([`crate::inbox::WaitFold`]).
-    async fn turn_of(&self, session: &str) -> Result<Turn, ManagerLlmError> {
-        // Subscribe before reading, so an event stored between the read and
-        // the wait wakes the wait; the read then sees it.
-        let mut live = self.host.subscribe(session).await;
-        loop {
-            let events = self.host.events(session).await.map_err(|error| {
-                ManagerLlmError::Provider(format!(
-                    "could not read the Manager session {session}'s events: {error:#}"
-                ))
-            })?;
-            if let Some(waiting) = crate::inbox::WaitFold::of(&events).waiting() {
-                match waiting.kind {
-                    ah_inbox::InboxItemKind::EndedTurn => return Ok(Turn::Replied(events)),
-                    kind @ (ah_inbox::InboxItemKind::BlockedQuestion
-                    | ah_inbox::InboxItemKind::PermissionGate
-                    | ah_inbox::InboxItemKind::LoginRequest
-                    | ah_inbox::InboxItemKind::ApprovalRequest
-                    | ah_inbox::InboxItemKind::BudgetApprovalRequired) => {
-                        return Ok(Turn::Asked(kind));
-                    }
-                    // Asking for feedback while it works.
-                    ah_inbox::InboxItemKind::AsyncFeedback => {}
+/// How `session`'s turn went: its events once the turn ended (its
+/// reply), or the wait it parked on to ask the operator. A session that
+/// ends without parking did not reply. The wait is read as the inbox
+/// reads it ([`crate::inbox::WaitFold`]).
+pub(crate) async fn turn_of(
+    host: &dyn ManagerSessionHost,
+    session: &str,
+) -> Result<Turn, ManagerLlmError> {
+    // Subscribe before reading, so an event stored between the read and
+    // the wait wakes the wait; the read then sees it.
+    let mut live = host.subscribe(session).await;
+    loop {
+        let events = host.events(session).await.map_err(|error| {
+            ManagerLlmError::Provider(format!(
+                "could not read the Manager session {session}'s events: {error:#}"
+            ))
+        })?;
+        if let Some(waiting) = crate::inbox::WaitFold::of(&events).waiting() {
+            match waiting.kind {
+                ah_inbox::InboxItemKind::EndedTurn => return Ok(Turn::Replied(events)),
+                kind @ (ah_inbox::InboxItemKind::BlockedQuestion
+                | ah_inbox::InboxItemKind::PermissionGate
+                | ah_inbox::InboxItemKind::LoginRequest
+                | ah_inbox::InboxItemKind::ApprovalRequest
+                | ah_inbox::InboxItemKind::BudgetApprovalRequired) => {
+                    return Ok(Turn::Asked(kind));
+                }
+                // Asking for feedback while it works.
+                ah_inbox::InboxItemKind::AsyncFeedback => {}
+            }
+        }
+        let stored = host.status(session).await.ok().flatten();
+        if let Some(status) = crate::handlers::tasks::latest_session_status(&events)
+            .into_iter()
+            .chain(stored)
+            .find(SessionStatus::is_terminal)
+        {
+            return Err(ManagerLlmError::Provider(format!(
+                "the Manager session {session} ended ({status:?}) without replying"
+            )));
+        }
+        match live.as_mut() {
+            Some(feed) => {
+                match tokio::time::timeout(REPLY_POLL, feed.recv()).await {
+                    // A new event, a lagging feed or a quiet interval:
+                    // read the events again.
+                    Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => {}
+                    Ok(Err(broadcast::error::RecvError::Closed)) => live = None,
                 }
             }
-            let stored = self.host.status(session).await.ok().flatten();
-            if let Some(status) = crate::handlers::tasks::latest_session_status(&events)
-                .into_iter()
-                .chain(stored)
-                .find(SessionStatus::is_terminal)
-            {
-                return Err(ManagerLlmError::Provider(format!(
-                    "the Manager session {session} ended ({status:?}) without replying"
-                )));
-            }
-            match live.as_mut() {
-                Some(feed) => {
-                    match tokio::time::timeout(REPLY_POLL, feed.recv()).await {
-                        // A new event, a lagging feed or a quiet interval:
-                        // read the events again.
-                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => {}
-                        Ok(Err(broadcast::error::RecvError::Closed)) => live = None,
-                    }
-                }
-                None => tokio::time::sleep(REPLY_POLL).await,
-            }
+            None => tokio::time::sleep(REPLY_POLL).await,
         }
     }
 }
@@ -307,7 +321,7 @@ impl ManagerLlm for SessionSpawnManagerLlm {
         };
         // The host gives the session's events from its prompt on, so they
         // hold only this evaluation.
-        match self.turn_of(&session).await? {
+        match turn_of(self.host.as_ref(), &session).await? {
             Turn::Replied(events) => Ok(reply_text(&events)),
             Turn::Asked(kind) => {
                 // Kept with its wait, which goes to the operator; the hold
@@ -322,7 +336,7 @@ impl ManagerLlm for SessionSpawnManagerLlm {
 }
 
 /// How a spawned session's turn went.
-enum Turn {
+pub(crate) enum Turn {
     /// It ended its turn: these are its events, its reply among them.
     Replied(Vec<SessionEvent>),
     /// It parked on a wait of this kind for the operator.

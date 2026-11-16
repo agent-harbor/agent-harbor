@@ -82,6 +82,18 @@ Surfaced conversations list historical turns in the side panel of the GUI. Stand
 
 The `agy` CLI resumes a conversation only by ID (`--conversation=<id>`), from its `conversations/<id>.db` store. Agent Harbor does not write that store, so a time-travel restore or a resumed dormant session cannot resume `agy`: the forker declares AntiGravity `stateless` and restores it by prompt replay, with a warning (see [Agent-Time-Travel.md](../Agent-Time-Travel.md), "Restarting the agent from a SessionMoment", and [AntiGravity Session File Format](../../docs/research/AntiGravity-Session-File-Format.md), "Forks").
 
+Measured on agy 1.2.3 (2026-11-15, the dev shell's binary): `agy -p <prompt>` creates
+`~/.gemini/antigravity-cli/conversations/<uuid>.db`, and `agy --dangerously-skip-permissions
+--conversation=<uuid> -p <prompt>` resumes it: its first model request carries the conversation's
+earlier turn before the new one. The run reached the scripted mock LLM through
+`llm-api-proxy raw-tls-mitm` as agy's `HTTPS_PROXY`, trusted through `SSL_CERT_FILE` (agy is a Go
+binary and honours both), which terminates TLS for the provider hosts of
+`AgentSoftware::provider_model` and `play.googleapis.com` and hands their requests to
+`llm-api-proxy test-server --agent-type agy`. Against the scripted mock the resumed run keeps
+requesting after its turn, so a test stops it once the first resumed request is logged. This is the
+native-id cell of `test_session_supervision_native_resume_history_matrix`, which proves the
+registry entry `agy/native_cli@1.2.3`.
+
 ### Where are chat sessions stored?
 
 Antigravity stores nothing under `~/.antigravity`. Both the GUI and the `agy`

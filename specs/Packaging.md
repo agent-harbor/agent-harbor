@@ -2934,7 +2934,11 @@ garbage collection, and an output with no root does not survive one.
 > **Status: Approved 2026-11-16 by Zahary Karadjov (operator answer in the bg-packaging driver session).**
 > This is the build half of design D in
 > [Agent-Harbor-GUI.md § Our own AppImage runtime](Agent-Harbor-GUI.md#our-own-appimage-runtime-design-d),
-> which holds the facts (D1 to D10) this rests on. Not yet implemented.
+> which holds the facts (D1 to D10) this rests on. Implemented 2026-11-16
+> (BPP-M2i deliverable 5); the macOS and Windows verification in a release
+> dry run (deliverable 6) is pending. Amended during implementation: how the
+> recipes get the toolset, the build details of the runtime, and the
+> Windows variables (BPP-M2i Spec Changes).
 
 The Linux AppImage is built by electron-builder 26.18.1 with
 `toolsets.appimage: "1.0.3"`. electron-builder takes the whole toolset from
@@ -2957,13 +2961,21 @@ run, because they download over the network. It builds:
   statically;
 - the runtime against those and nixpkgs' `pkgsStatic` zstd, zlib and
   mimalloc, with musl, as a static PIE with upstream's `data_sections.ld`. It
-  is then stripped, its debug information is kept as a separate output, and
-  `AI\x02` is written at offset 8.
+  is compiled with clang, as upstream's Makefile sets: its `-Wall -Werror`
+  holds with clang, and GCC 15 rejects `runtime.c` (`-Wformat-overflow`). The
+  build compares the Makefile's `CFLAGS` and `LIBS` lines with the ones it
+  restates and fails when upstream changes them. No `RUNPATH` is written (a
+  static PIE loads nothing). The binary is then stripped, its debug
+  information is kept as the `debug` output, and `AI\x02` is written at
+  offset 8.
 
 The `version` file, which `--appimage-version` prints, is the fork's commit
-URL. x86_64 is built natively, and aarch64 natively on an arm64 host or with
-`pkgsCross.aarch64-multiplatform-musl` elsewhere, so either host can build
-both images. Upstream builds with Alpine's packages of zstd, zlib and
+URL. Each architecture is built natively on its own host, and with
+`pkgsCross.aarch64-multiplatform-musl` or `pkgsCross.musl64` on the other
+(libfuse's configure-time test program then runs under the emulator, as
+nixpkgs' fuse3 does), so either host can build both images. The same
+derivation built from the upstream commit under the fork's is
+`passthru.unpatched`, the runtime teardown test's negative control. Upstream builds with Alpine's packages of zstd, zlib and
 mimalloc, so our binary is not byte-identical to upstream's even without the
 patch; it is reproducible from its own inputs.
 
@@ -2979,20 +2991,33 @@ toolset other than `0.0.0` (D3):
 | `agent-harbor-toolset.json`             | The manifest: each runtime's SHA-256, the fork commit, the source hashes and the `appimage@1.0.3` asset hash    |
 
 **How electron-builder gets it.** The Linux AppImage recipes
-(`build-electron-linux-*`) set `APPIMAGE_TOOLS_PATH` to the toolset, which
-the Nix dev shell builds and roots. They no longer set
+(`build-electron-linux-*`) set `APPIMAGE_TOOLS_PATH` to the toolset's store
+path. They depend on `just build-appimage-toolset`, which builds it with
+`nix build .#appimage-toolset`, keeps it as a GC root at
+`.result/appimage-toolset` and runs the toolset check on it. (The approved
+text had the Nix dev shell build and root it. That would put a cross build
+and a GitHub fetch in front of every entry into the shell, by every Linux CI
+job and developer, for what only the Electron Linux recipes use.) They no
+longer set
 `USE_SYSTEM_MKSQUASHFS` or `USE_SYSTEM_7ZA`, which electron-builder 26 does
 not read (D5). They keep `USE_SYSTEM_FPM`, and they set
 `ELECTRON_BUILDER_7ZIP_PATH` to nixpkgs' 7-Zip should a Linux target need
-one. `beforePack.cjs` refuses a Linux build without `APPIMAGE_TOOLS_PATH`,
-with a relative one, or with a toolset whose runtime does not match its
-manifest. After electron-builder, the recipe compares the image's first
-bytes with the runtime for its architecture, and a mismatch fails the build.
+one. `beforePack.cjs` (through `build-resources/appimage-toolset.cjs`)
+refuses a Linux build without `APPIMAGE_TOOLS_PATH`, with a relative one,
+with a directory that is not our toolset, with a toolset whose runtime does
+not match its manifest, or with a `toolsets.appimage` other than `"1.0.3"`.
+After electron-builder, the recipe compares the image's first bytes with the
+runtime for its architecture (`scripts/appimage-toolset.py verify-release`),
+and a mismatch fails the build.
 
 **Verification.** The flake's `checks` build both runtimes and the toolset.
-For each runtime they check a static PIE with no `PT_INTERP` and no
-`DT_NEEDED`, the right ELF machine, the magic bytes and the four zero-filled
-sections of D7 at their sizes, and the version string. `nix build --rebuild`
+For each runtime they check a static PIE with no `PT_INTERP`, no `DT_NEEDED`
+and no `RUNPATH`, the right ELF machine, the magic bytes, the `.appimage`
+and `.static` markers, the four zero-filled sections of D7 at their sizes,
+and the version string: `--appimage-version` is run for the host's
+architecture, and the other's binary must contain the fork's commit URL
+(`scripts/appimage-toolset.py verify-toolset`, also run by
+`tests/appimage_toolset_test.py`). `nix build --rebuild`
 must reproduce each runtime bit for bit. No release signature exists for our
 binary. Its provenance is the fixed-hash fork commit and inputs, recorded in
 the manifest. electron-builder embeds no update information or signature
@@ -3002,14 +3027,26 @@ the Incus run of
 
 **Other platforms.** electron-builder 26 is one version for every target, so
 the macOS DMG and pkg and the Windows NSIS and MSI are built by it too (D5).
-On Windows, `scripts/materialize-electron-builder-cache.sh` and the four
-`electron-builder-*` catalog packages in `repro.nim` no longer match the
-cache layout. They move to the variables electron-builder 26 reads instead
-(`ELECTRON_BUILDER_NSIS_DIR`, `ELECTRON_BUILDER_NSIS_RESOURCES_DIR`,
-`ELECTRON_BUILDER_WINDOWS_KITS_PATH`, `SIGNTOOL_PATH`), which name the
-realized prefixes directly. Which variable each package maps to is settled
-when the Windows build is verified, which BPP-M2i does in a release dry
-run (operator decision, 2026-11-16). `nix/macos-app.nix` does not run electron-builder, and the
+On Windows, `scripts/materialize-electron-builder-cache.sh` and the
+`electron-builder-*` catalog packages in `repro.nim` no longer matched the
+cache layout. The script is replaced by
+`scripts/electron-builder-windows-toolsets.sh`, which the
+`build-electron-windows-*` recipes run electron-builder through. It sets the
+variables electron-builder 26 reads to the realized prefixes
+(`REPRO_PREFIX_*`): `ELECTRON_BUILDER_NSIS_DIR` to `electron-builder-nsis`
+(`Bin/makensis.exe`, run with `NSISDIR`, and `elevate.exe`),
+`ELECTRON_BUILDER_NSIS_RESOURCES_DIR` to `electron-builder-nsis-resources`
+(`plugins/`), and `SIGNTOOL_PATH` to `windows-10/x64/signtool.exe` of
+`electron-builder-win-code-sign`, the one the default `winCodeSign` toolset
+picks. A prefix that lacks that file fails the build; an unset one is
+reported, and electron-builder downloads that toolset and checks its
+built-in SHA-256, as 25 did with an empty cache.
+`ELECTRON_BUILDER_WINDOWS_KITS_PATH` is not set: 26.18.1 reads it only for
+AppX and for a non-default `winCodeSign` toolset. WiX has no variable in
+26.18.1 (`MsiTarget.js` calls `getBinFromUrl("wix-4.0.0.5512.2", …)`), so
+the MSI target downloads it into `ELECTRON_BUILDER_CACHE` and checks it
+against its built-in SHA-256; the `wix` package stays declared. The release
+dry run of BPP-M2i settles the mapping (operator decision, 2026-11-16). `nix/macos-app.nix` does not run electron-builder, and the
 lines of `electron-builder.yml` it restates are unchanged.
 
 **Exit.** When upstream releases the fix and our runtime teardown test
@@ -3025,6 +3062,10 @@ the post-build check stay, so the runtime keeps a known source.
 | `electron-app/electron-builder.yml`                           | Electron packaging config (macOS, Linux, Windows targets)                    |
 | `electron-app/build-resources/afterPack.cjs`                  | electron-builder hook: signs FSKit extension & embeds provisioning profiles  |
 | `electron-app/build-resources/beforePack.cjs`                 | electron-builder hook: refuses a build missing a preload or renderer         |
+| `electron-app/build-resources/appimage-toolset.cjs`           | beforePack's refusal of a Linux build without our AppImage toolset           |
+| `nix/appimage-runtime.nix`                                    | Our type2-runtime build and the electron-builder AppImage toolset            |
+| `scripts/appimage-toolset.py`                                 | Checks the toolset, and that an AppImage starts with its runtime             |
+| `scripts/electron-builder-windows-toolsets.sh`                | Points electron-builder's Windows toolsets at the realized packages          |
 | `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |
 | `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + FSKit + system-extension)            |
 | `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                    |

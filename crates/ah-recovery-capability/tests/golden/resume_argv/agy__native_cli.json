@@ -155,7 +155,7 @@
   "version_boundaries": {
     "above_max": {
       "refused": {
-        "key": "agy/native_cli@1.3.5..=1.3.5",
+        "key": "agy/native_cli@1.3.5..=1.3.5, agy/native_cli@1.2.3..=1.2.3",
         "refusal": "version_outside_range",
         "version": "1.3.6"
       },
@@ -171,7 +171,7 @@
     },
     "below_min": {
       "refused": {
-        "key": "agy/native_cli@1.3.5..=1.3.5",
+        "key": "agy/native_cli@1.3.5..=1.3.5, agy/native_cli@1.2.3..=1.2.3",
         "refusal": "version_outside_range",
         "version": "1.3.4"
       },
@@ -179,7 +179,7 @@
     },
     "below_min_prerelease": {
       "refused": {
-        "key": "agy/native_cli@1.3.5..=1.3.5",
+        "key": "agy/native_cli@1.3.5..=1.3.5, agy/native_cli@1.2.3..=1.2.3",
         "refusal": "version_outside_range",
         "version": "1.3.5-rc.1"
       },

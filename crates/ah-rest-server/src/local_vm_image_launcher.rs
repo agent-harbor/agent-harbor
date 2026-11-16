@@ -696,6 +696,13 @@ struct RealSshLocalRestTunnel {
     child: Option<Child>,
 }
 
+/// `ssh`: a user's `ProxyCommand` and `LocalCommand` run under it.
+fn ssh_tunnel_command() -> Command {
+    let mut command = Command::new("ssh");
+    ah_core::server_secrets::scrub_tokio(&mut command);
+    command
+}
+
 impl RealSshLocalRestTunnel {
     async fn open(request: LocalVmRestTunnelRequest) -> Result<Self> {
         let argv = build_local_rest_tunnel_argv(
@@ -703,7 +710,7 @@ impl RealSshLocalRestTunnel {
             request.host_port,
             request.guest_port,
         );
-        let mut command = Command::new("ssh");
+        let mut command = ssh_tunnel_command();
         command.kill_on_drop(true);
         command.args(&argv);
         command.stdin(Stdio::null());
@@ -827,6 +834,15 @@ fn deterministic_vm_name_for_launch_id(launch_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_ssh_tunnel_inherits_no_server_secret() {
+        let command = super::ssh_tunnel_command();
+        assert!(ah_core::server_secrets::command_is_scrubbed(
+            command.as_std()
+        ));
+    }
+
     use super::*;
     use crate::starting_point_image_launcher::ProviderNativeImageLaunchHandoff;
     use ah_core::WorkingCopyMode;

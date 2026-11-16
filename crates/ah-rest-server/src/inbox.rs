@@ -956,7 +956,14 @@ async fn ranked_inbox(
     // The sessions paused on each tripped cap (`budget_pause::pause_key`),
     // ordered by key so the items come out in one order on every read.
     let mut budget_groups = std::collections::BTreeMap::<String, Vec<BudgetMember>>::new();
-    for session in sessions.into_iter().filter(|session| !dismisses(&session.status)) {
+    // A Manager baseline's own sessions (its start and its feeds) are the
+    // Manager's machinery, answered by the proxy and ended by their host:
+    // never inbox items (`specs/Manager-Agent.md` § the proxy-fed baseline
+    // host).
+    for session in sessions.into_iter().filter(|session| {
+        !dismisses(&session.status)
+            && !crate::manager_session::is_feed_session(&session.task.labels)
+    }) {
         // One history load serves both trackers, whichever needs it first.
         let history = tokio::sync::OnceCell::<Vec<SessionEvent>>::new();
         let load = || async {

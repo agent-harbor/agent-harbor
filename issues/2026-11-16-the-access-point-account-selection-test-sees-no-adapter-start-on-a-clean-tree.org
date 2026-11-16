@@ -1,0 +1,52 @@
+#+TITLE: The access point's account-selection test sees no adapter start or join on a clean tree
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor =agents= =8f30b99d7b= (a clean detached worktree, no local change) on nixos-ci-bare-002; first seen in the full =ah-cli= run of the EWS8 step-2 branch =ews8-admission=
+  :area: =crates/ah-cli/tests/access_point_account_selection.rs=, =ah agent access-point= adapter keying
+  :END:
+
+* Expected
+
+  =specs/ACP.md= § Credentials (approved 2026-11-12): an ACP server selects the
+  account of every session before it starts the session's adapter and keys its
+  adapter processes by (agent, account).
+  =each_account_gets_its_own_adapter_and_a_session_joins_its_accounts= expects
+  the server's log to say "access-point session starts an adapter on its
+  account" twice and "access-point session joins the adapter of its account"
+  once.
+
+* Observed
+
+  #+begin_example
+  FAIL each_account_gets_its_own_adapter_and_a_session_joins_its_accounts
+    crates/ah-cli/tests/access_point_account_selection.rs:297:13:
+    expected [("access-point session starts an adapter on its account", 2),
+    ("access-point session joins the adapter of its account", 1)] in the log,
+    found [0, 0]
+  #+end_example
+
+  It fails with this message on the clean tree above, alone (=just
+  test-rust-package ah-cli -E 'test(...)'=, exit 100, about 61 s), and
+  identically on the =ews8-admission= branch in its full run and in a focused
+  rerun. Neither line appears at all, so either no adapter starts or the
+  server's log is not where the test reads it.
+
+  The same symptom shows in
+  =crates/ah-cli/tests/access_point_adapter_session_ids.rs=
+  =an_adapter_cannot_reach_a_session_of_another_adapter= (line 593: "the
+  access point must drop the intruding update as unknown; log:" followed by an
+  empty log), which selects no account at all, on the =ews8-admission= branch
+  (review of 2026-11-16). It was not rerun on the clean tree.
+
+  Clean-tree console log (the nextest output of that run):
+  =/home/zahary/.aht-0dd96bf4/run-3061523/ews8-clean-tree-ah-cli-console.log=
+  (host nixos-ci-bare-002; the test's own files are under the same run
+  directory).
+
+* Impact
+
+  The test is red on =agents= independently of the change that found it. Not
+  investigated further (the manager's decision of 2026-11-16).

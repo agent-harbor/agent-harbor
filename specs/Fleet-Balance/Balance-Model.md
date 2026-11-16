@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-15
 ---
 
 # Balance Model
@@ -124,14 +124,16 @@ B = running_work + ready_work
 - `ready_work` is [Fleet-Capacity.md → Signal 3](../Fleet-Capacity.md#signal-3-backlog-pressure)'s
   ready milestones, one session each, so a plan's contribution is the width of
   its dependency graph at its current state, plus **ready issues**: open issues
-  that no session has claimed,
+  that no session has claimed, that do not await the operator's decision,
   that are filed against a workspace the fleet manager manages, and whose
   priority is at or above `fleet.balance.issue-priority-floor` (default
   `normal`) ([Agentic-Issue-Tracking.md](../Agentic-Issue-Tracking.md)).
 
 Work that waits on the operator is not in `B`. The model reports it separately
 as **waiting on the operator**: specs awaiting approval, plans awaiting review,
-initiatives without a manager, and sessions blocked in the inbox. When the
+initiatives without a manager, sessions blocked in the inbox, and provisional
+issues that await a decision
+([Issue-Hunting-Campaigns.md → Filing and confirmation](Issue-Hunting-Campaigns.md#filing-and-confirmation)). When the
 backlog binds and waiting work exists, the first remedy is the operator's
 attention, not more planning ([Backlog-Remedies.md → Unblock](Backlog-Remedies.md#1-unblock)).
 

@@ -67,7 +67,10 @@ pub struct ExecutorExpectation {
     /// The least number of logical CPU cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_cpu_cores: Option<u32>,
-    /// The least memory, in GiB.
+    /// The least memory, in GiB, as a machine is sold with it. An operating
+    /// system reports a few percent less (what firmware and the kernel
+    /// reserve), so an enrolling executor matches when it reports at least
+    /// 94% of it (`ah_rest_server::compute_orders::MEMORY_RESERVE_ALLOWANCE_PERCENT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_memory_gib: Option<u32>,
 }

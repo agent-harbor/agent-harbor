@@ -79,11 +79,27 @@ struct CursorMockState {
     /// scramble tool ordering. A single monotonic counter across every RunSSE
     /// connection of the session keeps the broadcast order stable.
     event_counter: Arc<std::sync::atomic::AtomicUsize>,
+    /// Cursor's conversation blob store traffic (`KvServerMessage` /
+    /// `KvClientMessage`). Ids are unique across every RunSSE connection of the
+    /// server, so a result is matched by id alone, whatever BidiAppend request
+    /// id carries it.
+    kv: Arc<CursorKvExchange>,
+}
+
+/// The KV requests the mock sent to cursor-agent and the results it answered.
+#[derive(Default)]
+struct CursorKvExchange {
+    next_id: std::sync::atomic::AtomicU32,
+    results: AsyncMutex<HashMap<u32, llm_api_proxy::cursor_proto::CursorKvResult>>,
+    notify: Notify,
 }
 
 #[derive(Default)]
 struct CursorRunExchange {
     prompt: AsyncMutex<Option<String>>,
+    /// The turn blob ids of the run request's `conversation_state` (empty for
+    /// a new conversation).
+    conversation_turn_ids: AsyncMutex<Vec<Vec<u8>>>,
     pending_tools: AsyncMutex<HashMap<u32, PendingCursorTool>>,
     write_results: AsyncMutex<HashMap<u32, llm_api_proxy::cursor_proto::CursorWriteResult>>,
     prompt_notify: Notify,
@@ -106,6 +122,51 @@ impl CursorMockState {
             event_tx,
             exchanges: Arc::new(AsyncMutex::new(HashMap::new())),
             event_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            kv: Arc::new(CursorKvExchange {
+                // proto3 leaves a zero id off the wire; start at 1.
+                next_id: std::sync::atomic::AtomicU32::new(1),
+                ..CursorKvExchange::default()
+            }),
+        }
+    }
+
+    async fn set_conversation_turn_ids(&self, request_id: &str, turn_ids: Vec<Vec<u8>>) {
+        let exchange = self.exchange(request_id).await;
+        *exchange.conversation_turn_ids.lock().await = turn_ids;
+    }
+
+    async fn conversation_turn_ids(&self, request_id: &str) -> Vec<Vec<u8>> {
+        self.exchange(request_id).await.conversation_turn_ids.lock().await.clone()
+    }
+
+    fn next_kv_id(&self) -> u32 {
+        self.kv.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn record_kv_result(&self, result: llm_api_proxy::cursor_proto::CursorKvResult) {
+        self.kv.results.lock().await.insert(result.id, result);
+        self.kv.notify.notify_waiters();
+    }
+
+    async fn wait_for_kv_result(
+        &self,
+        id: u32,
+        timeout: Duration,
+    ) -> Option<llm_api_proxy::cursor_proto::CursorKvResult> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // Register for the wake-up before checking, so a result recorded
+            // between the check and the wait is not missed.
+            let notified = self.kv.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(result) = self.kv.results.lock().await.remove(&id) {
+                return Some(result);
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => return None,
+            }
         }
     }
 
@@ -922,9 +983,17 @@ enum Commands {
         #[arg(long = "secret-shield-mode", value_name = "off|on|strict")]
         secret_shield_mode: Option<String>,
 
-        /// Explicit secret value to shield. Repeatable.
+        /// Explicit secret value to shield. Repeatable. On a command line any
+        /// process of the same user can read it, so `ah` uses
+        /// `--shield-secrets-file` instead.
         #[arg(long = "shield-secret", value_name = "VALUE", action = clap::ArgAction::Append)]
         shield_secret: Vec<String>,
+
+        /// A file of secret values to shield, a JSON array of strings, read once
+        /// at start and removed with its directory: the values never appear on a
+        /// command line or in an environment (`shield_secrets_file`).
+        #[arg(long = "shield-secrets-file", value_name = "PATH")]
+        shield_secrets_file: Option<std::path::PathBuf>,
 
         /// File/glob to extract known secret values from. Repeatable.
         #[arg(long = "shield-from", value_name = "PATH|GLOB", action = clap::ArgAction::Append)]
@@ -1158,7 +1227,8 @@ enum Commands {
             conflicts_with_all = [
                 "origins", "routes", "upstream_ca_cert", "disable_http2",
                 "shim", "node_connect_shim", "native_hide_preload_skip_count",
-                "populate_command_allowlist", "secret_shield_mode", "shield_secret", "shield_from",
+                "populate_command_allowlist", "secret_shield_mode", "shield_secret",
+                "shield_secrets_file", "shield_from",
                 "shield_env", "agent", "agent_version", "request_log", "plaintext_artifacts",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
@@ -1464,9 +1534,62 @@ enum Commands {
     },
 }
 
+/// The `--shield-secrets-file` path in a command line that did not parse, when
+/// it names a file in a directory `ah` made for one
+/// ([`llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX`]). Only such a
+/// file is removed: a command line that did not parse may not mean what its
+/// words say, and a file the operator named by hand is theirs.
+fn unparsed_shield_secrets_file(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--shield-secrets-file" {
+            found = args.next().map(PathBuf::from);
+        } else if let Some(value) =
+            arg.to_str().and_then(|arg| arg.strip_prefix("--shield-secrets-file="))
+        {
+            found = Some(PathBuf::from(value));
+        }
+    }
+    found.filter(|path| {
+        path.parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with(llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX)
+            })
+    })
+}
+
+fn remove_unparsed_shield_secrets_file(args: impl IntoIterator<Item = std::ffi::OsString>) {
+    if let Some(path) = unparsed_shield_secrets_file(args) {
+        if let Err(error) = llm_api_proxy::secret_shielding::remove_secrets_file(&path) {
+            // The command line did not parse, so logging is not set up: the
+            // failure goes to stderr, through `Write` so that a closed stderr is
+            // not a panic (specs/Logging-Guidelines.md).
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {error}");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // `ah` wrote a secrets file for `--shield-secrets-file` that this
+            // process was to take; it exits before taking it, so it removes it
+            // here, or the values would stay on disk.
+            remove_unparsed_shield_secrets_file(std::env::args_os());
+            error.exit();
+        }
+    };
     // Kept alive until the process ends; the launches below drop it before
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
@@ -1566,6 +1689,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             populate_command_allowlist,
             secret_shield_mode,
             shield_secret,
+            shield_secrets_file,
             shield_from,
             shield_env,
             shield_patterns,
@@ -1667,7 +1791,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 populate_command_allowlist,
                 SecretShieldingCliArgs {
                     mode: secret_shield_mode,
-                    secrets: shield_secret,
+                    secrets: {
+                        let mut secrets = shield_secret;
+                        if let Some(path) = shield_secrets_file.as_deref() {
+                            secrets
+                                .extend(llm_api_proxy::secret_shielding::take_secrets_file(path)?);
+                        }
+                        secrets
+                    },
                     from: shield_from,
                     env: shield_env,
                     patterns: shield_patterns,
@@ -1893,14 +2024,15 @@ struct ServeRemoteArgs {
     )]
     capture_session_idle_ttl: u64,
 
-    /// Seconds after which a capture session expires however busy it is.
+    /// Seconds after which a capture session expires however busy it is. No
+    /// limit by default: only the idle TTL and the per-device cap end a
+    /// session (`specs/LLM-Request-Capture.md` § Capture-session bounds).
     #[arg(
         long = "capture-session-max-age",
         value_name = "SECONDS",
-        default_value_t = llm_api_proxy::remote::CaptureSessionLimits::DEFAULT_MAX_AGE.as_secs(),
         value_parser = clap::value_parser!(u64).range(1..)
     )]
-    capture_session_max_age: u64,
+    capture_session_max_age: Option<u64>,
 
     /// Most capture sessions one device holds; issuing one more evicts the
     /// device's least recently used session.
@@ -2140,7 +2272,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         credentials: credentials.clone(),
         capture_session_limits: llm_api_proxy::remote::CaptureSessionLimits {
             idle_ttl: Duration::from_secs(args.capture_session_idle_ttl),
-            max_age: Duration::from_secs(args.capture_session_max_age),
+            max_age: args.capture_session_max_age.map(Duration::from_secs),
             max_per_device: usize::try_from(args.capture_sessions_per_device).unwrap_or(usize::MAX),
         },
         ca_watch_interval: optional_interval(args.ca_watch_interval),
@@ -7092,10 +7224,19 @@ async fn handle_cursor_bidi_append(state: CursorMockState, body: Bytes) -> Respo
         Ok(append) => {
             match append.message {
                 llm_api_proxy::cursor_proto::CursorClientMessage::RunRequest { prompt } => {
+                    // The conversation state first: the prompt is what wakes the
+                    // RunSSE driver, which then reads it.
+                    let turn_ids =
+                        llm_api_proxy::cursor_proto::parse_bidi_append_conversation_turn_ids(&body)
+                            .unwrap_or_default();
+                    state.set_conversation_turn_ids(&append.request_id, turn_ids).await;
                     state.set_prompt(&append.request_id, prompt).await;
                 }
                 llm_api_proxy::cursor_proto::CursorClientMessage::WriteResult(result) => {
                     state.record_write_result(&append.request_id, result).await;
+                }
+                llm_api_proxy::cursor_proto::CursorClientMessage::KvResult(result) => {
+                    state.record_kv_result(result).await;
                 }
                 llm_api_proxy::cursor_proto::CursorClientMessage::Heartbeat
                 | llm_api_proxy::cursor_proto::CursorClientMessage::Other => {}
@@ -7229,12 +7370,19 @@ async fn drive_cursor_run_sse(
 ) -> Result<(), String> {
     let prompt = resolve_cursor_initial_prompt(&state, &request_id, Duration::from_secs(5)).await;
 
+    // A resumed conversation arrives as the turn blob ids of the run request's
+    // `conversation_state`; the turns themselves live in cursor-agent's own
+    // store, so read them back over KV and replay them ahead of the new prompt,
+    // as the model request of a continued conversation carries them.
+    let prior_turn_ids = state.conversation_turn_ids(&request_id).await;
+    let mut messages = cursor_conversation_history(&state, tx, &prior_turn_ids).await?;
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": prompt.clone(),
+    }));
     let initial_payload = serde_json::json!({
         "model": ah_domain_types::model_defaults::provider_model("openai"),
-        "messages": [{
-            "role": "user",
-            "content": prompt,
-        }],
+        "messages": messages,
     });
 
     let mut response =
@@ -7244,6 +7392,8 @@ async fn drive_cursor_run_sse(
         };
 
     let mut exec_id = 1u32;
+    // The assistant text of the whole turn, recorded in its checkpoint.
+    let mut assistant_texts: Vec<String> = Vec::new();
 
     for _turn in 0..16 {
         let (assistant_text, tool_calls) = openai_response_message_parts(&response.payload);
@@ -7253,11 +7403,19 @@ async fn drive_cursor_run_sse(
                 llm_api_proxy::cursor_proto::encode_agent_text_delta(&assistant_text),
             )
             .await?;
+            assistant_texts.push(assistant_text);
         }
 
         if tool_calls.is_empty() {
-            send_cursor_message(tx, llm_api_proxy::cursor_proto::encode_agent_turn_ended()).await?;
-            return Ok(());
+            return finish_cursor_turn(
+                &state,
+                tx,
+                &request_id,
+                &prompt,
+                &assistant_texts.join("\n"),
+                &prior_turn_ids,
+            )
+            .await;
         }
 
         let mut advanced_after_tool = false;
@@ -7354,12 +7512,180 @@ async fn drive_cursor_run_sse(
         }
 
         if !advanced_after_tool {
-            send_cursor_message(tx, llm_api_proxy::cursor_proto::encode_agent_turn_ended()).await?;
-            return Ok(());
+            return finish_cursor_turn(
+                &state,
+                tx,
+                &request_id,
+                &prompt,
+                &assistant_texts.join("\n"),
+                &prior_turn_ids,
+            )
+            .await;
         }
     }
 
     Err("Cursor mock exceeded maximum scenario turns".to_string())
+}
+
+/// How long the mock waits for cursor-agent to answer one KV request.
+const CURSOR_KV_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// End a Cursor turn the way Cursor's service does: store the turn's blobs in
+/// cursor-agent's chat store (`KvServerMessage.set_blob_args`), send the
+/// conversation checkpoint that lists every turn so far
+/// (`conversation_checkpoint_update`), then `turn_ended`. The checkpoint goes
+/// before `turn_ended` because cursor-agent marks a checkpoint that follows
+/// `turn_ended` as `ineligible_terminal_turn`.
+///
+/// The turn records the user prompt and the assistant text only; tool steps
+/// are not recorded. When cursor-agent does not store a blob (an error, or no
+/// answer within [`CURSOR_KV_TIMEOUT`]), the turn still ends, without a
+/// checkpoint, and the conversation is not resumable.
+async fn finish_cursor_turn(
+    state: &CursorMockState,
+    tx: &mut CursorFrameSender,
+    request_id: &str,
+    prompt: &str,
+    assistant_text: &str,
+    prior_turn_ids: &[Vec<u8>],
+) -> Result<(), String> {
+    match store_cursor_turn(state, tx, request_id, prompt, assistant_text).await {
+        Ok(turn_id) => {
+            let mut turn_ids = prior_turn_ids.to_vec();
+            turn_ids.push(turn_id);
+            send_cursor_message(
+                tx,
+                llm_api_proxy::cursor_proto::encode_conversation_checkpoint(&turn_ids),
+            )
+            .await?;
+        }
+        Err(error) => {
+            tracing::warn!(
+                request_id,
+                "Cursor mock serves no conversation checkpoint for this turn: {error}"
+            );
+        }
+    }
+    send_cursor_message(tx, llm_api_proxy::cursor_proto::encode_agent_turn_ended()).await
+}
+
+/// Store one turn's blobs in cursor-agent's chat store; returns the turn's
+/// blob id.
+async fn store_cursor_turn(
+    state: &CursorMockState,
+    tx: &mut CursorFrameSender,
+    request_id: &str,
+    prompt: &str,
+    assistant_text: &str,
+) -> Result<Vec<u8>, String> {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let turn = llm_api_proxy::cursor_proto::encode_agent_turn_blobs(
+        prompt,
+        &message_id,
+        assistant_text,
+        request_id,
+    );
+    for (blob_id, data) in &turn.blobs {
+        let id = state.next_kv_id();
+        send_cursor_message(
+            tx,
+            llm_api_proxy::cursor_proto::encode_kv_set_blob(id, blob_id, data),
+        )
+        .await?;
+        match state.wait_for_kv_result(id, CURSOR_KV_TIMEOUT).await {
+            Some(llm_api_proxy::cursor_proto::CursorKvResult {
+                outcome: llm_api_proxy::cursor_proto::CursorKvOutcome::SetBlob { error: None },
+                ..
+            }) => {}
+            Some(other) => return Err(format!("set_blob {id} was answered with {other:?}")),
+            None => {
+                return Err(format!(
+                    "set_blob {id} got no answer in {CURSOR_KV_TIMEOUT:?}"
+                ));
+            }
+        }
+    }
+    Ok(turn.turn_id)
+}
+
+/// The OpenAI-shape messages of the turns `turn_ids` names, read from
+/// cursor-agent's chat store over KV: each agent turn's user message, then its
+/// assistant text. A shell turn has no model message and is skipped. Fails
+/// when cursor-agent cannot produce a blob the conversation names: a resumed
+/// conversation whose history is missing must not be answered as a new one.
+async fn cursor_conversation_history(
+    state: &CursorMockState,
+    tx: &mut CursorFrameSender,
+    turn_ids: &[Vec<u8>],
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut messages = Vec::new();
+    for turn_id in turn_ids {
+        let turn = fetch_cursor_blob(state, tx, turn_id).await?;
+        let Some(refs) = llm_api_proxy::cursor_proto::parse_conversation_turn_structure(&turn)
+        else {
+            continue;
+        };
+        let user_message = fetch_cursor_blob(state, tx, &refs.user_message).await?;
+        if let Some(text) = llm_api_proxy::cursor_proto::parse_user_message_text(&user_message) {
+            messages.push(serde_json::json!({ "role": "user", "content": text }));
+        }
+        let mut assistant_texts = Vec::new();
+        for step_id in &refs.steps {
+            let step = fetch_cursor_blob(state, tx, step_id).await?;
+            if let Some(text) =
+                llm_api_proxy::cursor_proto::parse_conversation_step_assistant_text(&step)
+            {
+                assistant_texts.push(text);
+            }
+        }
+        if !assistant_texts.is_empty() {
+            messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": assistant_texts.join("\n"),
+            }));
+        }
+    }
+    Ok(messages)
+}
+
+/// Read the blob `blob_id` from cursor-agent's chat store
+/// (`KvServerMessage.get_blob_args`), checking that it is the blob the id
+/// names (Cursor's blob ids are the SHA-256 of the bytes).
+async fn fetch_cursor_blob(
+    state: &CursorMockState,
+    tx: &mut CursorFrameSender,
+    blob_id: &[u8],
+) -> Result<Vec<u8>, String> {
+    let id = state.next_kv_id();
+    send_cursor_message(
+        tx,
+        llm_api_proxy::cursor_proto::encode_kv_get_blob(id, blob_id),
+    )
+    .await?;
+    let hex_id = hex::encode(blob_id);
+    match state.wait_for_kv_result(id, CURSOR_KV_TIMEOUT).await {
+        Some(llm_api_proxy::cursor_proto::CursorKvResult {
+            outcome:
+                llm_api_proxy::cursor_proto::CursorKvOutcome::GetBlob {
+                    data: Some(data),
+                    error: None,
+                },
+            ..
+        }) => {
+            if llm_api_proxy::cursor_proto::cursor_blob_id(&data) != blob_id {
+                return Err(format!(
+                    "cursor-agent's blob {hex_id} does not hash to its id"
+                ));
+            }
+            Ok(data)
+        }
+        Some(other) => Err(format!(
+            "cursor-agent did not produce conversation blob {hex_id}: {other:?}"
+        )),
+        None => Err(format!(
+            "cursor-agent did not answer get_blob for {hex_id} in {CURSOR_KV_TIMEOUT:?}"
+        )),
+    }
 }
 
 async fn resolve_cursor_initial_prompt(
@@ -16151,21 +16477,261 @@ timeline:
             )
             .await;
 
+        // cursor-agent's KV handler answers the turn's blob writes; the stream
+        // ends when the driver drops its sender.
+        let mut store = HashMap::new();
+        let mut remaining = Vec::new();
+        let mut checkpoint = None;
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), rx.next())
+            .await
+            .expect("remaining frame timeout")
+        {
+            let frame = frame.expect("remaining frame ok");
+            answer_cursor_kv(&state, &mut store, &frame).await;
+            if let Some(turns) =
+                llm_api_proxy::cursor_proto::parse_agent_conversation_checkpoint(&frame)
+            {
+                checkpoint = Some(turns);
+            }
+            remaining.extend(frame);
+        }
         let result = tokio::time::timeout(Duration::from_secs(2), driver)
             .await
             .expect("driver completion timeout")
             .expect("driver join");
         assert!(result.is_ok(), "driver error: {result:?}");
-
-        let mut remaining = Vec::new();
-        while let Some(frame) = rx.next().await {
-            remaining.extend(frame.expect("remaining frame ok"));
-        }
         assert!(
             remaining
                 .windows(b"Done. Created test.txt.".len())
                 .any(|window| window == b"Done. Created test.txt."),
             "final assistant text should stream only after the write result is accepted"
+        );
+
+        // The turn's checkpoint names one turn, stored in the client's store,
+        // recording the prompt and the turn's assistant text.
+        let turns = checkpoint.expect("the turn ends with a conversation checkpoint");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            stored_turn_messages(&store, &turns[0]),
+            (
+                "Create test.txt".to_string(),
+                vec!["Creating it now.\nDone. Created test.txt.".to_string()]
+            )
+        );
+    }
+
+    /// Answer the KV request `frame` carries (if any) the way cursor-agent's
+    /// KV handler does: store a `set_blob_args` blob in `store`, answer a
+    /// `get_blob_args` from it (no data when it is not there).
+    async fn answer_cursor_kv(
+        state: &CursorMockState,
+        store: &mut HashMap<Vec<u8>, Vec<u8>>,
+        frame: &[u8],
+    ) -> Option<llm_api_proxy::cursor_proto::CursorKvRequest> {
+        use llm_api_proxy::cursor_proto::{CursorKvOutcome, CursorKvRequest, CursorKvResult};
+        let (id, request) = llm_api_proxy::cursor_proto::parse_agent_kv_request(frame)?;
+        let outcome = match &request {
+            CursorKvRequest::SetBlob { blob_id, data } => {
+                store.insert(blob_id.clone(), data.clone());
+                CursorKvOutcome::SetBlob { error: None }
+            }
+            CursorKvRequest::GetBlob { blob_id } => CursorKvOutcome::GetBlob {
+                data: store.get(blob_id).cloned(),
+                error: None,
+            },
+        };
+        state.record_kv_result(CursorKvResult { id, outcome }).await;
+        Some(request)
+    }
+
+    /// The user text and assistant texts of the agent turn `turn_id` in
+    /// `store`.
+    fn stored_turn_messages(
+        store: &HashMap<Vec<u8>, Vec<u8>>,
+        turn_id: &[u8],
+    ) -> (String, Vec<String>) {
+        let refs = llm_api_proxy::cursor_proto::parse_conversation_turn_structure(
+            store.get(turn_id).expect("turn blob stored"),
+        )
+        .expect("agent turn");
+        let user = llm_api_proxy::cursor_proto::parse_user_message_text(
+            store.get(&refs.user_message).expect("user message stored"),
+        )
+        .expect("user text");
+        let steps = refs
+            .steps
+            .iter()
+            .map(|step| {
+                llm_api_proxy::cursor_proto::parse_conversation_step_assistant_text(
+                    store.get(step).expect("step stored"),
+                )
+                .expect("assistant text")
+            })
+            .collect();
+        (user, steps)
+    }
+
+    async fn cursor_test_state(
+        input: &str,
+        answer: &str,
+    ) -> (CursorMockState, tempfile::NamedTempFile) {
+        let scenario = tempfile::NamedTempFile::new().expect("scenario temp file");
+        std::fs::write(
+            scenario.path(),
+            format!(
+                r#"
+name: cursor_resume
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: '{input}'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: '{answer}'
+  - complete: true
+"#
+            ),
+        )
+        .expect("write scenario");
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario.path().to_string_lossy().to_string());
+        config.scenario.agent_type = Some("cursor".to_string());
+        config.scenario.agent_version = Some("test".to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("proxy"),
+        ));
+        (CursorMockState::new(proxy, None), scenario)
+    }
+
+    /// A resumed run request names its prior turns; the mock reads each one
+    /// back from the client's store (turn, user message, steps, in that
+    /// order) before it answers, and the new checkpoint lists the prior turn
+    /// then the new one.
+    #[tokio::test]
+    async fn cursor_run_sse_reads_resumed_conversation_from_client_store() {
+        use futures::StreamExt;
+        use llm_api_proxy::cursor_proto::CursorKvRequest;
+
+        let (state, _scenario) = cursor_test_state("Again", "Second answer.").await;
+        let prior = llm_api_proxy::cursor_proto::encode_agent_turn_blobs(
+            "First prompt",
+            "m1",
+            "First answer.",
+            "r1",
+        );
+        let mut store: HashMap<Vec<u8>, Vec<u8>> = prior.blobs.iter().cloned().collect();
+        let request_id = "cursor-resume-test";
+        state.set_conversation_turn_ids(request_id, vec![prior.turn_id.clone()]).await;
+        state.set_prompt(request_id, Some("Again".to_string())).await;
+
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+        let stream_state = state.clone();
+        let driver = tokio::spawn(async move {
+            drive_cursor_run_sse(
+                stream_state,
+                request_id.to_string(),
+                HashMap::new(),
+                &mut tx,
+            )
+            .await
+        });
+
+        let mut reads = Vec::new();
+        let mut checkpoint = None;
+        let mut text = Vec::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), rx.next())
+            .await
+            .expect("frame timeout")
+        {
+            let frame = frame.expect("frame ok");
+            if let Some(CursorKvRequest::GetBlob { blob_id }) =
+                answer_cursor_kv(&state, &mut store, &frame).await
+            {
+                reads.push(blob_id);
+            }
+            if let Some(turns) =
+                llm_api_proxy::cursor_proto::parse_agent_conversation_checkpoint(&frame)
+            {
+                checkpoint = Some(turns);
+            }
+            text.extend(frame);
+        }
+        let result = driver.await.expect("driver join");
+        assert!(result.is_ok(), "driver error: {result:?}");
+
+        let refs = llm_api_proxy::cursor_proto::parse_conversation_turn_structure(
+            &prior.blobs.last().expect("turn").1,
+        )
+        .expect("agent turn");
+        assert_eq!(
+            reads,
+            vec![
+                prior.turn_id.clone(),
+                refs.user_message,
+                refs.steps[0].clone()
+            ],
+            "the prior turn is read back before the model answers"
+        );
+        assert!(
+            text.windows(b"Second answer.".len()).any(|window| window == b"Second answer."),
+            "the resumed turn is answered"
+        );
+        let turns = checkpoint.expect("the resumed turn ends with a checkpoint");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0], prior.turn_id, "the prior turn stays first");
+        assert_eq!(
+            stored_turn_messages(&store, &turns[1]),
+            ("Again".to_string(), vec!["Second answer.".to_string()])
+        );
+    }
+
+    /// A resumed conversation whose turn the client does not hold is not
+    /// answered as a new conversation: the run fails.
+    #[tokio::test]
+    async fn cursor_run_sse_fails_when_client_lacks_a_resumed_turn() {
+        use futures::StreamExt;
+
+        let (state, _scenario) = cursor_test_state("Again", "Second answer.").await;
+        let request_id = "cursor-resume-missing";
+        state.set_conversation_turn_ids(request_id, vec![vec![0x5a; 32]]).await;
+        state.set_prompt(request_id, Some("Again".to_string())).await;
+
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+        let stream_state = state.clone();
+        let driver = tokio::spawn(async move {
+            drive_cursor_run_sse(
+                stream_state,
+                request_id.to_string(),
+                HashMap::new(),
+                &mut tx,
+            )
+            .await
+        });
+        let mut store = HashMap::new();
+        let mut text = Vec::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), rx.next())
+            .await
+            .expect("frame timeout")
+        {
+            let frame = frame.expect("frame ok");
+            answer_cursor_kv(&state, &mut store, &frame).await;
+            text.extend(frame);
+        }
+        let error = driver.await.expect("driver join").expect_err("missing turn fails the run");
+        assert!(
+            error.contains("did not produce conversation blob"),
+            "{error}"
+        );
+        assert!(
+            !text.windows(b"Second answer.".len()).any(|window| window == b"Second answer."),
+            "no answer is served without the resumed history"
         );
     }
 

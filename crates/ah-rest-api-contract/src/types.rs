@@ -3847,6 +3847,15 @@ pub struct SessionView {
     /// origin; `None` for every other session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<DirectSessionOrigin>,
+    /// Whether the session's durable row already holds the terminal status
+    /// `status` reports. While a row is not terminal the API reports the latest
+    /// status event, and a session's end reaches its event log before the
+    /// server has torn the session down and written the row
+    /// ([Session-Lifecycle.md](specs/Session-Lifecycle.md)). A client that keeps
+    /// a record of the finished session (its conversation export, say) waits
+    /// for this. Only `GET /api/v1/sessions/{id}` resolves it; `false` elsewhere.
+    #[serde(default, rename = "terminalStatusPersisted")]
+    pub terminal_status_persisted: bool,
 }
 
 /// What a server knows of the machine that registered a direct session
@@ -3930,7 +3939,15 @@ impl SessionView {
             liveness,
             account_affinity: None,
             origin: None,
+            terminal_status_persisted: false,
         }
+    }
+
+    /// Record whether the durable row holds the terminal status reported.
+    #[must_use]
+    pub fn with_terminal_status_persisted(mut self, persisted: bool) -> Self {
+        self.terminal_status_persisted = persisted;
+        self
     }
 
     /// Record the session's account affinity (`RAR6`).
