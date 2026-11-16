@@ -110,7 +110,227 @@ is documented in [CLI/login.md](CLI/login.md#unattended-enrollment-and-enrollmen
 and Executor-Enrollment §2.3. The NixOS
 enrollment-daemon module accepts the token from a file so that headless hosts
 enroll declaratively. A headless host that keeps a long-lived API key instead
-enrolls through the standard per-user daemon (§3.2.1, to be written).
+enrolls through the standard per-user daemon (§3.2.1).
+
+#### 3.2.1 Headless enrollment through the per-user daemon
+
+Product-owner rule: the standard installation creates a single service, the
+per-user daemon (`agent-harbor-daemon`, which runs
+`ah server start --no-access-point-loop --at-startup`). It may start other
+processes, and keeping the executor enrolled is part of its job. Nobody writes
+a service of their own to stay enrolled.
+
+A headless host has nobody to run `ah login`. Its configuration declares the
+enrollment instead, and holds a long-lived, revocable API key in a file:
+
+```toml
+[daemon]
+autostart = true
+
+[servers.hub]
+url = "https://hub.example"
+auth_mode = "api_key"
+api_key_file = "/run/secrets/agent-harbor-hub.key"
+enroll = true
+```
+
+**The declaration.** `enroll = true` is valid only with
+`auth_mode = "api_key"` and `api_key_file`. An inline `api_key` is refused, so
+that the secret stays out of configuration files. The daemon reports an entry
+that sets `enroll` and cannot be honoured in its log, and on the server's
+enrollment row (`ah login status`). The report names the key at fault and
+never quotes a value. Declarations are read from the system, managed and user
+layers only ([Configuration.md](Configuration.md#the-managed-layer)), never
+from a repository's, a workspace's or the environment's, because a
+declaration names a key file and a server to send the key to.
+
+**What every reconciliation pass does.** For each declaration, before the
+§2.4 reconciliation of Executor-Enrollment.md:
+
+1. No session for the entry's `url` in the session store: the daemon exchanges
+   the key (`POST /api/v1/auth/api-key/session`, §3.1). It runs the same code
+   `ah login` runs, and stores the session in the same shape (kind
+   `oss_api_key`).
+2. A session exists, and this pass is about to mint (no usable SVID and no
+   redeemable capability staged): if the access token has expired, or the
+   last attempt failed, the daemon renews the session
+   (`POST /api/v1/auth/token`). When the renewal is refused (refresh token
+   expired, key revoked), it exchanges the key again.
+3. Otherwise nothing. A restart, or a pass that finds a usable SVID, makes no
+   exchange and no mint.
+
+The ordinary pass then keeps or creates the `source = "auto"` row and
+self-enrolls (Executor-Enrollment.md §2.4.2). A revocation re-mint (§2.4.1)
+runs step 2 first. A declared row is wanted whether or not a session exists,
+so it is never torn down as an orphan.
+
+The key file is read on every attempt, trimmed. An empty or unreadable file is
+an error naming the file. A rotated key is therefore picked up without a
+restart. The key reaches no log line, error message, session store or
+enrollment registry; the session store holds only the tokens the hub minted.
+
+**Failures.** A failed exchange (refused key, unreachable hub, a hub without a
+signing key) is recorded as the row's `last_error`, which `ah login status`
+shows, and in the daemon log. It never stops the daemon. A pass runs at daemon
+start and on every `ReconcileFleet` poke. A daemon that started with a
+declaration also runs a retry loop. While a declared enrollment is unsettled
+(no session, or no usable identity), the loop runs a pass after 30 s, then
+doubles the wait up to 30 minutes. When a key file changes it runs a pass at
+once and starts the schedule over from 30 s. A settled enrollment costs no pass at all. The declarations are
+re-read from the host configuration on each retry and each poke. A
+declaration added to a running daemon applies at its next start or the next
+`ah` command that pokes it.
+
+**Lifecycle.**
+
+- _Idle._ A declared enrollment holds the daemon up, connected or not, while
+  `daemon.accept-remote-tasks` is true. The daemon is what retries it, and an
+  idle exit is status 0, which the service manager does not restart
+  (Auto-Daemonization.md § _Activity and idle shutdown_).
+- _Run at startup._ A declaration does **not** imply `daemon.autostart`. The
+  startup service's gate stays one boolean that the user and the settings
+  screens own, and the two settings answer different questions. So a
+  headless host's configuration sets both, and a deployment module that
+  writes the declaration writes `daemon.autostart = true` beside it. If the
+  key is off, the startup service exits as always. Its message then also
+  names the declaration and the missing setting.
+- _Accept remote tasks._ Defaults to true, so a headless host sets nothing
+  else. Set to false, it withholds the machine: no sign-in for declarations,
+  and no auto rows.
+- _Logout._ `ah logout --server <name>` on a declared server removes the
+  session and locks the vault, but the declaration wins. The row and its
+  identity stay, and the daemon's next pass (the poke `ah logout` sends)
+  signs in again with no mint. `ah logout` prints that this will happen
+  instead of being silently undone ([CLI/login.md](CLI/login.md#ah-logout)).
+  To sign out for good, the declaration goes first.
+
+**Vault.** An executor opens accounts sealed for its device only with the
+vault passphrase in the daemon's environment (§3.6.5): `AH_VAULT_PASSPHRASE`
+or `AH_VAULT_PASSPHRASE_FILE` (the file's line terminator is trimmed). A
+headless deployment names a file, so the passphrase is not in the unit's
+environment block.
+
+**Configuration delivery.** A deployment tool must neither own the user file
+(which `ah config set` writes) nor give its settings to every account on a
+multi-user host. It writes the account's **managed** file
+([Configuration.md § The managed layer](Configuration.md#the-managed-layer)),
+which loads above the system layer and below the user layer:
+
+- _NixOS_ (one named account): write `/etc/agent-harbor/users/<account>.toml`
+  (`environment.etc."agent-harbor/users/<account>.toml"`). Every `ah` that
+  account runs reads it, its daemon and its shells alike, and no other
+  account does. The shared `systemd.user.services.agent-harbor-daemon` unit
+  needs no per-user setting for it.
+- _Home Manager_: write the file to a stable path,
+  `$XDG_CONFIG_HOME/agent-harbor/managed.toml` (beside `config.toml`, which it
+  never writes), and set `AH_MANAGED_CONFIG=<that path>` both in the daemon
+  unit's `Environment=` and in `home.sessionVariables`, so the daemon and
+  interactive `ah` (`ah logout` included) read the same declarations. A
+  stable path rather than the generated store path, because the unit is not
+  restarted by a switch (`X-RestartIfChanged = false`): a store path would
+  leave the running daemon and open shells naming the previous file.
+
+The vault passphrase file reaches the daemon's environment the same way: the
+Home Manager unit sets `AH_VAULT_PASSPHRASE_FILE` in its `Environment=`. The
+NixOS unit is shared by every account, so it loads
+`EnvironmentFile=-/etc/agent-harbor/users/%u.env`, a file that exists only for
+an account declared with a passphrase file and holds only
+`AH_VAULT_PASSPHRASE_FILE=<path>`. An environment file and not a
+configuration key, because both readers of the passphrase, the daemon's vault
+unlock and the REST server's credential stores, resolve it from the
+environment, before and apart from configuration.
+
+**When a changed declaration takes effect.** Neither module restarts a
+running daemon: the user unit is `restartIfChanged = false`, so a switch never
+interrupts sessions. The managed file is re-read on each retry and on every
+`ah` command that pokes the daemon, so a changed or added server applies at
+the next `ah` command or the next daemon start. `daemon.autostart` is read
+when the startup service runs, at boot (lingering) or login. A changed
+passphrase file _path_ applies when the account's daemon next starts
+(`systemctl --user restart agent-harbor-daemon`, or a reboot); a rotated key
+or passphrase in the same file needs no restart.
+
+**Both modules declaring for one account.** The managed layer is one file,
+not a merge of two: `AH_MANAGED_CONFIG`, when set, names it _instead of_
+`/etc/agent-harbor/users/<account>.toml`
+([Configuration.md § The managed layer](Configuration.md#the-managed-layer)).
+So when Home Manager declares for an account that the NixOS
+`accounts.<account>` also declares, Home Manager's `managed.toml` wins for
+every process that carries its `AH_MANAGED_CONFIG`: its daemon unit, and the
+shells that load `home.sessionVariables`. Those processes ignore the NixOS
+file entirely; none of its servers or settings apply. Home Manager's unit
+also takes the place of the shared one for that account
+(`~/.config/systemd/user` comes before `/etc/systemd/user`), so the NixOS
+account's `vaultPassphraseFile` environment file is not loaded either. Only
+its `linger` still applies. A process started without the variable, such as a
+shell that does not source the session variables, reads the NixOS file, so
+the two can disagree. Declare an account's enrollment in one module only.
+
+The key file and the passphrase file are the deployment's secrets: readable by
+the account and by nobody else, and never in the store. Both modules assert
+that each is an absolute path outside the Nix store; the passphrase file's
+path must also carry no whitespace, quote or backslash, since it travels in a
+unit's environment.
+
+##### Module options
+
+NixOS (`nixosModules.ah-user-daemon`), per account:
+
+| Option                                                                    | Default | Writes                                                       |
+| ------------------------------------------------------------------------- | ------- | ------------------------------------------------------------ |
+| `services.agent-harbor.user-daemon.accounts.<account>.servers.<name>.url` | —       | `[servers.<name>] url`                                       |
+| `….servers.<name>.apiKeyFile`                                             | —       | `api_key_file` (and `auth_mode = "api_key"`)                 |
+| `….servers.<name>.enroll`                                                 | `true`  | `enroll`                                                     |
+| `….servers.<name>.settings`                                               | `{}`    | further keys of `[servers.<name>]`                           |
+| `….accounts.<account>.autostart`                                          | `true`  | `[daemon] autostart`                                         |
+| `….accounts.<account>.vaultPassphraseFile`                                | `null`  | `/etc/agent-harbor/users/<account>.env`                      |
+| `….accounts.<account>.linger`                                             | `true`  | `users.users.<account>.linger`, so the daemon starts at boot |
+| `….accounts.<account>.settings`                                           | `{}`    | further top-level keys of the managed file                   |
+
+The module requires `enableService` (the default) for any account. Lingering
+sets an option of `users.users.<account>`, so the account must be declared
+there; for an account created outside NixOS set `linger = false` and run
+`loginctl enable-linger <account>`.
+
+```nix
+{
+  services.agent-harbor.user-daemon = {
+    enable = true;
+    accounts.alice = {
+      servers.hub = {
+        url = "https://hub.example";
+        apiKeyFile = "/run/secrets/agent-harbor-hub.key"; # e.g. agenix/sops-nix, owned by alice
+      };
+      vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
+    };
+  };
+}
+```
+
+Home Manager (`homeManagerModules.agent-harbor`, `programs.agent-harbor`):
+`servers.<name>` (the same `url`, `apiKeyFile`, `enroll`, `settings`),
+`vaultPassphraseFile`, `settings`, and `autostart`, which defaults to `true`
+when a server is declared with `enroll` and to `null` (the user's own setting)
+otherwise. Linux only, with `enableDaemon` (the default there): on macOS the
+module installs no LaunchAgent that could hand the daemon the declaration, so
+it asserts instead.
+
+```nix
+{
+  programs.agent-harbor = {
+    enable = true;
+    servers.hub = {
+      url = "https://hub.example";
+      apiKeyFile = "/run/secrets/agent-harbor-hub.key";
+    };
+    vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
+  };
+}
+```
+
+The operator bootstrap-token path is unchanged: a host enrolled by its
+operator with a one-time token uses the enrollment-daemon module's
+`enrollments` option (§3.2), not these options.
 
 ### 3.3 Durable OSS hub identity
 
@@ -172,7 +392,7 @@ and listener binding, and an API key read from a file.
   names the host of `AH_EXECUTOR_GATEWAY_URL`, so executors can enroll by IP.
 - Clients get their own keys (Credential-Threat-Model.md T7): `AH_API_KEYS_DIR`
   holds one key file per client name, next to the shared `AH_API_KEY` (or
-  `AH_API_KEY_FILE`). A session exchanged for a named key carries the key's name
+  `AH_API_KEY_FILE`, read only if it is a regular file neither its group nor others can access; no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). A session exchanged for a named key carries the key's name
   and a binding to its value; removing the key or replacing its value revokes
   that client's key, sessions and refresh grant only. The server reads its keys
   when it starts, so adding, removing or replacing a key takes effect at the
@@ -188,6 +408,10 @@ and listener binding, and an API key read from a file.
   `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
   which runs `ah login --server … --bootstrap-token-file … --unless-enrolled`
   before the daemon starts (§3.2).
+  The module's appliance mode (`dataVolume.*`, `database.backend`,
+  `bootstrap.enable`: all state on one volume at `/var/lib/ah`, the first-boot
+  bootstrap token a new owner claims the hub with, and the SQLite snapshots) is
+  specified in [One-Click-Cloud-Launchers.md](One-Click-Cloud-Launchers.md).
 
 ### 3.3.1 HTTPS for the hub
 
@@ -1008,14 +1232,41 @@ counted (WSIGN-AREQ6). The cookie authorizes:
   (SETPW-AREQ4, superseding "does not gain the other routes").
 
 A cookie request that is not `GET` or `HEAD` needs `Sec-Fetch-Site:
-same-origin`, which only the WebUI's own page sends, so a request without the
-header or with `none` (a typed address) cannot change anything; a request from
-another site is refused for every method. Step 2a has no separate
-CSRF token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata
-check together stand in for one. Setting the password over the admin API ends every
+same-origin`, which only the WebUI's own page sends, so a request with `none`
+(a typed address) cannot change anything; a request from another site is
+refused for every method. A request **without** the header can change state
+only through the plain-HTTP fallback below. Step 2a has no separate CSRF
+token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata check
+(or the fallback's `Origin` check) together stand in for one. Setting the password over the admin API ends every
 WebUI session; writing it to the hub's file does not (SETPW-AREQ2,
 WSIGN-AREQ3). `POST /api/v1/auth/webui/sign-out` ends the cookie's own
 session.
+
+**Plain-HTTP fallback: the `Origin` check.** Decision of the operator,
+2026-11-14: "Both: Origin now, HTTPS next." A browser sends Fetch Metadata only
+to a potentially trustworthy origin (HTTPS or `localhost`;
+[Fetch Metadata](https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header),
+[Secure Contexts](https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy)).
+The hub's WebUI is served on plain HTTP on the home LAN, so its own requests
+carry no `Sec-Fetch-Site`, and under the rule above every change the WebUI made
+there was refused: the viewing heartbeat on every task page, approvals,
+prompts, stop and priority. So, for the routes beyond the data endpoints, a
+cookie request that is not `GET` or `HEAD` and carries **no** `Sec-Fetch-Site`
+is admitted when its `Origin` header exactly equals the hub's own origin:
+scheme, host and port, compared as an origin
+([RFC 6454 §4](https://www.rfc-editor.org/rfc/rfc6454#section-4)). The hub's
+origin is the request's `Host` with the scheme the hub was reached over:
+`https` only through a trusted TLS proxy (WSIGN-AREQ5), `http` otherwise. A
+missing `Origin`, `Origin: null`, or any other origin is still refused, and a
+request that does carry `Sec-Fetch-Site` is judged by that header alone. A
+browser sends `Origin` on every request that is not `GET` or `HEAD`
+([Fetch § Origin header](https://fetch.spec.whatwg.org/#origin-header)), and a
+page on another origin cannot set it, so this check stands in for the Fetch
+Metadata one where the browser omits it. The data endpoints' state-changing
+routes (step-up, factor enrolment) keep requiring `Sec-Fetch-Site:
+same-origin`. The fallback is removed once the hub is reached over HTTPS
+([SHF-AREQ1](#shf-areq1-clients-reach-the-hub-over-https-on-port-443)), where
+the browser sends Fetch Metadata again.
 
 **Secure-context constraint (passkeys).** A browser runs WebAuthn only in a
 secure context: HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP
@@ -1213,3 +1464,64 @@ after this campaign:
      [Session-Leadership-Migration.md](Session-Leadership-Migration.md)) or
      cross-machine / cross-harness transcript and state migration
      (`ah session migrate` in [Native-Session-Migration.md](Native-Session-Migration.md)).
+
+## What a server-launched `ah` receives
+
+The server's secrets stop at the server (`ah_proc_contain::server_secrets`). A process it starts
+inherits no `AH_*` name containing a secret word, none ending in `DATABASE_URL`, and none of the
+list of its other credentials. Two values that a launch of `ah agent start` can need, it is handed:
+
+| Value            | Needed when                                        | From                                                                         |
+| ---------------- | -------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Vault passphrase | the effective Extension set declares credentials   | `AH_VAULT_PASSPHRASE`, its `_FILE`, or the systemd credential, of the server |
+| Platform token   | the effective Extension set holds a paid Extension | `AH_PLATFORM_TOKEN` of the server                                            |
+
+The server asks `ah agent start --print-launch-secret-needs`, with the launch's environment and no
+secret, what the launch needs: its effective set is resolved from layers the server does not read.
+It writes only that to a pipe and passes the read end as an inherited descriptor named by the
+non-secret `AH_LAUNCH_SECRETS_FD`. A launch that needs nothing gets no descriptor. A failed answer
+hands over nothing, and the launch then refuses with its own reason.
+
+The handover is part of the server's one managed launch
+([Agent-Session-Supervision.md](Agent-Session-Supervision.md) § 3.1). The descriptor and its variable are
+set on the spawned process only, after the launch has been projected, so the launch capsule (the
+redacted arguments and the environment's names) records neither the values nor
+`AH_LAUNCH_SECRETS_FD`, and the attestation compares the same projection. A resumed launch asks for the
+launch's needs again and hands them over the same way. The capability probe the managed launch runs first (the agent's
+version command, or the ACP adapter's `initialize`, § 6 there) removes what the launch removes,
+the server's own secrets included, so the probed binary inherits none of them.
+
+Each `ah` reads the descriptor first thing in `main`, closes it, removes the variable and holds the
+values in memory. They are used in-process and never exported. So the agent has neither the values
+in its environment nor the descriptor open. `ah agent record` runs its child on a PTY whose
+descriptors above stderr are closed, so for that one hop it serves the values once over a socket named by
+`AH_LAUNCH_SECRETS_SOCKET` (on Linux an abstract one, so nothing is left on disk; elsewhere in a fresh
+owner-only directory), refusing another user and closing after one read or two minutes. Environment-based unlock is unchanged for a person running
+`ah agent start`. Not available on Windows, where a launch needing these values refuses at the
+unlock or the entitlement check.
+
+Left to the child by name, because `ah` needs them and they open nothing of the server's:
+`AH_CHAT_HISTORY_KEY_FILE` (a path: `ah` hides it from the sandbox) and `AH_SHIELD_SECRET` (the
+values to mask: `ah agent start` hands them to the capture proxy in a 0600 file, in a directory only this user can enter, which the proxy reads once and removes (`--shield-secrets-file`), never on its command line, and removes them from its own environment before the agent
+runs, so the agent's environment holds none). The file does not outlive the launch: a proxy that cannot remove it
+refuses to start, naming the file; a proxy whose command line does not parse removes a file `ah` wrote (one in an
+`ah-shield-*` directory) before it exits; and `ah` removes it, with its directory, when the launch fails before the
+proxy took it (a later launch step fails, the proxy cannot be started, or it exits first).
+
+Every other `AH_*` name the rule removes and a reader in the sources:
+
+| Name                                                                                                                                             | Read by                        | Launched by a server?                                                   | Decision                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ | ----------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `AH_VAULT_PASSPHRASE`, `_FILE`                                                                                                                   | vault unlock                   | yes, `ah agent start`                                                   | handed over when needed; other readers are `ah credentials`, `ah login` |
+| `AH_PLATFORM_TOKEN`                                                                                                                              | entitlement check              | yes, `ah agent start`                                                   | handed over when needed; the other reader is `ah credentials`           |
+| `AH_API_KEY`, `AH_JWT`, `AH_BEARER`                                                                                                              | `ah acp` client, TUI dashboard | no                                                                      | scrubbed                                                                |
+| `AH_CHROME_SAFE_STORAGE_PASSWORD`                                                                                                                | browser import, macOS only     | no: `ah credentials`, `ah browser-profiles`                             | scrubbed; the keychain still answers                                    |
+| `AH_EXECUTOR_BOOTSTRAP_TOKEN`                                                                                                                    | `ah enroll`                    | no                                                                      | scrubbed                                                                |
+| `AH_FLEET_CONNECT_TOKEN`, `_FILE`, `AH_GATEWAY_DATABASE_URL`                                                                                     | `ah agent access-point`        | no                                                                      | scrubbed                                                                |
+| `AH_JWT_SECRET`, `AH_SAFETY_DESCRIPTOR_KEY`, `AH_PLATFORM_BOT_TOKEN`, `_FILE`, `AH_TOKEN_ENCRYPTION_KEY_PATH`, `AH_REST_TOKEN`, `AH_REST_BEARER` | `ah server`, the daemon        | a daemon `ah` auto-starts, which holds none of the server's, by intent  | scrubbed                                                                |
+| `AH_LOGIN_PASSWORD`, `AH_SERVICE_SECRET`, `AH_TOTP_SECRET`, `AH_VAULT_RECOVERY_KEY`                                                              | `ah credentials`, `ah login`   | no                                                                      | scrubbed                                                                |
+| `AH_PROVISION_PASSWORD`                                                                                                                          | `ah-vm-provision`              | no                                                                      | scrubbed                                                                |
+| `AH_REMOTE_PASSWORD`                                                                                                                             | `ah task`                      | no                                                                      | scrubbed                                                                |
+| `AH_SNAPSHOT_CLEANUP_TOKEN`                                                                                                                      | `ah agent fs` under an agent   | set explicitly by the sandbox launcher; cleanup takes `--cleanup-token` | scrubbed from what the server's environment could hold                  |
+| `AH_LAUNCH_SECRETS_FD`, `_SOCKET`                                                                                                                | every `ah`                     | set explicitly for one launch                                           | scrubbed otherwise                                                      |
+| Other `AH_*` server names: the signing, inbound-mail and `*_DATABASE_URL` keys                                                                   | `ah server`                    | no                                                                      | scrubbed                                                                |

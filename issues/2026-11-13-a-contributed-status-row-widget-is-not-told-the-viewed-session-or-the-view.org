@@ -1,0 +1,46 @@
+#+TITLE: A contributed status row widget is not told the viewed session or the view
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 4bf2c0635
+  :area: =js-libs/plugin-host/src/serve.ts=, =crates/ah-rest-server/src/plugin_frames.rs=, =crates/ah-tui/src/view/plugin_feed.rs=
+  :END:
+
+* Observed
+
+  A plugin that fills a =session-viewer.status-bar= slot never learns
+  which session the viewer shows or in which view. The session viewer reads
+  the per-tenant TUI frame stream (=GET /api/v1/plugin/tui-frames=) and
+  sends nothing to the host about the widget; every viewer of a tenant draws
+  the same latest content of a widget.
+
+* Expected
+
+  =specs/Session-Viewer-Status-Bar.md= § Contributed widgets: "The plugin
+  receives the viewed session's id and the view, and updates the widget by
+  sending new content". Neither spec says how: =contribution/open= carries
+  no session or view field, and =specs/Plugin-Framework.md= § Box size says
+  the deployed TUI frame stream is per tenant, not per viewer, so content
+  for one viewer's session cannot reach that viewer alone.
+
+* Evidence
+
+  The fixture test =crates/ah-tui/tests/status_row_contributed_widgets.rs=
+  shows a widget that does not depend on the session. =StatusWidgetFeed= in
+  =crates/ah-tui/src/view/plugin_feed.rs= only posts =contribution/resize=
+  for a widget's panel popup.
+
+* Suggested direction
+
+  Specify the message (for example =contribution/open= of the slot with
+  =session= and =view= fields, re-sent when either changes) and per-viewer
+  routing of =slot/upsert= (the =viewer= field the method already has), then
+  implement both in the host, the server relay and the viewer.
+
+* Related
+
+  Milestone M9 of =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=
+  (recorded there as blocked); =specs/Plugin-Framework.md= § Box size,
+  "Several viewers".

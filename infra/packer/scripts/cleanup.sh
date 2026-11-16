@@ -11,7 +11,10 @@
 # Steps:
 #   1. Remove package manager caches.
 #   2. Clear cloud-init artifacts so it re-runs on first boot.
-#   3. Remove SSH host keys (they will be regenerated on first boot).
+#   3. Remove SSH host keys (they will be regenerated on first boot), and the
+#      authorized keys the build logged in with, so no build credential
+#      ships in the image (cloud-init installs the instance's own on first
+#      boot).
 #   4. Remove shell history and temporary files.
 #   5. Zero free space for better image compression (optional, slow).
 #
@@ -78,6 +81,17 @@ rm -f /var/log/cloud-init*.log 2>/dev/null || true
 
 # Remove host keys so each deployed instance generates unique keys.
 # This is important for security -- shared host keys allow MITM attacks.
+# AH_BUILD_SSH_USER names the account the build logged in as (for example
+# `ubuntu` on a cloud image). Its authorized_keys holds the build's key; the
+# running build session keeps working without the file.
+if [ -n "${AH_BUILD_SSH_USER:-}" ]; then
+  build_home="$(getent passwd "${AH_BUILD_SSH_USER}" | cut -d: -f6)"
+  if [ -n "${build_home}" ] && [ -f "${build_home}/.ssh/authorized_keys" ]; then
+    echo "Removing the build's authorized keys of ${AH_BUILD_SSH_USER}..."
+    rm -f "${build_home}/.ssh/authorized_keys"
+  fi
+fi
+
 echo "Removing SSH host keys (will be regenerated on first boot)..."
 rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub 2>/dev/null || true
 

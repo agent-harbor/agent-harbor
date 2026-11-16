@@ -406,6 +406,50 @@ impl crate::account_limits::IngestPoster for ServerClient {
     }
 }
 
+/// The hub's stored limit history, for the unspent-limits-loss counters
+/// (milestone LSM2, `specs/Loss-Metrics.md` LOSS-INV2): `GET
+/// /api/v1/account-limits/{account_id}/history` with the service token. The
+/// route is a data read, so the token needs the read scope of the
+/// `account-limits` source; without it the server answers `401`/`403`, the
+/// read fails and `super::loss_metrics` skips the window and logs it.
+impl ah_credentials::unspent_loss::LimitHistorySource for ServerClient {
+    fn history<'a>(
+        &'a self,
+        account_id: &'a str,
+        window_kind: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<ah_rest_api_contract::AccountLimitHistory>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let mut url = self.url("/api/v1/account-limits/");
+            url.path_segments_mut()
+                .map_err(|()| anyhow::anyhow!("the server URL cannot carry a path"))?
+                // One segment: `claude:work` is not a path of two.
+                .pop_if_empty()
+                .push(account_id)
+                .push("history");
+            url.query_pairs_mut().append_pair("window_kind", window_kind).append_pair(
+                "limit",
+                &ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_MAX_LIMIT.to_string(),
+            );
+            let response = self
+                .http
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .send()
+                .await
+                // reqwest's error text names the URL, never a header or body.
+                .context("read the limit history from the Agent Harbor server")?;
+            let status = response.status();
+            if !status.is_success() {
+                anyhow::bail!(
+                    "the Agent Harbor server answered HTTP {status} to the limit history read"
+                );
+            }
+            response.json().await.context("the limit history answer is malformed")
+        })
+    }
+}
+
 /// The remote proxy's usage records (`specs/LLM-Request-Capture.md` LRC-AREQ1):
 /// `POST /api/v1/llm-proxy/usage` with the service token, which the server
 /// takes only with the `llm-usage:write` scope; it forwards each record on
@@ -426,6 +470,70 @@ impl super::usage_feed::UsagePoster for ServerClient {
                 .await
                 // reqwest's error text names the URL, never a header or body.
                 .context("post usage records to the Agent Harbor server")?;
+            Ok(response.status().as_u16())
+        })
+    }
+}
+
+/// The remote proxy's context-breakdown asks (`specs/LLM-Request-Capture.md`
+/// LRC-AREQ4): the proxy long-polls `GET /api/v1/llm-proxy/context-requests`
+/// with its service token and answers each ask on `POST
+/// /api/v1/llm-proxy/context-requests/{id}`; the server takes both only with
+/// the `llm-usage:write` scope, and answers `404`/`405` when it predates the
+/// route.
+impl crate::context_breakdown::hub::ContextAskSource for ServerClient {
+    fn poll(
+        &self,
+        wait_secs: u64,
+    ) -> BoxFuture<'_, anyhow::Result<crate::context_breakdown::hub::PollOutcome>> {
+        use crate::context_breakdown::hub::PollOutcome;
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let mut url = self.url(ah_rest_api_contract::LLM_PROXY_CONTEXT_REQUESTS_PATH);
+            url.query_pairs_mut().append_pair("wait", &wait_secs.to_string());
+            let response = self
+                .http
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                // The server holds the request for `wait_secs`: the client's own
+                // timeout must outlast it.
+                .timeout(Duration::from_secs(wait_secs.saturating_add(15)))
+                .send()
+                .await
+                .context("poll the Agent Harbor server for context breakdown asks")?;
+            let status = response.status();
+            match status.as_u16() {
+                200 => {
+                    let asks = response
+                        .json::<ah_rest_api_contract::LlmProxyContextRequests>()
+                        .await
+                        .context("the context breakdown asks are malformed")?;
+                    Ok(PollOutcome::Requests(asks.requests))
+                }
+                401 | 403 => Ok(PollOutcome::Refused(status.as_u16())),
+                404 | 405 => Ok(PollOutcome::Unsupported(status.as_u16())),
+                other => {
+                    anyhow::bail!("the server answered HTTP {other} to a context breakdown poll")
+                }
+            }
+        })
+    }
+
+    fn answer<'a>(
+        &'a self,
+        id: &'a str,
+        answer: &'a ah_rest_api_contract::LlmProxyContextAnswer,
+    ) -> BoxFuture<'a, anyhow::Result<u16>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let response = self
+                .http
+                .post(self.url(&ah_rest_api_contract::llm_proxy_context_answer_path(id)))
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .json(answer)
+                .send()
+                .await
+                .context("post a context breakdown answer to the Agent Harbor server")?;
             Ok(response.status().as_u16())
         })
     }

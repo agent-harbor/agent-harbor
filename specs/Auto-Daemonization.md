@@ -610,6 +610,11 @@ A loop that has ended for good does not count, although its row stays: an
 identity the server refused with no recovery left, or a self-enrollment the
 tenant's policy withholds. Otherwise one refusal would keep the daemon up for
 ever.
+A **declared** enrollment (`[servers.<name>] enroll = true`,
+[Self-Hosted-Fleet.md §3.2.1](Self-Hosted-Fleet.md#321-headless-enrollment-through-the-per-user-daemon))
+holds the daemon up too, connected or not, while
+`daemon.accept-remote-tasks` is true: this daemon is what retries it, and an
+idle exit is a successful one the service manager does not restart.
 That enrollment is the user's statement that work may be placed on this
 machine (the "Accept remote tasks" mode, _The mode matrix_), and a daemon that
 idled out would take the machine out of the user's fleet without anyone asking.
@@ -706,7 +711,12 @@ runtime teardown, so a hot-upgrade successor is never held up by a daemon
 that has finished draining but not yet exited. Step 5 concerns agents launched
 from a terminal; sessions the daemon launched itself through its REST
 executor are bound to its lifetime and end with any daemon exit, graceful,
-watchdog-cut or forced.
+watchdog-cut or forced. The ACP adapters an access point started
+(`ah server start` without `--no-access-point-loop`) end with it too: their
+process groups are retired as soon as the stop is requested, concurrently with
+the steps above, and a group watchdog retires them if the process is killed or
+cut short ([ACP.md § Adapter Process Lifetime](ACP.md#adapter-process-lifetime)).
+A hot upgrade hands the successor no adapter; the predecessor retires its own.
 
 ### Descriptor limit at startup
 
@@ -801,7 +811,10 @@ at its run's own directories: Linux `~/.local/state/agent-harbor` and
 runs in `ah server start` / `ah daemon serve` before the log or the database
 is opened, and in the spawner before it opens a `--log-file` as the
 daemon's stderr. Outside the test harness an explicit `--log-file` or
-`AH_HOME` is honoured as before.
+`AH_HOME` is honoured as before. A test daemon given only an `AH_HOME` of its
+own passes: the daemon an `ah` command auto-starts logs to
+`$AH_HOME/daemon.log`
+([Logging-Guidelines.md § Daemon log location](Logging-Guidelines.md#daemon-log-location)).
 
 Three rules keep the binding effective. A test that scrubs its child's
 environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the
@@ -1374,7 +1387,7 @@ When the user has one or more remote servers configured under `[servers]`:
 5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-AREQ1, AD-AREQ5). This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
-6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
+6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
@@ -1533,13 +1546,29 @@ The full mechanism — self-minted bootstrap token, stable device identity,
 `source = "auto"` rows, the `executor.self_enroll` permission, and the presence
 semantics for a machine that sleeps — is normative in
 [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine).
+A host's configuration may also **declare** the enrollment instead of a person
+signing in: a `[servers.<name>]` entry with `enroll = true` and an
+`api_key_file`. The daemon then signs in itself by exchanging the key, at the
+start of a pass, and keeps the session and the enrollment for as long as the
+declaration stands
+([Self-Hosted-Fleet.md §3.2.1](Self-Hosted-Fleet.md#321-headless-enrollment-through-the-per-user-daemon)).
+This is how a headless host stays enrolled with the one standard service and
+no unit of its own.
 What belongs here is the daemon-side lifecycle:
 
 1. **On start**, after the REST/control/task-manager listeners are bound, the
    daemon runs a **fleet-reconciliation pass** on a background task: for each
-   platform session in the login store, ensure an `auto` enrollment row exists
-   and its connection loop is up; for each `auto` row with no matching session
-   (the user logged out), disconnect it and wipe its identity material.
+   declared enrollment with no session in the login store, sign in with its
+   API key; for each platform session in the login store, ensure an `auto`
+   enrollment row exists and its connection loop is up; for each `auto` row
+   with no matching session and no declaration (the user logged out),
+   disconnect it and wipe its identity material. Two sessions that reach one
+   hub under two URLs hold one executor; only one of their rows is run, and
+   the other is parked with a diagnostic
+   ([Executor-Enrollment.md §2.4.4](Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)).
+   A daemon that started with a
+   declared enrollment also retries the pass on its own, with back-off, while
+   that enrollment is not established.
 2. **On `ah login` / `ah logout`**, the CLI pokes the daemon's control socket
    with a `ReconcileFleet` RPC so the change takes effect immediately instead of
    at the next daemon start. If no daemon is running, `ah login` spawns one —
@@ -1696,11 +1725,17 @@ and `--at-startup` reads the setting before anything else:
   launches the app or an `ah` command, which spawns a daemon on demand as it
   always does.
 - **On**: the service starts the daemon, which enrolls the machine
-  (_Automatic fleet enrollment_) when a platform session exists and
-  `daemon.accept-remote-tasks` allows it.
+  (_Automatic fleet enrollment_) when a platform session exists, or the
+  configuration declares the enrollment, and `daemon.accept-remote-tasks`
+  allows it.
 
 `ah login` does not change the setting: signing in is a separate gesture from
-choosing to run at startup.
+choosing to run at startup. Neither does a declared enrollment: a headless
+host's configuration sets `daemon.autostart = true` beside the declaration (a
+deployment module writes both into the managed file, [Configuration.md
+§ The managed layer](Configuration.md#the-managed-layer)). The startup service
+of a host that declares an enrollment with the setting off still exits, and
+says on standard error that the declaration needs it.
 
 The user changes the setting at any time, from the GUI or TUI settings or the
 CLI, and the change takes effect without reinstalling anything:

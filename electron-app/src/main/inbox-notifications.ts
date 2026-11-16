@@ -27,7 +27,8 @@ type ClearTimeoutImpl = typeof clearTimeout;
 
 /**
  * The inbox item kinds that wait for the operator's input: a question, a
- * permission gate, a login request, and a session whose turn ended and that
+ * permission gate, a login request, an approval request (an irreversible
+ * outward step only a person holding the grant may approve), and a session whose turn ended and that
  * waits for its next prompt (the inbox's own reading of "waiting for you",
  * `specs/Inbox-Prioritization.md`). Asynchronous feedback does not block a
  * session and does not notify.
@@ -36,6 +37,7 @@ export const AWAITING_INPUT_KINDS: ReadonlySet<string> = new Set([
   'blocked_question',
   'permission_gate',
   'login_request',
+  'approval_request',
   'ended_turn',
 ]);
 
@@ -106,11 +108,13 @@ export function inboxNotification(item: InboxNotificationItem): { title: string;
   const title =
     item.kind === 'login_request'
       ? 'A session needs you to sign in'
-      : item.kind === 'permission_gate'
-        ? 'A session asks for permission'
-        : item.kind === 'ended_turn'
-          ? 'A session is waiting for your next prompt'
-          : 'A session is waiting for your answer';
+      : item.kind === 'approval_request'
+        ? 'A session needs your approval'
+        : item.kind === 'permission_gate'
+          ? 'A session asks for permission'
+          : item.kind === 'ended_turn'
+            ? 'A session is waiting for your next prompt'
+            : 'A session is waiting for your answer';
   const where = item.server ? ` (on ${item.server})` : '';
   const body = `${item.title || 'Untitled session'}${where}`;
   return { title, body };

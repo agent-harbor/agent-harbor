@@ -316,6 +316,16 @@ impl PriceTable {
         Self::from_toml_str(BUILTIN_PRICE_TABLE)
     }
 
+    /// The built-in table, parsed once for the process, for a hot path (a
+    /// proxy deciding each request's window) that must not re-parse the TOML
+    /// per request. The data is immutable and compiled in, so the sharing is
+    /// not state; `None` when the compiled-in table does not parse, which a
+    /// test of the table rules out.
+    pub fn builtin_shared() -> Option<&'static Self> {
+        static TABLE: std::sync::OnceLock<Option<PriceTable>> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| Self::builtin().ok()).as_ref()
+    }
+
     /// Parse and validate a table.
     pub fn from_toml_str(source: &str) -> Result<Self, PriceTableError> {
         let table: Self = toml::from_str(source)?;

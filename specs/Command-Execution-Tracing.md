@@ -92,6 +92,7 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
 - **Passthrough/root-agent mode** is activated when `AH_CMDTRACE_PASSTHROUGH=1` is present. The shim rewrites `exec/posix_spawn*` to run under `ah agent record --passthrough ...` and self-reports the agent process. On initialization it immediately removes `AH_CMDTRACE_PASSTHROUGH` from the environment to avoid leaking passthrough mode into indirect children; descendants therefore run in capture-only mode.
 - **Capture-only mode** is used when the flag is absent (or sockets are missing/invalid): the shim still self-reports and streams CommandStart/Chunk events. It does **not** rewrite commands, but it **does** auto-propagate itself to indirect children via `stackable-hooks` so grandchildren continue emitting CommandStart/Chunk events. Fail-open semantics (missing sockets/env) remain unchanged.
 - **Propagation adds the shim to a child's preload list; it never replaces the list.** The `stackable-hooks` propagation hooks that take an environment (`execve`, `execveat`, `execvpe`, `posix_spawn`, `posix_spawnp`) give the child an `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on macOS) that keeps every entry of the value in the environment it is started with, unchanged and in their order, and appends the shim only when no entry names it already (by the same path, or by another path to the same file; glibc's loader splits the variable on colons and spaces, dyld on colons). A tool that preloads its own library into the processes it starts — a filesystem monitor, a sanitizer runtime, rr's preload library, a second tracer — therefore works the same inside a session as outside it, and its library keeps the place the tool gave it (ahead of the shim, unless the tool put it after an entry naming the shim). A child whose environment has no `LD_PRELOAD` gets one naming the shim alone, as before this rule: that is the propagation this mode guarantees, and it is what keeps a command traced when its parent built a fresh environment for it. The exec calls that take the environment from `environ` (`execv`, `execvp`, which `env -u LD_PRELOAD` uses) pass it on unchanged, so there a removed `LD_PRELOAD` stays removed. Whether an explicit removal should opt a child out of tracing for every exec call is not decided here (it is an open question in the 2026-11-04 issue about the shim replacing a child's `LD_PRELOAD`); `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` and `AH_CMDTRACE_HIDE_PRELOAD_ENV` are the opt-outs the shim reads.
+- **A child can leave the session by saying so.** A hooked `execve`, `execveat`, `execvpe`, `posix_spawn` or `posix_spawnp` whose environment carries `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` (any value) starts the child without the shim: the preload entries the caller inherited that name the shim are removed, every other entry is kept in its place, and the shim is not added. The variable is the one that already turns propagation off in a process that carries it, so the whole subtree below the marked child stays outside the session. It is for children that must not run under the shim and cannot be given a clean environment any other way, because `env -u LD_PRELOAD` and `env -i` do not help (the shim puts itself back): the private `sshd` of a test fixture, the hook harness that checks what a command receives. **It is honoured only where the shim opts in, and the shim opts in only when no exec veto is configured** (`stackable_hooks::auto_propagation::honour_leave_marker`, called from the Linux and macOS initializers; a process that never opts in, and an armed one, `latched_env::armed`, ignores it): in a veto session a child that could name its way out of the hooks would meet no veto. Windows (Detours) does not read the marker. The rebuild for a marked child allocates (it reads the registered paths), like the disabled-propagation path and the rest of the `exec` family listed under § 8's known gaps. Hooks and tests that run in such a session still see the shim and must tolerate it. Tests: `stackable-hooks` `auto_propagation::tests::a_marked_child_is_started_without_the_registered_library`, `an_unmarked_child_still_gets_the_registered_library`, `an_armed_process_ignores_the_marker`; `ah-command-trace-shim` `tests/child_preload_preservation.rs::a_marked_child_gets_no_shim_and_keeps_its_other_preloads`.
 - A guard `AH_CMDTRACE_SKIP_REWRITE=1` prevents recursion if a process is already wrapped. Secure binaries (`AT_SECURE`) and setuid paths are skipped automatically. The guard is read from the environment of the launch itself, not only from the calling process's: a `posix_spawn*` hook runs in the parent, so a launch whose own environment carries the guard (Agent Harbor's launches of the capture wrapper and of `ah tui acp-client`, which must run locally) is started as given whether it is made with `execve` after `fork` or with `posix_spawn`. In allowlist mode a guard in a child's environment is instead a leak from a denied helper and is removed (Proxy-Driven-Command-Routing.md).
 
 ### Several copies of the shim
@@ -331,6 +332,28 @@ A process can be given two copies of the shim: two files of one build (cargo's `
   still allocate (they rewrite the argument vector and environment) when called from one. A hook's
   first call resolves the real function with `dlsym(RTLD_NEXT)`, and for bash that first `waitpid`
   is often the one in its `SIGCHLD` handler.
+
+### 9. Images that run under a seccomp filter (Linux)
+
+The shim makes syscalls the traced program never asked for: at `exit` it may connect to the
+recorder, and describing the process takes `getppid`, `socket` and `connect`. A process that has
+installed a seccomp filter which kills on an unlisted syscall turns any of them into SIGSYS. OpenSSH
+10's pre-authentication child, `sshd-auth`, is one: it closes every descriptor above 2 (which
+detaches the shim's recorder connection), installs the filter, and calls `exit`. The shim reconnected
+there, the child was killed, and the client saw `Connection reset by peer`
+(`kex_exchange_identification`); on a host whose commands run under the shim, every loopback `sshd`
+test failed that way.
+
+- The shim cannot ask whether a filter is installed: `prctl(PR_GET_SECCOMP)` and `seccomp(2)` are
+  syscalls the same filter kills. So it recognises the image, by the basename of `/proc/self/exe`.
+  The only image so named is `sshd-auth`, an exact match: `sshd` and `sshd-session` run unsandboxed
+  and stay traced.
+- In such an image the shim's state is `Disabled`, exactly as in a Node.js process (where the
+  shim is likewise inert): no connection at load, none at `exit` or in any other hook, no self-report.
+  Propagation stays on, so the authenticated session and the commands it starts are traced.
+- Adding an image to the list needs the same evidence: a measured kill naming the syscall
+  (`journalctl -k`, `type=1326`), and a test that runs the image's behaviour under the shim
+  (`tests/seccomp_sandboxed_image.rs`).
 
 ## Verification Strategy
 

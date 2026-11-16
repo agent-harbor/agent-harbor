@@ -12,9 +12,11 @@
 //!   - **spawn** the host `serve` entry (`tsx js-libs/plugin-host/src/serve.ts`)
 //!     as a child, owning its stdio pipe;
 //!   - **stream in** the host's newline-delimited Plugin Protocol messages on the
-//!     child's stdout (`panel/web/frame`, `inbox/upsert`, `inbox/retract`,
+//!     child's stdout (`hello`, `panel/web/frame`, `panel/tui/frame`,
+//!     `slot/frame`, `slot/upsert`, `inbox/upsert`, `inbox/retract`,
 //!     `activity/item`) and push each into the shared [`plugin_frame_hub`], so the
-//!     existing SSE routes now auto-emit from a LIVE host;
+//!     existing SSE routes now auto-emit from a LIVE host; and tell the hub when
+//!     the child is down, so the status row widgets of its plugins take no space;
 //!   - **route back** browser `contribution/event` POSTs (buffered on the hub) to
 //!     the child's stdin, closing the LiveView round-trip;
 //!   - **supervise**: a crash restarts the child with exponential backoff (frames
@@ -34,9 +36,11 @@ use ah_plugin_protocol::activity::{ActivityLimits, build_activity_feed};
 use ah_plugin_protocol::extensions::DeploymentTier;
 use ah_plugin_protocol::inbox::InboxModel;
 use ah_plugin_protocol::messages::{
-    ActivityItem, ActivityItemParams, InboxRetractParams, InboxUpsertParams, PanelTuiFrameParams,
-    PanelWebFrameParams, SlotFrameParams,
+    ActivityItem, ActivityItemParams, HelloParams, InboxRetractParams, InboxUpsertParams,
+    PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams, SlotUpsertParams,
 };
+use ah_plugin_protocol::relay::HostPlugin;
+use ah_plugin_protocol::slot::declared_status_bar_widgets;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -270,6 +274,9 @@ impl ProtocolEnvelope {
 /// Build the host launch command (piped stdio, killed with the parent).
 fn build_command(config: &PluginHostConfig) -> Command {
     let mut cmd = host_launcher_command(config);
+    // Plugin code runs in this process tree. No plugin reads a server credential
+    // from its environment, so none is passed.
+    ah_core::server_secrets::scrub_tokio(&mut cmd);
     cmd.env("AH_PLUGIN_HOST_PLUGINS_DIR", &config.plugins_dir)
         // The child host must also see the gate as on (its own routes/relays gate
         // on it). The server only spawns a child when the gate is on, so this is
@@ -507,6 +514,9 @@ async fn supervise(
             drain.abort();
         }
         *pid_slot.lock().unwrap() = None;
+        // The host's plugins are unhealthy until a new generation says
+        // `hello`: their status row widgets take no space meanwhile.
+        plugin_frame_hub().push_host_down();
 
         match outcome {
             Outcome::Shutdown => {
@@ -602,6 +612,27 @@ where
             "slot/frame" => {
                 if let Ok(params) = serde_json::from_value::<SlotFrameParams>(envelope.params) {
                     plugin_frame_hub().push_slot_frame(&targets, &params);
+                }
+            }
+            // Protocol 1.1: the host's handshake names each enabled plugin's
+            // manifest, so the session viewer learns the status row widgets
+            // they declare; then their typed widget content.
+            "hello" => {
+                if let Ok(params) = serde_json::from_value::<HelloParams>(envelope.params) {
+                    let plugins = params
+                        .plugins
+                        .iter()
+                        .map(|manifest| HostPlugin {
+                            id: manifest.id.clone(),
+                            status_bar_widgets: declared_status_bar_widgets(manifest),
+                        })
+                        .collect();
+                    plugin_frame_hub().push_host_up(&targets, plugins);
+                }
+            }
+            "slot/upsert" => {
+                if let Ok(params) = serde_json::from_value::<SlotUpsertParams>(envelope.params) {
+                    plugin_frame_hub().push_slot_upsert(&targets, &params);
                 }
             }
             "inbox/upsert" => {
@@ -700,6 +731,44 @@ pub fn default_plugins_dir_under(root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plugin code runs under the host. The launch inherits no server secret, and
+    /// what it sets itself still arrives. A real process reports its environment;
+    /// the launcher is a script standing where `tsx` stands.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn the_plugin_host_inherits_no_server_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tsx");
+        let report = dir.path().join("env.txt");
+        std::fs::write(&script, format!("#!/bin/sh\nenv > {}\n", report.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = PluginHostConfig {
+            plugins_dir: dir.path().to_path_buf(),
+            tsx_bin: script,
+            serve_entry: dir.path().join("serve.ts"),
+            commercial: false,
+            backoff_base: Duration::from_millis(1),
+            backoff_max: Duration::from_millis(1),
+        };
+        std::env::set_var("AH_JWT_SECRET", "SERVER-SECRET");
+        std::env::set_var("AH_PLUGIN_WEBHOOK_SECRETS_GITHUB", "SERVER-SECRET");
+        std::env::set_var("AH_PLAIN_MARKER", "kept");
+        let status = build_command(&config).status().await;
+        std::env::remove_var("AH_JWT_SECRET");
+        std::env::remove_var("AH_PLUGIN_WEBHOOK_SECRETS_GITHUB");
+        std::env::remove_var("AH_PLAIN_MARKER");
+        assert!(status.unwrap().success());
+        let seen = std::fs::read_to_string(&report).unwrap();
+        assert!(
+            seen.contains("AH_PLAIN_MARKER=kept"),
+            "vacuity guard: {seen}"
+        );
+        assert!(seen.contains("AH_EXPERIMENTAL_PLUGINS=1"), "{seen}");
+        assert!(!seen.contains("SERVER-SECRET"), "{seen}");
+    }
     use ah_plugin_protocol::relay::{
         INBOX_STATE_EVENT, SLOT_FRAME_EVENT, TUI_FRAME_EVENT, WEB_FRAME_EVENT,
     };
@@ -751,6 +820,56 @@ mod tests {
         let inbox_ev = inbox.try_recv().expect("an inbox snapshot reached the hub");
         assert_eq!(inbox_ev.event, INBOX_STATE_EVENT);
         assert!(inbox_ev.data.contains("Review me"));
+    }
+
+    /// Protocol 1.1 on the stdout pump: the host's `hello` becomes the host
+    /// state (up, each plugin's declared status row widgets), a `slot/upsert`
+    /// is relayed as is, both on the tenant's TUI channel and retained for a
+    /// late viewer; when the host goes down the state says so with the same
+    /// plugins, and the retained widget content is dropped.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn pump_stdout_relays_hello_and_slot_upserts_and_the_host_going_down() {
+        use ah_plugin_protocol::relay::{HOST_STATE_EVENT, HostStatePayload, SLOT_UPSERT_EVENT};
+        let tenant = "m9-status-widgets";
+        let mut tui = plugin_frame_hub().subscribe_tui(tenant);
+        let ndjson = concat!(
+            r#"{"method":"hello","scope":"tenant","tenant":"m9-status-widgets","params":{"protocol":"1.1","plugins":[{"id":"ci-status","version":"0.1.0","contributes":{"slots":[{"id":"ci","location":"session-viewer.status-bar"},{"id":"badge","location":"task-card-badge"}]}}]}}"#,
+            "
+",
+            r#"{"method":"slot/upsert","scope":"tenant","tenant":"m9-status-widgets","params":{"contributionId":"ci-status:ci","visible":true,"forms":[{"text":"CI ok"}]}}"#,
+            "
+",
+        );
+        pump_stdout(ndjson.as_bytes(), false).await;
+
+        let state = tui.try_recv().expect("the host state reached the hub");
+        assert_eq!(state.event, HOST_STATE_EVENT);
+        let payload: HostStatePayload = serde_json::from_str(&state.data).unwrap();
+        assert!(payload.up);
+        assert_eq!(payload.plugins[0].id, "ci-status");
+        assert_eq!(payload.plugins[0].status_bar_widgets, ["ci"]);
+        let upsert = tui.try_recv().expect("the upsert reached the hub");
+        assert_eq!(upsert.event, SLOT_UPSERT_EVENT);
+        assert!(upsert.data.contains("CI ok"));
+        let (snapshot, _) = plugin_frame_hub().subscribe_tui_with_snapshot(tenant);
+        assert_eq!(
+            snapshot.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
+            [HOST_STATE_EVENT, SLOT_UPSERT_EVENT],
+            "a late viewer receives the state, then the widget"
+        );
+
+        plugin_frame_hub().push_host_down();
+        let down = tui.try_recv().expect("the host's going down reached the hub");
+        let payload: HostStatePayload = serde_json::from_str(&down.data).unwrap();
+        assert!(!payload.up);
+        assert_eq!(payload.plugins[0].status_bar_widgets, ["ci"]);
+        let (snapshot, _) = plugin_frame_hub().subscribe_tui_with_snapshot(tenant);
+        assert_eq!(
+            snapshot.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
+            [HOST_STATE_EVENT],
+            "no widget content of the gone host is replayed"
+        );
     }
 
     /// A commercial `activity/item` line is routed only when the deployment is

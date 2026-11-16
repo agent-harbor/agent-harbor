@@ -1,0 +1,809 @@
+{
+  "description": "Shared test vectors for the per-site modes of an Agent Browser Profile (BRW-AREQ3; specs/Agent-Browsers/Agent-Browser-Profiles.md, siteModes). The Rust parser (crates/agent-browser-profiles/src/site_modes.rs) must turn each policy's `config` into exactly its `normalized` form, and both the Rust matcher and the Electron host's enforcement (electron-app/src/main/browser-automation/site-modes.ts) must give every `cases` and `requests` entry the stated answer (a `read-only` site refuses `ws:`/`wss:` whatever the method), so the two implementations cannot drift apart. Host names use the reserved .example/.test/.localhost names only.",
+  "policies": {
+    "mixed": {
+      "config": {
+        "default": "agent",
+        "sites": [
+          {
+            "site": "Shop.Example",
+            "mode": "read-only",
+            "note": "unknown keys are ignored"
+          },
+          {
+            "site": "forum.shop.example.",
+            "mode": "agent"
+          },
+          {
+            "site": "  auction.example.net  ",
+            "mode": "operator-only"
+          },
+          {
+            "site": "bücher.example",
+            "mode": "operator-only"
+          },
+          {
+            "site": "127.0.0.1",
+            "mode": "read-only"
+          },
+          {
+            "site": "::1",
+            "mode": "operator-only"
+          },
+          {
+            "site": "[fe80::2]",
+            "mode": "read-only"
+          }
+        ]
+      },
+      "normalized": {
+        "default": "agent",
+        "sites": [
+          {
+            "site": "shop.example",
+            "mode": "read-only"
+          },
+          {
+            "site": "forum.shop.example",
+            "mode": "agent"
+          },
+          {
+            "site": "auction.example.net",
+            "mode": "operator-only"
+          },
+          {
+            "site": "xn--bcher-kva.example",
+            "mode": "operator-only"
+          },
+          {
+            "site": "127.0.0.1",
+            "mode": "read-only"
+          },
+          {
+            "site": "[::1]",
+            "mode": "operator-only"
+          },
+          {
+            "site": "[fe80::2]",
+            "mode": "read-only"
+          }
+        ]
+      }
+    },
+    "read_only_by_default": {
+      "config": {
+        "default": "read-only",
+        "sites": [
+          {
+            "site": "agent.localhost",
+            "mode": "agent"
+          }
+        ]
+      },
+      "normalized": {
+        "default": "read-only",
+        "sites": [
+          {
+            "site": "agent.localhost",
+            "mode": "agent"
+          }
+        ]
+      }
+    },
+    "empty_object": {
+      "config": {},
+      "normalized": {
+        "default": "agent",
+        "sites": []
+      }
+    }
+  },
+  "cases": [
+    {
+      "policy": "mixed",
+      "url": "https://shop.example/",
+      "mode": "read-only",
+      "site": "shop.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "https://WWW.SHOP.EXAMPLE./item?id=1",
+      "mode": "read-only",
+      "site": "shop.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "http://shop.example:8080/",
+      "mode": "read-only",
+      "site": "shop.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "https://forum.shop.example/t/1",
+      "mode": "agent",
+      "site": "forum.shop.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "https://a.b.forum.shop.example/",
+      "mode": "agent",
+      "site": "forum.shop.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "https://myshop.example/",
+      "mode": "agent",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "https://shop.example.evil.test/",
+      "mode": "agent",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "https://auction.example.net/lot/7",
+      "mode": "operator-only",
+      "site": "auction.example.net"
+    },
+    {
+      "policy": "mixed",
+      "url": "https://example.net/",
+      "mode": "agent",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "https://bücher.example/",
+      "mode": "operator-only",
+      "site": "xn--bcher-kva.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "https://xn--bcher-kva.example/",
+      "mode": "operator-only",
+      "site": "xn--bcher-kva.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "https://www.BÜCHER.example/",
+      "mode": "operator-only",
+      "site": "xn--bcher-kva.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "http://127.0.0.1:9000/",
+      "mode": "read-only",
+      "site": "127.0.0.1"
+    },
+    {
+      "policy": "mixed",
+      "url": "http://127.0.0.2/",
+      "mode": "agent",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "http://[::1]:8080/",
+      "mode": "operator-only",
+      "site": "[::1]"
+    },
+    {
+      "policy": "mixed",
+      "url": "http://[0:0:0:0:0:0:0:1]/",
+      "mode": "operator-only",
+      "site": "[::1]"
+    },
+    {
+      "policy": "mixed",
+      "url": "http://[FE80::2]/",
+      "mode": "read-only",
+      "site": "[fe80::2]"
+    },
+    {
+      "policy": "mixed",
+      "url": "ws://auction.example.net/socket",
+      "mode": "operator-only",
+      "site": "auction.example.net"
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://shop.example/live",
+      "mode": "read-only",
+      "site": "shop.example"
+    },
+    {
+      "policy": "mixed",
+      "url": "about:blank",
+      "mode": null,
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "data:text/html,hello",
+      "mode": null,
+      "site": null
+    },
+    {
+      "policy": "read_only_by_default",
+      "url": "https://anything.test/",
+      "mode": "read-only",
+      "site": null
+    },
+    {
+      "policy": "read_only_by_default",
+      "url": "http://agent.localhost:4100/",
+      "mode": "agent",
+      "site": "agent.localhost"
+    },
+    {
+      "policy": "read_only_by_default",
+      "url": "http://sub.agent.localhost:4100/",
+      "mode": "agent",
+      "site": "agent.localhost"
+    },
+    {
+      "policy": "empty_object",
+      "url": "https://auction.example.net/",
+      "mode": "agent",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "http://[::ffff:127.0.0.1]:9000/",
+      "mode": "read-only",
+      "site": "127.0.0.1"
+    },
+    {
+      "policy": "mixed",
+      "url": "http://[::ffff:7f00:2]/",
+      "mode": "agent",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "https://.auction.example.net/",
+      "mode": "operator-only",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "https://shop..example/",
+      "mode": "operator-only",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "https://auction.example.net../",
+      "mode": "operator-only",
+      "site": null
+    },
+    {
+      "policy": "read_only_by_default",
+      "url": "http://.agent.localhost/",
+      "mode": "read-only",
+      "site": null
+    },
+    {
+      "policy": "empty_object",
+      "url": "https://.auction.example.net/",
+      "mode": "agent",
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "blob:https://auction.example.net/0b1c",
+      "mode": null,
+      "site": null
+    },
+    {
+      "policy": "mixed",
+      "url": "file://auction.example.net/etc/hosts",
+      "mode": null,
+      "site": null
+    }
+  ],
+  "requests": [
+    {
+      "policy": "mixed",
+      "url": "https://shop.example/search?q=gpu",
+      "method": "GET",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "https://shop.example/",
+      "method": "HEAD",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "https://shop.example/",
+      "method": "OPTIONS",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "https://shop.example/cart",
+      "method": "POST",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "https://shop.example/cart/1",
+      "method": "put",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "https://shop.example/cart/1",
+      "method": "DELETE",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "https://shop.example/cart/1",
+      "method": "PATCH",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "https://auction.example.net/",
+      "method": "GET",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "https://auction.example.net/",
+      "method": "HEAD",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "https://forum.shop.example/reply",
+      "method": "POST",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "https://other.example/",
+      "method": "POST",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "about:blank",
+      "method": "GET",
+      "allowed": true
+    },
+    {
+      "policy": "read_only_by_default",
+      "url": "https://anything.test/form",
+      "method": "POST",
+      "allowed": false
+    },
+    {
+      "policy": "read_only_by_default",
+      "url": "http://agent.localhost/form",
+      "method": "POST",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "http://[::ffff:127.0.0.1]/form",
+      "method": "POST",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "https://.auction.example.net/",
+      "method": "GET",
+      "allowed": false
+    },
+    {
+      "policy": "empty_object",
+      "url": "https://.auction.example.net/",
+      "method": "POST",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "ws://shop.example/socket",
+      "method": "GET",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://www.shop.example/live",
+      "method": "GET",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://forum.shop.example/live",
+      "method": "GET",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://auction.example.net/live",
+      "method": "GET",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://other.example/live",
+      "method": "GET",
+      "allowed": true
+    },
+    {
+      "policy": "read_only_by_default",
+      "url": "wss://anything.example/live",
+      "method": "GET",
+      "allowed": false
+    }
+  ],
+  "invalid_configs": [
+    {
+      "config": [],
+      "error_contains": "siteModes must be an object"
+    },
+    {
+      "config": {
+        "sites": {}
+      },
+      "error_contains": "siteModes.sites must be an array"
+    },
+    {
+      "config": {
+        "default": "readonly"
+      },
+      "error_contains": "siteModes.default"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "siteModes.sites[0].site"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop.example"
+          }
+        ]
+      },
+      "error_contains": "siteModes.sites[0].mode"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": 42,
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "must be a string"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop.example",
+            "mode": "Read-Only"
+          }
+        ]
+      },
+      "error_contains": "agent, read-only, operator-only"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "https://shop.example/",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a URL"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop.example/path",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a URL"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop.example:8080",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "port"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "[::1]:8080",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "port"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "*.shop.example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "wildcard"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": ".shop.example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "empty label"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "   ",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "empty"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop..example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "empty label"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop.example..",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "empty label"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "user@shop.example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a valid host"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "999.1.1.1",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a valid host"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "Shop.Example",
+            "mode": "read-only"
+          },
+          {
+            "site": "shop.example.",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "duplicate"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "::1",
+            "mode": "read-only"
+          },
+          {
+            "site": "[0:0::1]",
+            "mode": "read-only"
+          }
+        ]
+      },
+      "error_contains": "duplicate"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a valid host"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop\\example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a valid host"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "sh\top.example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a valid host"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "user:pass@shop.example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "port"
+    },
+    {
+      "config": {
+        "sites": [
+          null
+        ]
+      },
+      "error_contains": "siteModes.sites[0] must be an object"
+    },
+    {
+      "config": null,
+      "error_contains": "siteModes must be an object"
+    }
+  ],
+  "invalid_wire": [
+    {
+      "policy": null,
+      "error_contains": "must be an object"
+    },
+    {
+      "policy": {
+        "sites": []
+      },
+      "error_contains": "default"
+    },
+    {
+      "policy": {
+        "default": "agent",
+        "sites": {}
+      },
+      "error_contains": "sites"
+    },
+    {
+      "policy": {
+        "default": "agent",
+        "sites": [
+          {
+            "site": "Shop.Example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "normalized"
+    },
+    {
+      "policy": {
+        "default": "agent",
+        "sites": [
+          {
+            "site": "shop.example.",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "normalized"
+    },
+    {
+      "policy": {
+        "default": "agent",
+        "sites": [
+          {
+            "site": "bücher.example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "normalized"
+    },
+    {
+      "policy": {
+        "default": "agent",
+        "sites": [
+          {
+            "site": "shop.example",
+            "mode": "bogus"
+          }
+        ]
+      },
+      "error_contains": "mode"
+    },
+    {
+      "policy": {
+        "default": "agent",
+        "sites": [
+          {
+            "site": "shop.example",
+            "mode": "agent"
+          },
+          {
+            "site": "shop.example",
+            "mode": "read-only"
+          }
+        ]
+      },
+      "error_contains": "duplicate"
+    },
+    {
+      "policy": {
+        "default": "agent",
+        "sites": [
+          {
+            "site": "[::ffff:7f00:1]",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "normalized"
+    }
+  ]
+}

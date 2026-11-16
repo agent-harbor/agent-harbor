@@ -1,0 +1,38 @@
+#+TITLE: native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path: the Grok guest replay yields only a session header, not the target session's events
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 4ff945e04 (=origin/agents= 147d8ce05 merged with the Public-Telemetry-Badges M2 closing follow-up, which touches this file only by one match arm of =rest_session_event_kind_tag=), and before that merge on cd47959e6 plus the same change; NixOS x86_64
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (test native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path; Grok native-session replay)
+  :END:
+
+* Observed
+
+  #+begin_example
+  env -u LD_PRELOAD just test-rust-package-focused ah-cli \
+    -E 'test(/^(agent::status|session_file_cmd|server::in_vm_local_services)::/)'
+
+  FAIL ah-cli server::in_vm_local_services::tests::native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path
+  panicked at crates/ah-cli/src/server/in_vm_local_services.rs:10280:9:
+  guest replay lost the UUIDv7-attributed Grok session
+  #+end_example
+
+  Discovery selects the right file (one candidate, the UUIDv7 directory's
+  =chat_history.jsonl=, =ownership_proven: true=), and the over-depth check
+  fails closed as it should. The replay itself returns one event, a
+  =SessionHeader= with an empty =cwd= and the session id taken from the
+  directory name, and none of the file's lines: =TARGET_GROK_SENTINEL= is
+  missing from the rendered events. The other 188 tests of the three modules
+  pass.
+
+  Not established: the cause. =a00dd18c7= ("name a Grok session by its
+  chat_history directory for lineage") changed how a Grok session is named
+  shortly before this was seen, and the header carries exactly that name.
+
+* Expected
+
+  The test's own assertion: guest replay of a launch-proven Grok session
+  carries the session's recorded lines (=TARGET_GROK_SENTINEL=) and rejects
+  the unproven one.

@@ -54,7 +54,9 @@ use std::time::Duration;
 use ah_account_limits_hub::dense;
 use ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN;
 use ah_credentials::CredentialsConfig;
-use ah_credentials::account_health::{AccountHealthRecord, HealthState};
+use ah_credentials::account_health::{
+    AccountHealthRecord, HealthState, RecoveryCause, UnhealthyCause,
+};
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
     ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_VIEW_EVENT,
@@ -362,6 +364,13 @@ async fn run_daemon_view(
             } else {
                 let list = connection.list(&query).await?;
                 let list = select_accounts(list, selection.as_ref())?;
+                let mut printer = printer;
+                printer
+                    .show_last_windows(&list, |id, query| {
+                        let connection = &connection;
+                        async move { connection.history(&id, &query, false).await }
+                    })
+                    .await;
                 printer.print(&mut out, list)
             }
         }
@@ -380,6 +389,13 @@ async fn run_daemon_view(
                 watch_offline(&store, &query, selection.as_ref(), printer, &mut interrupt).await
             } else {
                 let list = select_accounts(store.list(&query).await?, selection.as_ref())?;
+                let mut printer = printer;
+                printer
+                    .show_last_windows(&list, |id, query| {
+                        let store = &store;
+                        async move { store.history(&id, &query).await }
+                    })
+                    .await;
                 printer.print(&mut out, list)
             }
         }
@@ -451,6 +467,18 @@ async fn run_hub_view(
     };
     let list = select_accounts(list, selection.as_ref())?;
     let status = exit_status_of(list.view.as_ref());
+    let mut printer = printer;
+    printer
+        .show_last_windows(&list, |id, query| {
+            let hub = &hub;
+            async move {
+                match hub.reader.history(&id, &query, hub.mode).await {
+                    Ok(answer) => Ok(answer.into_inner()),
+                    Err(error) => Err(hub.read_failure(error)),
+                }
+            }
+        })
+        .await;
     printer.print(&mut std::io::stdout(), list)?;
     if refresh_failed {
         // The view was printed; the refresh the command was asked for was
@@ -2308,6 +2336,22 @@ impl Printer {
         }
     }
 
+    /// Fill the last-window cells of a one-shot human view
+    /// (`specs/Loss-Metrics.md` LOSS-AREQ1): not for `--json`, which stays the
+    /// REST list shape, and not for a watch, which redraws on every event.
+    async fn show_last_windows<F, Fut>(&mut self, list: &AccountLimitsList, fetch: F)
+    where
+        F: Fn(String, ah_rest_api_contract::AccountLimitHistoryQuery) -> Fut,
+        Fut: std::future::Future<Output = Result<ah_rest_api_contract::AccountLimitHistory>>,
+    {
+        if self.json || self.dense {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cells = last_window_cells(list, &self.held, now_ms, fetch).await;
+        self.held.set_last_windows(cells);
+    }
+
     /// Put `list` in the chosen order at `now_ms` (the server's order is
     /// kept for the orders it sorts).
     fn order(&self, list: &mut AccountLimitsList, now_ms: i64) {
@@ -2402,6 +2446,67 @@ fn accounts_count(count: usize) -> String {
     }
 }
 
+/// How far back the last ended weekly window is looked for: a week for the
+/// window, and the week it may have been announced before.
+const LAST_WINDOW_LOOKBACK_MS: i64 = 15 * 24 * 60 * 60 * 1000;
+
+/// The last ended weekly window of every account of `list`, as the cell and
+/// the single-account line show it (`specs/Loss-Metrics.md` LOSS-AREQ1,
+/// milestone LSM2). `fetch` reads one account's weekly history from whichever
+/// store this run reads (the daemon, the hub or the offline database), so the
+/// share is computed by the same detector as the exporter's counters. An
+/// account whose history cannot be read, or that has no ended window, has no
+/// cell: nothing is invented.
+async fn last_window_cells<F, Fut>(
+    list: &AccountLimitsList,
+    held: &HeldCells,
+    now_ms: i64,
+    fetch: F,
+) -> std::collections::BTreeMap<String, String>
+where
+    F: Fn(String, ah_rest_api_contract::AccountLimitHistoryQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<ah_rest_api_contract::AccountLimitHistory>>,
+{
+    use ah_credentials::unspent_loss::{
+        FixedClock, NoStandingSource, WindowHistory, last_ended_window,
+    };
+    use futures_util::StreamExt as _;
+    let query = ah_rest_api_contract::AccountLimitHistoryQuery {
+        window_kind: Some("weekly".to_string()),
+        since_ms: Some(now_ms - LAST_WINDOW_LOOKBACK_MS),
+        limit: Some(ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_MAX_LIMIT),
+        ..Default::default()
+    };
+    let clock = FixedClock::new(now_ms);
+    let answers: Vec<_> =
+        futures_util::stream::iter(list.accounts.iter().map(|a| a.account_id.clone()))
+            .map(|id| {
+                let answer = fetch(id.clone(), query.clone());
+                async move { (id, answer.await) }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+    let mut cells = std::collections::BTreeMap::new();
+    for (id, answer) in answers {
+        let history = match answer {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::debug!(account = %id, error = %format!("{error:#}"), "no weekly history for the last-window cell");
+                continue;
+            }
+        };
+        let Ok(mut window) = WindowHistory::from_hub_history(&history) else {
+            continue;
+        };
+        window.faults = held.fault_spans(&id, now_ms);
+        if let Ok(Some(ended)) = last_ended_window(&window, &NoStandingSource, &clock) {
+            cells.insert(id, ended.describe());
+        }
+    }
+    cells
+}
+
 /// The CREDENTIAL cells of the logins this host holds for the remote LLM
 /// proxy, by account id (`<agent>:<name>`): `held, access ok 52m`, or the
 /// held login's failure state, `held: needs login (reuse detected)`
@@ -2417,6 +2522,15 @@ fn accounts_count(count: usize) -> String {
 pub struct HeldCells {
     cells: std::collections::BTreeMap<String, HeldCell>,
     health: std::collections::BTreeMap<String, AccountHealthRecord>,
+    /// The operator's notes (`ah credentials note`; RLP-AREQ7) of this host's
+    /// registry, by account id: the text and when it was written (Unix ms).
+    notes: std::collections::BTreeMap<String, (String, i64)>,
+    /// The last ended weekly window's unspent share per account id, as text
+    /// (`LOSS-AREQ1`, milestone LSM2); empty until [`Self::set_last_windows`].
+    last_windows: std::collections::BTreeMap<String, String>,
+    /// The proxy host's record of each account's latest binding
+    /// (`account-bindings.json`, `MAS-AREQ7`), by account id.
+    bindings: std::collections::BTreeMap<String, ah_account_limits::LatestBinding>,
 }
 
 #[derive(Debug, Clone)]
@@ -2434,6 +2548,10 @@ impl HeldCells {
     pub async fn load(credentials: &CredentialsConfig) -> Self {
         // The proxy's health file, when this host runs `serve-remote` on
         // this store: never a secret, and unreadable is simply absent.
+        // Records the retention no longer keeps (a day for an ended episode,
+        // 30 days for an ended organization refusal) are not shown, though the
+        // proxy has not rewritten the file since.
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let health = credentials
             .storage_dir()
             .ok()
@@ -2441,19 +2559,36 @@ impl HeldCells {
             .map(|file| {
                 file.accounts
                     .into_iter()
+                    .filter(|record| record.is_kept_at(now_ms))
                     .map(|record| (record.account_id.clone(), record))
                     .collect()
             })
             .unwrap_or_default();
+        // The proxy's record of each account's latest binding: no wire payload
+        // carries it; unreadable is simply absent.
+        let bindings = credentials
+            .storage_dir()
+            .ok()
+            .and_then(|dir| ah_credentials::account_bindings::read_account_bindings(&dir))
+            .map(|file| file.accounts)
+            .unwrap_or_default();
         let Ok(registry) = ah_credentials::storage::load_registry(credentials).await else {
             return Self {
                 health,
+                bindings,
                 ..Self::default()
             };
         };
         let mut cells = std::collections::BTreeMap::new();
+        let mut notes = std::collections::BTreeMap::new();
         let this_device = ah_credentials::held::this_host_device_id(credentials);
         for account in &registry.accounts {
+            if let (Some(note), Some(at_ms)) = (&account.note, account.note_at_ms) {
+                notes.insert(
+                    format!("{}:{}", account.agent.cli_arg(), account.name),
+                    (note.clone(), at_ms),
+                );
+            }
             // An account listed from the vault, or one with several
             // credentials, is summarized over its credentials (decision Q90).
             if account.is_metadata_entry() || account.credentials.len() > 1 {
@@ -2491,13 +2626,54 @@ impl HeldCells {
                 cell,
             );
         }
-        Self { cells, health }
+        Self {
+            cells,
+            health,
+            notes,
+            bindings,
+            last_windows: Default::default(),
+        }
+    }
+
+    /// Show each account's last ended weekly window's unspent share
+    /// ([`last_window_cells`]).
+    fn set_last_windows(&mut self, cells: std::collections::BTreeMap<String, String>) {
+        self.last_windows = cells;
+    }
+
+    /// The last ended weekly window of `account_id`, as text.
+    fn last_window(&self, account_id: &str) -> Option<&str> {
+        self.last_windows.get(account_id).map(String::as_str)
+    }
+
+    /// The proxy's observed account-fault spans of `account_id`, which stand
+    /// in for the account standing until that source exists (LOSS-AREQ1).
+    fn fault_spans(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Vec<ah_credentials::unspent_loss::FaultSpan> {
+        self.health(account_id)
+            .map(|record| ah_credentials::unspent_loss::fault_spans(record, now_ms))
+            .unwrap_or_default()
+    }
+
+    /// The proxy host's record of `account_id`'s latest binding, if this
+    /// host's store has one.
+    fn binding(&self, account_id: &str) -> Option<&ah_account_limits::LatestBinding> {
+        self.bindings.get(account_id)
     }
 
     /// The proxy's health record of `account_id`, if this host's store has
     /// one (decision Q95).
     fn health(&self, account_id: &str) -> Option<&AccountHealthRecord> {
         self.health.get(account_id)
+    }
+
+    /// The operator's note on `account_id` and when it was written (Unix
+    /// ms), if it has one.
+    fn note(&self, account_id: &str) -> Option<(&str, i64)> {
+        self.notes.get(account_id).map(|(text, at_ms)| (text.as_str(), *at_ms))
     }
 
     /// Add to each account of the `--json` list `value` the `health` object
@@ -2510,11 +2686,17 @@ impl HeldCells {
             return;
         };
         for account in accounts {
-            let Some(record) = account
+            let account_id = account
                 .get("account_id")
                 .and_then(serde_json::Value::as_str)
-                .and_then(|id| self.health(id))
-            else {
+                .map(str::to_string);
+            // The operator's note belongs to the account, not to the proxy's
+            // record of an episode, so it is shown with or without one.
+            if let Some((text, at_ms)) = account_id.as_deref().and_then(|id| self.note(id)) {
+                account["note"] = serde_json::Value::from(text);
+                account["note_at_ms"] = serde_json::Value::from(at_ms);
+            }
+            let Some(record) = account_id.as_deref().and_then(|id| self.health(id)) else {
                 continue;
             };
             let Ok(mut health) = serde_json::to_value(record) else {
@@ -2690,15 +2872,24 @@ pub fn render_table_with(list: &AccountLimitsList, terminal: bool, held: &HeldCe
         plan: list.accounts.iter().any(|account| plan_cell(account).is_some()),
         soft_hard: rows.iter().any(|cells| cells.soft_hard.is_some()),
     };
-    let mut table = GridTable::new()
-        .compact(true)
-        .fit_to_terminal(terminal)
-        .headers(layout.headers());
+    // LOSS-AREQ1: the last weekly window's unspent share, in a column of its
+    // own before AGE, only once some account has one to show.
+    let last_window_column = !held.last_windows.is_empty();
+    let mut headers = layout.headers();
+    if last_window_column {
+        headers.insert(headers.len() - 1, LAST_WINDOW_HEADER);
+    }
+    let mut table = GridTable::new().compact(true).fit_to_terminal(terminal).headers(headers);
     if !terminal {
         table = table.header_style(ratatui::style::Style::default());
     }
-    for cells in rows {
-        table = table.row(layout.row(cells));
+    for (account, cells) in list.accounts.iter().zip(rows) {
+        let mut row = layout.row(cells);
+        if last_window_column {
+            let cell = held.last_window(&account.account_id).unwrap_or("-").to_string();
+            row.insert(row.len() - 1, cell);
+        }
+        table = table.row(row);
     }
     // The grid pads every cell, the last one too; trailing blanks are noise
     // in a pipe and in a terminal alike.
@@ -2710,6 +2901,10 @@ pub fn render_table_with(list: &AccountLimitsList, terminal: bool, held: &HeldCe
     }
     text
 }
+
+/// The header of the column that shows the last ended weekly window's unspent
+/// share (`specs/Loss-Metrics.md` LOSS-AREQ1).
+pub const LAST_WINDOW_HEADER: &str = "LAST WEEK";
 
 /// The header of the soft/hard column, in plain words: the soft credential
 /// is the browser session, the hard credentials are the enrolled second
@@ -3317,27 +3512,38 @@ fn expiry_phrase(role: &str, at_ms: i64, now_ms: i64) -> String {
 
 /// The AVAILABLE cell with the proxy's account health (decision Q95): an
 /// unhealthy account is not selected whatever its windows say, so
-/// `unhealthy (401)` replaces the cell; a suspect one is still selected, so
-/// the cell keeps its value and adds `· 401 suspect`.
+/// `unhealthy (401)` replaces the cell, or `refused by its organization since
+/// <time>` for the organization's refusal (RLP-AREQ7); a suspect one is still
+/// selected, so the cell keeps its value and adds `· 401 suspect`.
 fn available_with_health(
     available: String,
     record: Option<&AccountHealthRecord>,
     now_ms: i64,
 ) -> String {
-    match record.map(|record| record.state_at(now_ms)) {
-        Some(HealthState::Unhealthy) => "unhealthy (401)".to_string(),
-        Some(HealthState::Suspect) => format!("{available} · 401 suspect"),
-        Some(HealthState::Healthy) | None => available,
+    match record.map(|record| (record, record.state_at(now_ms))) {
+        Some((record, HealthState::Unhealthy)) if record.needs_operator() => {
+            format!(
+                "refused by its organization since {}",
+                utc_clock(record.refused_since())
+            )
+        }
+        Some((_, HealthState::Unhealthy)) => "unhealthy (401)".to_string(),
+        Some((_, HealthState::Suspect)) => format!("{available} · 401 suspect"),
+        Some((_, HealthState::Healthy)) | None => available,
     }
 }
 
 /// The single-account view's "Health" block (decision Q95): the state and
 /// since when, why (the rule and the evidence), the episode's first and last
-/// `401`, and the second channel's result. Times are UTC, like the rest of
-/// the view. No secret: the record holds none.
+/// `401`, and the second channel's result. For an organization refusal
+/// (RLP-AREQ7) it adds the re-checks and, once the episode has ended, how it
+/// was resolved. Times are UTC, like the rest of the view. No secret: the
+/// record holds none.
 fn render_health(text: &mut String, record: &AccountHealthRecord, now_ms: i64) {
     let state = record.state_at(now_ms);
+    let refusal = record.cause == Some(UnhealthyCause::OrganizationRefused);
     let since = match state {
+        HealthState::Unhealthy if refusal => record.refused_since(),
         HealthState::Unhealthy => record.unhealthy_at_ms.unwrap_or(record.last_failure_at_ms),
         HealthState::Suspect => record.first_failure_at_ms,
         HealthState::Healthy => {
@@ -3351,19 +3557,56 @@ fn render_health(text: &mut String, record: &AccountHealthRecord, now_ms: i64) {
         &format!("{} since {}", state.as_str(), utc_clock(since)),
     );
     detail_line(text, 4, "why", &record.explanation(now_ms));
-    detail_line(
-        text,
-        4,
-        "401s",
-        &format!(
-            "{} from {} to {} (window {}, at least {})",
-            record.failures,
-            utc_clock(record.first_failure_at_ms),
-            utc_clock(record.last_failure_at_ms),
-            ah_credentials::account_health::short_duration(record.window_ms),
-            record.min_failures
-        ),
-    );
+    if refusal {
+        // The provider's answer is the organization's refusal, a `401` or a
+        // `403`: the window of the `401` rule does not apply.
+        detail_line(
+            text,
+            4,
+            "refusals",
+            &format!(
+                "{} from {} to {}",
+                record.failures,
+                utc_clock(record.refused_since()),
+                utc_clock(record.last_failure_at_ms)
+            ),
+        );
+        detail_line(text, 4, "re-checks", &recheck_summary(record, state));
+        if let Some(resolved) = record.resolved_refusal() {
+            let by = match resolved.cause {
+                RecoveryCause::Recheck => "recheck",
+                RecoveryCause::Verified => "verification",
+                RecoveryCause::Success => "success",
+                RecoveryCause::Unrecognised => "a cause a newer build recorded",
+            };
+            detail_line(
+                text,
+                4,
+                "resolution",
+                &format!(
+                    "refusal resolved {} by {by} after {}",
+                    utc_clock(resolved.at_ms),
+                    ah_credentials::account_health::short_duration(
+                        resolved.at_ms.saturating_sub(record.refused_since())
+                    )
+                ),
+            );
+        }
+    } else {
+        detail_line(
+            text,
+            4,
+            "401s",
+            &format!(
+                "{} from {} to {} (window {}, at least {})",
+                record.failures,
+                utc_clock(record.first_failure_at_ms),
+                utc_clock(record.last_failure_at_ms),
+                ah_credentials::account_health::short_duration(record.window_ms),
+                record.min_failures
+            ),
+        );
+    }
     let second = match &record.second_channel {
         Some(check) => format!(
             "{} via {} at {}{}",
@@ -3375,6 +3618,27 @@ fn render_health(text: &mut String, record: &AccountHealthRecord, now_ms: i64) {
         None => "not checked yet".to_string(),
     };
     detail_line(text, 4, "second channel", &second);
+}
+
+/// The re-checks of an organization refusal's episode on one line: how many,
+/// the last one's time, outcome and detail, and, while the account is still
+/// refused, when the next is due.
+fn recheck_summary(record: &AccountHealthRecord, state: HealthState) -> String {
+    let mut summary = match (record.rechecks, record.last_recheck_at_ms) {
+        (0, _) | (_, None) => "none yet".to_string(),
+        (count, Some(at_ms)) => {
+            let outcome = record.last_recheck_outcome.map_or("?", |outcome| outcome.as_str());
+            let detail = record
+                .last_recheck_detail
+                .as_deref()
+                .map_or_else(String::new, |detail| format!(" ({detail})"));
+            format!("{count}, last {} {outcome}{detail}", utc_clock(at_ms))
+        }
+    };
+    if let (HealthState::Unhealthy, Some(next)) = (state, record.next_recheck_at_ms) {
+        summary.push_str(&format!(", next {}", utc_clock(next)));
+    }
+    summary
 }
 
 /// `at_ms` as `2026-10-22 18:00 UTC`: absolute and the same on every host.
@@ -3457,9 +3721,33 @@ fn render_account_details(
     if let Some(record) = held.health(&account.account_id) {
         render_health(text, record, now_ms);
     }
+    if let Some(last) = held.last_window(&account.account_id) {
+        detail_line(text, 2, "Last weekly window", last);
+    }
+    // The operator's note (`ah credentials note`, RLP-AREQ7), under the
+    // health block, or where the block would be.
+    if let Some((note, noted_at_ms)) = held.note(&account.account_id) {
+        detail_line(
+            text,
+            2,
+            "Note",
+            &format!("{note} (noted {})", utc_clock(noted_at_ms)),
+        );
+    }
     // Milestone AL48: an absent 5-hour limit with its evidence, or signals
     // that disagree; nothing for an account read as before.
     if let Some((key, value)) = dense::five_hour_limit_detail(account, now_ms) {
+        detail_line(text, 2, key, &value);
+    }
+    // `MAS-AREQ7`: the weekly reset, the unspent share and whether the weekly
+    // reset ordering decided the account's latest binding, from the one
+    // derivation the WebUI and the proxy's binding metric share.
+    for (key, value) in dense::expiry_lines(
+        account,
+        held.binding(&account.account_id),
+        now_ms,
+        &friendly_local_clock,
+    ) {
         detail_line(text, 2, key, &value);
     }
     if pace {
@@ -5639,5 +5927,92 @@ claude:work-a
         assert!(!pushed.load(Ordering::SeqCst));
         assert_eq!(results.len(), 1, "{results:?}");
         server.abort();
+    }
+
+    // ----- The last weekly window's unspent share (LOSS-AREQ1, milestone LSM2) -----
+
+    /// A weekly history of `claude:work-a` whose window reset `reset_ago_ms`
+    /// before `NOW`, read up to `used` percent shortly before the reset, with
+    /// the first reading of the next window after it.
+    fn weekly_history(reset_ago_ms: i64, used: f64) -> ah_rest_api_contract::AccountLimitHistory {
+        let reset = NOW - reset_ago_ms;
+        let row = |at: i64, used: f64, reset: i64| ah_rest_api_contract::AccountLimitHistoryRow {
+            observed_at_ms: at,
+            label: None,
+            used_percent: Some(used),
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: "ok".into(),
+            reset_at_ms: Some(reset),
+            window_seconds: None,
+            source: "proxy_header".into(),
+            source_detail: None,
+            device_id: "dev-invented".into(),
+            observation_id: format!("01OBS{at}"),
+            future_skew: false,
+        };
+        ah_rest_api_contract::AccountLimitHistory {
+            now_ms: NOW,
+            account_id: "claude:work-a".into(),
+            window_kind: "weekly".into(),
+            scope: String::new(),
+            limit: 5000,
+            truncated: false,
+            rows: vec![
+                row(reset - 2 * DAY, used / 2.0, reset),
+                row(reset - 10 * MINUTE, used, reset),
+                row(reset + 5 * MINUTE, 1.0, reset + 7 * DAY),
+            ],
+            view: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_ended_weekly_window_shows_its_unspent_share() {
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![account(vec![window("weekly", "", "fresh")])],
+            sync_status: None,
+            view: None,
+        };
+        let id = list.accounts[0].account_id.clone();
+        let mut held = HeldCells::default();
+
+        // A window that reset 3 h ago with 62% used was a loss of 38%.
+        let cells = last_window_cells(&list, &held, NOW, |_, query| async move {
+            assert_eq!(query.window_kind.as_deref(), Some("weekly"));
+            Ok(weekly_history(3 * HOUR, 62.0))
+        })
+        .await;
+        assert_eq!(
+            cells.get(&id).map(String::as_str),
+            Some("38% unspent, lost")
+        );
+        held.set_last_windows(cells);
+
+        // The table gains a column only now, before AGE; the single-account
+        // view gains a line.
+        let table = render_table_with(&list, false, &held);
+        let header = table.lines().next().expect("header");
+        assert!(header.contains("LAST WEEK"), "{table}");
+        assert!(header.find("LAST WEEK") < header.find("AGE"), "{table}");
+        assert!(table.contains("38% unspent, lost"), "{table}");
+        assert!(render_view(&list, false, &held, true).contains("Last weekly window"));
+        // Without the cells the table is the one every other test pins.
+        assert!(!render_table(&list, false).contains("LAST WEEK"));
+
+        // A window that is still open has none, and neither has an account
+        // whose history cannot be read: nothing is invented.
+        let open = last_window_cells(&list, &held, NOW, |_, _| async {
+            Ok(weekly_history(-3 * DAY, 62.0))
+        })
+        .await;
+        assert!(open.is_empty(), "{open:?}");
+        let unreadable = last_window_cells(&list, &held, NOW, |_, _| async {
+            Err(anyhow!("the hub is down"))
+        })
+        .await;
+        assert!(unreadable.is_empty());
     }
 }

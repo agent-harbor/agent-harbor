@@ -1066,6 +1066,8 @@ fn exec_at_path(path: &Path, argv: &[OsString]) -> Result<std::convert::Infallib
         use std::os::unix::process::CommandExt;
         let mut command = Command::new(&argv[0]);
         command.args(&argv[1..]);
+        let _handed_over = ah_proc_contain::launch_secrets::hand_to_rerun(&mut command)
+            .context("handing the launch's secrets to the re-run")?;
         // `exec` only returns on failure.
         let error = command.exec();
         Err(anyhow::Error::new(SpawnFailure {

@@ -987,6 +987,26 @@ pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
     });
 }
 
+/// The agent choice a `sessions.agent_config` column holds: its JSON, or,
+/// when the row has none or one this build cannot read, the default Claude
+/// choice every reader of a persisted session falls back to.
+pub(crate) fn agent_choice_from_config(config: Option<&str>) -> ah_domain_types::AgentChoice {
+    config.and_then(|config| serde_json::from_str(config).ok()).unwrap_or_else(|| {
+        ah_domain_types::AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: ah_domain_types::model_defaults::provider_model("claude"),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        }
+    })
+}
+
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     /// Direct pool for explicitly broad local/background-worker code and test
@@ -3075,22 +3095,7 @@ impl DatabaseSessionStore {
                 org_id: persisted.org_id,
                 project_id: record.project_id.clone().or(persisted.project_id),
                 task: task_info,
-                agent: record
-                    .agent_config
-                    .as_ref()
-                    .and_then(|config| serde_json::from_str(config).ok())
-                    .unwrap_or_else(|| ah_domain_types::AgentChoice {
-                        agent: AgentSoftwareBuild {
-                            software: AgentSoftware::Claude,
-                            version: "latest".to_string(),
-                        },
-                        model: ah_domain_types::model_defaults::provider_model("claude"),
-                        count: 1,
-                        settings: HashMap::new(),
-                        display_name: None,
-                        acp_stdio_launch_command: None,
-                        tier: None,
-                    }),
+                agent: agent_choice_from_config(record.agent_config.as_deref()),
                 runtime,
                 workspace,
                 vcs: task
@@ -4775,6 +4780,7 @@ impl SessionStore for DatabaseSessionStore {
             .await?;
         if let Some(written) = written {
             let status = Self::string_to_session_status(&written);
+            log_terminal_transition(session_id, Some(&previous_status), &status);
             let mut published = terminal;
             published.status = status.clone();
             published.ended_at = Some(ended_at);
@@ -4831,6 +4837,11 @@ impl SessionStore for DatabaseSessionStore {
             sessions.insert(session_id.to_string(), session.clone());
             previous
         };
+        log_terminal_transition(
+            session_id,
+            previous_status.as_ref(),
+            &session.session.status,
+        );
 
         {
             let session_store = self.db_session_store(&tenant);
@@ -5590,6 +5601,42 @@ impl ah_local_db::session_git_state::Store for DatabaseSessionStore {
     }
 }
 
+/// Log a session's move into a terminal status, naming the code that wrote it.
+///
+/// A session that ends while something else is still starting it (a resumed
+/// launch, a wake) is otherwise hard to explain after the fact: the status is
+/// written through the one store from many places. The writer is read from the
+/// stack, keeping only this crate's frames (the symbol names, not file paths),
+/// and the cost is paid once per session end.
+fn log_terminal_transition(
+    session_id: &str,
+    previous: Option<&SessionStatus>,
+    status: &SessionStatus,
+) {
+    if !status.is_terminal() || previous.is_some_and(|previous| previous == status) {
+        return;
+    }
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let writer: Vec<&str> = backtrace
+        .lines()
+        .filter_map(|line| line.trim().split_once(": ").map(|(_, symbol)| symbol))
+        .filter(|symbol| {
+            // The store's own methods are trait-impl frames
+            // (`<ah_rest_server::models::DatabaseSessionStore as …>::…`) and
+            // are left out by the prefix; what remains is who called them.
+            symbol.starts_with("ah_rest_server::") && !symbol.contains("log_terminal_transition")
+        })
+        .take(4)
+        .collect();
+    tracing::info!(
+        session_id,
+        previous = ?previous,
+        status = %status,
+        writer = %writer.join(" <- "),
+        "the session reached a terminal status"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5635,6 +5682,48 @@ mod tests {
     /// read back from the record (a server restart), it names the same
     /// endpoint, style and model, carries no configured credential, and is
     /// marked as having lost it; nothing in the stored record holds the key.
+    /// A session's move to a terminal status is logged once, with the code that
+    /// wrote it: here this test's own helper, the frame above the store's.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    #[serial_test::parallel(env)]
+    async fn a_session_reaching_a_terminal_status_logs_its_writer() -> anyhow::Result<()> {
+        async fn stop_through_the_store(
+            store: &DatabaseSessionStore,
+            id: &str,
+            status: SessionStatus,
+        ) -> anyhow::Result<()> {
+            let mut session = store.get_session(id).await?.expect("session");
+            session.session.status = status;
+            store.update_session(id, &session).await
+        }
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        stop_through_the_store(&store, &id, SessionStatus::Running).await?;
+        assert!(
+            !logs_contain("the session reached a terminal status"),
+            "a move to a status that is not terminal is not logged"
+        );
+        stop_through_the_store(&store, &id, SessionStatus::Stopped).await?;
+        assert!(logs_contain("the session reached a terminal status"));
+        assert!(logs_contain("status=stopped"));
+        // The async test's frames sit between the two names
+        // (`…::{{closure}}::stop_through_the_store::{{closure}}`).
+        assert!(
+            logs_contain(
+                "writer=ah_rest_server::models::tests::\
+                 a_session_reaching_a_terminal_status_logs_its_writer"
+            ),
+            "the writer names the calling code"
+        );
+        assert!(
+            logs_contain("stop_through_the_store"),
+            "the writer names the function that wrote the status"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn a_stored_llm_provider_keeps_its_endpoint_and_never_its_credential()

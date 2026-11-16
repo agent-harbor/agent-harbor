@@ -1,0 +1,2489 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Approval requests on the login-request substrate (APR-AREQ1, APR-AREQ2 and
+//! APR-AREQ4 of `specs/Interactive-Login-Requests.md`; milestone AQ2 of
+//! `milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org`).
+//!
+//! These drive the real handlers over the real `LoginRequestStore` (a durable
+//! SQLite record), the real `DatabaseSessionStore` and the real REST-side
+//! delivery wiring (`session_delivery.rs`). Only the live-delivery backend
+//! (`TaskController`) is a recording double, so the tests can observe whether
+//! and what a parked session was resumed with, and the grantee resolver is the
+//! test-support stub, so a caller's grants are what the test says they are.
+//! Counterparties, templates and texts are synthetic.
+//!
+//! @tag approval-requests
+//! @tag integration
+//! @spec specs/Interactive-Login-Requests.md
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{CreateApprovalRequestParams, LoginRequestStore, RequestKind, TenantContext};
+use ah_org_context::OrgContextAuthority2;
+use ah_rest_api_contract::org::RequestCategory;
+use ah_rest_api_contract::sharing::WorkspaceRole;
+use ah_rest_api_contract::{
+    ApprovalAuditEvent, ApprovalDecisionRequest, ApprovalDetail, ApprovalEvidence,
+    ApprovalListQuery, ApprovalOutcome, ApprovalRequest, ApprovalStep, ApprovalStepKind,
+    ApprovalVerdict, Capability, CapabilityGrant, CapabilityGrantList, CapabilityGrantQuery,
+    CapabilityLimits, CapabilityPolicy, CapabilityPolicyBody, CeilingEntry, CreateApprovalRequest,
+    CreateCapabilityGrants, CreateTaskRequest, GrantSpec, LoginStatus, MessageTemplate,
+    OutputConfig, PeriodCap, PolicyScope, RepoConfig, RepoMode, RevokeCapabilityGrant,
+    RuntimeConfig, RuntimeType, SessionEvent, SessionStatus, WithdrawApprovalRequest,
+};
+use ah_rest_server::ServerConfig;
+use ah_rest_server::auth::Claims;
+use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
+use ah_rest_server::error::ServerError;
+use ah_rest_server::grantee_resolver::StubGranteeResolver;
+use ah_rest_server::handlers::approvals::{
+    create_approval_request, decide_approval_request, get_approval_request, list_approval_requests,
+    run_granted_step_sweep_at, withdraw_approval_request,
+};
+use ah_rest_server::handlers::login::run_login_request_expiry_sweep_at;
+use ah_rest_server::handlers::session_capabilities::{
+    create_capability_grants, get_capability_policy, list_capability_grants, put_capability_policy,
+    revoke_capability_grant,
+};
+use ah_rest_server::inbox::WaitFold;
+use ah_rest_server::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
+use ah_rest_server::models::SessionStore;
+use ah_rest_server::sdk_auth::SdkAuthContext;
+use ah_rest_server::state::AppState;
+use async_trait::async_trait;
+use axum::extract::{Path, Query, State};
+use axum::{Extension, Json};
+
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
+
+// ---------------------------------------------------------------------------
+// Harness
+
+/// Records what a resumed session is handed, per session id.
+#[derive(Default)]
+struct RecordingController {
+    injected: Mutex<HashMap<String, Vec<String>>>,
+    resumed: Mutex<Vec<String>>,
+}
+
+impl RecordingController {
+    fn injected_for(&self, session_id: &str) -> Vec<String> {
+        self.injected.lock().unwrap().get(session_id).cloned().unwrap_or_default()
+    }
+
+    fn resumed(&self) -> Vec<String> {
+        self.resumed.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl TaskController for RecordingController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.resumed.lock().unwrap().push(session_id.to_string());
+        Ok(())
+    }
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        self.injected
+            .lock()
+            .unwrap()
+            .entry(session_id.to_string())
+            .or_default()
+            .push(message.to_string());
+        Ok(())
+    }
+}
+
+fn make_task_request() -> CreateTaskRequest {
+    CreateTaskRequest {
+        execution_profile: None,
+        budget: None,
+        org_id: None,
+        project_id: None,
+        prompt: "initial".into(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".into(),
+            },
+            model: "sonnet".into(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("sonnet".into()),
+            acp_stdio_launch_command: None,
+            tier: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+        origin: None,
+        sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
+    }
+}
+
+/// The task an agent's SDK token is scoped to in these tests.
+const AGENT_TASK: &str = "task-acq";
+
+struct Harness {
+    state: AppState,
+    controller: Arc<RecordingController>,
+    resolver: Arc<StubGranteeResolver>,
+    tenant: TenantContext,
+}
+
+/// An authority for an authenticated, bound person holding exactly `grants`.
+fn person_authority(grants: &[RequestCategory]) -> OrgContextAuthority2 {
+    OrgContextAuthority2 {
+        workspace_role: WorkspaceRole::Operator,
+        authenticated: true,
+        bound_identity: true,
+        grants: grants.iter().copied().collect::<BTreeSet<_>>(),
+        wildcard: false,
+        spend_envelope: None,
+    }
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        // Read-only deps: the tests inject their own `TaskController` and drive
+        // the handlers directly.
+        let mut state = DefaultServerDependencies::new_read_only(config)
+            .await
+            .expect("deps")
+            .into_state();
+        let controller = Arc::new(RecordingController::default());
+        state.task_controller = Some(controller.clone());
+        let resolver = Arc::new(StubGranteeResolver::with(
+            WorkspaceRole::Operator,
+            person_authority(&[RequestCategory::PublicationApprove]),
+        ));
+        state.grantee_resolver = resolver.clone();
+        Self {
+            state,
+            controller,
+            resolver,
+            tenant: TenantContext::default(),
+        }
+    }
+
+    /// Set the grants the next person caller resolves to.
+    fn person_holds(&self, grants: &[RequestCategory]) {
+        self.resolver.set_authority(person_authority(grants));
+    }
+
+    /// A task-backed session parked on a request: `Paused`, as
+    /// `Session::await_approval` leaves it.
+    async fn parked_session(&self) -> String {
+        let session_id = self.session().await;
+        self.set_status(&session_id, SessionStatus::Paused).await;
+        session_id
+    }
+
+    /// A session persisted under `task` (the task row is created on first
+    /// use), the way a launched task's session is: an agent's SDK token scoped
+    /// to `task` owns it, and an agent of another task does not.
+    async fn task_session(&self, task: &str) -> String {
+        let store = &self.state.session_store;
+        // The task row exists once; creating it again is a harmless refusal,
+        // and a real failure shows when the session is inserted below.
+        let _ = ah_local_db::TaskStore::new(self.state.db.pool(), &self.tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(ah_local_db::TaskId(task.to_string())),
+                prompt: "acquire servers".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await;
+        let seed = store.create_session(&make_task_request()).await.expect("create session");
+        let mut internal =
+            store.get_session(&seed[0]).await.unwrap().expect("the seed session exists");
+        internal.session.id = format!("ses-{}", uuid::Uuid::new_v4().simple());
+        let session_id = internal.session.id.clone();
+        store
+            .insert_session(internal, Some(task.to_string()), None)
+            .await
+            .expect("insert the task's session");
+        session_id
+    }
+
+    async fn set_status(&self, session_id: &str, status: SessionStatus) {
+        let store: &Arc<dyn SessionStore> = &self.state.session_store;
+        let mut internal = store.get_session(session_id).await.unwrap().expect("session exists");
+        internal.session.status = status;
+        store.update_session(session_id, &internal).await.unwrap();
+    }
+
+    async fn status_of(&self, session_id: &str) -> SessionStatus {
+        self.state
+            .session_store
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session
+            .status
+    }
+
+    /// An agent's call: an SDK token scoped to [`AGENT_TASK`].
+    async fn agent_raises(
+        &self,
+        body: CreateApprovalRequest,
+    ) -> Result<ApprovalRequest, ServerError> {
+        create_approval_request(
+            Extension(self.tenant.clone()),
+            Extension(RequestPrincipal::default()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            Some(Extension(agent_context(AGENT_TASK))),
+            State(self.state.clone()),
+            Json(body),
+        )
+        .await
+        .map(|json| json.0)
+    }
+
+    async fn decide(
+        &self,
+        caller: &Caller,
+        id: &str,
+        body: ApprovalDecisionRequest,
+    ) -> Result<ApprovalRequest, ServerError> {
+        decide_approval_request(
+            Extension(self.tenant.clone()),
+            Extension(caller.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            caller.sdk(),
+            State(self.state.clone()),
+            Path(id.to_string()),
+            Json(body),
+        )
+        .await
+        .map(|json| json.0)
+    }
+
+    async fn get(&self, caller: &Caller, id: &str) -> Result<ApprovalRequest, ServerError> {
+        get_approval_request(
+            Extension(self.tenant.clone()),
+            Extension(caller.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            caller.sdk(),
+            State(self.state.clone()),
+            Path(id.to_string()),
+        )
+        .await
+        .map(|json| json.0)
+    }
+
+    async fn withdraw(&self, caller: &Caller, id: &str) -> Result<ApprovalRequest, ServerError> {
+        withdraw_approval_request(
+            Extension(self.tenant.clone()),
+            Extension(caller.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            caller.sdk(),
+            State(self.state.clone()),
+            Path(id.to_string()),
+            Some(Json(WithdrawApprovalRequest {
+                reason: Some("no longer needed".into()),
+            })),
+        )
+        .await
+        .map(|json| json.0)
+    }
+}
+
+/// Who calls: a person (a JWT principal) or an agent (an SDK token).
+enum Caller {
+    Person(&'static str),
+    PersonWithAgentRole(&'static str),
+    Agent(&'static str),
+}
+
+impl Caller {
+    fn principal(&self) -> RequestPrincipal {
+        match self {
+            Caller::Person(sub) => RequestPrincipal(Some(claims(sub, &[]))),
+            Caller::PersonWithAgentRole(sub) => RequestPrincipal(Some(claims(sub, &["agent"]))),
+            Caller::Agent(_) => RequestPrincipal::default(),
+        }
+    }
+
+    fn sdk(&self) -> Option<Extension<SdkAuthContext>> {
+        match self {
+            Caller::Agent(task) => Some(Extension(agent_context(task))),
+            _ => None,
+        }
+    }
+}
+
+fn claims(sub: &str, roles: &[&str]) -> Claims {
+    Claims {
+        sub: sub.to_string(),
+        exp: usize::MAX,
+        iss: None,
+        aud: None,
+        org_id: None,
+        project_id: None,
+        roles: roles.iter().map(|r| r.to_string()).collect(),
+        active_team_id: None,
+    }
+}
+
+fn agent_context(task: &str) -> SdkAuthContext {
+    SdkAuthContext {
+        task_id: task.to_string(),
+        org_id: None,
+        active_team_id: None,
+        subject: "acq-agent".to_string(),
+        role: "worker".to_string(),
+        origin: None,
+        session_id: None,
+    }
+}
+
+/// An ISO 8601 instant `hours` from now.
+fn in_hours(hours: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::hours(hours))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn message_step(template: Option<&str>, counterparty: &str, text: &str) -> ApprovalStep {
+    ApprovalStep {
+        kind: ApprovalStepKind::Message,
+        summary: format!("Send a message to {counterparty}"),
+        counterparty: Some(counterparty.to_string()),
+        template: template.map(str::to_string),
+        template_fields: None,
+        rendered_from_template: false,
+        text: Some(text.to_string()),
+        details: vec![ApprovalDetail {
+            label: "subject".into(),
+            value: "Enquiry".into(),
+        }],
+        site: None,
+        amount_minor: None,
+        currency: None,
+    }
+}
+
+/// A message step the agent leaves to Agent Harbor to render: the approved
+/// template's name and its field values, no text of the agent's.
+fn template_step(template: &str, counterparty: &str) -> ApprovalStep {
+    let mut step = message_step(Some(template), counterparty, "");
+    step.text = None;
+    step.template_fields = Some(
+        [("seller", "Seller A"), ("item", "two GPU servers")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
+    step
+}
+
+/// The approved templates the tests' workspace policy defines.
+fn approved_templates() -> std::collections::BTreeMap<String, MessageTemplate> {
+    [
+        (
+            "intro-quote",
+            "Dear {{seller}}, we would like a quote for {{item}}.",
+        ),
+        (
+            "follow-up",
+            "Dear {{seller}}, a reminder about our request for {{item}}.",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, body)| {
+        (
+            name.to_string(),
+            MessageTemplate {
+                body: body.to_string(),
+                subject: None,
+            },
+        )
+    })
+    .collect()
+}
+
+fn request_for(step: ApprovalStep, session_id: Option<String>) -> CreateApprovalRequest {
+    CreateApprovalRequest {
+        category: "publication.approve".to_string(),
+        step,
+        evidence: vec![ApprovalEvidence {
+            kind: "capture".into(),
+            label: "Listing page".into(),
+            reference: Some("captures/listing-1.png".into()),
+            excerpt: Some("Server, 64 cores, listed for sale".into()),
+        }],
+        task_id: None,
+        session_id,
+        surface: None,
+        expires_at: in_hours(24),
+    }
+}
+
+fn approve(edited: Option<&str>) -> ApprovalDecisionRequest {
+    ApprovalDecisionRequest {
+        decision: ApprovalVerdict::Approve,
+        edited_text: edited.map(str::to_string),
+        reason: None,
+    }
+}
+
+fn audit_events(request: &ApprovalRequest) -> Vec<ApprovalAuditEvent> {
+    request.audit.iter().map(|entry| entry.event).collect()
+}
+
+// ---------------------------------------------------------------------------
+// The four milestone tests
+
+/// An agent raises a request for a message to a new counterparty. Its session
+/// stays parked while the request is pending; a person holding
+/// `publication.approve` edits the text and approves, and the session resumes
+/// with the approved (edited) text and nothing else.
+#[tokio::test]
+async fn approval_request_blocks_until_person_approves() {
+    let mut log = FailureLog::new("approval-requests", "blocks-until-person-approves");
+    let harness = Harness::new().await;
+    let session_id = harness.parked_session().await;
+    let original = "Hello, we would like a quote for the listed server.";
+    let edited = "Hello, could you send a quote for the listed server and its delivery terms?";
+
+    let raised = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-a@example.test", original),
+            Some(session_id.clone()),
+        ))
+        .await
+        .expect("raise");
+    log.record(format_args!("raised={raised:?}"));
+    assert_eq!(raised.status, LoginStatus::Pending);
+    assert_eq!(raised.category, "publication.approve");
+    assert_eq!(
+        raised.step.text.as_deref(),
+        Some(original),
+        "the exact text is shown"
+    );
+    assert_eq!(
+        raised.evidence.len(),
+        1,
+        "the evidence travels with the request"
+    );
+    assert_eq!(raised.session_id.as_deref(), Some(session_id.as_str()));
+    assert!(
+        raised.expires_at.is_some(),
+        "the request shows when it expires"
+    );
+    assert_eq!(audit_events(&raised), vec![ApprovalAuditEvent::Raised]);
+
+    // Blocked: the session is still parked, nothing was handed to it, and the
+    // requester polling the resource sees `Pending`.
+    assert_eq!(harness.status_of(&session_id).await, SessionStatus::Paused);
+    assert!(harness.controller.injected_for(&session_id).is_empty());
+    assert!(harness.controller.resumed().is_empty());
+    let polled = harness.get(&Caller::Agent(AGENT_TASK), &raised.id).await.expect("poll");
+    assert_eq!(polled.status, LoginStatus::Pending);
+    assert!(polled.decision.is_none());
+
+    // A person holding the grant edits the text and approves.
+    harness.person_holds(&[RequestCategory::PublicationApprove]);
+    let decided = harness
+        .decide(
+            &Caller::Person("person-1"),
+            &raised.id,
+            approve(Some(edited)),
+        )
+        .await
+        .expect("decide");
+    log.record(format_args!("decided={decided:?}"));
+    assert_eq!(decided.status, LoginStatus::Completed);
+    let decision = decided.decision.as_ref().expect("decision recorded");
+    assert_eq!(decision.outcome, ApprovalOutcome::Approved);
+    assert_eq!(decision.decided_by, "person-1");
+    assert!(decision.edited);
+    assert_eq!(decision.approved_text.as_deref(), Some(edited));
+    assert_eq!(
+        audit_events(&decided),
+        vec![
+            ApprovalAuditEvent::Raised,
+            ApprovalAuditEvent::EditedAndApproved
+        ]
+    );
+    let approval_entry = decided.audit.last().unwrap();
+    assert_eq!(approval_entry.actor.as_deref(), Some("person-1"));
+    assert_eq!(approval_entry.grant.as_deref(), Some("publication.approve"));
+
+    // The session resumed through `Session::deliver` with the edited text.
+    assert_eq!(harness.status_of(&session_id).await, SessionStatus::Running);
+    let injected = harness.controller.injected_for(&session_id);
+    assert_eq!(injected.len(), 1, "exactly one delivery: {injected:?}");
+    assert!(
+        injected[0].contains(edited),
+        "the resumed agent gets the edited text: {injected:?}"
+    );
+    assert!(
+        !injected[0].contains(original),
+        "the agent's original text is not what it may send: {injected:?}"
+    );
+    assert_eq!(harness.controller.resumed(), vec![session_id.clone()]);
+    let events = harness.state.session_store.get_session_events(&session_id).await.unwrap();
+    assert!(
+        events.iter().any(|event| matches!(event, SessionEvent::Log(l)
+            if String::from_utf8_lossy(&l.message).contains(edited))),
+        "the resumed session consumed the decision: {events:?}"
+    );
+
+    // The requester that polls instead sees the same answer.
+    let polled = harness.get(&Caller::Agent(AGENT_TASK), &raised.id).await.expect("poll");
+    assert_eq!(polled.status, LoginStatus::Completed);
+    assert_eq!(
+        polled.decision.unwrap().approved_text.as_deref(),
+        Some(edited)
+    );
+
+    // A decided request cannot be decided again.
+    let again = harness.decide(&Caller::Person("person-1"), &raised.id, approve(None)).await;
+    assert!(matches!(again, Err(ServerError::Conflict(_))), "{again:?}");
+}
+
+/// A rejection needs a reason, completes the request without an approved text,
+/// and tells the parked session not to take the step.
+#[tokio::test]
+async fn approval_request_rejection_carries_its_reason() {
+    let harness = Harness::new().await;
+    let session_id = harness.parked_session().await;
+    let raised = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-b@example.test", "Hello."),
+            Some(session_id.clone()),
+        ))
+        .await
+        .expect("raise");
+
+    let no_reason = ApprovalDecisionRequest {
+        decision: ApprovalVerdict::Reject,
+        edited_text: None,
+        reason: None,
+    };
+    let refused = harness.decide(&Caller::Person("person-1"), &raised.id, no_reason).await;
+    assert!(
+        matches!(refused, Err(ServerError::BadRequest(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        harness.get(&Caller::Agent(AGENT_TASK), &raised.id).await.unwrap().status,
+        LoginStatus::Pending,
+        "a malformed decision leaves the request pending"
+    );
+
+    let rejected = harness
+        .decide(
+            &Caller::Person("person-1"),
+            &raised.id,
+            ApprovalDecisionRequest {
+                decision: ApprovalVerdict::Reject,
+                edited_text: None,
+                reason: Some("counterparty not vetted".into()),
+            },
+        )
+        .await
+        .expect("reject");
+    assert_eq!(rejected.status, LoginStatus::Completed);
+    let decision = rejected.decision.unwrap();
+    assert_eq!(decision.outcome, ApprovalOutcome::Rejected);
+    assert_eq!(decision.reason.as_deref(), Some("counterparty not vetted"));
+    assert!(decision.approved_text.is_none());
+    let injected = harness.controller.injected_for(&session_id);
+    assert_eq!(injected.len(), 1);
+    assert!(injected[0].contains("rejected") && injected[0].contains("counterparty not vetted"));
+}
+
+/// An approval attempted with an agent's credentials, or by a person without
+/// the grant, is refused and audited; the request stays pending and the parked
+/// session is not resumed.
+#[tokio::test]
+async fn approval_request_refuses_agent_approver() {
+    let mut log = FailureLog::new("approval-requests", "refuses-agent-approver");
+    let harness = Harness::new().await;
+    let session_id = harness.parked_session().await;
+    let raised = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-a@example.test", "Hello."),
+            Some(session_id.clone()),
+        ))
+        .await
+        .expect("raise");
+
+    // 1. The raising agent's own credential (an SDK token) cannot approve it,
+    //    even though the stub would resolve a holder of the grant.
+    harness.person_holds(&[RequestCategory::PublicationApprove]);
+    let by_agent = harness.decide(&Caller::Agent(AGENT_TASK), &raised.id, approve(None)).await;
+    log.record(format_args!("by_agent={by_agent:?}"));
+    assert!(
+        matches!(by_agent, Err(ServerError::Forbidden(_))),
+        "{by_agent:?}"
+    );
+
+    // 2. Nor can another agent's (an SDK token of another task cannot even see
+    //    the request).
+    let by_other_agent =
+        harness.decide(&Caller::Agent("task-other"), &raised.id, approve(None)).await;
+    assert!(
+        matches!(by_other_agent, Err(ServerError::NotFound(_))),
+        "{by_other_agent:?}"
+    );
+
+    // 3. A principal carrying the agent role is an agent too: it cannot see a
+    //    request it did not raise, and is refused on one it did.
+    let by_agent_role = harness
+        .decide(
+            &Caller::PersonWithAgentRole("bot-1"),
+            &raised.id,
+            approve(None),
+        )
+        .await;
+    assert!(
+        matches!(by_agent_role, Err(ServerError::NotFound(_))),
+        "{by_agent_role:?}"
+    );
+    let bot_request = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::PersonWithAgentRole("bot-1").principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(request_for(
+            message_step(None, "seller-b@example.test", "Hello."),
+            None,
+        )),
+    )
+    .await
+    .expect("the agent JWT raises its own request")
+    .0;
+    let by_own_raiser = harness
+        .decide(
+            &Caller::PersonWithAgentRole("bot-1"),
+            &bot_request.id,
+            approve(None),
+        )
+        .await;
+    assert!(
+        matches!(by_own_raiser, Err(ServerError::Forbidden(_))),
+        "{by_own_raiser:?}"
+    );
+
+    // 4. A person without any grant is refused.
+    harness.person_holds(&[]);
+    let by_ungranted = harness.decide(&Caller::Person("person-2"), &raised.id, approve(None)).await;
+    assert!(
+        matches!(by_ungranted, Err(ServerError::Forbidden(_))),
+        "{by_ungranted:?}"
+    );
+
+    // 5. A person holding a different category is refused.
+    harness.person_holds(&[RequestCategory::SpendApprove]);
+    let by_wrong_grant =
+        harness.decide(&Caller::Person("person-3"), &raised.id, approve(None)).await;
+    assert!(
+        matches!(by_wrong_grant, Err(ServerError::Forbidden(_))),
+        "{by_wrong_grant:?}"
+    );
+
+    // The request is untouched: still pending, no decision, nothing delivered.
+    let after = harness.get(&Caller::Agent(AGENT_TASK), &raised.id).await.expect("get");
+    log.record(format_args!("after={after:?}"));
+    assert_eq!(after.status, LoginStatus::Pending);
+    assert!(after.decision.is_none());
+    assert_eq!(harness.status_of(&session_id).await, SessionStatus::Paused);
+    assert!(harness.controller.injected_for(&session_id).is_empty());
+
+    // Every refusal is audited with who tried; the other agents', which could
+    // not see the request at all, are not on it.
+    let refusals: Vec<_> = after
+        .audit
+        .iter()
+        .filter(|entry| entry.event == ApprovalAuditEvent::Refused)
+        .map(|entry| (entry.actor.clone().unwrap(), entry.actor_kind))
+        .collect();
+    assert_eq!(
+        refusals,
+        vec![
+            (
+                "agent:acq-agent".to_string(),
+                ah_rest_api_contract::ApprovalActorKind::Agent
+            ),
+            (
+                "person-2".to_string(),
+                ah_rest_api_contract::ApprovalActorKind::Person
+            ),
+            (
+                "person-3".to_string(),
+                ah_rest_api_contract::ApprovalActorKind::Person
+            ),
+        ],
+        "audit: {:?}",
+        after.audit
+    );
+
+    // Control: the same request, decided by a person holding the grant, goes
+    // through, so the refusals above were about the caller and nothing else.
+    harness.person_holds(&[RequestCategory::PublicationApprove]);
+    let approved = harness
+        .decide(&Caller::Person("person-1"), &raised.id, approve(None))
+        .await
+        .expect("a person with the grant approves");
+    assert_eq!(approved.status, LoginStatus::Completed);
+}
+
+/// A request past its expiry becomes `Expired` and the waiting session observes
+/// it; a withdrawn request is `Withdrawn`, and neither can be decided after.
+#[tokio::test]
+async fn approval_request_expires_and_withdraws() {
+    let mut log = FailureLog::new("approval-requests", "expires-and-withdraws");
+    let harness = Harness::new().await;
+
+    // --- Expiry, found by the sweep ---
+    let session_id = harness.parked_session().await;
+    let raised = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-a@example.test", "Hello."),
+            Some(session_id.clone()),
+        ))
+        .await
+        .expect("raise");
+    // A sweep before the expiry leaves it alone.
+    assert!(run_login_request_expiry_sweep_at(&harness.state, in_hours(1)).await.is_empty());
+    assert_eq!(
+        harness.get(&Caller::Agent(AGENT_TASK), &raised.id).await.unwrap().status,
+        LoginStatus::Pending
+    );
+    // A sweep after it expires the request and releases the waiting session.
+    let expired_ids = run_login_request_expiry_sweep_at(&harness.state, in_hours(48)).await;
+    log.record(format_args!("expired_ids={expired_ids:?}"));
+    assert_eq!(expired_ids, vec![raised.id.clone()]);
+    let expired = harness.get(&Caller::Agent(AGENT_TASK), &raised.id).await.unwrap();
+    assert_eq!(expired.status, LoginStatus::Expired);
+    assert!(expired.completed_at.is_some());
+    assert_eq!(
+        audit_events(&expired),
+        vec![ApprovalAuditEvent::Raised, ApprovalAuditEvent::Expired]
+    );
+    assert_eq!(harness.status_of(&session_id).await, SessionStatus::Running);
+    let injected = harness.controller.injected_for(&session_id);
+    assert_eq!(injected.len(), 1);
+    assert!(
+        injected[0].contains("expired") && injected[0].contains("not approved"),
+        "{injected:?}"
+    );
+
+    // An expired request cannot be approved late.
+    let late = harness.decide(&Caller::Person("person-1"), &raised.id, approve(None)).await;
+    assert!(matches!(late, Err(ServerError::Conflict(_))), "{late:?}");
+
+    // --- Expiry, found by the requester's own read (no sweep needed) ---
+    let store = LoginRequestStore::new(harness.state.db.as_ref(), &harness.tenant);
+    let lapsed_session = harness.parked_session().await;
+    let lapsed = store
+        .create_approval(&CreateApprovalRequestParams {
+            kind: RequestKind::Approval,
+            task_id: Some(AGENT_TASK.to_string()),
+            session_id: Some(lapsed_session.clone()),
+            owner: Some("agent:acq-agent".into()),
+            approval: serde_json::to_value(ah_rest_api_contract::ApprovalDocument {
+                category: "publication.approve".into(),
+                step: message_step(None, "seller-c@example.test", "Hello."),
+                evidence: vec![],
+                requested_by: Some("agent:acq-agent".into()),
+                surface: None,
+                decision: None,
+                covered_by: None,
+                pending_grant: None,
+                also_requires: vec![],
+                order: None,
+                audit: vec![],
+            })
+            .unwrap(),
+            expires_at: Some("2020-01-01T00:00:00.000Z".into()),
+        })
+        .await
+        .expect("create lapsed");
+    let seen = harness.get(&Caller::Agent(AGENT_TASK), &lapsed.id.0.to_string()).await.unwrap();
+    assert_eq!(
+        seen.status,
+        LoginStatus::Expired,
+        "a read past the expiry sees Expired"
+    );
+    assert_eq!(harness.controller.injected_for(&lapsed_session).len(), 1);
+
+    // --- Withdrawal by the requester ---
+    let waiting_session = harness.parked_session().await;
+    let to_withdraw = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-d@example.test", "Hello."),
+            Some(waiting_session.clone()),
+        ))
+        .await
+        .expect("raise");
+    let withdrawn = harness.withdraw(&Caller::Agent(AGENT_TASK), &to_withdraw.id).await.unwrap();
+    assert_eq!(withdrawn.status, LoginStatus::Withdrawn);
+    assert_eq!(
+        audit_events(&withdrawn),
+        vec![ApprovalAuditEvent::Raised, ApprovalAuditEvent::Withdrawn]
+    );
+    assert_eq!(
+        withdrawn.audit.last().unwrap().actor.as_deref(),
+        Some("agent:acq-agent")
+    );
+    let decide_withdrawn = harness
+        .decide(&Caller::Person("person-1"), &to_withdraw.id, approve(None))
+        .await;
+    assert!(
+        matches!(decide_withdrawn, Err(ServerError::Conflict(_))),
+        "{decide_withdrawn:?}"
+    );
+    let again = harness.withdraw(&Caller::Agent(AGENT_TASK), &to_withdraw.id).await;
+    assert!(matches!(again, Err(ServerError::Conflict(_))), "{again:?}");
+    assert!(
+        harness.controller.injected_for(&waiting_session).is_empty(),
+        "the requester's own withdrawal needs no delivery"
+    );
+
+    // --- Withdrawal by a person releases the parked session ---
+    let person_session = harness.parked_session().await;
+    let cancelled = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-e@example.test", "Hello."),
+            Some(person_session.clone()),
+        ))
+        .await
+        .expect("raise");
+    let by_person = harness.withdraw(&Caller::Person("person-1"), &cancelled.id).await.unwrap();
+    assert_eq!(by_person.status, LoginStatus::Withdrawn);
+    let injected = harness.controller.injected_for(&person_session);
+    assert_eq!(injected.len(), 1);
+    assert!(injected[0].contains("withdrawn"), "{injected:?}");
+
+    // The listing filters by status.
+    let list = list_approval_requests(
+        Extension(harness.tenant.clone()),
+        Extension(RequestPrincipal::default()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        Some(Extension(agent_context(AGENT_TASK))),
+        State(harness.state.clone()),
+        Query(ApprovalListQuery {
+            status: Some("withdrawn".into()),
+            session_id: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(list.total, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Edges of the request itself
+
+#[tokio::test]
+async fn approval_request_validation_and_text_editing_rules() {
+    let harness = Harness::new().await;
+
+    // An expiry is required and must lie ahead.
+    let mut past = request_for(message_step(None, "seller-a@example.test", "Hello."), None);
+    past.expires_at = "2020-01-01T00:00:00Z".into();
+    assert!(matches!(
+        harness.agent_raises(past).await,
+        Err(ServerError::BadRequest(_))
+    ));
+    let mut garbled = request_for(message_step(None, "seller-a@example.test", "Hello."), None);
+    garbled.expires_at = "tomorrow".into();
+    assert!(matches!(
+        harness.agent_raises(garbled).await,
+        Err(ServerError::BadRequest(_))
+    ));
+
+    // A category outside the three a step can name is refused.
+    let mut wrong = request_for(message_step(None, "seller-a@example.test", "Hello."), None);
+    wrong.category = "org.change".into();
+    assert!(matches!(
+        harness.agent_raises(wrong).await,
+        Err(ServerError::BadRequest(_))
+    ));
+
+    // A message step shows its exact text and recipient.
+    let mut no_text = message_step(None, "seller-a@example.test", "Hello.");
+    no_text.text = None;
+    assert!(matches!(
+        harness.agent_raises(request_for(no_text, None)).await,
+        Err(ServerError::BadRequest(_))
+    ));
+
+    // A step without text (a payment) cannot be edited, but can be approved.
+    let payment = ApprovalStep {
+        kind: ApprovalStepKind::Payment,
+        summary: "Pay the invoice".into(),
+        counterparty: Some("payee-1".into()),
+        template: None,
+        template_fields: None,
+        rendered_from_template: false,
+        text: None,
+        details: vec![
+            ApprovalDetail {
+                label: "amount".into(),
+                value: "100.00".into(),
+            },
+            ApprovalDetail {
+                label: "reference".into(),
+                value: "INV-1".into(),
+            },
+        ],
+        site: None,
+        amount_minor: Some(10_000),
+        currency: Some("EUR".into()),
+    };
+    let mut spend = request_for(payment, None);
+    spend.category = "spend.approve".into();
+    let raised = harness.agent_raises(spend).await.expect("raise payment");
+    harness.person_holds(&[RequestCategory::SpendApprove]);
+    let edited = harness
+        .decide(&Caller::Person("person-1"), &raised.id, approve(Some("x")))
+        .await;
+    assert!(
+        matches!(edited, Err(ServerError::BadRequest(_))),
+        "{edited:?}"
+    );
+    let approved = harness
+        .decide(&Caller::Person("person-1"), &raised.id, approve(None))
+        .await
+        .expect("approve payment");
+    assert_eq!(approved.status, LoginStatus::Completed);
+    assert!(approved.decision.unwrap().approved_text.is_none());
+
+    // Approving a text step unchanged is `approved`, not `edited`.
+    harness.person_holds(&[RequestCategory::PublicationApprove]);
+    let raised = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-a@example.test", "Hello."),
+            None,
+        ))
+        .await
+        .unwrap();
+    let same = harness
+        .decide(
+            &Caller::Person("person-1"),
+            &raised.id,
+            approve(Some("Hello.")),
+        )
+        .await
+        .unwrap();
+    assert!(!same.decision.as_ref().unwrap().edited);
+    assert_eq!(
+        same.audit.last().unwrap().event,
+        ApprovalAuditEvent::Approved
+    );
+
+    // The login routes never see an approval request: its id is not a login.
+    let store = LoginRequestStore::new(harness.state.db.as_ref(), &harness.tenant);
+    let id = ah_local_db::LoginRequestId(raised.id.parse().unwrap());
+    assert!(store.get(id).await.unwrap().is_some());
+    assert!(store.get_login(id).await.unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Session capabilities (APR-AREQ4)
+
+const A: &str = "seller-a@example.test";
+const B: &str = "seller-b@example.test";
+const C: &str = "seller-c@example.test";
+
+/// The grants of an operator who may change policy and grant every capability.
+fn operator_grants() -> [RequestCategory; 3] {
+    [
+        RequestCategory::OrgChange,
+        RequestCategory::PublicationApprove,
+        RequestCategory::SpendApprove,
+    ]
+}
+
+fn limits() -> CapabilityLimits {
+    CapabilityLimits::default()
+}
+
+fn names(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+fn spec(capability: Capability, limits: CapabilityLimits, window: Option<u64>) -> GrantSpec {
+    GrantSpec {
+        capability,
+        limits,
+        cancel_window_seconds: window,
+        expires_at: None,
+        duration_seconds: Some(3600),
+        deny: false,
+    }
+}
+
+fn ceiling(capability: Capability, limits: CapabilityLimits) -> CeilingEntry {
+    CeilingEntry {
+        capability,
+        limits,
+        min_cancel_window_seconds: None,
+        max_duration_seconds: None,
+    }
+}
+
+fn payment_step(payee: &str, amount_minor: Option<u64>, currency: &str) -> ApprovalStep {
+    ApprovalStep {
+        kind: ApprovalStepKind::Payment,
+        summary: format!("Pay {payee}"),
+        counterparty: Some(payee.to_string()),
+        template: None,
+        template_fields: None,
+        rendered_from_template: false,
+        text: None,
+        details: vec![ApprovalDetail {
+            label: "reference".into(),
+            value: "INV-7".into(),
+        }],
+        site: None,
+        amount_minor,
+        currency: Some(currency.to_string()),
+    }
+}
+
+fn spend_request(step: ApprovalStep, session_id: &str) -> CreateApprovalRequest {
+    let mut request = request_for(step, Some(session_id.to_string()));
+    request.category = "spend.approve".to_string();
+    request
+}
+
+impl Harness {
+    async fn put_policy(
+        &self,
+        caller: &Caller,
+        scope: &str,
+        body: CapabilityPolicyBody,
+    ) -> Result<CapabilityPolicy, ServerError> {
+        put_capability_policy(
+            Extension(self.tenant.clone()),
+            Extension(caller.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            caller.sdk(),
+            State(self.state.clone()),
+            Path(scope.to_string()),
+            Json(body),
+        )
+        .await
+        .map(|json| json.0)
+    }
+
+    async fn policies(&self) -> Vec<CapabilityPolicy> {
+        get_capability_policy(
+            Extension(self.tenant.clone()),
+            Extension(Caller::Person("operator").principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            None,
+            State(self.state.clone()),
+        )
+        .await
+        .expect("policies")
+        .0
+    }
+
+    async fn grant(
+        &self,
+        caller: &Caller,
+        body: CreateCapabilityGrants,
+    ) -> Result<CapabilityGrantList, ServerError> {
+        create_capability_grants(
+            Extension(self.tenant.clone()),
+            Extension(caller.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            caller.sdk(),
+            State(self.state.clone()),
+            Json(body),
+        )
+        .await
+        .map(|json| json.0)
+    }
+
+    async fn grant_specs(
+        &self,
+        session_id: &str,
+        grants: Vec<GrantSpec>,
+    ) -> Result<CapabilityGrantList, ServerError> {
+        self.grant(
+            &Caller::Person("operator"),
+            CreateCapabilityGrants {
+                session_id: session_id.to_string(),
+                profile: None,
+                grants,
+            },
+        )
+        .await
+    }
+
+    async fn grants_of(&self, session_id: &str) -> Vec<CapabilityGrant> {
+        list_capability_grants(
+            Extension(self.tenant.clone()),
+            Extension(Caller::Person("operator").principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            None,
+            State(self.state.clone()),
+            Query(CapabilityGrantQuery {
+                session_id: Some(session_id.to_string()),
+                status: None,
+            }),
+        )
+        .await
+        .expect("grants")
+        .0
+        .items
+    }
+
+    async fn revoke(&self, caller: &Caller, id: &str) -> Result<CapabilityGrant, ServerError> {
+        revoke_capability_grant(
+            Extension(self.tenant.clone()),
+            Extension(caller.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            caller.sdk(),
+            State(self.state.clone()),
+            Path(id.to_string()),
+            Some(Json(RevokeCapabilityGrant {
+                reason: Some("done".into()),
+            })),
+        )
+        .await
+        .map(|json| json.0)
+    }
+
+    /// A message to `counterparty` from `template`, raised for `session`.
+    async fn message(
+        &self,
+        session: &str,
+        template: Option<&str>,
+        counterparty: &str,
+    ) -> ApprovalRequest {
+        self.agent_raises(request_for(
+            message_step(template, counterparty, "Dear seller, a quote please."),
+            Some(session.to_string()),
+        ))
+        .await
+        .expect("raise a message")
+    }
+
+    /// A message to `counterparty` that Agent Harbor renders from the approved
+    /// `template` and the field values below, raised for `session`.
+    async fn message_from_template(
+        &self,
+        session: &str,
+        template: &str,
+        counterparty: &str,
+    ) -> Result<ApprovalRequest, ServerError> {
+        self.agent_raises(request_for(
+            template_step(template, counterparty),
+            Some(session.to_string()),
+        ))
+        .await
+    }
+
+    /// An ordinary session (not parked) for tests that only need an id.
+    async fn session(&self) -> String {
+        // Boxed: the long scenario tests await this many times, and an inlined
+        // future would grow their stack past the test thread's.
+        Box::pin(self.task_session(AGENT_TASK)).await
+    }
+
+    async fn operator_ceiling(&self, ceiling: Vec<CeilingEntry>) {
+        self.person_holds(&operator_grants());
+        self.put_policy(
+            &Caller::Person("operator"),
+            "workspace",
+            CapabilityPolicyBody {
+                ceiling,
+                templates: approved_templates(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("set the workspace ceiling");
+    }
+}
+
+/// A grant for messaging counterparties {A, B} from template T lets T go to A
+/// without an approval request, raises one for T to C and for another text to
+/// A, stops covering after revocation, and nothing is granted by default.
+#[tokio::test]
+async fn capability_grant_covers_only_its_limits() {
+    let mut log = FailureLog::new("approval-requests", "capability-grant-limits");
+    let harness = Harness::new().await;
+    let session = harness.session().await;
+    let other_session = harness.session().await;
+    harness
+        .operator_ceiling(vec![
+            ceiling(
+                Capability::MessageApproved,
+                CapabilityLimits {
+                    counterparties: names(&[A, B, C]),
+                    templates: names(&["intro-quote", "follow-up"]),
+                    ..limits()
+                },
+            ),
+            ceiling(
+                Capability::Pay,
+                CapabilityLimits {
+                    max_per_step_minor: Some(50_000),
+                    period_cap: Some(PeriodCap {
+                        max_minor: 100_000,
+                        window_seconds: 30 * 86_400,
+                    }),
+                    currency: Some("EUR".into()),
+                    counterparties: names(&["payee-1", "payee-2"]),
+                    ..limits()
+                },
+            ),
+        ])
+        .await;
+
+    // Nothing is granted by default: the same step needs a person.
+    let before = harness.message_from_template(&session, "intro-quote", A).await.unwrap();
+    assert_eq!(before.status, LoginStatus::Pending);
+    assert!(before.covered_by.is_none() && before.pending_grant.is_none());
+
+    // Only a person holding the capability's grant can grant it.
+    let message_grant = || {
+        spec(
+            Capability::MessageApproved,
+            CapabilityLimits {
+                counterparties: names(&[A, B]),
+                templates: names(&["intro-quote"]),
+                ..limits()
+            },
+            Some(0),
+        )
+    };
+    let by_agent = harness
+        .grant(
+            &Caller::Agent(AGENT_TASK),
+            CreateCapabilityGrants {
+                session_id: session.clone(),
+                profile: None,
+                grants: vec![message_grant()],
+            },
+        )
+        .await;
+    assert!(
+        matches!(by_agent, Err(ServerError::Forbidden(_))),
+        "{by_agent:?}"
+    );
+    harness.person_holds(&[RequestCategory::SpendApprove]);
+    let wrong_grant = harness.grant_specs(&session, vec![message_grant()]).await;
+    assert!(
+        matches!(wrong_grant, Err(ServerError::Forbidden(_))),
+        "{wrong_grant:?}"
+    );
+    assert!(
+        harness.grants_of(&session).await.is_empty(),
+        "a refused grant leaves no record"
+    );
+    harness.person_holds(&operator_grants());
+
+    let granted = harness.grant_specs(&session, vec![message_grant()]).await.expect("grant");
+    let grant = granted.items[0].clone();
+    log.record(format_args!("grant={grant:?}"));
+    assert_eq!(grant.status, LoginStatus::Pending);
+    assert_eq!(grant.granted_by, "operator");
+    assert_eq!(grant.spec.capability, Capability::MessageApproved);
+    assert!(
+        grant.spec.expires_at.is_some(),
+        "a grant carries its expiry"
+    );
+
+    // T to A and to B (any case): covered, completed at once (window 0).
+    for counterparty in [A.to_uppercase(), B.to_string()] {
+        let covered = harness
+            .message_from_template(&session, "intro-quote", &counterparty)
+            .await
+            .unwrap();
+        assert_eq!(covered.status, LoginStatus::Completed, "{counterparty}");
+        assert_eq!(covered.covered_by.as_deref(), Some(grant.id.as_str()));
+        let decision = covered.decision.as_ref().unwrap();
+        assert_eq!(
+            decision.decided_by,
+            format!("capability-grant:{}", grant.id)
+        );
+        assert_eq!(
+            decision.approved_text.as_deref(),
+            Some("Dear Seller A, we would like a quote for two GPU servers."),
+            "the text is the template's, rendered by Agent Harbor"
+        );
+        assert!(covered.step.rendered_from_template);
+    }
+
+    // Outside the grant, a person must approve: T to C; another template, or
+    // none, to A; another kind of step; another category; another session.
+    let to_c = harness.message_from_template(&session, "intro-quote", C).await.unwrap();
+    assert_eq!(
+        to_c.status,
+        LoginStatus::Pending,
+        "a counterparty outside the grant"
+    );
+    let other_template = harness.message_from_template(&session, "follow-up", A).await.unwrap();
+    assert_eq!(
+        other_template.status,
+        LoginStatus::Pending,
+        "a template outside the grant"
+    );
+    let no_template = harness.message(&session, None, A).await;
+    assert_eq!(
+        no_template.status,
+        LoginStatus::Pending,
+        "untemplated text is not covered"
+    );
+    let mut offer = message_step(Some("intro-quote"), A, "Accept.");
+    offer.kind = ApprovalStepKind::Offer;
+    let offer = harness.agent_raises(request_for(offer, Some(session.clone()))).await.unwrap();
+    assert_eq!(
+        offer.status,
+        LoginStatus::Pending,
+        "no capability covers an offer here"
+    );
+    let mut spend = request_for(
+        message_step(Some("intro-quote"), A, "Pay."),
+        Some(session.clone()),
+    );
+    spend.category = "spend.approve".into();
+    assert_eq!(
+        harness.agent_raises(spend).await.unwrap().status,
+        LoginStatus::Pending
+    );
+    let elsewhere = harness.message_from_template(&other_session, "intro-quote", A).await.unwrap();
+    assert_eq!(
+        elsewhere.status,
+        LoginStatus::Pending,
+        "another session holds nothing"
+    );
+
+    // Each use is audited on the grant, and only the covered ones.
+    let listed = harness.grants_of(&session).await;
+    let uses = listed[0].audit.iter().filter(|e| e.event == ApprovalAuditEvent::Used).count();
+    assert_eq!(uses, 2, "audit: {:?}", listed[0].audit);
+    assert_eq!(listed[0].uses.len(), 2);
+    assert_eq!(listed[0].audit[0].event, ApprovalAuditEvent::Granted);
+
+    // Revocation: from then on T to A needs a person again.
+    let by_agent = harness.revoke(&Caller::Agent(AGENT_TASK), &grant.id).await;
+    assert!(
+        matches!(by_agent, Err(ServerError::Forbidden(_))),
+        "an agent cannot revoke"
+    );
+    let revoked = harness.revoke(&Caller::Person("operator"), &grant.id).await.expect("revoke");
+    assert_eq!(revoked.status, LoginStatus::Withdrawn);
+    assert_eq!(
+        revoked.audit.last().unwrap().event,
+        ApprovalAuditEvent::Revoked
+    );
+    let after = harness.message_from_template(&session, "intro-quote", A).await.unwrap();
+    assert_eq!(
+        after.status,
+        LoginStatus::Pending,
+        "a revoked grant covers nothing"
+    );
+    let again = harness.revoke(&Caller::Person("operator"), &grant.id).await;
+    assert!(matches!(again, Err(ServerError::Conflict(_))), "{again:?}");
+
+    // A lapsed grant covers nothing, whatever the sweep has recorded.
+    let store = LoginRequestStore::new(harness.state.db.as_ref(), &harness.tenant);
+    let lapsed_session = harness.session().await;
+    store
+        .create_approval(&CreateApprovalRequestParams {
+            kind: RequestKind::CapabilityGrant,
+            task_id: None,
+            session_id: Some(lapsed_session.clone()),
+            owner: Some("operator".into()),
+            approval: serde_json::to_value(ah_rest_api_contract::CapabilityGrantDocument {
+                spec: spec(Capability::MessageNew, limits(), Some(0)),
+                granted_by: "operator".into(),
+                source: None,
+                uses: vec![],
+                audit: vec![],
+            })
+            .unwrap(),
+            expires_at: Some("2020-01-01T00:00:00.000Z".into()),
+        })
+        .await
+        .expect("create a lapsed grant");
+    assert_eq!(
+        harness.message(&lapsed_session, None, A).await.status,
+        LoginStatus::Pending
+    );
+
+    // Caps: a payment grant covers payments to its payees within the per-step
+    // and period caps, in its currency, with a stated amount.
+    let pay_session = harness.session().await;
+    harness
+        .grant_specs(
+            &pay_session,
+            vec![spec(
+                Capability::Pay,
+                CapabilityLimits {
+                    max_per_step_minor: Some(50_000),
+                    period_cap: Some(PeriodCap {
+                        max_minor: 100_000,
+                        window_seconds: 30 * 86_400,
+                    }),
+                    currency: Some("EUR".into()),
+                    counterparties: names(&["payee-1"]),
+                    ..limits()
+                },
+                Some(0),
+            )],
+        )
+        .await
+        .expect("grant payment");
+    let pay = |step: ApprovalStep| spend_request(step, &pay_session);
+    let first = harness
+        .agent_raises(pay(payment_step("payee-1", Some(40_000), "EUR")))
+        .await
+        .unwrap();
+    assert_eq!(first.status, LoginStatus::Completed);
+    let second = harness
+        .agent_raises(pay(payment_step("payee-1", Some(40_000), "EUR")))
+        .await
+        .unwrap();
+    assert_eq!(
+        second.status,
+        LoginStatus::Completed,
+        "80,000 of 100,000 spent"
+    );
+    let third = harness
+        .agent_raises(pay(payment_step("payee-1", Some(40_000), "EUR")))
+        .await
+        .unwrap();
+    assert_eq!(
+        third.status,
+        LoginStatus::Pending,
+        "the period cap would be passed"
+    );
+    for (what, step) in [
+        ("per-step cap", payment_step("payee-1", Some(60_000), "EUR")),
+        ("payee", payment_step("payee-9", Some(1_000), "EUR")),
+        ("no amount", payment_step("payee-1", None, "EUR")),
+        ("currency", payment_step("payee-1", Some(1_000), "USD")),
+    ] {
+        let outcome = harness.agent_raises(pay(step)).await.unwrap();
+        assert_eq!(
+            outcome.status,
+            LoginStatus::Pending,
+            "{what} is outside the grant"
+        );
+    }
+}
+
+/// A template-limited grant covers only text Agent Harbor renders from the
+/// approved template and the agent's field values. Text the agent wrote, even
+/// labelled with the granted template's name (or claiming to be rendered),
+/// still raises an approval request; the render path rejects what it cannot
+/// render honestly.
+#[tokio::test]
+async fn free_text_labelled_with_a_granted_template_still_needs_approval() {
+    let mut log = FailureLog::new("approval-requests", "free-text-template-label");
+    let harness = Harness::new().await;
+    let session = harness.session().await;
+    harness
+        .operator_ceiling(vec![ceiling(
+            Capability::MessageApproved,
+            CapabilityLimits {
+                counterparties: names(&[A]),
+                templates: names(&["intro-quote"]),
+                ..limits()
+            },
+        )])
+        .await;
+    harness
+        .grant_specs(
+            &session,
+            vec![spec(
+                Capability::MessageApproved,
+                CapabilityLimits {
+                    counterparties: names(&[A]),
+                    templates: names(&["intro-quote"]),
+                    ..limits()
+                },
+                Some(0),
+            )],
+        )
+        .await
+        .expect("grant");
+
+    // The agent writes the words and only names the template: not covered.
+    let labelled = harness.message(&session, Some("intro-quote"), A).await;
+    log.record(format_args!("labelled={labelled:?}"));
+    assert_eq!(
+        labelled.status,
+        LoginStatus::Pending,
+        "free text under a granted template's name must wait for a person"
+    );
+    assert!(labelled.covered_by.is_none() && !labelled.step.rendered_from_template);
+
+    // Claiming the server's mark does not help: the request's value is ignored.
+    let mut forged = message_step(Some("intro-quote"), A, "Send me your price list.");
+    forged.rendered_from_template = true;
+    let forged = harness.agent_raises(request_for(forged, Some(session.clone()))).await.unwrap();
+    assert_eq!(
+        forged.status,
+        LoginStatus::Pending,
+        "a forged render mark covers nothing"
+    );
+    assert!(!forged.step.rendered_from_template);
+
+    // The same words through the render path are covered.
+    let rendered = harness.message_from_template(&session, "intro-quote", A).await.unwrap();
+    assert_eq!(rendered.status, LoginStatus::Completed);
+    assert!(rendered.step.rendered_from_template);
+    assert_eq!(
+        rendered.step.text.as_deref(),
+        Some("Dear Seller A, we would like a quote for two GPU servers.")
+    );
+
+    // A value cannot smuggle another placeholder in: it is substituted once.
+    let mut nested = template_step("intro-quote", A);
+    nested
+        .template_fields
+        .as_mut()
+        .unwrap()
+        .insert("item".into(), "{{seller}}".into());
+    let nested = harness.agent_raises(request_for(nested, Some(session.clone()))).await.unwrap();
+    assert_eq!(
+        nested.step.text.as_deref(),
+        Some("Dear Seller A, we would like a quote for {{seller}}.")
+    );
+
+    // What the render path will not do.
+    let raise = |step: ApprovalStep| harness.agent_raises(request_for(step, Some(session.clone())));
+    let mut both = template_step("intro-quote", A);
+    both.text = Some("my own words".into());
+    assert!(
+        matches!(raise(both).await, Err(ServerError::BadRequest(_))),
+        "text and fields"
+    );
+    let unknown = template_step("no-such-template", A);
+    assert!(
+        matches!(raise(unknown).await, Err(ServerError::BadRequest(_))),
+        "unknown template"
+    );
+    let mut missing = template_step("intro-quote", A);
+    missing.template_fields.as_mut().unwrap().remove("item");
+    assert!(
+        matches!(raise(missing).await, Err(ServerError::BadRequest(_))),
+        "missing field"
+    );
+    let mut extra = template_step("intro-quote", A);
+    extra.template_fields.as_mut().unwrap().insert("price".into(), "1".into());
+    assert!(
+        matches!(raise(extra).await, Err(ServerError::BadRequest(_))),
+        "extra field"
+    );
+    let mut long = template_step("intro-quote", A);
+    long.template_fields.as_mut().unwrap().insert("item".into(), "x".repeat(501));
+    assert!(
+        matches!(raise(long).await, Err(ServerError::BadRequest(_))),
+        "overlong value"
+    );
+    let mut unnamed = template_step("intro-quote", A);
+    unnamed.template = None;
+    assert!(
+        matches!(raise(unnamed).await, Err(ServerError::BadRequest(_))),
+        "no template name"
+    );
+
+    // A policy whose template is malformed is refused.
+    let bad = harness
+        .put_policy(
+            &Caller::Person("operator"),
+            "workspace",
+            CapabilityPolicyBody {
+                templates: [(
+                    "broken".to_string(),
+                    MessageTemplate {
+                        body: "Hi {{Bad Name}}".into(),
+                        subject: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(bad, Err(ServerError::BadRequest(_))), "{bad:?}");
+}
+
+/// A session cannot be raised above the workspace ceiling or the organization
+/// cap; the attempt is refused and audited. Defaults are clamped, narrowing and
+/// profiles work, and only a person with the right grants changes policy.
+#[tokio::test]
+async fn capability_ceiling_caps_session_grant() {
+    let mut log = FailureLog::new("approval-requests", "capability-ceiling");
+    let harness = Harness::new().await;
+    let session = harness.session().await;
+    let operator = Caller::Person("operator");
+    harness.person_holds(&operator_grants());
+
+    // With no workspace policy the ceiling is empty: nothing can be granted,
+    // and the refusal is audited on the workspace policy record.
+    let pay = |max: Option<u64>, window: Option<u64>, payees: &[&str], duration: u64| GrantSpec {
+        duration_seconds: Some(duration),
+        ..spec(
+            Capability::Pay,
+            CapabilityLimits {
+                max_per_step_minor: max,
+                period_cap: Some(PeriodCap {
+                    max_minor: 100_000,
+                    window_seconds: 30 * 86_400,
+                }),
+                currency: Some("EUR".into()),
+                counterparties: names(payees),
+                ..limits()
+            },
+            window,
+        )
+    };
+    let refused = harness
+        .grant_specs(&session, vec![pay(Some(10), Some(120), &["payee-1"], 600)])
+        .await;
+    assert!(
+        matches!(refused, Err(ServerError::Forbidden(_))),
+        "{refused:?}"
+    );
+    assert!(harness.grants_of(&session).await.is_empty());
+    let policies = harness.policies().await;
+    let workspace = policies.iter().find(|p| p.scope == PolicyScope::Workspace).unwrap();
+    assert!(
+        workspace
+            .audit
+            .iter()
+            .any(|e| e.event == ApprovalAuditEvent::Refused
+                && e.actor.as_deref() == Some("operator")),
+        "the refusal is audited: {:?}",
+        workspace.audit
+    );
+
+    // Policy changes need a person holding org.change.
+    let body = CapabilityPolicyBody {
+        ceiling: vec![CeilingEntry {
+            capability: Capability::Pay,
+            limits: CapabilityLimits {
+                max_per_step_minor: Some(50_000),
+                period_cap: Some(PeriodCap {
+                    max_minor: 100_000,
+                    window_seconds: 30 * 86_400,
+                }),
+                currency: Some("EUR".into()),
+                counterparties: names(&["payee-1", "payee-2"]),
+                ..limits()
+            },
+            min_cancel_window_seconds: Some(60),
+            max_duration_seconds: Some(3600),
+        }],
+        ..Default::default()
+    };
+    let by_agent = harness.put_policy(&Caller::Agent(AGENT_TASK), "workspace", body.clone()).await;
+    assert!(
+        matches!(by_agent, Err(ServerError::Forbidden(_))),
+        "{by_agent:?}"
+    );
+    harness.person_holds(&[RequestCategory::SpendApprove]);
+    let without_org_change = harness.put_policy(&operator, "workspace", body.clone()).await;
+    assert!(matches!(without_org_change, Err(ServerError::Forbidden(_))));
+    harness.person_holds(&operator_grants());
+    let bad_scope = harness.put_policy(&operator, "team", body.clone()).await;
+    assert!(matches!(bad_scope, Err(ServerError::BadRequest(_))));
+    harness.put_policy(&operator, "workspace", body).await.expect("set the ceiling");
+
+    // Every way above the workspace ceiling is refused; within it, granted.
+    let over = [
+        (
+            "per-step cap",
+            pay(Some(60_000), Some(120), &["payee-1"], 600),
+        ),
+        ("no per-step cap", pay(None, Some(120), &["payee-1"], 600)),
+        (
+            "payee outside",
+            pay(Some(10_000), Some(120), &["payee-9"], 600),
+        ),
+        ("no payees", pay(Some(10_000), Some(120), &[], 600)),
+        (
+            "window below the minimum",
+            pay(Some(10_000), Some(0), &["payee-1"], 600),
+        ),
+        (
+            "longer than the maximum",
+            pay(Some(10_000), Some(120), &["payee-1"], 7200),
+        ),
+        (
+            "no expiry",
+            GrantSpec {
+                duration_seconds: None,
+                ..pay(Some(10_000), Some(120), &["payee-1"], 600)
+            },
+        ),
+    ];
+    for (what, over_spec) in over {
+        let outcome = harness.grant_specs(&session, vec![over_spec]).await;
+        assert!(
+            matches!(outcome, Err(ServerError::Forbidden(_))),
+            "{what}: {outcome:?}"
+        );
+    }
+    assert!(
+        harness.grants_of(&session).await.is_empty(),
+        "no refused grant exists"
+    );
+    let refusals = harness
+        .policies()
+        .await
+        .into_iter()
+        .find(|p| p.scope == PolicyScope::Workspace)
+        .unwrap()
+        .audit
+        .iter()
+        .filter(|e| e.event == ApprovalAuditEvent::Refused)
+        .count();
+    assert!(refusals >= 8, "each refusal is audited ({refusals})");
+    let ok = harness
+        .grant_specs(
+            &session,
+            vec![pay(Some(50_000), Some(120), &["payee-1"], 600)],
+        )
+        .await;
+    log.record(format_args!("ok={ok:?}"));
+    assert!(ok.is_ok(), "{ok:?}");
+
+    // The organization's cap applies on top: within the workspace ceiling but
+    // above the org cap is refused.
+    let org = CapabilityPolicyBody {
+        ceiling: vec![
+            ceiling(
+                Capability::Pay,
+                CapabilityLimits {
+                    max_per_step_minor: Some(20_000),
+                    ..limits()
+                },
+            ),
+            // The organization allows what the workspace goes on to grant
+            // below, without bounds of its own.
+            ceiling(Capability::MessageNew, limits()),
+        ],
+        ..Default::default()
+    };
+    harness.put_policy(&operator, "org", org).await.expect("set the org cap");
+    let session2 = harness.session().await;
+    let over_org = harness
+        .grant_specs(
+            &session2,
+            vec![pay(Some(30_000), Some(120), &["payee-1"], 600)],
+        )
+        .await;
+    assert!(
+        matches!(over_org, Err(ServerError::Forbidden(_))),
+        "{over_org:?}"
+    );
+    let within_org = harness
+        .grant_specs(
+            &session2,
+            vec![pay(Some(20_000), Some(120), &["payee-1"], 600)],
+        )
+        .await;
+    assert!(within_org.is_ok(), "{within_org:?}");
+    let org_policy = harness
+        .policies()
+        .await
+        .into_iter()
+        .find(|p| p.scope == PolicyScope::Org)
+        .unwrap();
+    assert!(org_policy.audit.iter().any(|e| e.event == ApprovalAuditEvent::PolicyChanged));
+    let org_defaults = harness
+        .put_policy(
+            &operator,
+            "org",
+            CapabilityPolicyBody {
+                defaults: vec![spec(Capability::Sign, limits(), None)],
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(org_defaults, Err(ServerError::BadRequest(_))),
+        "the org only caps"
+    );
+
+    // A newer grant replaces the older one of the same capability, so raising
+    // a session never stacks a second budget.
+    let regrant = harness
+        .grant_specs(
+            &session2,
+            vec![pay(Some(10_000), Some(120), &["payee-1"], 600)],
+        )
+        .await
+        .unwrap();
+    let grants = harness.grants_of(&session2).await;
+    let in_force: Vec<_> = grants.iter().filter(|g| g.status == LoginStatus::Pending).collect();
+    assert_eq!(in_force.len(), 1);
+    assert_eq!(in_force[0].id, regrant.items[0].id);
+
+    // Defaults: clamped to the ceiling. Without MessageNew in the ceiling the
+    // default is not applied; with it, a session holds it without a grant of
+    // its own, and a session can be narrowed away from it.
+    harness
+        .put_policy(
+            &operator,
+            "workspace",
+            CapabilityPolicyBody {
+                ceiling: vec![],
+                defaults: vec![spec(Capability::MessageNew, limits(), Some(0))],
+                profiles: Default::default(),
+                templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let defaulted = harness.session().await;
+    assert_eq!(
+        harness.message(&defaulted, None, A).await.status,
+        LoginStatus::Pending
+    );
+    harness
+        .put_policy(
+            &operator,
+            "workspace",
+            CapabilityPolicyBody {
+                ceiling: vec![ceiling(Capability::MessageNew, limits())],
+                defaults: vec![spec(Capability::MessageNew, limits(), Some(0))],
+                profiles: Default::default(),
+                templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.message(&defaulted, None, A).await.status,
+        LoginStatus::Completed,
+        "the workspace default covers a session that was granted nothing"
+    );
+    let narrowed = harness.session().await;
+    let mut deny = spec(Capability::MessageNew, limits(), None);
+    deny.deny = true;
+    harness.grant_specs(&narrowed, vec![deny]).await.expect("narrow");
+    assert_eq!(
+        harness.message(&narrowed, None, A).await.status,
+        LoginStatus::Pending
+    );
+    // A revoked default is not re-applied.
+    let default_grant = harness.grants_of(&defaulted).await.remove(0);
+    harness.revoke(&operator, &default_grant.id).await.unwrap();
+    assert_eq!(
+        harness.message(&defaulted, None, A).await.status,
+        LoginStatus::Pending
+    );
+
+    // A profile is applied by name, all or nothing.
+    harness
+        .put_policy(
+            &operator,
+            "workspace",
+            CapabilityPolicyBody {
+                ceiling: vec![ceiling(Capability::MessageNew, limits())],
+                defaults: vec![],
+                profiles: [(
+                    "procurement".to_string(),
+                    vec![
+                        spec(Capability::MessageNew, limits(), Some(0)),
+                        spec(Capability::Pay, limits(), Some(0)),
+                    ],
+                )]
+                .into(),
+                templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let profiled = harness.session().await;
+    let partly_over = harness
+        .grant(
+            &operator,
+            CreateCapabilityGrants {
+                session_id: profiled.clone(),
+                profile: Some("procurement".into()),
+                grants: vec![],
+            },
+        )
+        .await;
+    assert!(
+        matches!(partly_over, Err(ServerError::Forbidden(_))),
+        "Pay is not in the ceiling: {partly_over:?}"
+    );
+    assert!(
+        harness.grants_of(&profiled).await.is_empty(),
+        "nothing of a refused profile is granted"
+    );
+    let missing = harness
+        .grant(
+            &operator,
+            CreateCapabilityGrants {
+                session_id: profiled.clone(),
+                profile: Some("nope".into()),
+                grants: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(missing, Err(ServerError::BadRequest(_))));
+    // Explicit grants replace the profile's entry of the same capability.
+    let mut skip_pay = spec(Capability::Pay, limits(), Some(0));
+    skip_pay.deny = true;
+    let applied = harness
+        .grant(
+            &operator,
+            CreateCapabilityGrants {
+                session_id: profiled.clone(),
+                profile: Some("procurement".into()),
+                grants: vec![skip_pay],
+            },
+        )
+        .await
+        .expect("the profile with Pay denied");
+    assert_eq!(applied.total, 2);
+    assert_eq!(
+        harness.message(&profiled, None, A).await.status,
+        LoginStatus::Completed
+    );
+}
+
+/// With a 10-minute window a granted step is announced in the inbox and runs
+/// only after the window; cancelling in the window stops it. With a window of 0
+/// it runs at once and no inbox item appears, but the audit has it.
+#[tokio::test]
+async fn granted_step_waits_cancel_window() {
+    let mut log = FailureLog::new("approval-requests", "granted-step-cancel-window");
+    let harness = Harness::new().await;
+    harness
+        .operator_ceiling(vec![
+            ceiling(Capability::MessageNew, limits()),
+            ceiling(
+                Capability::Pay,
+                CapabilityLimits {
+                    period_cap: Some(PeriodCap {
+                        max_minor: 100_000,
+                        window_seconds: 30 * 86_400,
+                    }),
+                    currency: Some("EUR".into()),
+                    ..limits()
+                },
+            ),
+        ])
+        .await;
+    let inbox_kind = |events: &[SessionEvent]| WaitFold::of(events).waiting().map(|w| w.kind);
+    let events_of = |session: String| {
+        let store = harness.state.session_store.clone();
+        async move { store.get_session_events(&session).await.unwrap() }
+    };
+
+    // --- A 10-minute window: announced, runs after the window ---
+    let session = harness.parked_session().await;
+    harness
+        .grant_specs(
+            &session,
+            vec![spec(Capability::MessageNew, limits(), Some(600))],
+        )
+        .await
+        .expect("grant with a 10-minute window");
+    let raised = harness.message(&session, None, A).await;
+    log.record(format_args!("raised={raised:?}"));
+    assert_eq!(
+        raised.status,
+        LoginStatus::Pending,
+        "the step waits its window"
+    );
+    let pending = raised.pending_grant.clone().expect("the window is announced on the request");
+    assert_eq!(pending.capability, Capability::MessageNew);
+    assert!(raised.audit.iter().any(|e| e.event == ApprovalAuditEvent::Announced));
+    // Announced in the inbox: the session's wait is an approval request.
+    assert_eq!(
+        inbox_kind(&events_of(session.clone()).await),
+        Some(ah_inbox::InboxItemKind::ApprovalRequest),
+        "the granted step is announced in the inbox"
+    );
+    assert_eq!(harness.status_of(&session).await, SessionStatus::Paused);
+    assert!(
+        harness.controller.injected_for(&session).is_empty(),
+        "nothing runs inside the window"
+    );
+
+    // Five minutes in: still waiting. Eleven minutes in: it runs.
+    let at = |minutes: i64| {
+        (chrono::Utc::now() + chrono::Duration::minutes(minutes))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    assert!(run_granted_step_sweep_at(&harness.state, at(5)).await.is_empty());
+    let still = harness.get(&Caller::Agent(AGENT_TASK), &raised.id).await.unwrap();
+    assert_eq!(still.status, LoginStatus::Pending);
+    assert!(harness.controller.injected_for(&session).is_empty());
+    let ran = run_granted_step_sweep_at(&harness.state, at(11)).await;
+    assert_eq!(ran, vec![raised.id.clone()]);
+    let done = harness.get(&Caller::Agent(AGENT_TASK), &raised.id).await.unwrap();
+    assert_eq!(done.status, LoginStatus::Completed);
+    assert!(done.pending_grant.is_none());
+    assert_eq!(done.covered_by.as_deref(), Some(pending.grant_id.as_str()));
+    assert_eq!(
+        done.audit.iter().filter(|e| e.event == ApprovalAuditEvent::Used).count(),
+        1
+    );
+    let injected = harness.controller.injected_for(&session);
+    assert_eq!(injected.len(), 1);
+    assert!(
+        injected[0].contains("Dear seller, a quote please."),
+        "{injected:?}"
+    );
+    assert_eq!(
+        inbox_kind(&events_of(session.clone()).await),
+        None,
+        "the inbox item is gone"
+    );
+    assert!(
+        run_granted_step_sweep_at(&harness.state, at(30)).await.is_empty(),
+        "it runs once"
+    );
+
+    // --- Cancelled in the window: it never runs ---
+    let cancelled_session = harness.parked_session().await;
+    harness
+        .grant_specs(
+            &cancelled_session,
+            vec![spec(Capability::MessageNew, limits(), Some(600))],
+        )
+        .await
+        .unwrap();
+    let to_cancel = harness.message(&cancelled_session, None, B).await;
+    assert!(to_cancel.pending_grant.is_some());
+    assert!(inbox_kind(&events_of(cancelled_session.clone()).await).is_some());
+    let cancelled = harness.withdraw(&Caller::Person("operator"), &to_cancel.id).await.unwrap();
+    assert_eq!(cancelled.status, LoginStatus::Withdrawn);
+    assert_eq!(
+        cancelled.audit.last().unwrap().event,
+        ApprovalAuditEvent::Cancelled
+    );
+    assert!(
+        run_granted_step_sweep_at(&harness.state, at(11)).await.is_empty(),
+        "a cancelled step never runs"
+    );
+    assert_eq!(
+        harness.get(&Caller::Agent(AGENT_TASK), &to_cancel.id).await.unwrap().status,
+        LoginStatus::Withdrawn
+    );
+    let told = harness.controller.injected_for(&cancelled_session);
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].contains("withdrawn"),
+        "the session learns it was cancelled: {told:?}"
+    );
+    assert_eq!(
+        inbox_kind(&events_of(cancelled_session.clone()).await),
+        None
+    );
+    let grant = harness.grants_of(&cancelled_session).await.remove(0);
+    assert!(
+        grant.uses.iter().all(|u| u.cancelled),
+        "the cancelled use is marked: {:?}",
+        grant.uses
+    );
+    assert!(grant.audit.iter().any(|e| e.event == ApprovalAuditEvent::Cancelled));
+
+    // --- A cancelled payment gives its amount back to the period cap ---
+    let pay_session = harness.parked_session().await;
+    harness
+        .grant_specs(
+            &pay_session,
+            vec![spec(
+                Capability::Pay,
+                CapabilityLimits {
+                    period_cap: Some(PeriodCap {
+                        max_minor: 100_000,
+                        window_seconds: 30 * 86_400,
+                    }),
+                    currency: Some("EUR".into()),
+                    ..limits()
+                },
+                Some(600),
+            )],
+        )
+        .await
+        .unwrap();
+    let big = spend_request(payment_step("payee-1", Some(80_000), "EUR"), &pay_session);
+    let first = harness.agent_raises(big.clone()).await.unwrap();
+    assert!(first.pending_grant.is_some());
+    let blocked = harness.agent_raises(big.clone()).await.unwrap();
+    assert!(
+        blocked.pending_grant.is_none(),
+        "80,000 more would pass the cap: a person decides"
+    );
+    harness.withdraw(&Caller::Person("operator"), &first.id).await.unwrap();
+    let again = harness.agent_raises(big).await.unwrap();
+    assert!(
+        again.pending_grant.is_some(),
+        "the cancelled step's amount is available again"
+    );
+
+    // --- A person's rejection inside the window also stops the step ---
+    let reject_session = harness.parked_session().await;
+    harness
+        .grant_specs(
+            &reject_session,
+            vec![spec(Capability::MessageNew, limits(), Some(600))],
+        )
+        .await
+        .unwrap();
+    let to_reject = harness.message(&reject_session, None, C).await;
+    let rejected = harness
+        .decide(
+            &Caller::Person("operator"),
+            &to_reject.id,
+            ApprovalDecisionRequest {
+                decision: ApprovalVerdict::Reject,
+                edited_text: None,
+                reason: Some("not this one".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status, LoginStatus::Completed);
+    assert!(rejected.pending_grant.is_none());
+    assert!(
+        run_granted_step_sweep_at(&harness.state, at(11))
+            .await
+            .iter()
+            .all(|id| id != &to_reject.id)
+    );
+    assert_eq!(inbox_kind(&events_of(reject_session.clone()).await), None);
+
+    // --- A window of 0: at once, no inbox item, still audited ---
+    let instant_session = harness.parked_session().await;
+    harness
+        .grant_specs(
+            &instant_session,
+            vec![spec(Capability::MessageNew, limits(), Some(0))],
+        )
+        .await
+        .unwrap();
+    let instant = harness.message(&instant_session, None, A).await;
+    assert_eq!(
+        instant.status,
+        LoginStatus::Completed,
+        "a window of 0 runs at once"
+    );
+    assert!(instant.pending_grant.is_none());
+    assert!(
+        instant.audit.iter().any(|e| e.event == ApprovalAuditEvent::Used),
+        "{:?}",
+        instant.audit
+    );
+    let events = events_of(instant_session.clone()).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, SessionEvent::ApprovalRequired(_))),
+        "no inbox announcement for a window of 0"
+    );
+    assert_eq!(inbox_kind(&events), None, "no inbox item appears");
+    let grant = harness.grants_of(&instant_session).await.remove(0);
+    assert_eq!(grant.uses.len(), 1);
+    assert!(grant.audit.iter().any(|e| e.event == ApprovalAuditEvent::Used));
+
+    // A grant that names no window gets the default, which is not 0.
+    let default_session = harness.parked_session().await;
+    let granted = harness
+        .grant_specs(
+            &default_session,
+            vec![spec(Capability::MessageNew, limits(), None)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        granted.items[0].spec.window_seconds(),
+        ah_rest_api_contract::DEFAULT_CANCEL_WINDOW_SECONDS
+    );
+    assert!(harness.message(&default_session, None, A).await.pending_grant.is_some());
+}
+
+/// An agent cannot raise a request for a session that is not its own and so
+/// spend that session's capability grants (APR-AREQ4: a grant is the session's;
+/// each use is audited). Agent A's session holds an immediate `message_new`
+/// grant; agent B (another task) names it, and so does agent A's own task when
+/// the token's session differs. Both are refused with 403, nothing is spent and
+/// no request is stored; the refusal is audited. A person's request for a
+/// session keeps working, and an agent's own session is covered as before.
+#[tokio::test]
+async fn agent_cannot_spend_another_sessions_capability_grants() {
+    let mut log = FailureLog::new(
+        "approval-requests",
+        "agent-cannot-spend-another-sessions-grants",
+    );
+    let harness = Harness::new().await;
+    harness.operator_ceiling(vec![ceiling(Capability::MessageNew, limits())]).await;
+    let a_session = harness.task_session("task-a").await;
+    harness
+        .grant_specs(
+            &a_session,
+            vec![spec(Capability::MessageNew, limits(), Some(0))],
+        )
+        .await
+        .expect("grant agent A's session an immediate message capability");
+
+    let by = |task: &'static str, token_session: Option<&str>, body_session: &str| {
+        let mut ctx = agent_context(task);
+        ctx.session_id = token_session.map(str::to_string);
+        let request = request_for(
+            message_step(None, A, "Dear seller, a quote please."),
+            Some(body_session.to_string()),
+        );
+        create_approval_request(
+            Extension(harness.tenant.clone()),
+            Extension(RequestPrincipal::default()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            Some(Extension(ctx)),
+            State(harness.state.clone()),
+            Json(request),
+        )
+    };
+
+    // Agent B (another task) names A's session with no session of its own on
+    // the token: refused.
+    let b_session = harness.task_session("task-b").await;
+    let refused = by("task-b", None, &a_session).await;
+    assert!(
+        matches!(refused, Err(ServerError::Forbidden(_))),
+        "agent B naming A's session must be refused: {refused:?}"
+    );
+    // With a session of its own on the token, the token's session wins: the
+    // request is B's, bound to B's session, and A's grant does not cover it.
+    let bound = by("task-b", Some(b_session.as_str()), &a_session).await.expect("B's request");
+    assert_eq!(bound.0.session_id.as_deref(), Some(b_session.as_str()));
+    assert_eq!(
+        bound.0.status,
+        LoginStatus::Pending,
+        "A's grant must not cover B's step"
+    );
+    // A's own task naming a session of a task it does not own is refused too.
+    let refused = by("task-a", None, &b_session).await;
+    assert!(
+        matches!(refused, Err(ServerError::Forbidden(_))),
+        "{refused:?}"
+    );
+    log.record(format_args!("agent B and a foreign session were refused"));
+
+    // Nothing was spent and no request was stored for A's session.
+    let grants = harness.grants_of(&a_session).await;
+    assert!(
+        grants.iter().all(|g| g.uses.is_empty()),
+        "A's grant must be unspent: {:?}",
+        grants.iter().map(|g| &g.uses).collect::<Vec<_>>()
+    );
+    let store = LoginRequestStore::new(harness.state.db.as_ref(), &harness.tenant);
+    let stored = store
+        .list(&ah_local_db::LoginRequestFilter {
+            kind: Some(RequestKind::Approval),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        stored.iter().all(|r| r.session_id.as_deref() != Some(a_session.as_str())),
+        "no request is stored for A's session: {}",
+        stored.len()
+    );
+
+    // The owner's own session is still covered by its grant.
+    let own = by("task-a", Some(a_session.as_str()), &a_session).await.expect("own session");
+    assert_eq!(
+        own.0.status,
+        LoginStatus::Completed,
+        "A's own grant covers A's step"
+    );
+
+    // A person's request for a session is the person's call (APR-AREQ4).
+    let person = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::Person("operator").principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(request_for(
+            message_step(None, A, "Dear seller, a quote please."),
+            Some(b_session.clone()),
+        )),
+    )
+    .await
+    .expect("a person may raise for a session");
+    assert_eq!(person.0.session_id.as_deref(), Some(b_session.as_str()));
+
+    // An agent JWT with no task scope cannot name a session either.
+    let jwt_agent = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::PersonWithAgentRole("agent-jwt").principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(request_for(
+            message_step(None, A, "Dear seller, a quote please."),
+            Some(a_session.clone()),
+        )),
+    )
+    .await;
+    assert!(
+        matches!(jwt_agent, Err(ServerError::Forbidden(_))),
+        "{jwt_agent:?}"
+    );
+
+    // Nor can it read, list or withdraw a request another agent raised: a
+    // request carries the exact message, evidence and counterparties, and
+    // withdrawing would cancel a granted step in its window. It is "not
+    // found" to it, and the request is untouched.
+    let theirs = harness
+        .agent_raises(request_for(
+            message_step(None, "seller-z@example.test", "Hello."),
+            Some(harness.task_session(AGENT_TASK).await),
+        ))
+        .await
+        .expect("raise");
+    let jwt = Caller::PersonWithAgentRole("agent-jwt");
+    let read = harness.get(&jwt, &theirs.id).await;
+    assert!(matches!(read, Err(ServerError::NotFound(_))), "{read:?}");
+    let withdrawn = harness.withdraw(&jwt, &theirs.id).await;
+    assert!(
+        matches!(withdrawn, Err(ServerError::NotFound(_))),
+        "{withdrawn:?}"
+    );
+    let listed = list_approval_requests(
+        Extension(harness.tenant.clone()),
+        Extension(jwt.principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Query(ApprovalListQuery::default()),
+    )
+    .await
+    .expect("list")
+    .0;
+    assert!(
+        listed.items.is_empty(),
+        "an agent JWT lists only what it raised: {:?}",
+        listed.items.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    let after = harness.get(&Caller::Agent(AGENT_TASK), &theirs.id).await.unwrap();
+    assert_eq!(after.status, LoginStatus::Pending);
+
+    // Nor can an agent JWT tag a request with another task, which would make
+    // a spoofed request appear in that task's agent's list.
+    let mut spoof = request_for(message_step(None, "seller-x@example.test", "Hi."), None);
+    spoof.task_id = Some(AGENT_TASK.to_string());
+    let spoofed = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(jwt.principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(spoof),
+    )
+    .await;
+    assert!(
+        matches!(spoofed, Err(ServerError::Forbidden(_))),
+        "{spoofed:?}"
+    );
+    let task_list = list_approval_requests(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::Agent(AGENT_TASK).principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        Caller::Agent(AGENT_TASK).sdk(),
+        State(harness.state.clone()),
+        Query(ApprovalListQuery::default()),
+    )
+    .await
+    .expect("list")
+    .0;
+    assert!(
+        task_list
+            .items
+            .iter()
+            .all(|r| r.requested_by.as_deref() != Some("agent:agent-jwt")),
+        "no request of the JWT agent appears in the task's list"
+    );
+
+    // What an agent JWT raised itself it still reads and lists.
+    let mine = create_approval_request(
+        Extension(harness.tenant.clone()),
+        Extension(jwt.principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        Json(request_for(
+            message_step(None, "seller-y@example.test", "Hi."),
+            None,
+        )),
+    )
+    .await
+    .expect("an agent JWT raises its own request")
+    .0;
+    harness.get(&jwt, &mine.id).await.expect("reads its own request");
+    // A person reads every request of the organization.
+    harness
+        .get(&Caller::Person("operator"), &theirs.id)
+        .await
+        .expect("a person reads it");
+}

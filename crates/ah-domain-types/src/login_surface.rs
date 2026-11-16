@@ -301,6 +301,72 @@ pub fn load_entry(request_id: &str) -> Option<LoginSurfaceEntry> {
     serde_json::from_str(&data).ok()
 }
 
+/// What the server needs to drive the surface of an **approval request**
+/// (APR-AREQ3 of `specs/Interactive-Login-Requests.md`), beside the request's
+/// ordinary [`LoginSurfaceEntry`]: the loopback DevTools port of the Chromium
+/// hosting the prepared page. Written by `ah desktop login-session
+/// --approval-surface` when it launches the browser, removed with the surface.
+///
+/// The port is the only way to drive the page, so it is for the server alone:
+/// it is bound to loopback, recorded only in this entry, and never returned by
+/// any route; an agent's actions reach the page through the server's guard
+/// (`ah-approval-surface`), which refuses payment, identity and address fields.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalSurfaceEntry {
+    /// The approval request id (the registry key).
+    pub request_id: String,
+    /// The loopback port of the browser's DevTools endpoint.
+    pub cdp_port: u16,
+}
+
+/// On-disk path of an approval request's [`ApprovalSurfaceEntry`]:
+/// `{registry}/login-approval-{id}`, beside the request's other surface
+/// sidecars (`login-pid-{id}`, `login-heartbeat-{id}`), so a reap removes it
+/// with them. `None` for an id that could escape the registry directory.
+pub fn approval_entry_path(request_id: &str) -> Option<std::path::PathBuf> {
+    // `entry_path` applies the traversal rules; reuse them rather than copy.
+    entry_path(request_id)?;
+    Some(registry_dir().join(format!("login-approval-{request_id}")))
+}
+
+/// Read the [`ApprovalSurfaceEntry`] of `request_id`, refusing to read through
+/// a symlink or a non-regular file. `None` when there is none or it is
+/// malformed.
+pub fn load_approval_entry(request_id: &str) -> Option<ApprovalSurfaceEntry> {
+    let path = approval_entry_path(request_id)?;
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let entry: ApprovalSurfaceEntry =
+        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    (entry.request_id == request_id).then_some(entry)
+}
+
+/// Write the [`ApprovalSurfaceEntry`] of its request: to a temporary file in
+/// the registry directory (created owner-only on Unix), then renamed into place.
+pub fn store_approval_entry(entry: &ApprovalSurfaceEntry) -> std::io::Result<()> {
+    let path = approval_entry_path(&entry.request_id).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid request id")
+    })?;
+    let dir = registry_dir();
+    std::fs::create_dir_all(&dir)?;
+    let temporary = dir.join(format!(".login-approval-{}.tmp", entry.request_id));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write;
+    let mut file = options.open(&temporary)?;
+    file.write_all(&serde_json::to_vec(entry).map_err(std::io::Error::other)?)?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, &path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +534,24 @@ mod tests {
         let back: LoginSurfaceEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(entry, back);
         assert_eq!(back.surface.engine, LoginSurfaceEngine::SystemChromium);
+    }
+
+    #[test]
+    fn approval_surface_entry_paths_cannot_escape_the_registry_and_sit_beside_the_sidecars() {
+        for bad in ["", ".", "..", "a/b", "a\\b", "../x"] {
+            assert!(approval_entry_path(bad).is_none(), "{bad:?}");
+        }
+        let path = approval_entry_path("42").expect("a plain id");
+        assert_eq!(path.parent(), Some(registry_dir().as_path()));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("login-approval-42")
+        );
+        let entry = ApprovalSurfaceEntry {
+            request_id: "42".into(),
+            cdp_port: 9222,
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert_eq!(json, r#"{"requestId":"42","cdpPort":9222}"#);
     }
 }

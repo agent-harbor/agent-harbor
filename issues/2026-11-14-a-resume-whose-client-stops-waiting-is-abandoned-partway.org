@@ -1,0 +1,47 @@
+#+TITLE: A resume whose client stops waiting is abandoned partway, because the server runs it inside the request
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= @ da4174781d, read from the code (found by the adversarial review of NI-M7 item 5)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=resume_session=), crates/ah-rest-server/src/session_delivery.rs (=resume_session_continuation=)
+  :END:
+
+* Observed
+
+  =POST /api/v1/sessions/{id}/resume= (=resume_session=) awaits
+  =resume_session_continuation=. That function drives the resume seam
+  inline, inside the request's future: it reconstructs the history, forks,
+  imports the session, launches it and adopts it under the same id. Only
+  then does it answer.
+
+  axum drops a handler's future when its client closes the connection,
+  under hyper's default behaviour. So a client that gives up waiting stops
+  the resume at whichever await it had reached. That includes an editor's
+  request timeout (90 s in the IDE plugins since NI-M7 item 5), a CLI
+  interrupted with Ctrl-C, or a proxy timeout. The session can then be left
+  =resuming=, which the server classes as neither live nor dormant. A
+  second resume is refused with =500= ("changed to resuming before
+  explicit resume") until something resets the status.
+
+  This has not been reproduced. It follows from reading the code, and an
+  experiment is still needed to confirm that the future is dropped there.
+
+* Expected
+
+  A resume, once accepted, runs to completion or to a recorded failure
+  whether or not its client is still waiting: specs/REST-Service/API.md
+  =POST /api/v1/sessions/{id}/resume=. The editors (NI-M7 item 5) tell the
+  user, after a timeout, that the server may not have finished the resume.
+  That message should become unnecessary.
+
+* Notes for whoever picks it up
+
+  - A regression test: start a resume against a stand-in launcher that
+    blocks, drop the client's connection, release the launcher, and expect
+    the session =running= (or =failed= with a cause), never =resuming=.
+  - Fix candidates: run the continuation in a spawned task and await its
+    join handle in the handler, so a dropped request leaves it running; or
+    answer =202= with the =resuming= state at once. The second changes the
+    API's contract, so it needs a spec change first.

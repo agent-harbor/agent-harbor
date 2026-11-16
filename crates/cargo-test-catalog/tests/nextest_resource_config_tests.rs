@@ -452,7 +452,7 @@ const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     ")$/)"
 );
 const AH_AGENTS_ACP_SESSION_TERMINAL_TESTS_FILTER: &str = "test(/acp_session::tests::terminal_/)";
-const AH_TUI_PTY_BINARIES_FILTER: &str = "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel";
+const AH_TUI_PTY_BINARIES_FILTER: &str = "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel";
 const AH_CLI_PTY_BINARIES_FILTER: &str = "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|fm1_recorder_fusion_e2e|passthrough_recorder_multi_follower|show_execution_remote_via_daemon|zero_terminal_size";
 
 const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
@@ -718,6 +718,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/pty_input_integration_tests.rs",
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
+    },
+    CoveredPtySource {
+        // The live recorder's leader in every spelling, written to a real
+        // `openpty` pair and read by crossterm (LRK-AREQ2).
+        path: "crates/ah-tui/tests/live_recorder_leader_decoding.rs",
         filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
@@ -7446,6 +7452,74 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     assert!(
         Path::new(chroot_staging).is_dir(),
         "sandbox chroot staging directory must be prepared by the wrapper"
+    );
+}
+
+/// `scripts/run-test-suite.sh` never keeps an inherited `AH_LOG_FILE`: it
+/// exports the run's own log, or the one `AH_TEST_LOG_FILE` names.
+///
+/// A suite started from an agent Agent Harbor launched inherits that
+/// session's `AH_LOG_FILE`, the developer's real
+/// `~/Library/Logs/agent-harbor.log`, and `AH_LOG_FILE` outranks every
+/// test's `HOME` and `AH_HOME` in `ah`'s log-path resolution. The in-suite
+/// check (`harness_temp_root::the_ah_log_file_is_the_runs_own`) fails only in
+/// a run that inherited one, which CI never does; this sets one, so the
+/// wrapper's replacement is exercised on every run. The inherited path names
+/// a file in this test's scratch directory, never the real log.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_replaces_an_inherited_ah_log_file() {
+    let root = workspace_root();
+    let scratch = tempfile::tempdir().expect("create scratch directory");
+    let inherited = scratch.path().join("developer-session/agent-harbor.log");
+    let named = scratch.path().join("named/suite.log");
+
+    let run = |label: &str, test_log_file: Option<&Path>| {
+        let (mut command, temp) = run_test_suite_env_probe(&root);
+        command.env("AH_LOG_FILE", &inherited);
+        match test_log_file {
+            Some(path) => command.env("AH_TEST_LOG_FILE", path),
+            None => command.env_remove("AH_TEST_LOG_FILE"),
+        };
+        let output = command.reliable_output().expect("run test suite wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-ah-log-file-{label}"),
+            format!(
+                "status={}\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "run-test-suite.sh env failed ({label}); log={}",
+            log.display()
+        );
+        (stdout, log, temp)
+    };
+
+    let (stdout, log, _temp) = run("default", None);
+    let test_tmpdir = env_line(&stdout, "AH_TEST_TMPDIR").expect("AH_TEST_TMPDIR exported");
+    assert_eq!(
+        env_line(&stdout, "AH_LOG_FILE"),
+        Some(format!("{test_tmpdir}/ah-logs/agent-harbor.log").as_str()),
+        "an inherited AH_LOG_FILE must be replaced by the run's own log; log={}",
+        log.display()
+    );
+
+    let (stdout, log, _temp) = run("override", Some(&named));
+    assert_eq!(
+        env_line(&stdout, "AH_LOG_FILE").map(PathBuf::from),
+        Some(named.clone()),
+        "AH_TEST_LOG_FILE must name the suite's log; log={}",
+        log.display()
+    );
+
+    assert!(
+        !inherited.exists(),
+        "nothing may write the inherited log file"
     );
 }
 

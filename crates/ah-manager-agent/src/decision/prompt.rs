@@ -95,6 +95,10 @@ impl PromptAssembler {
         let situation = decision_point.situation();
         let cache_prefix = self.raw_template(situation)?;
         let full = self.substitute(&cache_prefix, decision_point, context, consent)?;
+        // The campaign's soft spend warning, after everything else so the
+        // cache prefix is untouched (`specs/Spend-Circuit-Breakers.md`
+        // §"Boundary 2", item 2).
+        let full = crate::spend::with_spend_warning(&full, context.spend_warning.as_ref());
         Ok(AssembledPrompt { cache_prefix, full })
     }
 

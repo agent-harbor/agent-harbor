@@ -18,6 +18,17 @@ use tokio::signal;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Logs go to stderr, filtered by `RUST_LOG` (default `info`). Without a
+    // subscriber the bridge's per-session diagnostics -- agent spawn, ACP
+    // requests, terminal commands -- are silently dropped.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let mut args = std::env::args().skip(1);
     let scenario_path = args
         .next()

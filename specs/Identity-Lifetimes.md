@@ -37,12 +37,22 @@ strand an executor.
    identity has an expiry, its holder renews it over a path that works
    without the connection the identity authenticates. An executor renews its
    SVID over REST on schedule while it is connected, and again before every
-   reconnect attempt.
+   reconnect attempt. An expired identity whose renewal could not run is not
+   presented: the server's TLS refuses it, so the holder backs off along its
+   reconnect schedule and renews again on the next attempt instead of dialing.
 4. **Expired but unrevoked is renewable.** An expired identity that was not
    revoked is renewed on reconnect, and does not become terminal. Only the
    identity's newest issuance may be renewed once it has expired: the key of
    an expired, superseded certificate renews nothing. An unexpired serial
-   renews whether or not it is the newest (§3.4).
+   renews whether or not it is the newest (§3.4). An expired certificate
+   whose renewal the server refused is never presented: the server's TLS
+   refuses it. A daemon that can re-mint its own identity (an automatic
+   enrollment, Executor-Enrollment.md §2.4.1) treats the refusal as final
+   for that serial and re-mints under its rate limit. Any other holder still
+   does not become terminal: it backs off along its reconnect schedule and
+   asks again on each attempt, because the same refusal also answers causes
+   the holder can remove, such as a client clock outside the proof's
+   freshness window.
 5. **One-time credentials keep their expiry.** A credential that is redeemed
    once, or that proves freshness, is bounded by design. Its expiry is what
    makes a copy of it worthless once it is used.
@@ -67,12 +77,13 @@ strand an executor.
 
 ### 3.2 Bounded by design (keep their expiry)
 
-| Credential                               | Lifetime                                                                                                                                           | Why it keeps an expiry                                                                                 |
-| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| Bootstrap token (`jwt_token` enrollment) | 10 minutes (`DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS`; spec ceiling 15 minutes), single use                                                               | One-time credential (§2 rule 5): it is embedded in first-boot configuration that may be readable later |
-| Bootstrap pickup token                   | 5 minutes, single use                                                                                                                              | One-time credential                                                                                    |
-| SVID renewal proof                       | Signed within 5 minutes of the server's time (`SVID_RENEWAL_FRESHNESS_SECS`), spent once                                                           | A freshness window, not an identity: it bounds how long a captured proof can be replayed               |
-| Session-scoped SVID (per-session VM)     | Its session's hard deadline (D5: launch plus `max_session_lifetime_secs`, 24 hours by default), or the configured SVID lifetime if that is earlier | A configured expiry: the session's deadline. Teardown also revokes it                                  |
+| Credential                                                     | Lifetime                                                                                                                                           | Why it keeps an expiry                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bootstrap token (`jwt_token` enrollment)                       | 10 minutes (`DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS`; spec ceiling 15 minutes), single use                                                               | One-time credential (§2 rule 5): it is embedded in first-boot configuration that may be readable later                                                                                                                                                                                                                                                                                                                                                                                       |
+| Bootstrap pickup token                                         | 5 minutes, single use                                                                                                                              | One-time credential                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| SVID renewal proof                                             | Signed within 5 minutes of the server's time (`SVID_RENEWAL_FRESHNESS_SECS`), spent once                                                           | A freshness window, not an identity: it bounds how long a captured proof can be replayed                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Proxy capture session (`llm-api-proxy` `CaptureSessionLimits`) | 24 hours idle (`--capture-session-idle-ttl`). **No maximum age** unless `--capture-session-max-age` is given (operator decision 2026-11-14)        | A per-launch handle, bounded to keep the proxy's table small; the device token behind it does not expire. A running relay opens a new session itself when its session closes (LLM-Request-Capture.md LRC-AREQ5), so the idle expiry never strands a live agent: the operator judged the idle limit and that renegotiation enough protection, and an age limit only ended sessions that were working (arch, 2026-11-14: a seven-day-old session lost, behind a relay that predates LRC-AREQ5) |
+| Session-scoped SVID (per-session VM)                           | Its session's hard deadline (D5: launch plus `max_session_lifetime_secs`, 24 hours by default), or the configured SVID lifetime if that is earlier | A configured expiry: the session's deadline. Teardown also revokes it                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 ### 3.3 Short-lived capabilities (keep their expiry)
 
@@ -94,12 +105,6 @@ changes:
   own: the API key behind them does not expire, and a client holding it
   exchanges it for a new session without any live connection. Proposed:
   keep.
-- **Proxy capture sessions** (`llm-api-proxy` `CaptureSessionLimits`): a
-  capture session expires after 24 hours idle or 7 days of age. It is a
-  per-launch handle, bounded to keep the proxy's table small; the device
-  token behind it does not expire. Proposed: keep, but an agent session
-  longer than 7 days loses its capture session, which is worth a separate
-  look.
 - **Configured executor SVID lifetimes**: an operator who sets
   `executor_svid_lifetime_secs` gets renewal that survives disconnection
   (§2 rule 3) and expired-but-unrevoked renewal (§2 rule 4). With rule 4, a
@@ -159,3 +164,8 @@ changes:
   and no renewal timer for a certificate that does not expire.
 - `ah_cli::agent::access_point::build_server_tls_from_shared_issuer_inner`:
   the hub's server leaf.
+- `llm_api_proxy::remote::CaptureSessionLimits::max_age` (`None` by
+  default) and the expiry rule `is_expired` in
+  `crates/llm-api-proxy/src/remote/capture.rs`, which applies an age only
+  when one is configured; `serve-remote --capture-session-max-age`
+  (`crates/llm-api-proxy/src/main.rs`) is optional and sets it.

@@ -820,7 +820,11 @@ message and its thread. A message from a sender with no binding that replies
 to such a thread (its `In-Reply-To` or `References` names a message the
 mailbox sent, and it passes the authentication gate above) is dispatched to
 the agent, session or task that owns the thread, through the same
-conversation dispatch path as chat. Mail from unbound senders that answers no
+conversation dispatch path as chat. The reply reaches the owning session
+itself (delivered to it if it is running, resumed if it has stopped), so the
+agent that wrote the message reads the answer with the whole thread in its
+context; a new task carrying the thread is started only when the owning
+session can no longer be resumed. Mail from unbound senders that answers no
 thread an agent started is still dropped. A counterparty who replies from
 another address of the same organization, or forwards the thread to a
 colleague, is matched by the thread, not by the address.

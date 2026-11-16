@@ -314,9 +314,9 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Manager Journal**
 
-- **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where Manager forks record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, streamed into the canonical Manager session via `ah agent monitor` (`manager_journal.entry`), and trimmed by age on zero-compaction rolling restarts (`FM-AREQ22`..`FM-AREQ26`).
-- **Code**: Planned; Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/` linted by `ah lint` and watched by `ah agent monitor`.
-- **Notes**: See [Manager-Agent.md](Manager-Agent.md#fork-from-main-manager-execution-manager-journal-discipline-and-stale-resumption). Not to be confused with `ah session logs` (raw terminal/process output) or the **Workspace Feed** (`workspace_feed_events`, the substrate's raw event stream).
+- **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where spawned Manager sessions record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, appended to every spawned Manager session's seed in a fixed order, and moved out of the seed by age at a zero-compaction rolling restart, which shifts the seed's baseline (`FM-AREQ22`..`FM-AREQ26`; operator decision, 2026-11-13).
+- **Code**: Planned; Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/` linted by `ah lint`.
+- **Notes**: See [Manager-Agent.md](Manager-Agent.md#spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption). Not to be confused with `ah session logs` (raw terminal/process output) or the **Workspace Feed** (`workspace_feed_events`, the substrate's raw event stream).
 
 ## Communication
 
@@ -480,7 +480,26 @@ agentic` sits inside.
 
 - **Definition**: A directory containing one or more VCS repositories that are managed together. Auto-detected by walking up from the current directory to find the top-most directory that directly contains VCS-root subdirectories. Can be explicitly marked with a `.ah-workspace` file.
 - **Code**: Auto-detection in `ah-core`; configuration in `.ah-workspace/config.toml`.
-- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes.
+- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes. A workspace is a named collection of repositories (around which Agent Harbor may create a synthetic workspace holding workspace-level state such as a journal and a shared `AGENTS.md`), or a repository that declares the collection ([Workspace-Repositories.md](Workspace-Repositories.md)). Agent Harbor does not assume a workspace is a Reprobuild workspace.
+
+**Named Starting Point**
+
+- **Definition**: A named definition of a workspace, or a subset of one (including a subset of a monorepo), that Agent Harbor prepares and keeps current, and that sessions start from. It states the source and selection, materializer, build recipe, cache algebra and tracked refs.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md). Extends the single-repository starting point of [Session-Starting-Points.md](Session-Starting-Points.md).
+
+**Contraction**
+
+- **Definition**: Deriving a smaller selection of a starting point's repositories for a session, to focus the agents or to admit an agent that is not admissible on the whole starting point. Removes repositories and, where necessary, cache entries. The result is recorded in the session's contraction record.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#contraction-serves-nsp-areq6). Excluded content must not be reachable from the session; the enforcement strength follows [Workspace-Repositories.md](Workspace-Repositories.md) (access boundary on hosted executors, focus aid on developer machines).
+
+**Cache Algebra**
+
+- **Definition**: The abstract contract by which Agent Harbor treats build caches: `produce` per repository or selection, `combine` (only for composable caches), `compatible`, `contract`, and `export`/`import`. A workspace declares composable caches or whole-workspace caches only; Agent Harbor never decides whether two builds are interchangeable.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#cache-algebra-serves-nsp-areq4).
+
+**Cache Backend**
+
+- **Definition**: The component that implements the cache algebra for a workspace (for example an adapter over Reprobuild; the plain default is whole-workspace). Distinct from the cloud, LLM and snapshot "providers".
 
 **Server**
 
@@ -825,6 +844,152 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Code**: `ah daemon serve`; `crates/ah-rest-server`.
 - **Notes**: Distinct from the Background Process; the two have separate login
   registrations so either can be disabled alone.
+
+## Fleet Balance
+
+**Capacity Pool**
+
+- **Definition**: One requirement class (OS family, architecture and required
+  capabilities) together with the executors that satisfy it and the ready work
+  that needs it. Balance is computed per pool, because work that needs macOS
+  cannot use idle Linux executors.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → Capacity pools](Fleet-Balance/Balance-Model.md#capacity-pools).
+  Work without requirements is in the pool `any`.
+
+**Sustainable Sessions**
+
+- **Definition**: The unit of the balance: the number of agent sessions a
+  resource could keep running for the balance horizon (default 5 hours),
+  counting those already running.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → The common unit](Fleet-Balance/Balance-Model.md#the-common-unit).
+  Not a concurrency limit and not a session count.
+
+**Binding Resource**
+
+- **Definition**: The one of inference, compute and backlog whose sustainable
+  sessions are fewest in a pool, and which therefore sets the pool's throughput.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → Binding resource and state](Fleet-Balance/Balance-Model.md#binding-resource-and-state).
+  Distinct from the **bottleneck** named by Fleet-Capacity's backlog-pressure
+  signal, which the balance model generalizes.
+
+**Deficit**
+
+- **Definition**: A pool's binding resource together with its size: the
+  sustainable sessions it would have to grow by before the next resource binds.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → Deficits](Fleet-Balance/Balance-Model.md#deficits).
+  A backlog deficit means too little ready work, not too much.
+
+**Perishable Surplus**
+
+- **Definition**: Capacity whose value is lost if it goes unused: quota that
+  resets unused, and rented executors that idle.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → Perishable surplus](Fleet-Balance/Balance-Model.md#perishable-surplus).
+  Idle owned machines are slack, not perishable surplus.
+
+**Remedy**
+
+- **Definition**: A proposed action that grows a pool's binding resource, or
+  releases perishable surplus, with its options, autonomy level and lifecycle.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Remedies.md](Fleet-Balance/Remedies.md). Kinds: inference,
+  compute, backlog and release.
+
+**Purchase Request**
+
+- **Definition**: A durable inbox request in which a person completes a
+  purchase of LLM capacity on the provider's own page, in a browser surface
+  Agent Harbor opened and prepared. Agent Harbor then onboards what was bought.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Inference-Remedies.md → The purchase request](Fleet-Balance/Inference-Remedies.md#the-purchase-request).
+  Modelled on the **LoginRequest**. Agent Harbor never types into payment
+  fields.
+
+**Managed Executor**
+
+- **Definition**: An executor rented from the Agent Harbor platform, which
+  provisions and operates it. Linux and Windows managed executors are
+  confidential-computing guests that must pass attestation before they receive
+  work or credentials.
+- **Code**: Planned in the open-source tree; the platform side is in the
+  commercial `platform/` submodule.
+- **Notes**: See [Compute-Remedies.md → Rent managed TEE executors](Fleet-Balance/Compute-Remedies.md#4-rent-managed-tee-executors).
+  Its executor `ownership` is `managed`. Not to be confused with the **Managed
+  Agent Sandbox Executor**, which observes agent runs controlled by a third
+  party.
+
+**Compute Acquisition Document**
+
+- **Definition**: A workspace's or person's own document stating how they get
+  more compute and give it back: their situation, the options they consider,
+  how they read Agent Harbor's measurements, and which steps agents and people
+  take. Acquisition reviews follow it.
+- **Code**: Planned. Configured by `fleet.compute-acquisition.guide-path`.
+- **Notes**: Written with the ah-lib guide
+  [Acquiring-Compute.md](../ah-lib/guides/Acquiring-Compute.md) and its template.
+  Agent Harbor defines the measurements, not the decision rule.
+
+**Hub Trust Level**
+
+- **Definition**: Whether a connected hub (`[servers.<name>] trust`) may judge
+  executors on its own (`trusted`) or needs an executor endorsement from one of
+  the user's devices for every action that gives an executor work or secrets
+  (`untrusted`).
+- **Code**: Planned. No code yet.
+- **Notes**: See [Hub-Trust.md](Hub-Trust.md). Self-hosted hubs default to
+  `trusted`. The commercial Agent Harbor hub is always `untrusted`.
+
+**Executor Endorsement**
+
+- **Definition**: A statement signed by a user's device key, after that device
+  verified an executor's TEE attestation, that authorizes an untrusted hub to
+  place sessions on, relay credentials to, attach workspaces to and manage that
+  one executor until it expires.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Hub-Trust.md → Executor endorsement](Hub-Trust.md#executor-endorsement).
+  Checked by every party that releases something to the executor, never taken
+  from the hub's word.
+
+**Cost per Session-Hour**
+
+- **Definition**: What one owned host, rented executor or subscription cost over
+  a period, divided by the session-hours of work it delivered in that period.
+  Built only from prices and charges the operator pays.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Fleet-Economics.md → Measures](Fleet-Balance/Fleet-Economics.md#measures).
+  Not an API-price estimate, which WUI-AREQ1 keeps off every surface.
+
+**Issue-Hunting Campaign**
+
+- **Definition**: A curated-backlog campaign that spends otherwise idle
+  capacity on finding confirmed defects in a workspace: spec review, conformance
+  audit, review sweep, test gap or QA session.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Issue-Hunting-Campaigns.md](Fleet-Balance/Issue-Hunting-Campaigns.md).
+  It stops when its yield of confirmed issues falls below its floor.
+
+**Provisional Issue**
+
+- **Definition**: An issue recorded from reading specifications or code, grounded
+  in quotes, that nobody has watched fail. It is not ready work until an
+  adversarial test demonstrates it.
+- **Code**: Planned. No code yet.
+- **Notes**: See [`ah-lib/guides/Provisional-Issues.md`](../ah-lib/guides/Provisional-Issues.md)
+  and [`Issue-Files.md` → The provisional state](../ah-lib/specs/Issue-Files.md#the-provisional-state).
+  Distinct from a `filed` issue, which nobody has investigated at all.
+
+**Adversarial Test**
+
+- **Definition**: A test built to make the failure a provisional issue claims
+  happen. Failing for the stated reason confirms the issue; the fix makes the
+  same test pass, and it stays in the suite as the regression test.
+- **Code**: Planned. No code yet.
+- **Notes**: See [`ah-lib/guides/Provisional-Issues.md`](../ah-lib/guides/Provisional-Issues.md).
+  Proven by reverting the fix and watching the test fail again.
 
 ## Usage Guidance
 

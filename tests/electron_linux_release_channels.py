@@ -34,6 +34,13 @@ BPP-M2h adds two cases for the regressions release dry run 41732659870 found:
   the exact `git add --force` line read from scripts/build-webui-csr-embed.sh.
   Building the real bundle takes minutes and network, and only the index
   change reaches the release guard. Staging runs the real recipe.
+
+BPP-M2l adds `docker_amd64_reuses_build_linux_cli`: release.yml's Docker
+amd64 job must wait for build-linux and only receive the image it built, and
+in a snapshot after the same modelled embed, the image's only CLI derivation
+must be the one the Nix-bundler `agent-harbor` package builds. A second,
+different modelled bundle must change that derivation, which is why the image
+is built in the job that built the CLI. Nix evaluation and Git are real.
 """
 
 from __future__ import annotations
@@ -348,11 +355,13 @@ def release_lock_path_is_canonical(h):
 
 
 def release_workflow_jobs(text):
-    """Map each release.yml job to (release channel?, [(step name, run text)]).
+    """Map each release.yml job to its channel, `needs` and steps.
 
-    A narrow reader for this workflow's layout (jobs at two spaces, steps at
-    six), not general YAML: PyYAML is not in this test's interpreter. The
-    vacuity checks in the caller fail if the layout stops matching.
+    Each job maps to {"release": sets AH_BUILD_CHANNEL=release?, "needs":
+    [job names], "steps": [[step name, step text]]}. A narrow reader for this
+    workflow's layout (jobs at two spaces, job keys at four, steps at six),
+    not general YAML: PyYAML is not in this test's interpreter. The vacuity
+    checks in the callers fail if the layout stops matching.
     """
     jobs = {}
     lines = text[text.index("\njobs:\n"):].splitlines()[2:]
@@ -360,11 +369,14 @@ def release_workflow_jobs(text):
     for line in lines:
         if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":") \
                 and not line.lstrip().startswith("#"):
-            current = jobs.setdefault(line.strip()[:-1], {"release": False, "steps": []})
+            current = jobs.setdefault(line.strip()[:-1], {"release": False, "needs": [], "steps": []})
         elif current is None:
             continue
         elif line.strip() == "AH_BUILD_CHANNEL: release":
             current["release"] = True
+        elif line.startswith("    needs:"):
+            value = line.split(":", 1)[1].strip()
+            current["needs"] = [name.strip() for name in value.strip("[]").split(",") if name.strip()]
         elif line.startswith("      - "):
             current["steps"].append([line.strip()[2:], ""])
         elif current["steps"] and line.startswith("        ") and not line.lstrip().startswith("#"):
@@ -425,6 +437,105 @@ def release_staging_runs_before_webui_embed(h):
             shutil.rmtree(h.snapshot / "webui/app/dist", ignore_errors=True)
         assert staged >= 1, f"{name}: no staging step replayed"
     assert not h.git("status", "--porcelain").stdout, "replay left the snapshot dirty"
+
+
+# BPP-M2l: the amd64 Docker image is built by its producer job from the CLI
+# that job already compiled, and the Docker job only receives it.
+DOCKER_JOB = "build-docker-amd64"
+DOCKER_PRODUCER = "build-linux"
+DOCKER_ARTIFACT = "docker-image-amd64"
+DOCKER_RECIPES = ("build-docker-image", "release-docker-image")
+# The Nix-bundler .deb step: scripts/bundle-linux-package.sh bundles
+# `packages.<system>.agent-harbor` by default, so this is the step that
+# compiles the dev-channel `ah` (`ah-binary`) in the producer job.
+CLI_BUILDING_RECIPES = ("bundle-deb-nix",)
+SYSTEM = "x86_64-linux"
+
+
+def drv_path(h, attribute, environment):
+    result = h.run(["bash", "-euo", "pipefail", "-c", 'nix eval --raw ".#$1.drvPath"', "bpp-m2l-eval", attribute],
+                   env=environment)
+    path = result.stdout.strip()
+    assert path.startswith("/nix/store/") and path.endswith(".drv"), path
+    return path
+
+
+def docker_amd64_reuses_build_linux_cli(h):
+    # Release run 42434308640 (v0.6.17): the Docker amd64 job evaluated its
+    # own `agent-harbor-cli-0.6.17.drv` (56gqj…), not the one build-linux
+    # built (zcngs…), and an ephemeral guest never finished compiling it
+    # within the job's 180 minutes. The Docker job must wait for build-linux,
+    # receive the image as an artifact and compile nothing; build-linux must
+    # build the image after the step that compiles the CLI, from the same
+    # tree, so the image costs it no second CLI.
+    jobs = release_workflow_jobs((h.snapshot / WORKFLOW).read_text())
+    assert {DOCKER_JOB, DOCKER_PRODUCER} <= set(jobs), sorted(jobs)
+    docker, producer = jobs[DOCKER_JOB], jobs[DOCKER_PRODUCER]
+    assert DOCKER_PRODUCER in docker["needs"], f"{DOCKER_JOB} needs {docker['needs']}, not {DOCKER_PRODUCER}"
+    # Vacuity guard: the reader sees the consumer's steps.
+    assert any("docker-load-and-tag" in step[1] for step in docker["steps"]), docker["steps"]
+    for step in docker["steps"]:
+        text = step[0] + "\n" + step[1]
+        assert not runs_recipe(step, DOCKER_RECIPES + EMBED_RECIPES + STAGING_RECIPES) and "nix build" not in text, \
+            f"{DOCKER_JOB}: {step[0]!r} builds or embeds instead of reusing {DOCKER_PRODUCER}'s image"
+    downloads = [step for step in docker["steps"] if "actions/download-artifact@" in step[0] + step[1]]
+    assert len(downloads) == 1 and f"name: {DOCKER_ARTIFACT}\n" in downloads[0][1], downloads
+
+    def producer_step(description, predicate):
+        found = [index for index, step in enumerate(producer["steps"]) if predicate(step)]
+        assert len(found) == 1, f"{DOCKER_PRODUCER}: expected one {description} step, found {len(found)}"
+        return found[0]
+    embed = producer_step("WebUI embed", lambda step: runs_recipe(step, EMBED_RECIPES))
+    cli = producer_step("CLI-building", lambda step: runs_recipe(step, CLI_BUILDING_RECIPES))
+    image = producer_step("Docker image", lambda step: runs_recipe(step, DOCKER_RECIPES))
+    upload = producer_step("image upload", lambda step: "actions/upload-artifact@" in step[0] + step[1]
+                           and f"name: {DOCKER_ARTIFACT}\n" in step[1])
+    assert "just build-docker-image x86_64" in producer["steps"][image][1], producer["steps"][image]
+    assert embed < cli < image < upload, (embed, cli, image, upload)
+
+    # Evaluate both, as build-linux does at its image step: release channel,
+    # after the embed (modelled by its index effect, as in
+    # release_staging_runs_before_webui_embed).
+    embed_line = next(line.strip() for line in (h.snapshot / EMBED_SCRIPT).read_text().splitlines()
+                      if line.strip().startswith("git add --force "))
+    environment = {**h.environment, "AH_BUILD_CHANNEL": "release"}
+    client = h.snapshot / "webui/app/dist/client"
+    assert not client.exists() and not h.git("status", "--porcelain").stdout
+    try:
+        def embed_bundle(marker):
+            client.mkdir(parents=True, exist_ok=True)
+            (client / "index.html").write_text(f"<!doctype html><title>BPP-M2l embed model {marker}</title>\n")
+            h.run(["bash", "-euo", "pipefail", "-c", embed_line])
+            assert h.git("status", "--porcelain").stdout, "embed model did not change the index"
+        embed_bundle("build-linux")
+        cli_drv = drv_path(h, f"legacyPackages.{SYSTEM}.ah-binary", environment)
+        image_drv = drv_path(h, f"packages.{SYSTEM}.docker-image", environment)
+        package_drv = drv_path(h, f"packages.{SYSTEM}.agent-harbor", environment)
+        cli_name = "-" + cli_drv.split("-", 1)[1]
+        assert cli_name.startswith("-agent-harbor-cli-"), cli_drv
+
+        def cli_builds(derivation):
+            closure = h.run(["nix-store", "--query", "--requisites", derivation]).stdout.splitlines()
+            return sorted({path for path in closure if path.endswith(cli_name)})
+        image_clis = cli_builds(image_drv)
+        h.log.write(f"ah-binary: {cli_drv}\ndocker-image: {image_drv} (CLI builds {image_clis})\n"
+                    f"agent-harbor: {package_drv}\n")
+        assert image_clis == [cli_drv], f"the image needs CLI builds {image_clis}, not exactly {cli_drv}"
+        assert cli_drv in cli_builds(package_drv), "the Nix-bundler package does not build the image's CLI"
+
+        # Negative control, the v0.6.17 mechanism: a WebUI bundle built
+        # separately (as the Docker job's own embed did) differs in bytes, and
+        # so does the CLI derivation. Only the producer's own tree yields its CLI.
+        h.git("reset", "--quiet", "--", "webui/app/dist")
+        shutil.rmtree(h.snapshot / "webui/app/dist")
+        embed_bundle("separate build")
+        other_drv = drv_path(h, f"legacyPackages.{SYSTEM}.ah-binary", environment)
+        assert other_drv != cli_drv, "the CLI derivation does not depend on the embedded bundle"
+        h.log.write(f"ah-binary with a separately built bundle: {other_drv}\n")
+    finally:
+        h.git("reset", "--quiet", "--", "webui/app/dist")
+        shutil.rmtree(h.snapshot / "webui/app/dist", ignore_errors=True)
+    assert not h.git("status", "--porcelain").stdout, "the case left the snapshot dirty"
 
 
 def rejects_old_dev_selection(h):
@@ -496,7 +607,7 @@ def main():
     logs = Path(tempfile.mkdtemp(prefix="electron-linux-release-channels-", dir=log_root))
     cases = (clean_recipe_and_closures, background_helper_follows_channel, rejects_old_dev_selection,
              rejects_unwritten_override, release_platform_source_is_local, release_lock_path_is_canonical,
-             release_staging_runs_before_webui_embed,
+             release_staging_runs_before_webui_embed, docker_amd64_reuses_build_linux_cli,
              rejects_dirty_tree, rejects_missing_revision, rejects_dirty_platform, rejects_wrong_platform_nar,
              rejects_invalid_channel)
     # Arguments select cases by name, for a focused local run.

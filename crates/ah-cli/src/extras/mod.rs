@@ -11,6 +11,7 @@
 
 pub mod commands;
 pub mod enablement;
+pub mod gateway;
 pub mod options;
 
 pub use commands::{ExtrasArgs, ExtrasCommands};

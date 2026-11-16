@@ -713,7 +713,19 @@ impl MuseAgent {
                                     .to_string(),
                             ));
                         }
-                        cmd.arg("resume").arg(session);
+                        // `muse resume <ref>`, the recovery capability
+                        // registry's recipe.
+                        let refused = |why: String| {
+                            AgentError::ConfigurationError(format!(
+                                "cannot resume Muse session {session:?}: {why}"
+                            ))
+                        };
+                        let resume = ah_recovery_capability::registry()
+                            .native_resume(ah_domain_types::AgentSoftware::Muse)
+                            .map_err(|refusal| refused(refusal.to_string()))?
+                            .passthrough_args(session)
+                            .map_err(|error| refused(error.to_string()))?;
+                        cmd.args(resume);
                     }
                     None => {
                         if let Some(prompt) = prompt {

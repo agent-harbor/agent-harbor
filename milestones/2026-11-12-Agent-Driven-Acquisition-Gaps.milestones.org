@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1 (nixos-ci-bare-004) and AQ2 (home-pc) are running. The operator decided on 2026-11-12: session capabilities with notify-and-delay (APR-AREQ4), vault payments (APR-AREQ5), a granted captcha-solver provider and per-site modes (BRW-AREQ3), and DMI-AREQ1 approved with D6 (always launchd). AQ6 then AQ7 run on m3 once the operator restores its tmux server's macOS Local Network access (Agent Harbor launches there cannot reach the hub). AQ8 waits on agent-harbor#690. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
-:last_updated: 2026-11-12
-:current_milestone: AQ1
+:next_steps: AQ1-AQ5 and AQ8 completed. AQ9 moves to home-pc (2026-11-16): nixos-ci-bare-004 was dedicated to the landing-queue gate by the operator on 2026-11-15; AQ9's untested work is on origin/aq9-person-credential with notes/2026-11-15-aq9-handoff.md and must be compiled, tested and reviewed before it lands. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration).
+:last_updated: 2026-11-16
+:current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -25,7 +25,7 @@ with the milestones that implement them.
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
 | nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8   | Approval chain; Linux                            |
+| home-pc           | AQ2, AQ4, AQ8, AQ9 | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
@@ -46,7 +46,7 @@ or wait and pull again.
 
 ** AQ1: Replies to agent-started threads reach the agent
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: large
 :END:
@@ -54,34 +54,71 @@ or wait and pull again.
 Serves EML-AREQ1.
 
 *** Deliverables
-- [ ] The production email dispatcher gets its inner dispatcher and
+- [X] The production email dispatcher gets its inner dispatcher and
   dispatches through the conversation dispatch path of
   External-Conversation-Routing.md (launch settings, ordering, receipts),
   as chat does.
-- [ ] Every message an agent sends from an agent mailbox is recorded with its
+- [X] Every message an agent sends from an agent mailbox is recorded with its
   =Message-ID=, thread and owner (agent, session or task).
-- [ ] An authenticated message from an unbound sender whose =In-Reply-To= or
-  =References= names a recorded message is dispatched to the thread's owner;
+- [X] An authenticated message from an unbound sender whose =In-Reply-To= or
+  =References= names a recorded message is dispatched to the thread's owner
+  (the owning session itself, resumed if stopped; a task carrying the thread
+  only when it cannot be resumed);
   any other unbound mail is still dropped.
 
 *** Verification
 - test_name: email_reply_from_unbound_sender_to_agent_thread_reaches_owner
   description: An agent sends to vendor@example.test through Mailpit; a reply from that address with In-Reply-To set is dispatched to the owning session exactly once.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
   negative_control: The same message without In-Reply-To/References is dropped as before.
 - test_name: email_reply_from_colleague_address_matched_by_thread
   description: A reply from another address of the vendor's domain, carrying only References to the agent's message, reaches the owner.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
 - test_name: email_unbound_sender_dropped_silently
   description: The existing M2 test still passes unchanged.
-  status: pending
+  file: crates/ah-rest-server/tests/email_m2.rs
+  status: passing 2026-11-13
 - test_name: email_reply_failing_dmarc_not_dispatched
   description: A reply to an agent thread that fails the authentication gate is not dispatched.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_to_thread_owned_by_live_session_is_delivered_to_that_session
+  description: A reply to a thread a running session owns is pushed into that session, with no new task, and a redelivery of the message reaches it once.
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_to_thread_owned_by_stopped_session_resumes_it
+  description: The same reply to a stopped session resumes it and is delivered to it once.
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_falls_back_to_task_carrying_thread_when_session_cannot_resume
+  description: When the owning session is gone, or its resume is refused, the reply starts a task whose prompt carries the thread (the agent's message and the reply).
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+
+*** Notes
+- A reply to a thread a session owns is delivered to that session itself
+  (EML-AREQ1 as clarified 2026-11-13): pushed to it when it runs, after a
+  resume when it has stopped, through the durable session delivery of the REST
+  prompt endpoint, keyed by the reply's =Message-ID= so a redelivery reaches
+  the session once. Only when the session cannot receive it (gone, another
+  organization, no controller, resume failed and still dormant) a new task of
+  the thread's conversation starts, whose prompt carries the thread so far.
+- The three tests above cover this, beyond the named four.
+- Two further tests ship as well:
+  =email_reply_without_dkim_not_dispatched= (a thread reply is admitted only
+  when DKIM verifies) and
+  =email_conversation_dispatch_launches_task_through_admission= (the
+  production inner dispatcher records a conversation dispatch and launches
+  through admission).
+- New table =email_agent_messages= (migration =20261113000100=); the
+  outbound Message-ID is now assigned by =build_message= so a send can
+  report it.
 
 ** AQ2: Approval requests on the login-request substrate
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: large
 :END:
@@ -89,48 +126,102 @@ Serves EML-AREQ1.
 Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 
 *** Deliverables
-- [ ] An approval request kind on the durable request substrate of
+- [x] An approval request kind on the durable request substrate of
   Interactive-Login-Requests.md (lifecycle, resume, REST, audit), carrying
   the step's exact content, evidence, expiry and required
   Organizational-Context category.
-- [ ] An inbox item kind for it (Inbox-Prioritization.md § Inbox Items,
+- [x] An inbox item kind for it (Inbox-Prioritization.md § Inbox Items,
   =InboxItemKind=), with approve, edit-and-approve for text steps, and
   reject with a reason.
-- [ ] Only a person holding the named grant can approve; an agent's attempt
+- [x] Only a person holding the named grant can approve; an agent's attempt
   is refused and audited.
-- [ ] Session capabilities (APR-AREQ4): the capability list; grants with
+- [x] Session capabilities (APR-AREQ4): the capability list; grants with
   limits (caps per step and period, counterparties or payees, sites,
   templates, expiry); workspace policy as ceiling and defaults, per-session
   narrowing or raising up to it, capability profiles, an organization cap;
   listing, revocation and audit; nothing granted by default.
-- [ ] Notify-and-delay: a granted step is announced in the inbox and waits a
+- [x] Notify-and-delay: a granted step is announced in the inbox and waits a
   per-capability cancel window; cancelling stops it; a window of 0 runs at
   once without an inbox notice (still audited).
 
 *** Verification
 - test_name: approval_request_blocks_until_person_approves
   description: An agent raises a request for a message to a new counterparty; the session is parked until a person with publication.approve approves; the agent then resumes with the approved (edited) text.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
 - test_name: approval_request_refuses_agent_approver
   description: An approval attempted with an agent's credentials, or by a person without the grant, is refused and audited; the request stays Pending.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; same run; mutation shown: with the grant check in decide_approval_request disabled (=if false && !caller_holds=) the test fails at the ungranted-person assertion (approval_requests.rs:662), re-run 2026-11-13 after the merge; restored, it passes
   falsifying_mutation: Dropping the grant check makes this test fail.
 - test_name: approval_request_expires_and_withdraws
   description: A request past its expiry becomes Expired and the waiting session observes it; a cancelled requester leaves it Withdrawn.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
 - test_name: capability_grant_covers_only_its_limits
-  description: A grant for messaging counterparties {A,B} from template T lets T go to A without an approval request, raises one for T to C and for another text to A, and stops after revocation.
-  status: pending
+  description: A grant for messaging counterparties {A,B} from template T lets a message Agent Harbor renders from T go to A without an approval request, raises one for T to C, for another template and for free text to A, and stops after revocation.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+- test_name: free_text_labelled_with_a_granted_template_still_needs_approval
+  description: A free-text message the agent wrote, labelled with the name of a template the grant covers (or carrying a forged render mark), raises an approval request; only text Agent Harbor renders from the approved template and the agent's field values is covered. The render path refuses text alongside fields, an unknown template, a missing, extra or overlong field, and does not expand a placeholder inside a value.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed; mutation shown: with the template check in CapabilityLimits::covers matching the template name alone (=rendered_from_template= ignored), the test fails at "free text under a granted template's name must wait for a person"; restored, it passes
+  falsifying_mutation: Matching a template by name alone, without requiring that Agent Harbor rendered the text, makes this test fail.
 - test_name: capability_ceiling_caps_session_grant
   description: A session cannot be raised above its workspace policy's ceiling or the organization cap; the attempt is refused and audited.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
 - test_name: granted_step_waits_cancel_window
   description: With a 10-minute window, a granted step is announced in the inbox and runs only after the window; cancelling in the window stops it. With a window of 0 it runs at once and no inbox item appears, but the audit has it.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+- test_name: APR-AREQ2: approval request inbox card host
+  description: The real useApprovalRequests hook and ApprovalRequestCard, against an in-memory stand-in for the approval routes that applies the routes' validation, auto-mount for a pending request and show its content, evidence, expiry and category; Approve, Edit and approve (the edited text is what the server records as approved, edited) and Reject with a reason (the reason is recorded) each reach the decision route with the right body and remove the card; a granted step can only be cancelled (withdraw); requests of other tasks or sessions are not shown. The view model and card tests cover the empty edit, the missing reason, a server refusal that keeps the card and the typed text, and a double submit.
+  file: webui/app/src/hooks/__tests__/useApprovalRequests.test.tsx
+  status: passing 2026-11-13; node .yarn/releases/yarn-4.13.0.cjs vitest run in webui/app (useApprovalRequests.test.tsx, ApprovalRequestCard.test.tsx): 15 passed, 0 failed; in webui/shared (approval-request-vm.test.ts): 11 passed, 0 failed; mutation shown: with the view model sending a plain approval in place of the edited text, the edit-and-approve test fails; restored, it passes
+  falsifying_mutation: Dropping editedText from the edit-and-approve decision makes this test fail.
+  note: the stand-in server is a test double, not the Rust routes; those are covered by approval_requests.rs. The client's routes, query and bodies and the TypeScript types are checked against the Rust contract by js-libs/rest-client/tests/approval-requests.test.ts (request line of the three wrappers; every field and enumeration compared with the schemas of public-repo/api/openapi.json, which does not list the approval paths, so the paths are checked against the routes in crates/ah-rest-server/src/server.rs by reading): 5 passed, 0 failed; mutation shown: renaming the decision route in the client fails it. No browser end-to-end run of the card against a live server was made.
+
+*** Notes
+- A grant limited to message templates covers only a message Agent Harbor
+  renders itself: the workspace policy holds the approved templates
+  (=templates=, text with ={{field}}= placeholders, set by a person holding
+  =org.change=), the agent raises a message step with =template= and
+  =templateFields= and no text, and the server renders the text from the
+  template and those values (each value at most 500 characters, substituted
+  literally, every field required, none extra). The server alone sets
+  =renderedFromTemplate=; the covering check needs it. Text the agent wrote,
+  whatever template name it carries, waits for a person.
+- Capability grants, policies and approval requests are rows of the
+  =login_requests= table (=kind= and =approval= columns, migration
+  20261113000200, numbered after the email agent-messages migration
+  20261113000100 that landed first); the REST surface is =/approval-requests=,
+  =/capability-policy= and =/capability-grants=.
+- An agent is told from a person by the credential the server validated (an
+  SDK token or a JWT with the =agent= role is an agent's). A local server with
+  REST authentication off sees no credential and takes the caller for the
+  developer; see issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org.
+- The WebUI card for the approval item is the task-details
+  =ApprovalRequestCard= (=webui/shared/.../cards/ApprovalRequestCard.tsx=,
+  driven by =ApprovalRequestVM= and polled by =useApprovalRequests=). The
+  inbox item carries only a summary, so the hook loads the full request from
+  =GET /approval-requests?status=pending= and keeps those of the focused task
+  or session. It shows the step's text, counterparty, details, amount, the
+  evidence, the expiry countdown and the required category, and offers
+  approve, edit-and-approve (a step with text only) and reject (reason
+  required), each a POST to the decision route; a granted step in its cancel
+  window shows when it runs and a Cancel step action (the withdraw route). A
+  server refusal (a missing grant, a request no longer pending) is shown on
+  the card, which stays. The electron notification and the CLI label for the
+  item kind already existed.
+- Not built here: the prepared live surface and vault payment method of
+  APR-AREQ3 and APR-AREQ5 (AQ4).
+- The cancel window runs on the server's clock: a read of the request settles
+  a due step at once, and the 30-second sweep settles the rest.
 
 ** AQ3: Agents start threads with new addresses
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ1 AQ2
 :complexity: medium
 :END:
@@ -138,28 +229,125 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 Serves EML-AREQ2.
 
 *** Deliverables
-- [ ] An agent tool and REST call to send a first message from an agent
+- [X] An agent tool and REST call to send a first message from an agent
   mailbox (including an organization's own IMAP/SMTP install) to an unbound
-  address, recorded as in AQ1.
-- [ ] The send waits on an approval request unless the session holds the
+  address, recorded as in AQ1. The tool is =ah agent send-email=; the REST
+  calls are =POST /api/v1/email/outbound= (start), =GET
+  /api/v1/email/outbound/{id}= (status) and =POST
+  /api/v1/email/outbound/{id}/deliver= (send once approved). A sent message is
+  recorded by =AgentThreads::send= (its Message-ID, thread and owner).
+- [X] The send waits on an approval request unless the session holds the
   messaging capability for that counterparty (AQ2); a rejected request sends
-  nothing.
-- [ ] Bounces and complaints suppress further sends to that address.
+  nothing, and the agent reads the reason.
+- [X] Bounces and complaints suppress further sends to that address.
 
 *** Verification
 - test_name: email_first_message_to_new_address_waits_for_approval
   description: Against Mailpit, nothing reaches the outbox until the request is approved; then exactly the approved text arrives, from the install's address.
-  status: pending
+  file: crates/ah-rest-server/tests/email_first_message.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'not test(/hosted_boot/) & (test(/email_/) | test(/approval_request/) | test(/capability/) | test(/first_email_routes/) | binary(approval_requests) | binary(email_first_message) | binary(inbound_email_api))': 86 passed, 0 failed (reviewed and rerun 2026-11-13 after the bounce-authentication fix) (real Mailpit; includes the AQ1 email tests and the AQ2 approval tests); mutation shown: with the approval gate in =progress= replaced by sending the agent's own text whenever the agent delivers, the test fails (5 of the 6 tests of the binary fail), restored, it passes
+  falsifying_mutation: Sending without waiting for the decision makes this test fail.
 - test_name: email_first_message_rejected_sends_nothing
   description: Rejecting the request leaves the Mailpit outbox empty and the agent sees the reason.
-  status: pending
+  file: crates/ah-rest-server/tests/email_first_message.rs
+  status: passing 2026-11-13; same run; same mutation fails it (a rejected request is then sent); restored, it passes
+  falsifying_mutation: Sending whatever the agent wrote, whatever the decision, makes this test fail.
 - test_name: email_new_address_hard_bounce_suppresses_resend
   description: After a DSN for the new address, a further send is refused without SMTP traffic.
-  status: pending
+  file: crates/ah-rest-server/tests/email_first_message.rs
+  status: passing 2026-11-13; same run; mutation shown twice: with the suppression check in =AgentThreads::send= skipped the test fails at the message approved after the bounce (=Sent= instead of =Refused=), and with the bounce no longer applied to the suppressions (the =learn_from_bounce= call in the production dispatcher disabled) it times out waiting for the suppression; restored, it passes
+  falsifying_mutation: Dropping the suppression check in =AgentThreads::send=, or not applying a bounce to the suppressions, makes this test fail.
+
+Also run and passing 2026-11-13 (not named above):
+- =email_first_message_covered_by_a_grant_needs_no_person=, =email_first_message_refuses_invalid_input_before_raising_anything=,
+  =email_first_message_is_scoped_to_its_organization=,
+  =email_forged_bounce_report_does_not_suppress= (a forged report that names
+  no message, an unknown one or one sent to someone else, suppresses nothing;
+  written first and shown failing, the genuine report then suppresses) and
+  =email_bounce_report_failing_dkim_does_not_suppress= in
+  =crates/ah-rest-server/tests/email_first_message.rs=;
+  =email_first_message_stores_sqlite= and =email_first_message_stores_postgres=
+  in =crates/ah-local-db/tests/email_first_messages.rs=; the unit tests of
+  =email_first_message.rs= (recipient, subject and text validation), of
+  =bounce.rs= (a real =multipart/report= DSN, soft and delayed reports) and of
+  =send_email.rs= (the tool's arguments, and its REST client against a local
+  HTTP double: =just test-rust-package-focused ah-cli send_email=, 6 passed).
+- Package runs, 2026-11-13: =just test-rust-package ah-local-db= 789 passed
+  (the migration policy and both stores on SQLite and PostgreSQL),
+  =ah-bot-manager= 186 passed, =ah-rest-api-contract= 397 passed (the
+  OpenAPI golden, regenerated), =ah-migrate= 7 passed; clippy on the changed
+  crates with =--all-targets= clean.
+
+*** Notes
+- The first message is an approval request of kind message
+  (=publication.approve=) raised through the AQ2 substrate
+  (=handlers/approvals.rs::raise_approval=), so a session's capability grant
+  covers it exactly as it covers any message step: a grant for the
+  counterparty, or for messaging new counterparties, with a cancel window of 0
+  sends at once, a longer window waits it out in the inbox, and nothing is
+  granted by default. The recipient and text a person approved are what is
+  stored; =deliver= sends the approved text (the person's edit, if any) to the
+  stored recipient, once (a database claim, =email_outbound_messages=), and
+  asking again returns the same Message-ID. Nothing the agent supplies at send
+  time can change what leaves.
+- A message rendered from an approved template takes its subject from the
+  template too (=MessageTemplate.subject=, a new optional field), so a
+  template-limited grant can never cover words the agent wrote; a template
+  without a subject cannot be sent as an email. The agent's own text is
+  covered only by a grant that names no templates.
+- A suppression (=email_suppressions=, migration 20261113000300) is
+  organization-scoped. Hard bounce means an RFC 3464 DSN with =Action: failed=
+  and a status of class 5; a complaint is an RFC 5965 feedback report; a
+  class-4 status (persistent transient failure, RFC 3463) is a soft bounce and
+  suppresses nothing, as does =Action: delayed=. The existing bounce parser
+  read only the first text part of a message, so a standard =multipart/report=
+  DSN, whose =Action=, =Status= and =Final-Recipient= are in its
+  =message/delivery-status= part, was never recognised (Email Channel M2's test
+  used a plain-text DSN); =ParsedEmail.report_text= now carries the report
+  parts. A report suppresses an address only when it
+  is tied to the organization's own mail: its DKIM signature did not fail
+  (an MTA's report is normally unsigned, so a pass is not required) and it
+  names the original =Message-ID= of a message the mailbox sent to that
+  address. That =Message-ID= is known to the message's recipients and the
+  MTAs that carry it, not to a stranger who knows only the address, so a
+  forged report suppresses nothing (test
+  =email_forged_bounce_report_does_not_suppress=, and
+  =email_bounce_report_failing_dkim_does_not_suppress=). Limit: a
+  co-recipient of the same message can forge a report for another recipient;
+  the effect is one suppression a person lifts. The check is in
+  =AgentThreads::learn_from_bounce=. A person lists and lifts suppressions
+  (=GET= and =DELETE /api/v1/email/suppressions=).
+- Validation: the recipient is one plain ASCII address (no display name,
+  list, quoted local part, IP literal or control character), the subject one
+  line of at most 200 characters, the text at most 32 KiB, evidence at most 20
+  pieces; an SDK caller's session must belong to its own task and the
+  token's own session wins over one the body names, and an agent JWT with no
+  task scope cannot name a session (an agent cannot name another session to
+  use its grants; tested in =email_first_message_refuses_invalid_input_before_raising_anything=), and an agent's task-scoped
+  token reads and delivers only its own task's messages.
+- Not built here: an approved first message does not add its recipient to a
+  list of approved counterparties (a grant names its counterparties); thread
+  tracking, whose record and follow-ups are AQ5; a WebUI card.
+- Found along the way and fixed afterwards: an agent's generic
+  =POST /approval-requests= could name another session and spend that
+  session's capability grants. =raise_approval= now takes the session through
+  the rule the first-email route uses (=request_session=: the token's session
+  wins, a body session must belong to the token's task, an agent JWT with no
+  task scope cannot name one; a refusal is a 403 and is audited), tested in
+  =agent_cannot_spend_another_sessions_capability_grants=. An agent also sees
+  only its own requests (=caller_may_see=: its task's, or for an agent JWT
+  with no task scope those it raised), so it cannot read, list, withdraw or
+  drive the surface of another session's request, and an agent JWT with no
+  task scope cannot tag a request with a task (=request_task=: a 403), which
+  would make it appear in that task's list; the same test covers it.
+- A local server with REST authentication off cannot tell an agent from the
+  person on the decision route (see
+  =issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=),
+  so there an agent could approve its own first message.
 
 ** AQ4: Prepared surfaces for steps only the person performs
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ2
 :complexity: medium
 :END:
@@ -167,30 +355,33 @@ Serves EML-AREQ2.
 Serves APR-AREQ3 and APR-AREQ5.
 
 *** Deliverables
-- [ ] An approval request may carry a live surface prepared up to the
+- [x] An approval request may carry a live surface prepared up to the
   person's step, reusing the login request's surface providers; it is not
   recorded.
-- [ ] Without the capability, Agent Harbor never types into fields marked as
+- [x] Without the capability, Agent Harbor never types into fields marked as
   payment, identity or address fields; completion by the person's
   confirmation or a verifiable one.
-- [ ] With the payment capability, Agent Harbor fills the payment fields from
+- [x] With the payment capability, Agent Harbor fills the payment fields from
   a vault payment method itself, within the grant's caps and payees; the
   details never reach the agent's context, transcript or recording.
 
 *** Verification
 - test_name: approval_surface_refuses_typing_into_payment_fields
   description: A scripted attempt to fill a card-number, IBAN or address field on a fixture checkout page is refused and audited; navigation and other fields work.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_surfaces.rs
+  status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-approval-surface/tests/guard_real_chromium.rs, real Chromium on a loopback fixture checkout); just test-rust-package-focused ah-approval-surface: 27 passed; ah-rest-server filter approval: 34 passed; mutation shown: with the sensitive-field refusal in GuardedSurface::type_text disabled (=if false && class.is_sensitive()=) the test fails at approval_surfaces.rs:890; restored, it passes (re-run 2026-11-13 by the AQ4 review). Known limit, open: the guard binds the REST route only. An agent's own process on the daemon's host can reach the same page through the =/novnc/{id}/= proxy (authorized by tenant only) or the surface Chromium's loopback DevTools port, and type there what the guard refuses; nothing here separates that process from the person, so deliverable 2 holds against what an agent asks Agent Harbor to do, not against a hostile process on the host. Recorded in issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org
 - test_name: approval_surface_not_recorded
   description: A session with an open approval surface produces no recording frames of it.
-  status: pending
+  file: crates/ah-screen-activity/tests/approval_surface_not_recorded.rs
+  status: passing 2026-11-13; crates/ah-screen-activity/tests/approval_surface_not_recorded.rs; just test-rust-package-focused ah-screen-activity: 67 passed; mutation shown: with the approval-surface rule in the exclusion assessment disabled (=if false && self.is_approval_surface=) approval_surface_not_recorded and approval_surface_exclusion_cannot_be_configured_away fail (not_recorded.rs:259 and :348); restored, they pass (re-run 2026-11-13 by the AQ4 review)
 - test_name: vault_payment_fill_never_reaches_agent_context
   description: On a fixture checkout, a granted session pays with a vault card; the card number appears in the page's fields but in no model request, transcript, log or recording; a payment over the cap or to another payee raises an approval request instead.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_surfaces.rs
+  status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-vault/tests/payment_method.rs); just test-rust-package-focused ah-rest-server vault_payment_fill: 2 passed; mutation shown: with the covered-by-a-grant requirement in the payment fill removed (=unwrap_or("mutant")=) the test fails at approval_surfaces.rs:1403; restored, it passes (re-run 2026-11-13 by the AQ4 review)
 
 ** AQ5: Tracked correspondence and follow-ups
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ1 AQ3
 :complexity: large
 :END:
@@ -198,27 +389,78 @@ Serves APR-AREQ3 and APR-AREQ5.
 Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
 
 *** Deliverables
-- [ ] A thread record per external thread (counterparty, what was asked,
+- [X] A thread record per external thread (counterparty, what was asked,
   last sent, whose turn, next follow-up, outcome, recorded summary of each
-  reply), with REST, CLI and an inbox view.
-- [ ] A reply is new until recorded; recording it stores the summary.
-- [ ] The one-shot =at= Scheduled Tasks trigger; a follow-up is such a task,
+  reply), with REST, CLI and an inbox view. The record is =email_threads=
+  (migration =20261114000100_email_correspondence=), made when an agent
+  sends the first message of a thread; REST is =GET /api/v1/email/threads=
+  (=turn=, =needsAttention=, =limit=), =GET|PATCH .../threads/{id}=,
+  =PUT|DELETE .../threads/{id}/follow-up=,
+  =POST .../threads/{id}/replies/{messageId}/record= and
+  =POST .../threads/{id}/close=; the CLI is =ah inbox threads ...= for a
+  person and =ah agent email-thread ...= for an agent (SDK token); the inbox
+  view is =ah inbox threads list --needs-attention= and the same query.
+- [X] A reply is new until recorded; recording it stores the summary. One
+  =email_thread_replies= row per =Message-ID= (a redelivery is the same row),
+  =new= until =record= stores the summary; the state is the row's, so it
+  survives restarts.
+- [X] The one-shot =at= Scheduled Tasks trigger; a follow-up is such a task,
   cancelled by a reply; when it fires the agent prepares a reminder that goes
-  out under AQ3's rules.
+  out under AQ3's rules. =ScheduleTrigger::At= (RFC 3339 with an explicit
+  offset), the new task status =Completed=; the follow-up's task carries the
+  sentinel payload =system.email_follow_up=, run in process by
+  =EmailFollowUpHandler=, which raises an AQ3-style approval request
+  (=publication.approve=) for a message in the thread, under the owning
+  session so its grants cover it; the server sends it once when the request
+  is decided.
 
 *** Verification
 - test_name: scheduled_task_at_trigger_fires_once
   description: An at task fires once at its instant and ends completed; a restart before the instant still fires it once.
-  status: pending
+  file: crates/ah-scheduled-tasks-runtime/tests/at_trigger_integration.rs
+  status: passing 2026-11-14; just test-rust-package-focused ah-scheduled-tasks-runtime -E 'binary(at_trigger_integration)': 4 passed (also: downtime fires once, a Forbid skip and a hold through the instant still complete the task). Reverted-fix check: with the completion write disabled the test fails.
 - test_name: correspondence_reply_cancels_follow_up
   description: A reply on a tracked thread deletes its pending follow-up task and shows the thread as waiting on us with one new reply.
-  status: pending
+  file: crates/ah-rest-server/tests/email_correspondence.rs
+  status: passing 2026-11-14; just test-rust-package-focused ah-rest-server -E 'binary(email_correspondence)': 6 passed (Mailpit). Reverted-fix check: with the follow-up deletion removed from the reply path the test fails.
 - test_name: correspondence_overdue_follow_up_prepares_reminder
   description: With no reply by the follow-up instant, a reminder is prepared and, without the messaging capability, waits on an approval request.
-  status: pending
+  file: crates/ah-rest-server/tests/email_correspondence.rs
+  status: passing 2026-11-14; same run (a real Runner fires the task; approval then sends the reminder once, in the thread). Reverted-fix check: with the reminder skipped the test fails.
 - test_name: correspondence_reply_new_until_recorded
   description: The reply stays new across restarts until a summary is recorded, then is shown with that summary.
-  status: pending
+  file: crates/ah-rest-server/tests/email_correspondence.rs
+  status: passing 2026-11-14; same run (two restarts over one database file). Reverted-fix check: with replies stored as recorded the test fails.
+
+*** Notes
+- Tests beyond the four: =correspondence_reminder_covered_by_a_grant_is_sent_without_a_person=,
+  =correspondence_reply_withdraws_a_reminder_waiting_on_approval=,
+  =correspondence_input_is_validated_and_threads_are_scoped= (same file);
+  =email_correspondence_stores_sqlite= and =email_correspondence_stores_postgres=
+  (=crates/ah-local-db/tests/email_correspondence.rs=); parser, domain and CLI
+  unit tests of the =at= trigger.
+- The =at= trigger (Scheduled-Tasks.md § One-shot trigger): past instants, an
+  instant beyond 3650 days and jitter are refused at creation; an instant
+  passed during downtime fires once through the misfire policy; a hold through
+  the instant completes the task at resume without a fire. A =Completed= task
+  cannot be paused, resumed, triggered or edited (409).
+- Security: threads are organization-scoped in every query; an agent sees only
+  threads it owns (its task, one of the task's sessions, or itself) and another's
+  is "not found"; follow-up instants, texts and summaries are validated and
+  capped; a reminder is raised under the server's own agent identity, so it
+  cannot approve itself; a reminder approved before a reply is refused at send
+  time, and one still waiting is withdrawn by the reply.
+- Scope of the inbox view: EML-AREQ3 asks for a record the person can read in
+  the inbox, and the plan for "an inbox view"; that is =ah inbox threads= and
+  =GET /api/v1/email/threads?needsAttention=true=. A thread is not an item of the
+  session-ranked =GET /inbox= (Inbox-Prioritization.md § Inbox Items lists what a
+  stopped or working session waits on, ranked by its prompt cache; a thread has
+  no session waiting), and the plan names no WebUI card. A reminder it prepares
+  is an approval request, which is an inbox item (AQ2). Closing the thread of an
+  approved-but-unsent reminder relies on the send check, not on a withdrawal of
+  an already decided request.
+- Closes =issues/2026-11-12-email-threads-an-agent-conducts-have-no-state-or-follow-up-timer.org=
+  (deleted).
 
 ** AQ6: Real-site browsing and the measured handoff
 :PROPERTIES:
@@ -236,33 +478,217 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   hosting provider's public server auction; per site pass, challenge or block.
   The site list and flows come from user configuration, not the repository;
   the operator supplies the pilot's list.
-- [ ] =ah.requestHumanAttention= (deferred in AH-Browser M11) raising an inbox
+- [X] =ah.requestHumanAttention= (deferred in AH-Browser M11) raising an inbox
   request that opens the live page through remote view, and the agent
   resuming on the same page.
-- [ ] Handoff measurements per site: challenge to takeover, person's minutes,
+- [X] Handoff measurements per site: challenge to takeover, person's minutes,
   completion; visible in the request and exportable.
 - [ ] A pluggable captcha-solver provider interface with a monthly spend cap
   and audit, used only when the session holds the captcha capability (AQ2);
   no provider configured by default, and no real provider account in tests.
-- [ ] Per-site modes in the profile configuration: agent, read-only,
+- [X] Per-site modes in the profile configuration: agent, read-only,
   operator-only.
 
 *** Verification
 - test_name: e2e_login_handoff_via_cdp_screencast
   description: The pending AH-Browser M11 test passes.
-  status: pending
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-cli -E 'binary(browser_handoff)': 3 passed, 0 failed (real Electron host, loopback fixtures)
 - test_name: browser_challenge_handoff_records_timings
   description: On a fixture challenge page, the handoff request opens, a scripted "person" completes it, the agent resumes on the same page, and the three timings are recorded.
-  status: pending
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-13; same run
 - test_name: captcha_solver_used_only_with_capability
   description: On a fixture captcha page, a session without the capability hands off to the person; with it, a fake solver provider is called once and its cost counted against the cap; past the cap it hands off.
   status: pending
 - test_name: operator_only_site_refused
+  file: crates/ah-cli/tests/browser_site_modes.rs
   description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
-  status: pending
+  status: passing
 - test_name: just browser-real-sites
   description: The live suite runs on m3 and writes a per-site report; a blocked site is reported without retries beyond the configured one.
   status: pending
+
+*** Notes
+- The handoff (2026-11-13): the script's =ah.requestHumanAttention= makes the
+  Electron host serve a loopback CDP-screencast view and send =ah browser= a
+  JSON-RPC request over their stdio link; =ah browser= publishes the request
+  into the local daemon's notification store (=AH_DAEMON_DB_PATH=), pauses
+  the instance's idle reaper, and waits for the answer in the store (the
+  inbox's =/respond= or the view's Done/Decline). Measurements live in the
+  request, =payload.extras.handoff=; =ah browser handoffs list|export= reads
+  them. Spec: Browser-Command.md § Handing the page to a person.
+- A third test ships: =browser_handoff_timeout_and_decline_are_recorded=
+  (same file): a handoff that expires and one the person declines reject
+  with =HANDOFF_TIMEOUT= / =HANDOFF_DECLINED= and are recorded as not
+  completed.
+- Showing the measurements in the WebUI inbox card: done in follow-up 5.
+  Reaching the view from another machine is done (follow-up 3).
+- Follow-up (2026-11-14): the run-script script runs in a sandboxed renderer
+  process (no Node.js, no network) instead of =node:vm=; a handoff is
+  person-answered (only the view's token-gated Done/Decline or =/respond=
+  with the person's UI credential answer it; the answer carries a proof the
+  waiter checks; the view URL is redacted from reads, logs and, at the end,
+  the store); durable instances forward the host's handoff requests to the
+  calling =ah=. Threat model: Browser-Command.md § Handing the page to a
+  person. Tests: =browser_script_sandbox= (escape probes),
+  =browser_handoff_is_answered_only_by_the_person=,
+  =browser_durable_instance_handoff_records_timings= (ah-cli),
+  =notification_person_answer= (ah-rest-server), the person-answer cases of
+  =request_attention_integration= (ah-notification-routing).
+- Follow-up 2 (2026-11-14): inside an agent session =ah browser= raises and
+  follows a handoff through the daemon (=/api/v1/browser-handoffs= on the
+  session listener, session token plus a per-handoff broker key), never the
+  hidden store; the notification routes now take the daemon's auth layers,
+  a route cannot take a person-answered request out of the inbox and
+  =/acknowledge= of one needs the person; =browser.fetch= sends a validated,
+  null-prototype init passed as JSON data. Tests:
+  =browser_handoff_inside_a_session_goes_through_the_daemon=,
+  =browser_handoff_under_the_seatbelt_hidden_state_rules= (macOS),
+  =browser_fetch_checks_the_init_the_page_sends= (ah-cli),
+  =notification_session_handoff= and the new =notification_person_answer=
+  cases (ah-rest-server), =page-fetch.test.ts= (Electron). Still open: =ah
+  browser= does not run under the macOS Seatbelt profiles,
+  issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org;
+  the daemon checks only the shape of a session's view URL, so a session can
+  name a loopback page of its own,
+  issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org.
+- Follow-up 3 (2026-11-14): inside an agent session the daemon runs the
+  browser. The session's =ah browser= starts no Electron and opens no
+  store; it sends its script to =/api/v1/browser-runs= on the session
+  listener, and the daemon runs it in an =ah browser internal-run= helper
+  outside every sandbox (site modes, the script sandbox with Chromium's
+  sandbox on, the durable instance, the remote view and the handoff broker
+  as for a person at the terminal). A session drives a profile only when
+  the configuration offers =browser-profile:<name>= to agents and its
+  launch grants it (the Sensitive-Data-Sources grant model; a new source
+  kind). A session cannot raise a handoff (the raise route and its
+  broker-key protocol are gone); the helper raises it with its own view
+  and names the session. The person opens the view through the daemon,
+  =/api/v1/notifications/{id}/remote-view= and =/ws=, behind the UI
+  credential with Host, Origin and CSP checks; the WebUI dashboard lists
+  open handoffs (=?recipient_role=operator=) and links them there.
+  =browser.setInputFiles= is refused in a daemon-hosted run. Closes
+  issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org
+  (the process-info hardening no longer matters: nothing in the sandbox
+  spawns or inspects a host) and
+  issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org;
+  opens issues/2026-11-14-a-sessions-daemon-hosted-browser-instances-outlive-the-session.org.
+  Tests: =browser_handoff_inside_the_real_macos_agent_sandbox= (a default
+  sandboxed =ah claude=, replacing the hidden-state Seatbelt cell),
+  =browser_handoff_inside_a_session_goes_through_the_daemon= (ah-cli);
+  =notification_session_handoff= (no raise, profile grants, cancellation,
+  the authenticated proxy; ah-rest-server); the =browser-profile= case of
+  ah-config-types; the =fileInputs= case of =automation-rpc.test.ts=; the
+  WebUI handoff card's view-model and hook tests.
+  Review: the helper's browser could load the daemon's own REST port
+  (unauthenticated on loopback) and read or drive the daemon; it now
+  refuses the daemon's ports on every local address
+  (=a_session_browser_never_reaches_the_daemons_own_ports=,
+  =daemon-ports.test.ts=). A session runs at most four helpers at once and
+  the daemon reads at most 64 MiB of a helper's output. Added
+  =a_session_run_whose_session_goes_away_is_stopped= and
+  =a_sessions_instances_are_its_own=. Opens
+  issues/2026-11-14-a-sessions-daemon-hosted-browser-reaches-the-hosts-loopback-and-local-network.org
+  and
+  issues/2026-11-14-a-directly-launched-sandboxed-agent-gets-no-session-token-so-ah-browser-still-fails-in-its-sandbox.org.
+- Follow-up 4 (2026-11-14): the daemon-hosted browser's network is no wider
+  than the session's sandbox. A session without the network drives no
+  browser (=403=); one with it reaches the public network only, through a
+  filtering egress proxy in the helper's Electron host that checks the
+  address it actually connects to (DNS rebinding included) and refuses
+  loopback, private, link-local and the host's own addresses unless the
+  profile's site modes name the site, and always the daemon's ports,
+  DevTools and the views; non-http schemes and non-proxied WebRTC UDP are
+  refused. The proxy of a view serves only a handoff a running daemon helper
+  attested (=raised_by_host=, an HMAC with a per-helper key), under CSP
+  =sandbox allow-scripts= with a one-time socket ticket. A directly launched
+  sandboxed agent granted =--data-source browser-profile:<name>= (now on
+  every direct launcher) gets a daemon session over the control socket
+  (=MintBrowserSession=), live while its launcher's connection is. A run
+  stops as soon as its session ends (watched, not checked once), and an
+  ended session's kept instances are stopped (a reaper, with a ledger that
+  survives a daemon restart). =ah history= no longer doubles the =/api/v1=
+  prefix of =AH_DAEMON_SESSION_URL=. Tests:
+  =a_session_browser_reaches_no_local_service_its_profile_does_not_name=,
+  =an_ended_sessions_instances_and_runs_are_stopped=,
+  =a_directly_launched_sandboxed_agent_browses_through_the_real_daemon=
+  (real =ah daemon serve=, sandboxed =ah claude=; ah-cli browser_handoff),
+  =the_proxy_serves_only_a_handoff_a_running_helper_raised=,
+  =a_session_without_network_drives_no_browser=,
+  =an_ended_session_stops_its_runs_and_its_kept_instances=,
+  =a_direct_launchs_browser_session_lives_as_long_as_its_lease=
+  (ah-rest-server notification_session_handoff), =egress-proxy.test.ts=
+  (Electron), the history client's listener-root case. Closes the three
+  issues follow-up 3 opened and
+  issues/2026-11-14-ah-history-in-a-daemon-launched-session-doubles-the-api-prefix.org.
+- Follow-up 5 (2026-11-14): the residuals of parts 1-2. An executor-launched
+  session's launch whose sandbox gives the browser no network (an Extras
+  clamp, a Linux egress allowlist, no network at all) reports it before its
+  agent starts (=POST /api/v1/browser-network=, narrow-only, kept across a
+  daemon restart in =browser-session-networks.json=), and does not start the
+  agent when the report fails; the session then drives no browser. A
+  session raises at most four open handoffs and twelve an hour
+  (=HANDOFF_RATE_LIMITED=, audited =handoff_rate_limited=, serialized across
+  its helpers by a lock beside the store). The notification store applies
+  the kind filter (and the new =open_only=) before its row limit, and
+  =GET /api/v1/notifications= takes several kinds and =open=true=, so
+  handoffs are never hidden behind other notifications (=ah browser handoffs
+  list --site=, the WebUI's listing, the session's own listing). =ah inbox
+  list= lists the open handoffs after the selector's items (=browser_handoff=
+  rows and JSON objects; the inbox is Notification Routing's, as in the
+  WebUI). The WebUI handoff card shows the timings (requested and waiting,
+  taken over after, the person's time) and the day's finished handoffs with
+  their final timings and completion. Verified, with a test: a session's
+  =setInputFiles= of a host path is refused on per-run pages and durable
+  instances, and =instance info|attach|shell= are refused inside a session.
+  The fake-Electron unit-test flake's cause was measured: macOS holds the
+  first exec of a newly written executable for an assessment that queues
+  (0.22 s alone, up to 5.3 s with sixteen at once, against 0.04 s for the
+  same script through =/bin/sh -c=); the stand-ins now run through
+  =/bin/sh -c=. Closes
+  issues/2026-11-14-an-executor-launched-sessions-browser-network-ignores-the-extras-network-clamp.org
+  and
+  issues/2026-11-13-fake-electron-rpc-client-tests-time-out-waiting-for-ready-in-a-loaded-package-run.org.
+  Tests: =an_executor_launch_narrows_its_sessions_browser_network=
+  (ah-rest-server notification_session_handoff), the =browser_network=
+  ledger unit tests (ah-rest-server),
+  =an_executor_launch_narrows_its_browser_network_when_its_sandbox_has_less=
+  (ah-cli start_tests),
+  =a_sessions_handoffs_are_bounded_open_and_per_hour=,
+  =list_notifications_applies_the_kind_filter_before_the_limit=,
+  =list_notifications_open_only_skips_terminal_rows_before_the_limit=
+  (ah-notification-routing),
+  =a_sessions_handoffs_past_its_bound_are_refused_and_not_raised=,
+  =handoff_listing_applies_its_limit_after_the_kind_and_site_filters=, the
+  =inbox_cmd= unit tests, =fake_electron_runs_a_system_shell_not_a_freshly_written_file=
+  (ah-cli lib), =e2e_cli_inbox_list_shows_the_open_browser_handoffs=
+  (ah-cli inbox_list_cli),
+  =a_session_cannot_upload_host_files_or_inspect_the_hosts_instances=
+  (ah-cli browser_handoff), the timing cases of =useBrowserHandoffs.test.tsx=
+  (WebUI).
+- Decided (2026-11-14, coordinator default; confirmed by the manager
+  2026-11-15; resolves the two QUESTIONs follow-up 5 raised):
+  - A session's handoff bound is four open at once and twelve in any
+    rolling hour (=MAX_OPEN_HANDOFFS_PER_SESSION=,
+    =MAX_HANDOFFS_PER_SESSION_PER_WINDOW=).
+  - The narrowing report: the coordinator's default was to report only when
+    the launch asked for the network and its sandbox got less. The review
+    found that not fail-closed (the daemon reads the stored request, and a
+    launch whose =--allow-network= disagrees with it, such as a request
+    without a =sandbox= the launch still runs sandboxed, would leave the
+    browser the public network), so a sandboxed launch holding a session
+    token reports whenever its sandbox gives the browser no network,
+    whatever it asked for (=executor_session_must_narrow_browser_network=).
+- Decided (2026-11-14, manager; resolves the two QUESTIONs follow-up 4
+  raised):
+  - BRW-AREQ2: a session without the network gets no use of its sandbox's
+    model-endpoint allowance for its browser; that allowance covers only the
+    agent's own model traffic. Such a session drives no browser (=403=).
+  - BRW-AREQ3: local and intranet sites are allowed only through the
+    operator-set =siteModes= list in the profile's =metadata.json=, which no
+    session can write; whole-site entries are the granularity (a named site
+    on any port but the always-refused ones).
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
@@ -300,27 +726,283 @@ through it. Issue:
 
 ** AQ8: Compute purchase remedy
 :PROPERTIES:
-:status: blocked
+:status: completed
 :depends_on: AQ2 AQ4
 :complexity: medium
 :END:
 
-Serves FBAL-AREQ9. Blocked until the Fleet Balance specs (branch
-=specs/fleet-capacity-balance=) are on =agents=.
+Serves FBAL-AREQ9 (the Fleet Balance specs are on =agents= since agent-harbor#690, merge ba78580ef).
 
 *** Deliverables
-- [ ] An acquisition review's recommendation becomes a prepared order: vendor,
+- [x] An acquisition review's recommendation becomes a prepared order: vendor,
   lines, price with its source and date, delivery details from the
   organization's acquisition document, expiry; raised as an approval request
   needing spend.approve (and legal.approve for a contract or lease).
-- [ ] The order is completed by the person on a prepared surface, or by a
+- [x] The order is completed by the person on a prepared surface, or by a
   session holding the payment capability within its caps (AQ4); it is
   verified when the machine enrolls.
 
 *** Verification
 - test_name: compute_acquire_recommendation_raises_prepared_order
   description: A fixture review recommending a purchase yields one approval request with the order lines and spend.approve; a session without the payment capability cannot complete it.
-  status: pending
+  file: crates/ah-rest-server/tests/compute_orders.rs
+  status: passing 2026-11-15 (AQ8 review, on the tree merged with origin/agents 9031249d7); just test-rust-package-focused ah-rest-server -E 'binary(compute_orders) | test(/compute_orders::tests/)': 12 passed, 0 failed; mutations shown (on the earlier merge with 051abf41f) with just test-rust-package-focused ah-rest-server --test compute_orders: with the primary-category check of decide_approval_request dropped (=let mut required: Vec<RequestCategory> = vec![];=) it fails at the assertion "a person without spend.approve cannot complete it"; with the further-category check dropped (=let _ = parse_category(extra)?;= instead of pushing it) it fails at the assertion "spend.approve alone cannot complete a lease"; restored, it passes
+  falsifying_mutation: Not requiring spend.approve (or, for a lease, legal.approve) to decide the order's request makes this test fail.
 - test_name: compute_acquire_verified_by_enrollment
   description: The request completes on the person's confirmation and is marked verified when an executor matching the order enrolls.
+  file: crates/ah-rest-server/tests/compute_orders.rs
+  status: passing 2026-11-15; same run; mutations shown (same command): with the executor match made unconditional (=|| same(&expect.os, ...)= in =expectation_matches=) it fails at the assertion "a smaller machine takes no place"; with the enrollment-instant check dropped (=enrolled_since= reduced to =facts.enrolled_at.is_some()=) it fails at "a machine enrolled long before the order takes no place"; with the status and decision filters dropped (the list's =status: None=, =approved_at= ignoring the status and taking any decision) it fails at the first check that the pending order took no match, the still-pending order having taken the machine enrolled before its approval; restored, it passes
+  falsifying_mutation: Marking an order verified for an executor that does not match it, for one enrolled before the order was approved, or for an order no person approved, makes this test fail.
+- test_name: compute_order_verified_through_the_gateway
+  description: Through the real executor gateway (mTLS QUIC, SVIDs in the issuance store), an approved order takes only machines its organization enrolled after the approval; an older machine, one of unknown enrollment and a reconnection with a renewed SVID take no further place.
+  file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+  status: passing 2026-11-15; just test-rust-package-focused ah-cli --test executor_gateway_org_lease: 12 passed, 0 failed (the whole file, its hosted PostgreSQL tests included); mutation shown with -E 'test(compute_order_verified_through_the_gateway)': with the gateway handing every admitted executor =Some(Utc::now())= as its enrollment instant (every connection a new machine, as the first version's inventory check made every reconnection) it fails at the assertion "an old or unknown machine verifies nothing" (=exec-old= and =exec-unknown= matched and the order verified); restored, it passes
+  falsifying_mutation: Treating every admitted executor as newly enrolled makes this test fail.
+- test_name: hosted_gateway_verifies_its_own_organizations_compute_order_only
+  description: On a converged hosted PostgreSQL catalog, a gateway on the restricted executor-gateway login verifies organization A's approved order when A's executor (enrolled after the approval) connects, through its two SECURITY DEFINER functions; B's matching approved order stays unmatched, naming B's request under A records nothing, A's listing holds A's order only, and the gateway login holds no privilege on login_requests (its own read and update are denied).
+  file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+  status: passing 2026-11-16 (follow-up to AQ8 on =origin/agents= =48c74a51e=); just test-rust-package-focused ah-cli --test executor_gateway_org_lease: 14 passed, 0 failed (the whole file, its hosted PostgreSQL tests included); mutations shown with -E 'test(hosted_gateway_verifies_its_own_organizations_compute_order_only)': with =report_enrollment= sending a PostgreSQL gateway down the signed-store path again, as before this change (=if false && db.backend() == ...=), it fails at "org A's machine verifies org A's order on a hosted gateway" (=([], false)=), which reproduces the issue; with the recorder's =AND request.org_id = p_org_id= dropped from its locked read (the body ah-migrate converges) it fails at "org B's request named under org A records nothing" (=Some(true)=); restored, it passes
+  falsifying_mutation: A hosted gateway that does not go through its definers, or a recorder that does not bind the request to the named organization, makes this test fail.
+- test_name: hosted_recorder_counts_one_executor_once_across_concurrent_orders
+  description: Added in the review. On a converged hosted PostgreSQL catalog, the gateway login records one executor on one approved order of org A inside a transaction it holds open; a second recording of the same executor on another approved order of org A, on another connection, waits for it and then records nothing, so the machine counts on one order only. The recorder takes a transaction-scoped advisory lock keyed by the organization before its checks: its row lock covers only the order it writes, while the "no order holds the executor" check reads every order of the organization.
+  file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+  status: passing 2026-11-16 (review), in the whole-file run: just test-rust-package-focused ah-cli --test executor_gateway_org_lease: 15 passed, 0 failed; mutation shown with -E 'test(hosted_recorder_counts_one_executor_once_across_concurrent_orders)': with the advisory lock removed from the recorder's body it fails at "the second recording waits for the first organization-wide" (its log: first_recorded=true waited=false second_recorded=true, and both orders verified by exec-twice); restored, it passes
+  falsifying_mutation: A recorder that does not serialize an organization's recordings lets one executor verify two orders and makes this test fail.
+- test_name: an_executor_reports_its_size_and_verifies_a_cpu_and_memory_line
+  description: An executor whose Hello carries this host's own os probe feature reaches the gateway's inventory with its logical cores and memory (MiB), and verifies an order whose line expects this host's OS, architecture, cores and the memory it is sold with (its reported memory rounded up to the next GiB); an earlier order for twice the cores takes no place.
+  file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+  status: passing 2026-11-16; same run (on this host the probe reported 32 cores and 128565 MiB, and the stored os.linux feature carried both); mutation shown with -E 'test(an_executor_reports_its_size_and_verifies_a_cpu_and_memory_line)': with =ExecutorFacts::from_hello= ignoring the feature's =cpu_cores= and =memory_mib= (=.filter(|_| false)=) it fails at "a machine of the line's size verifies the order" (=([], false)=); restored, it passes
+  falsifying_mutation: Not reading the size an executor reports in its os feature makes this test fail.
+- test_name: a_real_shaped_executor_matches_a_cpu_and_memory_line
+  description: Facts built from the os feature as the probe reports it (a 64-core server reporting 257672 MiB, a laptop reporting 15663 MiB) match a line for their size, not one for more cores or more memory; a 240 GiB machine does not match a 256 GiB line; a cpu resource takes precedence and a zero is no size.
+  file: crates/ah-rest-server/src/compute_orders.rs
+  status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'binary(compute_orders) | test(/compute_orders::tests/) | binary(hosted_rls_boot) | binary(approval_requests)': 57 passed, 0 failed (10 unit tests of compute_orders.rs, 3 of binary(compute_orders), 10 of binary(approval_requests), 34 of binary(hosted_rls_boot)); mutation shown with --lib -E 'test(/compute_orders::tests/)': with the memory allowance removed (=100 - 0 * MEMORY_RESERVE_ALLOWANCE_PERCENT=) it fails at =expectation_matches(&line(64, 256), &server)=; restored, it passes
+  falsifying_mutation: Comparing a machine's reported memory with the line's GiB exactly makes this test fail.
+- test_name: reports_the_host_size
+  description: The os probe reports the host's logical CPUs and total memory as JSON numbers; on Linux they equal the processors of /proc/cpuinfo and MemTotal of /proc/meminfo in MiB.
+  file: crates/ah-executor-features/src/probes/os.rs
+  status: passing 2026-11-16; just test-rust-package-focused ah-executor-features: see the package run below; mutation shown with the same command: with the probe reporting no size (=HostSize::default()= in place of =HostSize::read()=) it fails (53 run, 52 passed, 1 failed: this test); restored, it passes
+  falsifying_mutation: A probe that does not report the host's cores and memory makes this test fail.
+- test_name: hosted_server_refuses_drifted_executor_gateway_control_plane
+  description: Extended for this change: EXECUTE on either compute-order definer for PUBLIC or the request role, or none for the gateway, a schema-owner UPDATE of another login_requests column, or the owner's update policy dropped, each refuses the real hosted boot naming what drifted; the reverted catalog boots.
+  file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+  status: passing 2026-11-15, in the ah-rest-server run above (and every other test of binary(hosted_rls_boot), whose boots now check the owner's policies and privileges on login_requests and the two definers); mutation shown in the review with just test-rust-package-focused ah-rest-server -E 'test(hosted_server_refuses_drifted_executor_gateway_control_plane)': with the boot check's inspection of the match recorder dropped (=validate_real_hosted_executor_gateway_control_plane= returning after the listing's) it fails at the drift "GRANT EXECUTE ON FUNCTION public.compute_order_record_enrollment(text, text, bigint, integer, text) TO <request role>" must refuse startup; restored, it passes
+  falsifying_mutation: A boot posture check that does not inspect the compute-order definers or the owner's access to login_requests makes this test fail.
+
+Also run and passing for the follow-up (2026-11-15/16, not named above):
+=just test-rust-package-focused ah-executor-features=: 53 passed (the os
+probe's =an_unreadable_size_is_not_reported= among them);
+=just test-rust-package-focused ah-migrate=: 7 passed;
+=just test-rust-package-focused ah-local-db --lib=: 555 passed.
+=cargo clippy --locked -p ah-local-db -p ah-migrate -p ah-rest-server -p ah-executor-features -p ah-cli --all-targets -- -D warnings=:
+clean. =prek run --files <every changed file>= in the dev shell: clippy
+(the whole workspace, =--all-features=), cspell, the Markdown and milestone
+linters, cargo-sort, taplo and the SPDX check passed; prettier and rustfmt
+reformatted and passed on the re-run.
+
+Review (2026-11-16), re-run on the reviewed tree (the recorder's
+organization lock and the =min_memory_gib= note added):
+=just test-rust-package-focused ah-cli --test executor_gateway_org_lease=:
+15 passed; =just test-rust-package-focused ah-rest-server -E
+'binary(compute_orders) | test(/compute_orders::tests/) |
+binary(hosted_rls_boot) | binary(approval_requests)'=: 57 passed;
+=ah-executor-features=: 53 passed; =ah-migrate=: 7 passed; =ah-local-db
+--lib=: 555 passed. Mutations re-shown: the recorder without its
+organization check (both its locked read and its UPDATE) fails
+=hosted_gateway_verifies_its_own_organizations_compute_order_only= at "org
+B's request named under org A records nothing" (=Some(true)=);
+=from_hello= ignoring the os feature's size fails
+=an_executor_reports_its_size_and_verifies_a_cpu_and_memory_line= (=([],
+false)=) and =a_real_shaped_executor_matches_a_cpu_and_memory_line=
+(=(None, None)=); the boot check without the recorder's inspection fails
+=hosted_server_refuses_drifted_executor_gateway_control_plane=. =cargo
+clippy --locked= (the five crates and =ah-rest-api-contract=,
+=--all-targets -- -D warnings=) and =prek run --files= on every changed file
+passed.
+
+Also run and passing 2026-11-15 (not named above):
+- =compute_order_needs_the_organizations_acquisition_document= (no document:
+  refused and nothing raised; a document without hosting details refuses a
+  colocation; a spend-only order may complete on its confirmation page, a
+  lease may not and nothing is raised; a price dated in the future is
+  refused) and the nine unit tests of =crates/ah-rest-server/src/compute_orders.rs=,
+  in the run above. Mutation shown: with the legal.approve refusal of
+  =order_surface= dropped (=if false {=) it fails at the lease-with-confirmation-page refusal;
+  restored, it passes.
+- =first_issuance_is_the_earliest_row_of_that_tenant_and_vm= in
+  =crates/ah-local-db/src/enrollment.rs=:
+  =just test-rust-package-focused ah-local-db --lib first_issuance=, 1 passed.
+- Regression, 2026-11-15, on the tree merged with =origin/agents= =9031249d7=:
+  =just test-rust-package-focused ah-rest-server -E 'binary(compute_orders) | test(/compute_orders::tests/) | binary(approval_requests) | binary(email_first_message) | binary(domain_approvals) | binary(/^login_/) | binary(inbound_login_replicas) | binary(approval_surfaces)'=:
+  54 run, 50 passed, 4 failed, the 4 of =binary(approval_surfaces)= (below).
+  Earlier runs of the same set found two tests of this change's making:
+  =granted_step_waits_cancel_window= and
+  =email_new_address_hard_bounce_suppresses_resend= overflowed their test
+  thread's stack (both pass on clean =051abf41f=); the order now sits boxed
+  in the approval document and the raising wrappers box their bodies, and
+  both pass. =just test-rust-package-focused ah-cli -E 'binary(executor_gateway_org_lease) | test(/access_point/)'=:
+  91 passed. Re-run after rebasing onto =origin/agents= =6495092=:
+  =binary(compute_orders) | test(/compute_orders::tests/) | binary(approval_requests) | binary(email_first_message)=
+  30 passed; =binary(executor_gateway_org_lease)= 12 passed.
+- =just test-rust-package-focused ah-rest-api-contract=, on the final tree
+  (rebased onto =a517fe4a8=): 402 run, 402 passed, the OpenAPI golden
+  carrying this change's schemas. (Before =agents= fixed the spend-warning
+  goldens in =27251ea96e= and =a32fe05f1=, 8 tests failed there, on clean
+  =051abf41f= as with this change.)
+- Not passing here, and not caused by this change (reproduced on clean
+  =origin/agents= =051abf41f=, 2026-11-15): =just test-rust-package
+  ah-approval-surface= 27 run, 19 passed, 8 failed, all in
+  =guard_real_chromium=; =binary(approval_surfaces)= 4 of 4 fail:
+  =issues/2026-11-14-the-real-chromium-approval-surface-tests-find-no-elements-on-the-fixture-page-on-home-pc.org=.
+- =nix develop -c prek run --files <every changed and new file>=,
+  2026-11-15: clippy (touched packages and their dependents), cspell, the
+  milestone and Markdown linters, prettier and the SPDX check passed;
+  rustfmt reformatted and passed on the re-run.
+
+*** Notes
+- The recommendation is =AcquisitionRecommendation=
+  (=crates/ah-rest-api-contract/src/compute_orders.rs=): review id, buy,
+  colocate or lease, the vendor (name and site), the currency and the lines,
+  each with a quantity, a unit price, its source and the date it was read,
+  and, for a line that adds a machine, what an enrolling executor must report
+  (=expect=: os, arch, minimum cores and memory). The Fleet Balance specs give
+  a review's output as a written recommendation, not a structure, and no
+  acquisition-review code exists yet, so this is the contract that output is
+  fed through: =POST /api/v1/compute-orders= builds the order and raises the
+  request; =GET /api/v1/compute-orders/{id}= returns the order, its request
+  and its verification.
+- The order is an approval request of step kind =payment= for the order's
+  total to the vendor (counterparty and site), category =spend.approve=, so
+  AQ2's grant check, its capability grants (the =pay= capability's caps and
+  payees), AQ4's prepared surface (=checkoutUrl=, =paymentMethod=) and the
+  decision route serve it unchanged. The WebUI approval card renders it as
+  any approval request: lines, prices with source and date, delivery or
+  hosting details, the categories it needs and the expiry are step details
+  (=webui/shared/src/components/task-details/cards/ApprovalRequestCard.tsx=
+  lists =step.details=, the evidence, the amount, the category and the
+  expiry). A contract, a lease or a colocation (or a purchase flagged
+  =contract=) also carries =alsoRequires: [legal.approve]=: the decider must
+  hold every required category, and such a request is never covered by a
+  capability grant, so a person decides it (QUESTION in the AQ8 review
+  report: FBAL-AREQ9 lets a session holding the payment capability complete
+  an order, and APR-AREQ4 grants one capability per kind of step, with =sign=
+  for a contract; whether =pay= and =sign= together cover a lease is not
+  said, so this stays the stricter reading).
+- Completion: the person's confirmation on the decision route, a session's
+  payment grant within its caps, or, for an order needing =spend.approve=
+  alone that names =confirmationUrl= (with =checkoutUrl=), AQ4's verified
+  confirmation page (=page_url_starts_with=, Compute-Remedies.md § 7). An
+  order that also needs =legal.approve= cannot name one: reaching a page is no
+  person's =legal.approve=.
+- Delivery or hosting details come from the organization's acquisition
+  document, read by the server (=ServerConfig.compute_acquisition_guide=,
+  standing for =fleet.compute-acquisition.guide-path=): its =Delivery details=
+  and =Hosting details= sections of =- Label: value= bullets, documented in
+  =ah-lib/guides/Acquiring-Compute.md=. The recommendation has no field for
+  them, so an agent paying under a grant cannot choose where a machine goes.
+  Without a document, or without the section the kind needs, no order is
+  prepared and the answer says what to add.
+- Verification: the executor gateway (=ah-cli= =access_point.rs=, after the
+  HelloAck) reports every executor it admits to
+  =compute_orders::report_enrollment=, with the instant its organization first
+  issued it an SVID (=IssuedSvidStore::first_issued_at_for_tenant_and_vm=,
+  looked up from the serial the connection presented). Only an approved order
+  (a person's decision or a grant's) takes a match, and only from a machine
+  enrolled no earlier than the approval's second; an executor counts for one
+  line of one order, once; an order is verified when every machine line has
+  its quantity. It is not a route, so no caller can claim a machine enrolled.
+  The first version of this change took "the organization has no feature
+  inventory of the executor" as "newly enrolled"; the gateway clears that
+  inventory on every disconnect, so any matching machine that reconnected
+  after an approval would have verified it. The AQ8 review replaced it with
+  the issuance instant and added the gateway test above.
+- What an enrolling executor reports: the =os= probe of
+  =ah-executor-features= (=crates/ah-executor-features/src/probes/os.rs=)
+  adds the host's logical CPUs (=cpu_cores=) and total memory in MiB
+  (=memory_mib=), read through =sysinfo= (=/proc= on Linux, =sysctl= on
+  macOS, =GlobalMemoryStatusEx= on Windows), to the =os.*= feature's family
+  and architecture. The enrollment pool sends that feature in its =Hello=
+  already; =ah agent enroll= (=crates/ah-cli/src/agent/enroll.rs=) now sends
+  it too. =ExecutorFacts::from_hello= reads them (a =cpu= or =memory_mib=
+  resource takes precedence). A line names the memory a machine is sold
+  with and the OS reports a few percent less, so a machine matches a
+  line's =minMemoryGib= when it reports at least 94% of it
+  (=MEMORY_RESERVE_ALLOWANCE_PERCENT=; a 240 GiB machine does not match a
+  256 GiB line). Not specified in Compute-Remedies.md; chosen here, and
+  stated on =ExecutorExpectation.min_memory_gib=
+  (=crates/ah-rest-api-contract/src/compute_orders.rs=). The guide
+  =ah-lib/guides/Acquiring-Compute.md= does not describe matching.
+- Hosted PostgreSQL: the gateway runs on the dedicated executor-gateway
+  login, which cannot sign an organization context and holds nothing on
+  =login_requests=, so =report_enrollment= goes through two SECURITY DEFINER
+  functions executable by that login alone (=ah_local_db= =executor_gateways.rs=,
+  converged by =ah-migrate=, checked at hosted boot by =dependencies.rs=):
+  =compute_orders_for_enrollment(p_org_id)= lists the SVID-proven
+  organization's approved orders (request id, approval instant, order only)
+  and =compute_order_record_enrollment(...)= records one executor on one line
+  of one of them, re-checking on the locked row that the order is that
+  organization's, approved and unverified, that the line names a machine
+  and still wants one and that no order of the organization holds the
+  executor, and writing only the order's =verification=; it first takes a
+  transaction-scoped advisory lock keyed by the organization, so one machine
+  recorded concurrently on two orders counts on one (added in the review,
+  shown by =hosted_recorder_counts_one_executor_once_across_concurrent_orders=).
+  Their owner reads
+  =login_requests= through an owner-only SELECT policy and updates the
+  =approval= column alone through an owner-only UPDATE policy
+  (Hosted-Tenant-Isolation.md, security definer resolvers). Before this
+  change the hosted path went through =LoginRequestStore=, whose
+  =Database::begin_tenant_tx= refuses on PostgreSQL without an
+  org-context provider, which the gateway's database never has (read from
+  =crates/ah-local-db/src/connection.rs=; the hosted test below shows the
+  order left unverified with that path restored).
+- Limits. (1) The compute-order routes have no OpenAPI path entry (the approval routes
+  have none either) and no JS client wrapper:
+  =issues/2026-11-14-compute-order-routes-have-no-openapi-paths-and-no-js-client-wrapper.org=.
+  (2) The surface-driven completion (the person on the prepared page, the
+  vault fill under a grant) is AQ4's: its real-Chromium tests do not pass on this host, on a clean
+  =origin/agents= tree too (reproduced 2026-11-15:
+  =ah-approval-surface= 8 of 27 and =binary(approval_surfaces)= 4 of 4 fail
+  there as here), so AQ4's verification of them is not re-confirmed by AQ8:
+  =issues/2026-11-14-the-real-chromium-approval-surface-tests-find-no-elements-on-the-fixture-page-on-home-pc.org=.
+
+** AQ9: Only the person decides a request or drives its surface
+:PROPERTIES:
+:status: planned
+:depends_on: AQ2 AQ4
+:complexity: large
+:END:
+
+Serves APR-AREQ6 (operator, 2026-11-14). Closes
+=issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org=
+and
+=issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=.
+Must land before any session is granted the payment capability.
+
+*** Deliverables
+- [ ] A person credential, confirmed by the OS (Touch ID / Windows Hello /
+  the user's password through the platform's authentication API), bound to
+  one request, held where an agent's sandbox cannot read it; required by the
+  approval decision route, the surface handle and heartbeat routes, and the
+  request-scoped noVNC proxy, also on a local server with REST authentication
+  off.
+- [ ] The surface browser is a child of the server-side driver and driven over
+  =--remote-debugging-pipe=; no debugging port, no =DevToolsActivePort= file
+  readable by the agent's user.
+- [ ] Granting the payment capability is refused on a deployment that does
+  not meet APR-AREQ6, with a message naming it.
+
+*** Verification
+- test_name: approval_decision_refused_without_person_credential_on_local_server
+  description: On a local server with REST authentication off, a decision call from a process of the same user without the person credential is refused and audited; with it, it succeeds.
   status: pending
+- test_name: novnc_proxy_refuses_agent_for_approval_surface
+  description: The request-scoped noVNC proxy refuses a connection without the person credential bound to that request.
+  status: pending
+- test_name: approval_surface_browser_has_no_debugging_port
+  description: The surface browser's command line has --remote-debugging-pipe and no --remote-debugging-port, and no DevToolsActivePort file exists in its profile.
+  status: pending
+- test_name: payment_capability_refused_without_aprareq6
+  description: Granting the payment capability on a deployment without the person credential is refused with a message naming APR-AREQ6.
+  status: pending
+

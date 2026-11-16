@@ -19,6 +19,8 @@
 //!   per-session request logs.
 //! - [`health`]: account health, when `401`s mark an account unhealthy
 //!   (decision Q95).
+//! - [`recheck`]: the re-check of an account its organization refuses, until
+//!   its access returns (RLP-AREQ7).
 //! - [`selection`]: proxy-side account selection, the limit book and the
 //!   selection settings (`specs/Remote-LLM-Proxy-Account-Selection.md`).
 //! - [`path_policy`]: the requests of an injected host that may carry the
@@ -48,8 +50,10 @@ pub mod custody;
 pub mod fd_limit;
 pub mod health;
 pub mod injection;
+pub mod loss_metrics;
 pub mod observability;
 pub mod path_policy;
+pub(crate) mod recheck;
 pub mod relay;
 pub mod relay_dial;
 pub mod relay_log;

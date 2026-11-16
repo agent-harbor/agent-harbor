@@ -215,20 +215,23 @@ impl CodexSessionStore {
 
 /// The copy-pasteable POSIX shell command that resumes `thread_id` in Codex:
 /// `cd '<cwd>' && codex resume <thread-id>`, followed by the quoted `prompt`
-/// when one is given.
-pub fn codex_resume_command(cwd: &Path, thread_id: &str, prompt: Option<&str>) -> String {
-    let mut command = format!(
-        "cd {} && codex resume {}",
-        crate::claude_code::session_store::posix_single_quote(&cwd.to_string_lossy()),
-        shell_words::quote(thread_id)
-    );
-    if let Some(prompt) = prompt {
-        command.push(' ');
-        command.push_str(&crate::claude_code::session_store::posix_single_quote(
-            prompt,
-        ));
-    }
-    command
+/// when one is given; the registry's direct resume
+/// ([`crate::claude_code::session_store::resume_display_command`]).
+///
+/// # Errors
+///
+/// The registry's recipe refuses the thread id or the prompt.
+pub fn codex_resume_command(
+    cwd: &Path,
+    thread_id: &str,
+    prompt: Option<&str>,
+) -> Result<String, String> {
+    crate::claude_code::session_store::resume_display_command(
+        ah_domain_types::AgentSoftware::Codex,
+        cwd,
+        thread_id,
+        prompt,
+    )
 }
 
 #[cfg(test)]
@@ -293,7 +296,8 @@ mod tests {
     #[serial_test::parallel(env)]
     fn resume_command_quotes_the_directory_and_prompt() {
         assert_eq!(
-            codex_resume_command(Path::new("/w/it's"), THREAD, Some("go on")),
+            codex_resume_command(Path::new("/w/it's"), THREAD, Some("go on"))
+                .expect("a thread id renders"),
             format!("cd '/w/it'\\''s' && codex resume {THREAD} 'go on'")
         );
     }

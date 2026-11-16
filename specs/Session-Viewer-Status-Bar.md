@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
 status: Approved (operator, 2026-11-05)
-last_updated: 2026-11-12
+last_updated: 2026-11-15
 ---
 
 # Session Viewer Status Bar
@@ -9,8 +9,8 @@ last_updated: 2026-11-12
 The status bar is the one-row strip at the bottom of the session viewer. This
 spec is its single source: which segments it shows in which view and when,
 their labels, colors and places, what each click target and key opens, how the
-row degrades when narrow, which overlays replace it, and the popups its
-segments open.
+row degrades when narrow, which overlays replace it, the row leader mode
+shows, and the popups its segments and that row open.
 
 It defines no data. What each figure means is defined by the spec that owns
 the data, linked from each segment:
@@ -24,6 +24,7 @@ the data, linked from each segment:
 | Runway to rotation                                       | [Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)                                                                                             |
 | Inbox count                                              | [Agent-Activity-TUI-PRD.md § Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                      |
 | Relay notices                                            | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                                                               |
+| A hub's Agent Harbor version                             | [REST-Service/API.md § Health and Version](REST-Service/API.md#health-and-version)                                                                                        |
 
 The leader key, its followers and the command palette are specified in
 [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder);
@@ -53,7 +54,9 @@ stays put across a runtime UI switch
 
 ## Authoritative requirements
 
-Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05.
+Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05
+(SVSB-AREQ1 to SVSB-AREQ10), and of 2026-11-15, approved 2026-11-15
+(SVSB-AREQ11, SVSB-AREQ12).
 
 <a id="svsb-areq1"></a>
 
@@ -70,7 +73,7 @@ recorded`.
 
 ### SVSB-AREQ2: No scroll position in the row
 
-The row shows no scroll position (formerly `42/61 ↕`) in any view. _Why_: it
+The row shows no scroll position (such as `42/61 ↕`) in any view. _Why_: it
 carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
 
 <a id="svsb-areq3"></a>
@@ -79,7 +82,7 @@ carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
 
 The context figure reads `N% ctx` and is shown whenever a usage source is
 attached, including the native live recorder of a session launched through
-the remote LLM proxy. Clicking it, or the leader followed by its key in the
+the remote LLM proxy. Clicking it, or the leader followed by `c` in the
 native live recorder, opens the [context breakdown](#context-breakdown).
 _Why_: the long label wasted width and the figure was not explorable.
 _Observed_: a remote-proxy Claude Code session shows a nonzero `N% ctx` that
@@ -102,18 +105,20 @@ session events (`llm_usage`, bridged into the core session event
 A view with no records (a recording made before the recorder wrote them, a
 structured-only ACP session, which runs outside the recorder) shows no
 segment. The `.ahr` replay viewer, which is not a switchable view, opens the
-same popup from its row's `N% ctx` cells and from `keys:toggle-context-sidebar`
-(`F2`, a bare key there), and closes it on `Esc` or a click outside.
+same popup from its row's `N% ctx` cells, and closes it on `Esc` or a click
+outside.
 `ah session attach` draws its own one-line
 chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
-row; its `Ctrl+^ F4` opens the AH TUI.
+row; its leader followed by `t` or `F4` opens the AH TUI.
 
-The follower is `keys:toggle-context-sidebar` (`F2`), the binding that
-Agent-Activity-TUI-PRD.md § Context Sidebar gives the same content, pending
-the operator's confirmation
-(issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
-The command palette lists it as "Show the context breakdown". A click on the
-segment opens the popup in either view of the live recorder.
+The follower is `c` (`keys:show-context-breakdown`, ah-agent-record.md
+§6.0.5 LRK-AREQ2), in either view of the live recorder. `F2`
+(`keys:toggle-context-sidebar`) is the Agent Activity view's own key for its
+context sidebar (Agent-Activity-TUI-PRD.md § Context Sidebar), which shows the
+same content; it opens no popup in the native view, the post-record viewer or
+the replay viewer. The command palette lists the popup as "Show the context
+breakdown" (`Ctrl+6 c`). A click on the segment opens the popup in either view
+of the live recorder.
 
 <a id="svsb-areq4"></a>
 
@@ -130,11 +135,18 @@ native live row contains no `Switch to AH TUI`.
 
 ### SVSB-AREQ5: The row's gutter matches the agent's
 
-The blank columns at both ends of the row equal the inset the session's
-third-party agent uses for its own rows ([gutter table](#gutters)). _Why_: the
-row should line up with the agent's own footer. _Observed_: in a Claude Code
-session the row's first glyph is in the same column as Claude Code's
-`⏵⏵ bypass permissions` line.
+In the native views the blank columns at the two ends of the row are measured
+from the session's third-party agent's own screen: the left gutter is the
+inset of the agent's bottom-most text row, and the right gutter is that row's
+right inset when the row reaches the right side and the left gutter otherwise
+([Gutters](#gutters) gives the rules). The row keeps the gutter table's inset
+until a gutter has been measured, and `tui.status-bar.gutter`
+([Configuration](#configuration)) can set the gutter instead. _Why_: the row
+should line up with the agent's own footer, whatever agent it is. _Observed_:
+in a Claude Code session the row's first glyph is in the same column as
+Claude Code's `⏵⏵ bypass permissions` line; in an agy session it is in the
+first column, where agy's `? for shortcuts` footer starts. _Amended 2026-11-12 (approved by the operator 2026-11-12;
+the measurement rules are the manager's design, delegated)._
 
 <a id="svsb-areq6"></a>
 
@@ -205,22 +217,69 @@ what it is costing now. _Observed_: in a busy session the rate rises, in an
 idle one it falls toward `$0.00/h`, and toggling the checkbox switches both
 figures.
 
+<a id="svsb-areq11"></a>
+
+### SVSB-AREQ11: Every status-row popup is the one shared popup
+
+Approved by the operator 2026-11-15.
+
+Every popup that the status row or its leader-mode row opens is drawn and
+driven by one shared status-row popup in `ah-tui`: the context breakdown, the
+cost popup, the account popup, the version popup, a contributed widget's
+panel popup, and every popup added later. The shared popup owns the frame
+(border, title, padding), the placement (anchored to the item that opens it
+and clamped to the screen), closing (`Esc` or a click outside), the focus,
+keyboard scrolling of content longer than the popup, and redrawing on resize.
+Each popup supplies only its content.
+[The shared status-row popup](#the-shared-status-row-popup) gives the rules.
+_Why_: the popups must behave the same way, and one abstraction is what keeps
+them the same. _Observed_: the context breakdown and the cost popup have the
+same frame, open above their segments by the same rule, scroll with the same
+keys and close on `Esc` and on a click outside, and one test of that
+behaviour passes against every popup.
+
+<a id="svsb-areq12"></a>
+
+### SVSB-AREQ12: The Agent Harbor version in the leader-mode row, and the version popup
+
+Approved by the operator 2026-11-15.
+
+While leader mode is active, the rightmost item of the leader-mode row is the
+Agent Harbor version (`Agent Harbor 0.6.17`), flush with the row's right end.
+When the row is short of space it is the last item to give way, by the rule
+in [The version item](#the-version-item). A click on it opens the
+[version popup](#version-popup), which lists the local Agent Harbor version,
+then each hub this machine is connected to with its Agent Harbor version,
+then the agentic software the session runs under with its versions. Every
+value comes from a real source, and one that cannot be found reads `unknown`,
+never a guess. `Esc` or a click outside closes the popup (SVSB-AREQ11). This
+applies in the session viewer and in the replay viewer, and the leader opens
+the same row in both. The replay viewer has no leader
+([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
+so how it reaches the row is [open question 3](#open-questions). _Why_: the
+operator needs to see which builds a session involves, in the row that lists
+the commands. _Observed_: in leader mode the row ends in
+`Agent Harbor <version>`; a click on it shows the local version, each
+connected hub's version as the hub's `GET /api/v1/version` answers it, and
+the agent CLI's version as the session recorded it.
+
 ## Segments
 
-| Segment           | Full label                          | Compact label                           | Shown when                                                                     | Click / key                                                       | Meaning                                                                                                       |
-| ----------------- | ----------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Relay notice      | `⚠ <notice>`                       | clipped at its end                      | the relay is degraded, or a moment jump lands past the scrollback              | none                                                              | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                   |
-| Inbox             | `‹ N ›`                             | same                                    | an inbox source is attached (LRK-AREQ7)                                        | `‹` / `›` click; `keys:inbox-prev` / `keys:inbox-next`, no leader | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
-| Halts             | `⛨ N halts prevented`               | `⛨ N`                                   | always                                                                         | opens the Session Analytics session view                          | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
-| Changes           | `◳ N changes recorded · S MB`       | `◳ N · S MB`, then `◳ N`                | snapshots enabled (SVSB-AREQ1)                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`    | [Session-Analytics.md](Session-Analytics.md)                                                                  |
-| Cost              | `$12.34` / `~$12.34`                | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                               | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
-| Spending rate     | `$4.20/h` / `~$4.20/h`              | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                               | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
-| Runway            | `⟳ 1h40m` / `⟳ resets 2h`           | same                                    | the account has window observations                                            | opens the [account popup](#account-popup)                         | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                          |
-| Shared            | `shared · N`                        | same                                    | a share of the session is active                                               | opens the Share popup                                             | [Session-Sharing.md](Session-Sharing.md)                                                                      |
-| Context           | `N% ctx`                            | same                                    | a usage source is attached                                                     | opens the [context breakdown](#context-breakdown)                 | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                    |
-| Switch affordance | `<key> Switch to <destination> TUI` | `<destination> TUI`                     | the session has a native view, except in the native live recorder (SVSB-AREQ4) | flips views                                                       | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
-| ACP label         | `<agent> (ACP)`                     | same                                    | a structured-only ACP session                                                  | none (passive)                                                    | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
-| Leader caption    | `<leader> to execute AH commands`   | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5)                                               | enters leader mode                                                | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
+| Segment           | Full label                          | Compact label                           | Shown when                                                                     | Click / key                                                          | Meaning                                                                                                       |
+| ----------------- | ----------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Relay notice      | `⚠ <notice>`                       | clipped at its end                      | the relay is degraded, or a moment jump lands past the scrollback              | none                                                                 | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                   |
+| Inbox             | `‹ N ›`                             | same                                    | an inbox source is attached (LRK-AREQ7)                                        | `‹` / `›` click; `keys:inbox-prev` / `keys:inbox-next`, no leader    | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
+| Halts             | `⛨ N halts prevented`               | `⛨ N`                                   | always                                                                         | opens the Session Analytics session view                             | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
+| Changes           | `◳ N changes recorded · S MB`       | `◳ N · S MB`, then `◳ N`                | snapshots enabled (SVSB-AREQ1)                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`       | [Session-Analytics.md](Session-Analytics.md)                                                                  |
+| Cost              | `$12.34` / `~$12.34`                | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
+| Spending rate     | `$4.20/h` / `~$4.20/h`              | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
+| Runway            | `⟳ 1h40m` / `⟳ resets 2h`           | same                                    | the account has window observations                                            | opens the [account popup](#account-popup)                            | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                          |
+| Shared            | `shared · N`                        | same                                    | a share of the session is active                                               | opens the Share popup                                                | [Session-Sharing.md](Session-Sharing.md)                                                                      |
+| Context           | `N% ctx`                            | same                                    | a usage source is attached                                                     | opens the [context breakdown](#context-breakdown)                    | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                    |
+| Switch affordance | `<key> Switch to <destination> TUI` | `<destination> TUI`                     | the session has a native view, except in the native live recorder (SVSB-AREQ4) | flips views                                                          | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
+| ACP label         | `<agent> (ACP)`                     | same                                    | a structured-only ACP session                                                  | none (passive)                                                       | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
+| Leader caption    | `<leader> to execute AH commands`   | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5)                                               | enters leader mode                                                   | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
+| Version           | `Agent Harbor <version>`            | `<version>`                             | leader mode is active (SVSB-AREQ12): the leader-mode row's right end           | opens the [version popup](#version-popup); `keys:show-version-popup` | [The version item](#the-version-item)                                                                         |
 
 Label details:
 
@@ -241,6 +300,9 @@ Label details:
   rotation point; `⟳ resets <duration>` when the window resets first.
 - **Leader caption.** `<leader>` is the key the operator types: `Ctrl+6`, or
   `Ctrl+Shift+6` in hosts that deliver only the shifted form (LRK-AREQ2).
+- **Version.** It is an item of the leader-mode row, not of the ordinary row,
+  and not a template widget; `<version>` is defined in
+  [The version item](#the-version-item).
 - **Tool-execution followers.** The followers listing of
   [ah-agent-record.md § Tool execution followers](ah-agent-record.md) has no
   segment yet; its place is an [open question](#open-questions).
@@ -283,15 +345,63 @@ Agent Activity view:
 
 ### Gutters
 
-The row keeps a gutter of blank columns at both ends, equal to the inset the
-session's agent uses for its own rows (SVSB-AREQ5). One table maps agent type
-to inset; an agent not in it gets 1. The Agent Activity view and structured
-sessions use 1.
+The native views' row keeps a gutter of blank columns at each end, measured
+from the third-party agent's own screen (SVSB-AREQ5). The Agent Activity view
+and structured sessions use 1 at both ends.
+
+The measurement looks at the agent's screen only, the grid its output is drawn
+in, never at Agent Harbor's own rows:
+
+- **Blank cell.** A cell is blank when it shows no glyph (it is empty or holds
+  a space) and paints no background of its own (the default background, not
+  inverse video). A space on a colored background is a visible bar and is not
+  blank.
+- **Rule row.** A row whose non-blank cells all hold rule characters is a
+  separator, not text: the Box Drawing block (U+2500–U+257F, such as the `─`
+  rules Claude Code and agy draw around their prompts, `━ ═ ╭ ╯ │`), the Block
+  Elements block (U+2580–U+259F, such as opencode's `▀▀▀` edge under its
+  composer) and the ASCII `-`, `_` and `=` (Codex's non-interactive
+  `--------` rows).
+- **Measured row.** The bottom-most row of the screen that has a non-blank
+  cell and is not a rule row.
+- **Wide characters.** A two-column character covers its cell and the next;
+  the row's last non-blank column is the second of them.
+- **Left and right.** The left gutter is the number of blank cells before the
+  measured row's first non-blank cell. The right gutter is the number of blank
+  cells after its last non-blank cell **only when the row reaches the right
+  side**: when that number is at most the left gutter (right-aligned text, or
+  a full-width frame). Otherwise the right gutter mirrors the left: a
+  left-aligned short row says nothing about the right margin.
+- **Bound.** A gutter is 0 to 4 columns. A row whose first non-blank cell is
+  more than 4 cells in does not reach the left side either, and its left
+  gutter mirrors the right one: a right-aligned row (agy's model name alone
+  at the bottom while a draft is typed, grok's `Logged in with API key`) says
+  nothing about the left margin. A row that reaches neither side (centered
+  text) measures nothing.
+- **When.** The screen is measured on each full redraw, at the frame boundary
+  that starts it (cursor home `CSI H`, `CSI 1;1H`, or the start of a
+  synchronized update `CSI ? 2026 h`, where the screen holds the finished
+  previous frame), and on each resize of the agent's terminal. A screen that
+  measures nothing is not a measurement.
+- **No flicker.** The applied gutter changes only when the same new value has
+  been measured twice in a row.
+- **Fallback.** Until a value has been measured twice in a row, the row uses
+  the gutter table's inset at both ends:
 
 | Agent       | Inset |
 | ----------- | ----- |
 | Claude Code | 2     |
 | any other   | 1     |
+
+What the agents measure (their captured screens, 120 columns): Claude Code
+2 at both ends (`⏵⏵ … (shift+tab to cycle)`), agy 0 at both ends
+(`? for shortcuts` in the first column; in agy 1.3.5 followed by the model,
+right-aligned to the edge), Codex 2 at both ends when idle
+(`← for agents · ? for shortcuts`) and 2 at the left and 1 at the right after
+a turn, when the footer ends in a right-aligned `⚠ 1 warning  f2 to view`.
+
+`tui.status-bar.gutter` ([Configuration](#configuration)) sets the native
+views' gutter instead of measuring it; the Agent Activity view keeps 1.
 
 ### When the row is too narrow
 
@@ -314,23 +424,77 @@ up whole segments, in this order:
 
 `tui.status-bar.drop-order` ([Configuration](#configuration)) replaces steps
 6 to 12 with the user's own order of widget names; a widget it does not list
-drops before every listed one.
+drops before every listed one. The unlisted widgets of steps 6 to 12 drop in
+the default order; a listed contributed widget takes its shorter forms before
+it drops, like in step 6; and a listed widget outside steps 6 to 12 (the
+leader caption, say) drops at its place in the list.
 
 A row too narrow for the short forms with no indicator at all gives up the
 switch affordance, then the inbox segment, then the leader caption, and the
 rest lays out in the room left. The relay notice has priority over every
 other segment: on a row too narrow for both it keeps the whole row, clipped at
 its end. At 120 columns, with the inbox segment absent, every segment is shown
-(the leader caption may take its short form).
+(the leader caption may take its short form). The leader-mode row narrows by
+its own rule ([The version item](#the-version-item)).
 
 ## Leader mode
 
-While leader mode is active (LRK-AREQ3) the native live recorder's row lists
-the most prominent followers instead of its segments, in this order and cut
-from the right to fit, each with its resolved key: `? All commands`,
-`<toggle> Switch to AH TUI`, `<close> Close session`, `<view-switcher> Views`,
-`PgUp/PgDn Scroll`, `Esc Cancel`. Leaving leader mode restores the ordinary
-row.
+While leader mode is active (LRK-AREQ3) the native live recorder's row is the
+**leader-mode row**: it lists the most prominent followers instead of its
+segments, from the left gutter, in this order, each with its resolved key:
+`h All commands`, `t Switch to AH TUI`, `c Context`, `$ Cost`, `a Account`
+(while the account popup is offered), `<close> Close session`,
+`<view-switcher> Views`, `PgUp/PgDn Scroll`, `Esc Cancel`, separated by three
+blank columns. At its right end is the [version item](#the-version-item)
+(SVSB-AREQ12). A command is named by its mnemonic follower where it has one
+(ah-agent-record.md §6.0.5 LRK-AREQ2), by its own key otherwise. Leaving
+leader mode restores the ordinary row. The leader-mode row is not a template
+(SVSB-AREQ8): no configuration omits or moves its items. In the live
+recorder's Agent Activity view leader mode changes no row (LRK-AREQ3), and the
+followers, `v` among them, act there all the same.
+
+Native live recorder of a Claude Code session in leader mode, 120 columns:
+
+```text
+  h All commands   t Switch to AH TUI   c Context   $ Cost   F10 Close session   F6 Views          Agent Harbor 0.6.17
+```
+
+### The version item
+
+Serves: SVSB-AREQ12.
+
+- **Text.** `Agent Harbor <version>`, or `<version>` alone when the row is too
+  narrow for it. `<version>` is the local Agent Harbor version, the first
+  value of the [version popup](#version-popup), without its build metadata
+  (the `+` and what follows it, [SemVer §10](https://semver.org/#spec-item-10)):
+  `0.6.17` for a release build, `0.6.17-dev` for a development build whose
+  version is `0.6.17-dev+a1b2c3d.status-bar`. The popup shows the whole
+  version. `Agent Harbor` is `color:muted`, the version `color:text`.
+- **Place.** Its last column is the last one before the row's right gutter
+  (SVSB-AREQ5, § Gutters), the column the ordinary row's rightmost widget ends
+  in. At least three blank columns separate it from the last follower drawn.
+- **When the row is too narrow.** The version item is laid out first and the
+  followers in the room it leaves, so every follower gives way before it:
+  1. it takes `Agent Harbor <version>` when that fits between the two
+     gutters, else `<version>` when that fits, else it is not drawn;
+  2. the followers fill the columns from the left gutter to three columns
+     before it (the whole row when it is not drawn), cut from the right at
+     whole items.
+
+  The version itself is never cut: the item drops its `Agent Harbor` prefix,
+  then drops whole. At 80 columns with a gutter of 2 the row reads
+  `h All commands   t Switch to AH TUI   c Context` and, at the right end,
+  `Agent Harbor 0.6.17`; the short form is used only on a row narrower than
+  the full form with its gutters (23 columns for `0.6.17`).
+
+- **Click and keys.** The item registers a hit zone for exactly its cells. A
+  click on it ends leader mode and opens the version popup, as the leader
+  followed by `v` (`keys:show-version-popup`, ah-agent-record.md §6.0.5
+  LRK-AREQ2) does; the follower acts in either view of the live recorder.
+  The command palette
+  lists the popup as "Show the Agent Harbor versions" (`Ctrl+6 v`). The
+  leader-mode row lists no `v` follower of its own: the version item is that
+  entry. The followers in the row register no click target.
 
 ## Overlays that replace the row
 
@@ -355,6 +519,8 @@ row.
   the account is limited.
 - Switch affordance `color:accent`; ACP label `color:muted`; leader caption
   `color:muted` with the key in `color:accent`.
+- Leader-mode row: each follower's key `color:accent`, its label `color:text`;
+  the version item's `Agent Harbor` `color:muted`, its version `color:text`.
 - Relay notice `color:warning`.
 - Background: the app surface.
 
@@ -365,17 +531,107 @@ hit zone for exactly the cells it is drawn in. In the native live recorder the
 row's events are the recorder's even while the agent tracks the mouse
 ([ah-agent-record.md §6.0.5 LRK-AREQ8](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
 each popup is also reachable as a leader follower and from the command palette.
+The followers are the mnemonic ones of LRK-AREQ2:
+
+| Follower | Opens                                       | Its segment                      |
+| -------- | ------------------------------------------- | -------------------------------- |
+| `c`      | the [context breakdown](#context-breakdown) | `N% ctx`                         |
+| `$`      | the [cost popup](#cost-popup)               | cost, spending rate              |
+| `a`      | the [account popup](#account-popup)         | runway                           |
+| `v`      | the [version popup](#version-popup)         | the version item, in leader mode |
+
+They act in either view of the live recorder. The version item is drawn only
+in the leader-mode row; a click on it ends leader mode as it opens the popup.
+The post-record and replay viewers have no leader; their popups open from the
+segments. `F2` is the Agent Activity view's context sidebar key and opens no
+popup.
 
 ## Popups
 
-Popups are `ah-mux-ah` overlays that expand upward from their segment, drawn in
-the viewer's overlay pass
-([ah-agent-record.md § Layered rendering](ah-agent-record.md)). `Esc` or a click
-outside closes them; while one is open it takes every key.
+Every popup the status row and its leader-mode row open is the
+[shared status-row popup](#the-shared-status-row-popup) (SVSB-AREQ11): the
+cost popup, the context breakdown, the account popup, the version popup and a
+contributed widget's panel popup ([Contributed widgets](#contributed-widgets)).
+The sections after the first give each popup's content only. The Share popup
+the shared badge opens ([Session-Sharing.md](Session-Sharing.md)), the
+recorded-changes modal and the command palette (LRK-AREQ4) are dialogs centred
+on the screen, not status-row popups, and the account picker the account
+popup opens is the picker dialog of
+[TUI-PRD.md](TUI-PRD.md) (TPK-AREQ1 to TPK-AREQ5).
+
+### The shared status-row popup
+
+Serves: SVSB-AREQ11.
+
+One implementation in `ah-tui` draws and drives every status-row popup, in
+every view that opens one: the live recorder's two views, the native
+post-record viewer and the `.ahr` replay viewer. A popup supplies its
+**content**: its title, its width in columns (border included), its rows
+(lines of styled text, and a one-row widget drawn over a row, such as the cost
+popup's sparkline), the keys it acts on besides the shared ones, and the click
+targets inside its rows. Everything else below is the shared popup's, the same
+for every popup.
+
+- **Frame.** An `ah-mux-ah` overlay drawn in the viewer's overlay pass
+  ([ah-agent-record.md § Layered rendering](ah-agent-record.md)), above the
+  row and the agent's screen and below the command palette. A one-cell border
+  on all four sides in `color:accent`; the title in the top border, after its
+  first cell, with one space on each side (`Session cost`), in the border's
+  color. The background is the app surface and fills the popup, so nothing
+  under it shows through. Inside the border the content has one blank column
+  on its left and one on its right and no blank row above or below it, so it
+  is the popup's width less 4 columns wide.
+- **Size.** The popup is the content's width, at most the screen's, and the
+  content's rows plus 2 tall, at most the rows from the top of the screen to
+  the anchor's row. Content taller than that scrolls.
+- **Placement.** The popup's bottom border is on the row above its anchor's
+  row, so it expands upward and never covers the status row. Its left edge is
+  at the anchor's left edge, moved left as far as needed to keep its right
+  edge on the screen, and never left of the screen's first column.
+- **The anchor.** The cells of the item the popup belongs to, as the current
+  frame draws them: the segment that was clicked, and for a popup opened from
+  the keyboard (its leader follower or the command palette) its segment's
+  cells when the row shows it. When the frame does not show the item (the
+  narrow-row rules dropped it, the template omits it, or it is the version
+  item and leader mode has ended) the anchor is the status row's right end,
+  and the popup's right edge is the screen's right edge. The anchor is found
+  again in every frame, so the popup follows its item when the row is laid out
+  again.
+- **Focus.** While a popup is open it takes every key, the leader included,
+  and no key reaches the agent; the hardware cursor is hidden
+  ([ah-agent-record.md §6.0.6](ah-agent-record.md)). At most one status-row
+  popup is open: while one is, a click outside only closes it and every key is
+  the popup's, so nothing can open a second.
+- **Keys.** `Esc` closes the popup. `Up` and `Down` scroll its content by one
+  row, `PgUp` and `PgDn` by the rows it shows less one, `Home` and `End` to
+  the first and the last rows. These keys are the shared popup's in every
+  popup. A popup's own keys are others (`r` in the context breakdown, `Space`
+  and `Enter` in the cost popup), and a key neither uses does nothing.
+- **Scrolling.** Content with more rows than the popup shows is drawn from
+  the row the popup is scrolled to, the first row when it opens. While rows
+  are hidden above, the top border's last cell before its right corner is `↑`;
+  while rows are hidden below, the bottom border's is `↓`. When the content
+  changes (an endpoint answers, a figure moves) or the screen is resized, the
+  popup keeps its scroll position, moved up only as far as needed for the last
+  row to be at the bottom of the popup or above it. A click target inside the
+  content is where its row is drawn; a target scrolled out of view takes no
+  click, and its key, if it has one, still works.
+- **Clicks.** A left click inside the popup goes to the content's click target
+  under it, if any, and does nothing else. A left click outside closes the
+  popup and does nothing else: a click on another segment closes this popup
+  without opening that segment's. Other mouse events while a popup is open
+  (the wheel, motion, other buttons) do nothing, and none reaches the agent.
+- **Resize.** A resize redraws the open popup with its size, its anchor and
+  its scroll position worked out again for the new screen; it stays open.
+- **Too small.** When the room is too small for the border and one row of
+  content, the popup draws what fits of its border and no content, and stays
+  open with its keys.
 
 ### Cost popup
 
 Serves: SVSB-AREQ6.
+
+Title `Session cost`, 56 columns wide.
 
 - The two figures, the shown one first: **real cost** and **API-equivalent
   cost**, each with its basis (the plan-cost estimate's state, `prior`,
@@ -398,9 +654,9 @@ Serves: SVSB-AREQ6.
 
 **As implemented (M5, 2026-11-10).**
 
-- The checkbox is the popup's first row (`[x] Show real cost`), so it stays
-  reachable on a short screen; `Space` or `Enter` toggles it, and so does a
-  click on it. Below it come the two figures, the shown one first, each with
+- The checkbox is the popup's first row (`[x] Show real cost`), so it is in
+  view when the popup opens, however short the screen; `Space` or `Enter`
+  toggles it wherever the popup is scrolled to, and so does a click on it. Below it come the two figures, the shown one first, each with
   its basis (the real figure: how many requests were served on an API key,
   whose real cost is the API-equivalent, and how many on a plan without a
   plan-cost estimate yet or by an unknown account, which make it `~`; the
@@ -412,12 +668,10 @@ Serves: SVSB-AREQ6.
 - The choice is written to the user configuration file through the
   configuration writer, keeping the file's other keys and comments; a viewer
   whose settings did not come from configuration keeps it for its life.
-- The command palette offers "Show the session cost" (opens the popup) and
-  "Show real cost" (toggles the checkbox). The popup's reach as a leader
-  follower ([Click targets and mouse](#click-targets-and-mouse)) is not
-  delivered yet: this section names no follower key for it, and the leader
-  itself is outside this campaign until LRK-AREQ2 is decided
-  (issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
+- The leader followed by `$` (`keys:show-cost-breakdown`) opens the popup in
+  either view of the live recorder. The command palette offers "Show the
+  session cost" (opens the popup, `Ctrl+6 $`) and "Show real cost" (toggles
+  the checkbox, no key).
 - The lineage total is shown in every view when the conversation continues
   earlier sessions this machine recorded (LLM-Request-Capture.md LRC-AREQ2,
   as implemented), with a note when some earlier session's cost could not be
@@ -428,6 +682,8 @@ Serves: SVSB-AREQ6.
 ### Context breakdown
 
 Serves: SVSB-AREQ3.
+
+Title `Context`, 48 columns wide.
 
 Approved by the operator on 2026-11-11. Shows, for the last main-conversation
 request, what
@@ -442,7 +698,7 @@ therefore appear:
   compactions with occupancy before and after (the viewer derives them from
   the records whose role is `compaction`).
 - **From the breakdown endpoint, when the operator opens the popup (a click on
-  `N% ctx`, the leader followed by its key) or the Agent Activity view's `F2`
+  `N% ctx`, the leader followed by `c`) or the Agent Activity view's `F2`
   sidebar:** the files still in the context with their line ranges and tokens
   (the primary list: `src/foo.rs 1-200, 410-460  3.1K`), the parts (system
   prompt, tool definitions per set, memory files, conversation messages), the
@@ -488,6 +744,11 @@ loads or when it is unavailable.
 
 Serves: SVSB-AREQ7.
 
+Title `Account`.
+
+The runway segment's click, the leader followed by `a`
+(`keys:show-account-popup`) and the command palette open it.
+
 - The active account, its plan, and each window with utilization, reset time,
   burn rate and runway
   ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)).
@@ -523,9 +784,78 @@ with `target_account` for an account, or `strategy` for an Auto entry
 A refusal (`pinned`, `no_alternate`, `target_not_permitted`) is shown in words
 in the popup, and the session stays on its account.
 
+### Version popup
+
+Serves: SVSB-AREQ12.
+
+Title `Versions`, 64 columns wide. A click on the
+[version item](#the-version-item), the leader followed by `v`
+(`keys:show-version-popup`) and the command palette's "Show the Agent Harbor
+versions" open it. Its rows come in three groups, each under a heading, in
+this order; each value is right-aligned like the other popups' figures, and a
+note under a row is `color:muted`. A value no source gives reads `unknown`,
+never a guess.
+
+1. **Agent Harbor.** One row, `This machine`, whose value is the version of
+   the `ah` binary that draws the viewer: the first word after `ah` that
+   `ah --version` prints (`version_string` in `crates/ah-cli/src/version.rs`:
+   `0.6.17` for a release build, `0.6.17-dev+a1b2c3d.status-bar` for a
+   development one). Its note is the rest of that line without the
+   parentheses: the build profile and date when the build has them, the build
+   channel and, for a development build, the checkout id
+   (`debug, 2026-11-15, channel dev, checkout 0123456789ab`).
+2. **Hubs.** One row per hub this machine's daemon keeps a connection to, in
+   the order the daemon lists them, labelled with the hub's catalog name
+   (`[servers.<name>]`, [Configuration.md](Configuration.md)), its value the
+   Agent Harbor version the hub reports, and a note with the hub's URL and,
+   when the connection is not `online`, its state (`offline`, `connecting`).
+   - The hubs are the rows of the daemon's `GetServerConnections`
+     control-socket request
+     ([Remote-Mode.md §3.1](Remote-Mode.md), the rows `ah servers status`
+     prints: `name`, `url`, `state`). Every row is listed, whatever its state.
+   - Each hub's version is the `version` of its `GET /api/v1/version` answer
+     ([REST API § Health and Version](REST-Service/API.md#health-and-version)),
+     which needs no credential. The viewer asks every listed hub when the
+     popup opens, at most 5 seconds each, and draws each answer as it
+     arrives; reopening the popup asks again, and nothing is asked while the
+     popup stays open or is closed.
+   - While a hub's answer is awaited its value is `checking…`. When the
+     request fails the value is `unknown` and the note gives the reason after
+     the URL: `no answer` (refused, unreachable or out of time),
+     `HTTP <status>`, or `not a version answer` (a body without a string
+     `version`). A reported version is shown with its control characters
+     removed and at most 64 characters, a longer one cut with `…`.
+   - With no daemon running the group is one note, `no daemon is running, so
+no hub is connected`; when the daemon is running and has no enabled
+     server, `no hub is connected`; when the daemon does not answer the
+     request, one row `Hubs` whose value is `unknown`, noted `the daemon did
+not answer`.
+3. **Agentic software.** Two rows:
+   - The third-party agent CLI, labelled with its concise name (`Claude
+Code`, `Codex`, the names of the switch affordance), its value the
+     version the session recorded: the launcher's probe of the agent's
+     `--version` at launch (`recorded_agent_version` in
+     `crates/ah-cli/src/agent_launchers.rs`), which the recording keeps as the
+     `session_metadata` event's `agent.agent.version` (`session_metadata_event`
+     in `crates/ah-tui/src/record.rs`). The live recorder reads the value its
+     launch was given; a recording is read from that event. A stand-in
+     (`latest`, `default`, `unknown`: `AGENT_DETAIL_PLACEHOLDERS` in
+     `crates/ah-rest-api-contract/src/direct_sessions.rs`), an empty value,
+     a probe that failed or timed out, and a recording without the event all
+     read `unknown`.
+   - `Model`, the model of the session's last main-conversation request, as
+     its usage record names it (`model`,
+     [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq1)), the request
+     `N% ctx` measures. It reads `unknown` before the first main request
+     completes and in a view with no usage source.
+
+   Nothing else in the session's stack is recorded, so the popup lists
+   nothing else: no launch records the agent's runtime (such as Node.js),
+   its MCP servers or its extensions.
+
 ## Configuration
 
-Serves: SVSB-AREQ8, SVSB-AREQ10.
+Serves: SVSB-AREQ5, SVSB-AREQ8, SVSB-AREQ10.
 
 ```toml
 [tui.status-bar]
@@ -540,6 +870,10 @@ drop-order = ["repo-stats.ci", "cost-rate", "runway", "shared", "changes", "halt
 cost = "real"   # or "api-equivalent"
 # The spending rate's trailing window, 1 to 5 minutes (LLM-Request-Capture.md LRC-AREQ2).
 cost-rate-window = "5m"
+# The native views' gutter (SVSB-AREQ5, § Gutters): "auto" (the default)
+# measures it from the agent's screen; <n> sets both ends, [<left>, <right>]
+# each, 0 to 4.
+gutter = "auto"
 ```
 
 The keys live in the user configuration and follow the
@@ -547,9 +881,26 @@ The keys live in the user configuration and follow the
 set them. As implemented (M5): the viewer reads `cost` and
 `cost-rate-window` from the user file alone, and `ah config` validates them
 through the configuration schema (`[tui.status-bar]`, `cost` one of `real`,
-`api-equivalent`, `cost-rate-window` one of `1m` to `5m`); the template and
-drop-order keys arrive with SVSB-AREQ8. A template is the widgets' names in braces, in order, separated by
-spaces:
+`api-equivalent`, `cost-rate-window` one of `1m` to `5m`). As implemented
+(M14): `gutter` is read from the user file alone too and validated the same
+way (`"auto"`, an integer 0 to 4, or an array of two such integers); a value of
+another shape is reported by `ah config` and leaves the default, `"auto"`. As
+implemented (M9): the four template keys and `drop-order` are read from the
+user file alone too. A template is parsed by one grammar
+(`crates/ah-config-types/src/status_bar_template.rs`) in the configuration
+loader and in the viewer; the loader reports a template that does not parse,
+and a `drop-order` entry that names no widget, as a fault of its layer, naming
+the key, the file and the widget, which `ah config` prints like every layer
+fault ([Configuration.md § A layer that does not load](Configuration.md#a-layer-that-does-not-load)).
+Whether a `<plugin-id>.<widget-id>` is contributed by an enabled Extension the
+viewer learns from the plugin host's `hello`
+([Contributed widgets](#contributed-widgets)), so the viewer rejects a
+template naming an undeclared one; `ah config` checks only the name's shape
+(issues/2026-11-13-ah-config-cannot-tell-whether-a-template-names-a-widget-an-enabled-extension-contributes.org). The viewer says a
+template was rejected for 10 seconds from the first frame it is rejected in,
+as `tui.status-bar.<key> rejected: <reason>`, and not again while the
+rejection is the same. A template is the widgets' names in braces, in order,
+separated by spaces:
 
 | Widget                    | Segment                                                      |
 | ------------------------- | ------------------------------------------------------------ |
@@ -592,7 +943,11 @@ degrading every widget the same way:
 - whether it is shown at the moment (a hidden widget takes no space);
 - its **action**: open one of the plugin's `panel` contributions as a popup
   above the widget, run one of its [input commands](Input-Commands.md), or open
-  a link; or none.
+  an `http` or `https` link; or none. On the wire it is `slot/upsert`'s
+  `action`: `{ "kind": "panel", "panel": "<panel-id>" }`,
+  `{ "kind": "command", "command": "<name>" }` or
+  `{ "kind": "link", "href": "<url>" }`. A link of another scheme is no action:
+  a plugin cannot make the viewer open a local file or a custom scheme.
 
 The plugin receives the viewed session's id and the view, and updates the
 widget by sending new content; the host redraws at most once per frame and
@@ -602,6 +957,21 @@ answered, or whose plugin is unhealthy
 takes no space. Contributed widgets appear in a template only when named; an
 Extension's enablement alone adds nothing to the row. Their text is
 sanitized as the host sanitizes all plugin text (no control sequences).
+
+As implemented (M9): the viewer reads the stream the dashboard reads
+(`GET /api/v1/plugin/tui-frames`, behind `experimental.plugins`, at the
+address `AH_PLUGIN_TUI_FRAMES_ADDR` names). The plugin host says `hello` with
+the manifests of the plugins it runs for the viewer's tenant, which declare
+their widgets as `contributes.slots[]` of location `session-viewer.status-bar`;
+an upsert for a widget no manifest declares is dropped. The cap is applied per
+plugin over any one-second window. A plugin is unhealthy while the host
+process that runs it is down (crashed, or restarting): its widgets take no
+space until it upserts them again. The panel popup is the
+[shared status-row popup](#the-shared-status-row-popup), anchored to the
+widget, titled with the panel's `title` from the plugin's manifest (its id when
+it has none), at most 60 columns wide and 12 rows tall with its border; the
+host is told the content's box (`contribution/resize`) and the plugin renders
+the panel for it, so the panel popup never scrolls.
 
 ## Not in the row
 
@@ -618,20 +988,52 @@ sanitized as the host sanitizes all plugin text (no control sequences).
    label?
 2. Should the WebUI task header's chips follow SVSB-AREQ1 too (hide the changes
    chip without snapshots)?
+3. SVSB-AREQ12 puts the version item in the replay viewer's leader-mode row,
+   but the replay viewer has no leader and no leader-mode row
+   ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder),
+   [Click targets and mouse](#click-targets-and-mouse)). Does the replay viewer
+   get a leader and a leader-mode row, and with which followers, or does it
+   show the version item another way?
+   (issues/2026-11-15-svsb-areq12-puts-the-version-item-in-the-replay-viewers-leader-mode-row-but-the-replay-viewer-has-no-leader.org)
 
 ## Implementation
 
 - `crates/ah-tui/src/view/status_bar.rs`: the shared renderer (`StatusRow`,
-  `NARROWING_STEPS`).
+  `StatusRow::from_template`, `narrowing_steps`), the templates
+  (`StatusTemplate`, `StatusTemplateState`, `StatusBarLayout`) and the
+  gutter's resolution (`resolve_status_row_gutter`, the table
+  `STATUS_ROW_INSETS`); `crates/ah-config-types/src/status_bar_template.rs`:
+  the template grammar the configuration loader and the viewer share;
+  `crates/ah-tui/src/view_model/contributed_widgets.rs` and
+  `crates/ah-tui/src/status_widgets.rs`: the contributed widgets, their
+  plugins' health and their actions; `crates/ah-recorder/src/screen_gutter.rs`:
+  the gutter's measurement and hysteresis, which `TerminalState` runs on each
+  full redraw and resize, so every native view measures the same way.
+- `crates/ah-tui/src/view/status_popup.rs`: the shared status-row popup
+  (SVSB-AREQ11): its frame, size, placement and anchor, focus, keys,
+  scrolling, clicks and resize, and the interface a popup's content
+  implements. `crates/ah-tui/src/switchable.rs` (`SwitchableSession`) and
+  `crates/ah-tui/src/viewer.rs` (`ViewerContextBreakdown`, the `.ahr` replay
+  viewer) each hold the one open popup and route keys and clicks to it.
 - `crates/ah-tui/src/view_model/context_breakdown.rs` and
-  `view/context_breakdown.rs`: the context breakdown's rows, the popup and the
-  sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
+  `view/context_breakdown.rs`: the context breakdown's rows, its content and
+  the sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
   occupancy and the windows.
 - `crates/ah-tui/src/view_model/cost_popup.rs` and `view/cost_popup.rs`: the
-  cost popup's rows and drawing; `crates/ah-llm-cost/src/session_cost.rs`: the
+  cost popup's rows and content; `crates/ah-llm-cost/src/session_cost.rs`: the
   cost ledger, both figures and the spending rate; the cost and spending-rate
   segments come from `SessionUsage::cost_segment`
   (`view_model/context_breakdown.rs`).
+- `crates/ah-tui/src/view_model/version_popup.rs` and
+  `view/version_popup.rs`: the version popup's rows, its request for the
+  daemon's hub connections and its `GET /api/v1/version` requests;
+  `crates/ah-cli/src/version.rs` (`version_string`, `long_version_string`):
+  the local version, which the `ah` binary hands to the viewer it runs.
+- `crates/ah-tui/src/live_keys.rs`: the leader-mode row's followers
+  (`leader_followers`) and the version item's forms;
+  `crates/ah-tui/src/view/session_viewer.rs` (`render_leader_followers`): the
+  leader-mode row's layout, the version item at its right end.
 - `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
-- `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`) and
-  `view/agent_session_view.rs`: hit-zone registration.
+- `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`,
+  `render_leader_followers`) and `view/agent_session_view.rs`: hit-zone
+  registration, the version item's included.

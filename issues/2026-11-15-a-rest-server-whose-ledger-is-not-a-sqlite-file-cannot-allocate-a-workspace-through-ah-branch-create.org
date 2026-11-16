@@ -1,0 +1,71 @@
+#+TITLE: A REST server whose ledger is not a SQLite file cannot allocate a workspace through ah branch create, because the allocator cannot reach the obligation the launch committed
+
+* Issue
+  :PROPERTIES:
+  :status: open (hosted ledger path, milestone M4 of the Agent Session Supervision plan; not blocking M1)
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 70d0620cd59 (agents)
+  :area: crates/ah-rest-server/src/executor.rs (=provision_workspace=), crates/ah-cli/src/rest_branch_cmd.rs (=open_reservation_ledger=), specs/Agent-Session-Supervision.md §3.1 rule 7
+  :END:
+
+* Observed
+
+  A launch that allocates its own workspace commits the session's obligation, naming the
+  branch, to the ledger of the server that launches it (=TaskExecutor::commit_workspace_intent=),
+  and then runs =ah branch create --branch-id <id>=. That separate process accepts the id only
+  if an open obligation names it (=ensure_open_obligation_names_branch=), so it has to read the
+  launcher's ledger.
+
+  Today the launcher says which ledger that is when the ledger is a SQLite file:
+  =provision_workspace= asks its database handle for the file it is open on
+  (=Database::sqlite_file_path=) and sets =AH_WORKSPACE_RESERVATION_DB_PATH= in the
+  allocator's environment, and the allocator opens that file read-only. A server on any
+  SQLite file, whether or not it is the daemon's default database, provisions workspaces
+  (=test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator=).
+
+  A server whose ledger is not a SQLite file (PostgreSQL, or in-memory SQLite) cannot name
+  it to another process this way. The allocator then falls back to the daemon's default
+  database, which does not name the branch, and refuses the launch:
+
+  #+begin_example
+  Workspace prepare failed: Error: --branch-id 'branch-...' is not named by an open session obligation; ... (ledger consulted: the daemon's default database)
+  #+end_example
+
+  The refusal names the ledger it consulted. The server commits nothing the allocator can
+  misuse: the obligation stays open and =planned=, the workspace is not created, and the
+  session fails with that message.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §3.1 rule 7 states the supported and unsupported
+  cases: the allocator looks in the ledger the launch committed to, and a launcher whose
+  ledger is not a SQLite file cannot allocate a workspace this way until the hosted ledger
+  path (M4) gives the allocator a way to reach that ledger. Closing this issue means a
+  PostgreSQL-backed (or in-memory) server's launch finds its own obligation without handing
+  the allocator a database credential on a command line.
+
+* Evidence
+
+  - Code: =open_reservation_ledger= reads =AH_WORKSPACE_RESERVATION_DB_PATH= and otherwise
+    opens the daemon's default database; =provision_workspace= sets the variable only when
+    =Database::sqlite_file_path= returns a file.
+  - Not covered by a test: a non-file ledger with the real allocator. It is the behaviour
+    this issue records, and M4's hosted-ledger work owns its test.
+
+* Suggested direction
+
+  Pick the way the allocator reaches a non-file ledger when M4 designs the hosted ledger
+  path. A one-shot proof of the reservation handed to the child, as
+  =AH_MANAGED_LAUNCH_DELEGATION= hands a child entrypoint the consumed launch fence, works
+  for every database, but the proof has to be checked against something durable that the
+  child can read, so it is not independent of the ledger. A connection reference that the
+  child resolves itself (never a URL with a password in the environment or on a command
+  line) is the other candidate.
+
+* Related
+
+  - =milestones/Agent-Session-Supervision.milestones.org= M1 (the SQLite case, passing) and M4
+    (hosted PostgreSQL ledger).
+  - =issues/2026-11-14-image-backed-starting-point-launches-allocate-a-workspace-before-any-session-obligation.org=
+    (the launch paths the workspace intent does not cover).
+  - =specs/Agent-Session-Supervision.md= §3.1 rules 4 and 7.

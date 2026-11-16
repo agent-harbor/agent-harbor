@@ -173,8 +173,9 @@
   "version_boundaries": {
     "any": {
       "refused": {
-        "key": "muse/native_cli@undeclared",
-        "refusal": "no_tested_version_range"
+        "key": "muse/native_cli@1.4.14..=1.4.14",
+        "refusal": "version_outside_range",
+        "version": "1.0.0"
       },
       "version": "1.0.0"
     }

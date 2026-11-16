@@ -16,7 +16,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{error, info, warn};
 
 mod process;
-pub use process::{AgentProcessHandle, ContainedCommand, ContainedOutcome};
+pub use process::{
+    AgentProcessHandle, ContainedCommand, ContainedOutcome, SpawnObserver, SpawnedRoot,
+};
 
 const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
 const AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -234,6 +236,87 @@ fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(Stri
     insert_outer_recorder_args(args, recorder_metadata_args_from_env(env_vars));
 }
 
+/// The one place an agent launcher's final command line is assembled:
+/// [`AgentExecutor::get_agent_command`], the sandbox/extra arguments, and the
+/// recorder output-path and native-home rewrites. Both the real spawn and the
+/// supervision capsule projection call it, so they cannot disagree.
+#[allow(clippy::too_many_arguments)]
+fn assemble_launch_command(
+    config_file: Option<String>,
+    mcp_config_path: Option<String>,
+    session_id: &str,
+    agent_type: &str,
+    model: &str,
+    prompt: &str,
+    working_copy_mode: WorkingCopyMode,
+    cwd: Option<&Path>,
+    snapshot_id: Option<String>,
+    task_manager_socket_path: Option<&Path>,
+    session_socket_path: Option<&Path>,
+    env_vars: &[(String, String)],
+    extra_cli_args: Vec<String>,
+    headless: bool,
+) -> Result<Vec<String>, String> {
+    // A temporary executor only to reach the shared command builder.
+    let temp_executor = AgentExecutor::new(AgentExecutionConfig {
+        config_file,
+        mcp_config_path,
+        recording_disabled: false, // Not relevant for temp executor
+    });
+    let with_recording = true;
+    let mut command_args = temp_executor.get_agent_command(
+        session_id,
+        agent_type,
+        model,
+        prompt,
+        working_copy_mode,
+        None, // fs_snapshots: default None for backwards compatibility
+        cwd,
+        snapshot_id,
+        with_recording,
+        with_recording, // persist only when recording is enabled
+        task_manager_socket_path.map(|p| p.to_string_lossy().to_string()).as_deref(),
+        session_socket_path,
+        headless, // Pass through headless flag for REST API execution without TTY
+    )?;
+
+    // Append extra CLI arguments (e.g., sandbox configuration args).
+    //
+    // The special `__enable_sandbox` sentinel signals that sandbox should be
+    // enabled for a launcher/ACP command (which has sandbox on by default).
+    // In this case, we remove the `--no-sandbox` flag that `get_agent_command`
+    // added, rather than passing `--sandbox` (which launchers don't accept).
+    if !extra_cli_args.is_empty() {
+        let has_enable_sandbox = extra_cli_args.iter().any(|a| a == "__enable_sandbox");
+        if has_enable_sandbox {
+            command_args.retain(|a| a != "--no-sandbox");
+        }
+        let filtered: Vec<String> =
+            extra_cli_args.into_iter().filter(|a| a != "__enable_sandbox").collect();
+        if !filtered.is_empty() {
+            let redacted = redact_cli_args_for_diagnostics(&filtered);
+            info!(
+                extra_args_count = filtered.len(),
+                extra_args = %redacted.join(" "),
+                "Appending extra CLI arguments to agent command"
+            );
+            command_args.extend(filtered);
+        }
+    }
+
+    if let Some(recording_path) = recording_path_from_agent_env(env_vars, session_id) {
+        if rewrite_out_file_arg(&mut command_args, &recording_path) {
+            info!(
+                session_id = %session_id,
+                out_file = %recording_path.display(),
+                "Using AH_HOME override for agent recording path"
+            );
+        }
+    }
+    insert_outer_recorder_native_home_args(&mut command_args, env_vars);
+    Ok(command_args)
+}
+
 /// Native-session location overrides that the outer recorder must see as
 /// explicit child configuration. Passing only these non-secret paths through
 /// `--env` lets the recorder distinguish task-scoped homes from unrelated
@@ -443,6 +526,21 @@ fn workspace_ah_from_current_exe(current_exe: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// `env_remove` plus every server secret set in this process
+/// ([`crate::server_secrets::server_secret_names`]): the removals an agent
+/// launch applies, so anything that runs the agent's binary on the launch's
+/// behalf (the capability probe of a managed launch) sees the environment the
+/// launch will hand it, without the server's secrets.
+pub fn with_server_only_env_vars(mut env_remove: Vec<String>) -> Vec<String> {
+    for name in crate::server_secrets::server_secret_names() {
+        let Some(name) = name.to_str() else { continue };
+        if !env_remove.iter().any(|existing| existing == name) {
+            env_remove.push(name.to_string());
+        }
+    }
+    env_remove
 }
 
 impl AgentExecutor {
@@ -937,6 +1035,24 @@ impl AgentExecutor {
             }
         }
 
+        // The account of the launch (ACCP-AREQ2): the entry's
+        // `settings.account` pins it (`--account NAME`), `settings.accountsStrategy`
+        // names a strategy other than the default (`--accounts-strategy NAME`),
+        // and the default `balanced` adds nothing. The same rule the REST
+        // server's launcher applies (`ah_domain_types::launch_account`).
+        let account_choice = model.account_choice().map_err(|error| error.to_string())?;
+        let account_args = account_choice.cli_args();
+        if agent_cli_arg == ah_domain_types::AgentSoftware::Acp.cli_arg()
+            && !account_args.is_empty()
+        {
+            // `ah acp client` has no account flags: refuse rather than start
+            // the agent on an account the operator did not choose.
+            return Err(
+                "an account choice is not supported for an agent launched over ACP".to_string(),
+            );
+        }
+        agent_args.extend(account_args);
+
         // HD-AREQ2: tell the RECORDER, not only the agent, that this launch
         // is unattended.
         //
@@ -1199,6 +1315,7 @@ impl AgentExecutor {
     /// A launch that must not hand an agent credentials unrelated to it names
     /// them here (`ah_agents::llm_credentials::unrelated_credential_env_vars`).
     /// A variable named in both lists is set to the value `env_vars` gives it.
+    /// The server's own secrets ([`crate::server_secrets`]) are always removed.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent_process_with_env_scrubbed(
         &self,
@@ -1216,6 +1333,101 @@ impl AgentExecutor {
         extra_cli_args: Vec<String>,
         headless: bool,
     ) -> Result<AgentProcessHandle> {
+        self.spawn_agent_process_observed(
+            session_id,
+            agent_type,
+            model,
+            prompt,
+            working_copy_mode,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+            env_vars,
+            env_remove,
+            extra_cli_args,
+            headless,
+            None,
+            ah_proc_contain::launch_secrets::LaunchSecrets::default(),
+        )
+        .await
+    }
+
+    /// The complete command line [`Self::spawn_agent_process_observed`] would
+    /// execute for these inputs, without executing anything. Supervision
+    /// projects this (never the live argv, which carries the prompt and any
+    /// credential handed over on it) into the launch capsule, so the capsule
+    /// and the spawn are derived by one function and cannot drift.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_launch_command(
+        &self,
+        session_id: &str,
+        agent_type: &str,
+        model: &str,
+        prompt: &str,
+        working_copy_mode: WorkingCopyMode,
+        cwd: Option<&Path>,
+        snapshot_id: Option<String>,
+        task_manager_socket_path: Option<&Path>,
+        session_socket_path: Option<&Path>,
+        env_vars: &[(String, String)],
+        extra_cli_args: &[String],
+        headless: bool,
+    ) -> Result<Vec<String>, String> {
+        let (config_file, mcp_config_path) = {
+            let config = self.config.lock().unwrap();
+            (config.config_file.clone(), config.mcp_config_path.clone())
+        };
+        assemble_launch_command(
+            config_file,
+            mcp_config_path,
+            session_id,
+            agent_type,
+            model,
+            prompt,
+            working_copy_mode,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+            env_vars,
+            extra_cli_args.to_vec(),
+            headless,
+        )
+    }
+
+    /// [`Self::spawn_agent_process_with_env_scrubbed`] that additionally
+    /// reports the started root process to `on_spawned`, from the owning task,
+    /// as soon as the operating system accepted the spawn. When the launcher
+    /// cannot be started the observer is never called and the returned handle
+    /// resolves with the failure.
+    ///
+    /// The launch `secrets` are handed to the child on a descriptor when there
+    /// are any ([`ah_proc_contain::launch_secrets`]): never on its command line
+    /// or in its environment, so neither the launch capsule
+    /// ([`Self::prepare_launch_command`]) nor anything logged holds them. The
+    /// server's own secrets are removed from what the child inherits
+    /// ([`ah_proc_contain::server_secrets`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_process_observed(
+        &self,
+        session_id: &str,
+        agent_type: &str,
+        model: &str,
+        prompt: &str,
+        working_copy_mode: WorkingCopyMode,
+        cwd: Option<&Path>,
+        snapshot_id: Option<String>,
+        task_manager_socket_path: Option<std::path::PathBuf>,
+        session_socket_path: Option<std::path::PathBuf>,
+        env_vars: Vec<(String, String)>,
+        env_remove: Vec<String>,
+        extra_cli_args: Vec<String>,
+        headless: bool,
+        on_spawned: Option<SpawnObserver>,
+        secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
+    ) -> Result<AgentProcessHandle> {
+        let env_remove = with_server_only_env_vars(env_remove);
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -1225,6 +1437,7 @@ impl AgentExecutor {
         let config_file = config.config_file.clone();
         let mcp_config_path = config.mcp_config_path.clone();
         let session_socket_path = session_socket_path.clone();
+        drop(config);
 
         // Build the command: ah agent record --session-id <id> -- <agent_command>
         #[cfg(test)]
@@ -1234,76 +1447,29 @@ impl AgentExecutor {
         let handle = AgentProcessHandle::spawn(move |cancel| async move {
             info!("Spawning agent process for session {}", session_id);
 
-            // Get the command arguments from the shared method
-            let mut command_args = {
-                // Create a temporary executor to get the command (since we can't call async methods in spawn)
-                let temp_config = AgentExecutionConfig {
-                    config_file: config_file.clone(),
-                    mcp_config_path: mcp_config_path.clone(),
-                    recording_disabled: false, // Not relevant for temp executor
-                };
-                let temp_executor = AgentExecutor::new(temp_config);
-                let with_recording = true;
-                match temp_executor.get_agent_command(
-                    &session_id,
-                    &agent_type,
-                    &model,
-                    &prompt,
-                    working_copy_mode,
-                    None, // fs_snapshots: default None for backwards compatibility
-                    cwd.as_deref(),
-                    snapshot_id,
-                    with_recording,
-                    with_recording, // persist only when recording is enabled
-                    task_manager_socket_path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .as_deref(),
-                    session_socket_path.as_deref(),
-                    headless, // Pass through headless flag for REST API execution without TTY
-                ) {
-                    Ok(args) => args,
-                    Err(e) => {
-                        error!("Failed to get agent command: {}", e);
-                        return AgentProcessOutcome::failure(None, e);
-                    }
+            // The one command assembly the supervision capsule projects too.
+            let command_args = match assemble_launch_command(
+                config_file,
+                mcp_config_path,
+                &session_id,
+                &agent_type,
+                &model,
+                &prompt,
+                working_copy_mode,
+                cwd.as_deref(),
+                snapshot_id,
+                task_manager_socket_path.as_deref(),
+                session_socket_path.as_deref(),
+                &env_vars,
+                extra_cli_args,
+                headless,
+            ) {
+                Ok(args) => args,
+                Err(e) => {
+                    error!("Failed to get agent command: {}", e);
+                    return AgentProcessOutcome::failure(None, e);
                 }
             };
-
-            // Append extra CLI arguments (e.g., sandbox configuration args).
-            //
-            // The special `__enable_sandbox` sentinel signals that sandbox should be
-            // enabled for a launcher/ACP command (which has sandbox on by default).
-            // In this case, we remove the `--no-sandbox` flag that `get_agent_command`
-            // added, rather than passing `--sandbox` (which launchers don't accept).
-            if !extra_cli_args.is_empty() {
-                let has_enable_sandbox = extra_cli_args.iter().any(|a| a == "__enable_sandbox");
-                if has_enable_sandbox {
-                    command_args.retain(|a| a != "--no-sandbox");
-                }
-                let filtered: Vec<String> =
-                    extra_cli_args.into_iter().filter(|a| a != "__enable_sandbox").collect();
-                if !filtered.is_empty() {
-                    let redacted = redact_cli_args_for_diagnostics(&filtered);
-                    info!(
-                        extra_args_count = filtered.len(),
-                        extra_args = %redacted.join(" "),
-                        "Appending extra CLI arguments to agent command"
-                    );
-                    command_args.extend(filtered);
-                }
-            }
-
-            if let Some(recording_path) = recording_path_from_agent_env(&env_vars, &session_id) {
-                if rewrite_out_file_arg(&mut command_args, &recording_path) {
-                    info!(
-                        session_id = %session_id,
-                        out_file = %recording_path.display(),
-                        "Using AH_HOME override for agent recording path"
-                    );
-                }
-            }
-            insert_outer_recorder_native_home_args(&mut command_args, &env_vars);
 
             info!(
                 "Executing command: {}",
@@ -1319,6 +1485,8 @@ impl AgentExecutor {
                 command_args,
                 env_vars,
                 env_remove,
+                on_spawned,
+                secrets,
                 cancel,
                 #[cfg(test)]
                 worker_phase,
@@ -1335,6 +1503,22 @@ impl AgentExecutor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_servers_secrets_are_always_scrubbed_from_a_launch() {
+        let scrubbed = super::with_server_only_env_vars(vec![
+            "OPENAI_API_KEY".to_string(),
+            "AH_API_KEY_FILE".to_string(),
+        ]);
+        assert!(scrubbed.iter().any(|name| name == "OPENAI_API_KEY"));
+        for name in crate::server_secrets::SERVER_SECRET_ENV_VARS {
+            assert_eq!(
+                scrubbed.iter().filter(|listed| listed == name).count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
     use super::*;
     use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
 

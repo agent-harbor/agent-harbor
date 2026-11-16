@@ -117,6 +117,10 @@ pub struct ListNotificationsFilters {
     pub until: Option<DateTime<Utc>>,
     /// Restrict to one [`NotificationState`].
     pub state: Option<NotificationState>,
+    /// Only notifications still open (not in a terminal state,
+    /// [`NotificationState::is_terminal`]). Applied before the row limit, so
+    /// a page of answered rows never hides an open one.
+    pub open_only: bool,
     /// Restrict to a set of [`NotificationKind`] discriminators.  The
     /// matcher's `NoneOf` variant inverts the selection.
     pub kind: Option<NotificationKindMatcher>,
@@ -1146,8 +1150,45 @@ impl NotificationStore {
         if filters.state.is_some() {
             sql.push_str(" AND state = ?");
         }
-        // The kind matcher needs IN / NOT IN — easier to apply in Rust
-        // after the query than to splat parameter binds.
+        if filters.open_only {
+            // The terminal states are literals of the enum's own strings,
+            // never caller input.
+            let terminal: Vec<String> = TERMINAL_NOTIFICATION_STATES
+                .iter()
+                .map(|state| format!("'{}'", state.as_str()))
+                .collect();
+            sql.push_str(" AND state NOT IN (");
+            sql.push_str(&terminal.join(", "));
+            sql.push(')');
+        }
+        // The kind matcher is applied in SQL, before the row limit: filtered
+        // after it, a page of other kinds' newer rows would hide the matching
+        // ones (a `limit = 50` listing of browser handoffs behind 50 newer
+        // task notifications returned nothing). An empty `AnyOf` matches
+        // nothing and an empty `NoneOf` everything, as in
+        // `kind_matcher_matches`.
+        let kind_binds: Vec<&'static str> = match &filters.kind {
+            Some(
+                NotificationKindMatcher::AnyOf(kinds) | NotificationKindMatcher::NoneOf(kinds),
+            ) => kinds.iter().map(|kind| notification_kind_as_str(*kind)).collect(),
+            None => Vec::new(),
+        };
+        match &filters.kind {
+            Some(NotificationKindMatcher::AnyOf(kinds)) if kinds.is_empty() => {
+                sql.push_str(" AND 0");
+            }
+            Some(NotificationKindMatcher::AnyOf(_)) => {
+                sql.push_str(" AND kind IN (");
+                sql.push_str(&vec!["?"; kind_binds.len()].join(", "));
+                sql.push(')');
+            }
+            Some(NotificationKindMatcher::NoneOf(kinds)) if !kinds.is_empty() => {
+                sql.push_str(" AND kind NOT IN (");
+                sql.push_str(&vec!["?"; kind_binds.len()].join(", "));
+                sql.push(')');
+            }
+            Some(NotificationKindMatcher::NoneOf(_)) | None => {}
+        }
         sql.push_str(" ORDER BY created_at DESC LIMIT ?");
 
         let recipient_kind = recipient.kind_str().to_string();
@@ -1162,11 +1203,16 @@ impl NotificationStore {
         if let Some(st) = filters.state {
             q = q.bind(st.as_str());
         }
+        for kind in &kind_binds {
+            q = q.bind(*kind);
+        }
         let limit = filters.limit.unwrap_or(DEFAULT_LIST_LIMIT);
         q = q.bind(i64::from(limit));
         let rows = q.fetch_all(&self.pool).await?;
         let mut out: Vec<Notification> =
             rows.iter().map(row_to_notification).collect::<Result<_, _>>()?;
+        // The SQL already selected by kind; this keeps the result exact
+        // should a stored kind string ever decode to a different kind.
         if let Some(matcher) = &filters.kind {
             out.retain(|n| kind_matcher_matches(matcher, n.kind));
         }
@@ -1452,6 +1498,142 @@ impl NotificationStore {
         Ok(())
     }
 
+    /// Move an open notification to [`NotificationState::Expired`]; a
+    /// notification already in a terminal state is left as it is (a
+    /// response that won the race keeps its `Completed`). Returns whether
+    /// this call expired it.
+    pub async fn expire_if_open(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE notifications \
+             SET state = 'expired', completed_at = COALESCE(completed_at, ?) \
+             WHERE id = ? AND org_id = ? \
+             AND state NOT IN ('completed','failed','expired','retracted')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Move an open notification to [`NotificationState::Retracted`] (its
+    /// source withdrew it: the requester was cancelled or died); a terminal
+    /// notification is left as it is. Returns whether this call retracted it.
+    pub async fn retract_if_open(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE notifications \
+             SET state = 'retracted', completed_at = COALESCE(completed_at, ?) \
+             WHERE id = ? AND org_id = ? \
+             AND state NOT IN ('completed','failed','expired','retracted')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Set one key of a notification's `payload.extras` to `value`, whatever
+    /// the notification's state.
+    ///
+    /// Unlike [`Self::update_notification_payload`] (the level-triggered
+    /// in-place update, which never touches a terminal row), this is an
+    /// annotation the source keeps current through and after the
+    /// notification's life: the browser handoff measurements of
+    /// `specs/Browser-Automation/README.md` § "Handoff measurements" are
+    /// written while the person works and again once the flow's outcome is
+    /// known, after the response completed the notification. Title, body
+    /// and every other extras key are left untouched. The read-modify-write
+    /// runs in one immediate transaction so two writers of different keys
+    /// never lose each other's update.
+    pub async fn set_payload_extra(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.update_payload_extras(org_id, id, move |extras| {
+            extras.insert(key.to_string(), value);
+        })
+        .await
+    }
+
+    /// Remove `payload.extras[key]` of notification `id` (a no-op when the
+    /// key is absent), under the same transaction as
+    /// [`Self::set_payload_extra`]. Used to drop a secret a notification no
+    /// longer needs (a handoff's remote-view URL once the handoff ended).
+    pub async fn remove_payload_extra(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        key: &str,
+    ) -> Result<(), StoreError> {
+        self.update_payload_extras(org_id, id, move |extras| {
+            extras.remove(key);
+        })
+        .await
+    }
+
+    /// Read-modify-write of notification `id`'s `payload.extras` object in
+    /// one immediate transaction.
+    async fn update_payload_extras(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Result<(), StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result: Result<(), StoreError> = async {
+            let row = sqlx::query("SELECT payload FROM notifications WHERE id = ? AND org_id = ?")
+                .bind(id.to_string())
+                .bind(org_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or(StoreError::NotificationNotFound(id))?;
+            let blob: Vec<u8> = row.try_get("payload")?;
+            let mut payload: NotificationPayload = serde_json::from_slice(&blob)
+                .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+            if !payload.extras.is_object() {
+                payload.extras = serde_json::Value::Object(serde_json::Map::new());
+            }
+            if let Some(extras) = payload.extras.as_object_mut() {
+                update(extras);
+            }
+            let blob = serde_json::to_vec(&payload)
+                .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+            sqlx::query("UPDATE notifications SET payload = ? WHERE id = ? AND org_id = ?")
+                .bind(&blob)
+                .bind(id.to_string())
+                .bind(org_id)
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(error)
+            }
+        }
+    }
+
     /// Transition a notification to [`NotificationState::Retracted`],
     /// stamping `completed_at`.  Used by the source-initiated
     /// `retract_by_correlation` path; the caller is responsible for
@@ -1660,6 +1842,15 @@ fn urgency_from_str(s: &str) -> Option<Urgency> {
         _ => return None,
     })
 }
+
+/// The states [`NotificationState::is_terminal`] holds for, which
+/// [`ListNotificationsFilters::open_only`] leaves out.
+const TERMINAL_NOTIFICATION_STATES: [NotificationState; 4] = [
+    NotificationState::Completed,
+    NotificationState::Failed,
+    NotificationState::Expired,
+    NotificationState::Retracted,
+];
 
 /// Check whether a [`NotificationKindMatcher`] accepts `kind`.  Lives in
 /// the store so `list_notifications` can apply it without importing the
@@ -2169,5 +2360,173 @@ mod tests {
         assert_eq!(listed.len(), 3);
         let p: Vec<i32> = listed.iter().map(|r| r.priority).collect();
         assert_eq!(p, vec![100, 50, 10]);
+    }
+
+    fn notification_of_kind(kind: NotificationKind) -> crate::model::NewNotification {
+        crate::model::NewNotification {
+            recipient: NotificationRecipient::User("user-1".to_string()),
+            kind,
+            urgency: Urgency::Medium,
+            source: crate::model::NotificationSource::Infrastructure {
+                component: "tests".to_string(),
+            },
+            trust: crate::model::Trust::Substrate,
+            payload: crate::model::NotificationPayload {
+                title: "row".to_string(),
+                body: None,
+                body_format: crate::model::ContentFormat::Text,
+                attachments: vec![],
+                extras: serde_json::Value::Null,
+            },
+            expect_response: false,
+            response_schema: None,
+            expires_at: None,
+            correlation_id: None,
+            idempotency_key: None,
+        }
+    }
+
+    /// `open_only` leaves out exactly the terminal states, before the limit.
+    #[tokio::test]
+    async fn list_notifications_open_only_skips_terminal_rows_before_the_limit() {
+        for state in [
+            NotificationState::Pending,
+            NotificationState::Routing,
+            NotificationState::Delivering,
+            NotificationState::AwaitingResponse,
+            NotificationState::Completed,
+            NotificationState::Failed,
+            NotificationState::Expired,
+            NotificationState::Retracted,
+        ] {
+            assert_eq!(
+                TERMINAL_NOTIFICATION_STATES.contains(&state),
+                state.is_terminal(),
+                "{state:?}"
+            );
+        }
+        let (store, _tmp) = fresh_store().await;
+        let recipient = NotificationRecipient::User("user-1".to_string());
+        let open = store
+            .create_notification(
+                "t",
+                &notification_of_kind(NotificationKind::AutomationCaptcha),
+            )
+            .await
+            .expect("open row");
+        for state in TERMINAL_NOTIFICATION_STATES {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let row = store
+                .create_notification(
+                    "t",
+                    &notification_of_kind(NotificationKind::AutomationCaptcha),
+                )
+                .await
+                .expect("row");
+            store.update_notification_state("t", row.id, state).await.expect("state");
+        }
+        let listed = store
+            .list_notifications(
+                "t",
+                &recipient,
+                &ListNotificationsFilters {
+                    open_only: true,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list");
+        assert_eq!(
+            listed.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![open.id]
+        );
+    }
+
+    /// Regression: the kind filter used to run in Rust after the SQL `LIMIT`,
+    /// so a page of newer rows of other kinds hid every matching row (a
+    /// browser handoff behind newer task notifications listed as nothing).
+    #[tokio::test]
+    async fn list_notifications_applies_the_kind_filter_before_the_limit() {
+        let (store, _tmp) = fresh_store().await;
+        let recipient = NotificationRecipient::User("user-1".to_string());
+        let older = store
+            .create_notification(
+                "t",
+                &notification_of_kind(NotificationKind::AutomationCaptcha),
+            )
+            .await
+            .expect("handoff row");
+        for _ in 0..5 {
+            // `created_at` orders the listing; keep the newer rows strictly newer.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            store
+                .create_notification("t", &notification_of_kind(NotificationKind::TaskCompletion))
+                .await
+                .expect("other row");
+        }
+        let any_of = store
+            .list_notifications(
+                "t",
+                &recipient,
+                &ListNotificationsFilters {
+                    kind: Some(NotificationKindMatcher::AnyOf(vec![
+                        NotificationKind::AutomationCaptcha,
+                    ])),
+                    limit: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list any-of");
+        assert_eq!(
+            any_of.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![older.id]
+        );
+
+        let none_of = store
+            .list_notifications(
+                "t",
+                &recipient,
+                &ListNotificationsFilters {
+                    kind: Some(NotificationKindMatcher::NoneOf(vec![
+                        NotificationKind::TaskCompletion,
+                    ])),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list none-of");
+        assert_eq!(
+            none_of.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![older.id]
+        );
+
+        let empty_any_of = store
+            .list_notifications(
+                "t",
+                &recipient,
+                &ListNotificationsFilters {
+                    kind: Some(NotificationKindMatcher::AnyOf(vec![])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list empty any-of");
+        assert!(empty_any_of.is_empty());
+        let empty_none_of = store
+            .list_notifications(
+                "t",
+                &recipient,
+                &ListNotificationsFilters {
+                    kind: Some(NotificationKindMatcher::NoneOf(vec![])),
+                    limit: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list empty none-of");
+        assert_eq!(empty_none_of.len(), 3);
     }
 }

@@ -147,11 +147,13 @@ code and logs, and becomes a tombstone on `DELETE` or when its TTL elapses.
 ### Exit codes
 
 `exitCode` is the exit status of the job's launcher. For `local-sandbox` that is
-`ah sandbox`, whose stable CLI contract is `0` when the command succeeded
-and `1` when it failed; the command's own code is also reported on the job's
-stderr (`Child process exited with code N`). A launcher killed by signal `N`
-reports `128 + N`. Direct `ah sandbox`, `--via-daemon` and a raw `POST`
-therefore all observe the same `exitCode`.
+`ah sandbox`. On Linux its status is `0` when the command succeeded and `1`
+when it failed; the command's own code is also reported on the job's
+stderr (`Child process exited with code N`). On macOS it is the command's own
+status: its code, or `128 + N` for a command killed by signal `N`
+([CLI/sandbox.md § Exit Codes](../CLI/sandbox.md#exit-codes)). A launcher
+killed by signal `N` reports `128 + N`. Direct `ah sandbox`, `--via-daemon`
+and a raw `POST` therefore all observe the same `exitCode`.
 
 The job command's **own** status is reported separately, so a caller can tell
 "the command exited non-zero" from "the command exited cleanly" and from "the

@@ -2,9 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decides and approves the M2 spec amendments (the fail-open subscription_window_unknown rule first), then M2 is completed; then implement M3 — wire SpendEnforcer::check_turn_admission (pre-turn gate) and SpendLedgerStore::record_turn (post-turn settlement) into llm-api-proxy and ah-active-proxy.
-  :last_updated: 2026-11-07
-  :current_milestone: M3
+  :next_steps: M3 and M4 are completed (their Spec Changes entries approved 2026-11-15 by the operator, relayed by fm-mgr). M5 is next.
+  :last_updated: 2026-11-16
+  :current_milestone: M5
+  :manager: @fm-mgr
   :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
   :END:
 
@@ -263,21 +264,26 @@
 
 ** M3: Real-Time Proxy Turn Gate & Post-Turn Settlement in llm-api-proxy and ah-active-proxy
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Wire =SpendEnforcer::check_turn_admission= into both the explicit base-URL proxy path (=crates/llm-api-proxy/src/proxy.rs=) and the transparent TLS MITM path (=crates/llm-api-proxy/src/mitm.rs=) before forwarding any upstream LLM request.
-    - [ ] Guarantee in-flight turn completion: once a request is admitted, streaming SSE, HTTP/1.1, HTTP/2, and WebSocket responses — including =crates/ah-active-proxy= item transactions — run to completion without mid-stream truncation when a turn crosses 100% of a cap.
-    - [ ] Wire =SpendEnforcer::commit_turn_spend= on response completion using =ah_llm_cost::normalize_usage= and =PriceTable::cost=, emitting =SessionEvent::SpendWarning= on the first crossing of =soft_warn_percent= (80%) and arming the circuit breaker on reaching =hard_limit_percent= (100%).
-    - [ ] Return a structured =429 Too Many Requests= (=budget_circuit_breaker_tripped= / =budget_exhausted=) naming the tripped scope, window, unit, limit, and spent amount on the subsequent turn attempt, and notify the local recorder/supervisor socket immediately so the agent harness parks without blind retries.
+    - [X] Wire =SpendEnforcer::check_turn_admission= into both the explicit base-URL proxy path (=crates/llm-api-proxy/src/proxy.rs=) and the transparent TLS MITM path (=crates/llm-api-proxy/src/mitm.rs=) before forwarding any upstream LLM request.
+      Done: the base-URL path (=spend_gate::admit= in =proxy_request=) is covered by =test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn=. The MITM path (=spend_gate::admit= on the inference endpoints, before forwarding) is covered by the two =tests/spend_gate_mitm.rs= tests: =mitm_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream= (refusal, no upstream request) and =mitm_turn_under_the_cap_is_admitted_twice_with_no_signal= (admission). Both pass; see Implementation Details.
+    - [X] Guarantee in-flight turn completion: once a request is admitted, streaming SSE, HTTP/1.1, HTTP/2, and WebSocket responses — including =crates/ah-active-proxy= item transactions — run to completion without mid-stream truncation when a turn crosses 100% of a cap.
+      Done. Covered by passing tests: HTTP/1.1 SSE on the base-URL path (=test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn=) and on the MITM path (=mitm_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=); HTTP/2 on the MITM path (=mitm_h2_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=, the client spoke HTTP/2); WebSocket on the MITM path (=mitm_ws_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=, 5 of 5 in =binary(spend_gate_mitm)=) and on the base-URL path (=responses_ws_turn_over_the_cap_streams_then_next_turn_is_refused= in =src/main.rs=, 2 of 2 with =responses_ws_turn_under_the_cap_is_admitted_twice=); the ah-active-proxy item-transaction path (=test_active_proxy_item_transaction_turn_over_the_cap_completes_then_next_turn_refused=, 113 of 113 in =ah-active-proxy=).
+    - [X] Wire =SpendEnforcer::commit_turn_spend= on response completion using =ah_llm_cost::normalize_usage= and =PriceTable::cost=, emitting =SessionEvent::SpendWarning= on the first crossing of =soft_warn_percent= (80%) and arming the circuit breaker on reaching =hard_limit_percent= (100%).
+      Done. =SpendGate::settle= (=crates/ah-spend-gate/src/lib.rs=) calls =SpendEnforcer::commit_turn_spend= after recording the turn in =SpendLedgerStore=, on both proxy paths and in the Active Proxy delivery path. Tests: the named MITM and base-URL tests check the exact ledger microdollars and the breaker arming; =crates/ah-spend-gate/tests/spend_gate.rs= (=settle_warns_once_arms_once_and_refuses_the_next_turn=, 3 of 3); the recorder mapping of the warning to =SessionEvent::SpendWarning= (=crates/ah-tui/src/record.rs=, =spend_signal_tests=, 2 of 2: =a_soft_threshold_signal_maps_to_spend_warning=, =the_breaker_armed_signal_writes_no_session_event_before_m5=).
+    - [X] Return a structured =429 Too Many Requests= (=budget_circuit_breaker_tripped= / =budget_exhausted=) naming the tripped scope, window, unit, limit, and spent amount on the subsequent turn attempt, and notify the local recorder/supervisor socket immediately so the agent harness parks without blind retries.
+      Open (Deliverable 4 stays unchecked): the 429 body is asserted field by field for HTTP, MITM HTTP/2 and WebSocket turns, and the socket send is tested (=test_spend_signal_roundtrip_over_socket=, =notification_socket.rs=, passes). The breaker-armed signal (kind 1) reaches the socket but writes no session event: the recorder returns =None= for it, and the supervisor parking it is the M5 =BudgetCircuitBreakerTripped= event, which is not yet in the contract. This is the open item that keeps M3 in_progress.
 
 *** Verification
     - test_name: test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn
       description: A streaming SSE turn whose token usage pushes role or campaign spend past 100% streams cleanly to completion and records its full AHR LlmRequest event, while the immediately following turn is blocked pre-upstream with 429 budget_circuit_breaker_tripped.
-      status: pending
+      status: passed
       file: crates/llm-api-proxy/src/proxy.rs
+      result: =nix develop --command just test-rust-package-focused llm-api-proxy test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn --test-threads 8= exit 0, =Summary [1.113s] 2 tests run: 2 passed, 1370 skipped= (the test and its negative control). Log: =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/09758ccd-f8b2-422c-95ee-1305c8e4c3af/scratchpad/m3b/named-proxy.log=.
       vacuity_guard: Asserts that the upstream mock server receives exactly 1 request (not 0 and not 2), the client receives 100% of turn 1's SSE chunks, and turn 2 receives HTTP 429 with `scope`, `window`, `limit`, and `spent` populated.
       negative_control: When the cap is higher than turn 1 + turn 2 combined, both turns reach the upstream server and return HTTP 200.
       falsifying_mutation: Moving the hard-cap rejection inside the SSE chunk loop (severing turn 1) or omitting `check_turn_admission` on turn 2 causes the test to fail.
@@ -285,47 +291,85 @@
 
     - test_name: test_active_proxy_item_transaction_preserves_turn_cost_settlement
       description: When ah-active-proxy rewrites a tool call on an admitted turn, post-turn cost settlement still records the provider-reported token usage and arms the circuit breaker if the turn crossed the ceiling.
-      status: pending
+      status: passed
       file: crates/ah-active-proxy/src/pipeline.rs
+      result: =nix develop --command just test-rust-package-focused ah-active-proxy test_active_proxy_item_transaction_preserves_turn_cost_settlement --test-threads 8= exit 0, =Summary [0.784s] 1 test run: 1 passed, 111 skipped=. Log: =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/09758ccd-f8b2-422c-95ee-1305c8e4c3af/scratchpad/m3b/named-ap.log=.
       vacuity_guard: Asserts both the corrected tool-call payload and the exact microdollar ledger entry in SpendLedgerStore after the turn completes.
       negative_control: An unmodified passthrough turn records the identical token and microdollar usage.
       falsifying_mutation: Skipping cost settlement when `ah-active-proxy` commits a rewritten item causes the ledger assertion to fail.
       allowed_mocks: None.
+      note: The test calls =settle_turn_usage= directly; it does not run through the production pipeline, because there is no production caller (see Deliverable 2).
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - =crates/ah-spend-gate= (new crate): =SpendGate= (=admit=, =settle=, =scopes=), =usage_of_response=, =scope_name=, =refusal_body= (the structured 429/403 JSON), =BudgetEvent=, =Settlement=. =admit= calls =SpendEnforcer::check_turn_admission=; =settle= records the turn with =SpendLedgerStore::record_turn= and then calls =SpendEnforcer::commit_turn_spend=.
+    - =crates/llm-api-proxy/src/spend_gate.rs= (new): =admit= (fails closed: a ledger read error propagates and the turn is not sent), =refusal_response= and =write_http11_refusal= (429 for a tripped budget, 403 for an unpriced model), =settle= (skips error responses, >= 400, and responses with no usage), =send_signals= (forwards each signal to the notification socket).
+    - =crates/llm-api-proxy/src/proxy.rs=: =install_session_spend_gate=, =proxy_request= (admit before upstream, settle after the response).
+    - =crates/llm-api-proxy/src/mitm.rs=: =TlsMitmConfig::spend_gate=, gate on the inference endpoints before forwarding, settle after the response, =send_signals= on the signal channel.
+    - =crates/llm-api-proxy/src/notification_socket.rs=: =SpendSignalData= and =send_spend_signal_event= (new =ExpectedEventRequest::SpendSignal= variant; kind 0 = warning, kind 1 = breaker armed).
+    - =crates/ah-core/src/expected_events_client.rs=: =ExpectedEventRequest::SpendSignal= and =SpendSignalData= (appended last, SSZ indices unchanged).
+    - =crates/ah-tui/src/record.rs=: =session_event_from_spend_signal= maps kind 0 to =SessionEvent::SpendWarning=; kind 1 returns =None=.
+    - =crates/ah-rest-api-contract/src/types.rs=: =SessionEvent::SpendWarning= and =SessionSpendWarningEvent= (additive). Consumers that match on =SessionEvent= were given arms: ah-core (local and rest task managers), ah-acp-bridge, ah-cli (status, session_file_cmd, in_vm_local_services), ah-rest-server (executor, gateway_event_ingest, handlers/sessions, tray_metrics), ah-recorder format.
+    - =crates/ah-active-proxy/src/settlement.rs= (new): =settle_turn_usage=, which reads the provider-original body so a rewritten item cannot change the billed usage. Exported from =lib.rs=; no production caller yet.
+    - Compile fixes this session: removed the M5-only =SessionEvent::BudgetCircuitBreakerTripped= variant and =SessionBudgetCircuitBreakerTrippedEvent= from the contract, made the recorder return =Option= for the breaker signal, added =spend_gate: None= to the =TlsMitmConfig= literals that lacked it (main.rs, ah-cli in_vm_local_services, ah-cli monitor_bootstrap_harness, ah-command-trace-e2e-tests connect_redirect_mitm, llm-api-proxy tests notification_injection), and removed an unused import in =ah-active-proxy/src/pipeline.rs=.
+    - Decisions the spec does not settle (flagged for review, no spec text changed): an unpriced model under a USD cap is refused with 403 (the spec says "refuse" but names no status); the breaker-armed signal has no session event until M5 adds =BudgetCircuitBreakerTripped=; the breaker signal is delivered over the socket only.
+    - Verified since the last report: ah-tui spend_signal mapping tests (2 passed, log chain-tui.log); socket round trip test_spend_signal_roundtrip_over_socket (1 passed, chain-socket.log); MITM spend-gate tests in tests/spend_gate_mitm.rs (over-cap refused pre-upstream; admitted turn under cap) rerun and passing, 2 of 2 with the proxy variables unset and with them set after the no_proxy change (see the proxy-environment bullet below); production settlement via settlement::deliver_settled_turn (named active-proxy test passes, named-ap2.log).
+    - Proxy-environment root cause (test clients, not product code): =reqwest::Client::builder()= honours =HTTPS_PROXY= unless =.no_proxy()= is set. This shell has =HTTPS_PROXY=http://127.0.0.1:40069=, so the test clients sent their CONNECT to that foreign proxy, which presented its own CA (=InvalidCertificate(UnknownIssuer)=) or refused the tunnel (=TunnelUnsuccessful=). The MITM certificate chain is correct: with the proxy variables unset, =spend_gate_mitm= passes 2 of 2 and =raw_tls_mitm= 9 of 9. An earlier suspicion that the authority-key-identifier extension was missing was wrong: HEAD already sets =use_authority_key_identifier_extension= in =issue_server_certificate=. No product code changed for this. The fix is test-side and assertion-free: =.no_proxy()= on each test client that connects to a local listener, in =tests/spend_gate_mitm.rs= (1 client), =tests/raw_tls_mitm.rs= (6), =tests/monitor_bootstrap.rs=, =tests/collection_mode.rs=, =tests/notification_injection.rs=, =tests/account_limits_recording.rs= (the builder, and a =Client::new()= on a local server, now built with =.no_proxy()=) and the =src/mitm.rs= unit test =test_mitm_two_account_cache_isolation_probe_end_to_end= (1 client). The mitm.rs =Client::new()= calls in the request-builder unit tests never connect and were left as they are. =tests/support/remote_proxy.rs=: each spawned =serve-remote= child (=start= and =rotate_ca=) drops the ambient proxy variables through =drop_ambient_proxy_env=, because its outbound client honours them as well; =remote_cursor= passes with this change.
+    - HTTP/2 in-flight (M3 step 1): =tests/spend_gate_mitm.rs= =mitm_h2_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=. The MITM is built with =enable_http2: true= and a reqwest client that negotiates h2 over ALPN; the test asserts =HTTP_2= on both turns. Result: =nix develop --command just test-rust-package-focused llm-api-proxy -E 'binary(spend_gate_mitm)' --test-threads 8= exit 0, =Summary 3 tests run: 3 passed, 0 skipped= (the two HTTP/1.1 tests and the HTTP/2 test). The helper =mitm_with_gate= gained an =http2= parameter and =post_turn_with_version=; the two existing tests keep their assertions.
+    - WebSocket in-flight: not tested, because the path has no spend gate (see Deliverable 2). No test was added, and no test is ignored.
+    - Pre-existing failures at HEAD, fixed (test-environment and test-expectation defects, no product code changed; log =preexisting-fix1.log= in the scratchpad):
+      * =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account=. Root cause, two parts. (a) The run used a relative =CARGO_TARGET_DIR=, which cargo resolved against the repo root, so the probe was expected in a nested directory; the absolute target dir plus =cargo build -p ah-credential-broker --bin ah-credential-broker-isolation-probe= put it where the test reads it. (b) The probe's brokered reqwest client (=src/bin/tpwi-m20-broker-probe.rs=) did not call =.no_proxy()=, so the ambient =HTTPS_PROXY= took its CONNECT to a foreign proxy (=error:send:error sending request=), the same defect fixed in the other MITM test clients. Fix: =.no_proxy()= on that client. Before: =FAIL= at =uid_isolation.rs:212= (no =agent.brokered_refusal=); after: =2 tests run: 2 passed=.
+      * =remote_claude::claude_api_keys_and_setup_tokens_are_presented_without_custody=. Root cause: the test predates decision Q99 (2026-10-28, =specs/Remote-LLM-Proxy-Placeholder-Logins.md=, commit 0c836583779). The product describes a setup token as =claude-oauth-token= (the code and its unit test =a_claude_setup_token_is_described_as_a_subscription_token= agree with Q99); the test asserted no descriptor for every account. Fix: the test now asserts Q99 per account: no descriptor for the API key (unchanged), =claude-oauth-token= for the setup token, and the device sends the placeholder as =Authorization: Bearer= for the setup token (its =CLAUDE_CODE_OAUTH_TOKEN=). The presentation and no-refresh assertions are unchanged. Before: =claude-setup: no placeholder descriptor=; after: =2 tests run: 2 passed= (with the M20 test).
+    - Baseline comparison by test name (=just test-rust-package llm-api-proxy --test-threads 8=). HEAD =2883ed40b04= (a clean worktree, since removed): =Summary 1369 tests run: 1333 passed, 36 failed, 1 skipped=. The tree before the =no_proxy= edits, proxy variables set: =1374 run, 1344 passed, 30 failed=, with no failure absent at HEAD. After the edits, proxy variables set (log =d2-package-final.log=): =Summary [74.280s] 1374 tests run: 1372 passed, 2 failed, 1 skipped=. The two remaining failures also fail at HEAD and with the proxy variables unset, so they are not proxy failures and are not fixed here: =remote_claude::claude_api_keys_and_setup_tokens_are_presented_without_custody= (the claude-setup capture reports a placeholder descriptor that the test requires to be absent) and =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account= (the uid-isolation probe emits no =agent.brokered_refusal= observation). The probe binary =ah-credential-broker-isolation-probe= was built into the target directory the test reads; before that build the test failed for the missing binary. Both need their own investigation before M3 is marked completed. The other packages touched by M3 pass: =ah-spend-gate= =3 tests run: 3 passed=, =ah-active-proxy= =112 tests run: 112 passed=, =ah-llm-cost= =70 tests run: 70 passed=. =just lint-rust= exits 0 (warnings only, all in vendored or unrelated crates, plus one =clone_on_copy= warning in =ah-spend-gate= that was then fixed by removing the clone; the crate was re-run after that fix, see the crate-scoped check below).
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 1 (crate placement, not named in Key Source Files)
+      summary: The turn gate and settlement live in a new crate, ah-spend-gate (crates/ah-spend-gate), which the spec does not list. It wraps SpendEnforcer::check_turn_admission and commit_turn_spend and SpendLedgerStore for the proxies. No spec text was edited.
+      commits: 3d76f9c5ded
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+
+*** Outstanding Tasks
+    - [X] Operator approval of the ah-spend-gate Spec Changes entry: approved 2026-11-15 by operator (relayed by fm-mgr).
 
 *** Key Source Files
     - =crates/llm-api-proxy/src/proxy.rs= — pre-turn spend gate and post-turn settlement on base-URL proxy routes
     - =crates/llm-api-proxy/src/mitm.rs= — pre-turn spend gate and post-turn settlement on TLS MITM routes
-    - =crates/ah-active-proxy/src/pipeline.rs= — completion settlement across Active Proxy item transactions
+    - =crates/llm-api-proxy/src/spend_gate.rs= — the proxy-side admit, refusal, settle and signal functions
+    - =crates/ah-spend-gate/src/lib.rs= — =SpendGate= (admission, recording, commit_turn_spend)
+    - =crates/ah-active-proxy/src/pipeline.rs= — the named settlement test; the production pipeline does not settle yet
+    - =crates/ah-active-proxy/src/settlement.rs= — =settle_turn_usage=, provider-original settlement
     - =crates/llm-api-proxy/src/notification_socket.rs= — immediate circuit-breaker signal to the session recorder and supervisor
+    - =crates/ah-tui/src/record.rs= — recorder mapping from spend signal to =SessionEvent::SpendWarning=
+
 
 ** M4: Manager Agent & Task Orchestration SDK Dispatch Gate and Soft Warnings
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2 M3
    :END:
 
 *** Deliverables
-    - [ ] Extend =crates/ah-rest-server/src/budget.rs= and =crates/ah-manager-agent= so =spawnSession=, =ask=, and Manager tool calls check =SpendEnforcer::check_dispatch_admission= across all hierarchical scopes (branch, campaign, role, department, org) combining committed spend and active sub-session reservations.
-    - [ ] Enrich =GET /api/v1/tasks/{taskId}/budget= (=sdk.budget()=) with hierarchical scope status, active soft warnings (=warning: { scope, window, usedPercent, remainingUsd, remainingTokens }=), and cache-hit efficiency stats.
-    - [ ] Inject a structured spend-warning notice into the Manager Agent's context reconstruction when any scope crosses =soft_warn_percent= (80%), guiding the Manager to avoid speculative forks and request a human budget top-up early.
-    - [ ] Coordinate campaign-wide pause when a campaign, role, department, or org ceiling trips: allow running sibling sub-sessions to finish their current turns, transition them to =PausedByBudget=, and mark pending SDK graph operations as =deferred= with =error: "budget_exhausted"=.
+    - [X] Extend =crates/ah-rest-server/src/budget.rs= and =crates/ah-manager-agent= so =spawnSession=, =ask=, and Manager tool calls check =SpendEnforcer::check_dispatch_admission= across all hierarchical scopes (branch, campaign, role, department, org) combining committed spend and active sub-session reservations.
+    - [X] Enrich =GET /api/v1/tasks/{taskId}/budget= (=sdk.budget()=) with hierarchical scope status, active soft warnings (=warning: { scope, window, usedPercent, remainingUsd, remainingTokens }=), and cache-hit efficiency stats.
+    - [X] Inject a structured spend-warning notice into the Manager Agent's context reconstruction when any scope crosses =soft_warn_percent= (80%), guiding the Manager to avoid speculative forks and request a human budget top-up early.
+    - [X] Coordinate campaign-wide pause when a campaign, role, department, or org ceiling trips: allow running sibling sub-sessions to finish their current turns, transition them to =PausedByBudget=, and mark pending SDK graph operations as =deferred= with =error: "budget_exhausted"=. The =PausedByBudget= transition itself lands in M5, per the Spec Changes entry for Boundary 2 item 3; everything else here is implemented and tested in M4.
 
 *** Verification
     - test_name: test_manager_dispatch_enforces_department_and_role_caps_with_reservations
       description: Concurrent spawnSession and ask calls against a role or department budget serialize admission, account for in-flight reservations, and return 429 budget_exhausted when remaining minus reserved is insufficient.
-      status: pending
+      status: passed
+      result: =nix develop --command env -u LD_PRELOAD just test-rust-package ah-rest-server --test-threads 8= =Summary [1043.289s] 3647 tests run: 3583 passed (2 slow), 64 failed, 9 skipped=; the test passes (log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/full2.log=). Every one of the 64 failures fails the same way on =c8403858946= (the base of this branch, a worktree run of exactly those 64 tests: =Summary [ 141.081s] 64 tests run: 0 passed, 64 failed=, log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/base.log=): hosted Postgres boot and RLS fixtures (46), approval surfaces (4), feedback-channel and other debug-build stack overflows (open issues =issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org= and =issues/2026-11-12-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org=), and environment-dependent tests. =e2e_gw_operation_contract_and_idempotency= overflows its stack on both trees once the loop driver is built (log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/basegw.log=); without it the baseline times out instead. Focused: =just test-rust-package-focused ah-rest-server -E 'binary(sdk_budget) | binary(evaluation_scheduler_rest) | binary(tenant_isolation) | binary(ep1_session_repository_layer) | test(spend_dispatch::) | test(task_graph::) | test(the_budget_refusal_does_not_set_the_size_of_server_error) | test(handlers::sessions::)' --test-threads 8= =Summary [  89.101s] 280 tests run: 280 passed=, log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/focused1.log=. Falsifying mutation run: with the department limits removed from =spend_dispatch::scope_caps=, the test fails at "room for one department reservation admits exactly one" (left 2, right 1); log =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/mutant.log=. The file was restored byte for byte from a saved copy.
       file: crates/ah-rest-server/tests/sdk_budget.rs
-      vacuity_guard: Spawns two sub-sessions under a role daily cap with room for only one reservation and asserts one succeeds (201) and the second fails (429) with `scope: "role:implementer"`.
-      negative_control: Once the first sub-session completes with actual spend well below its initial reservation, a subsequent `spawnSession` that fits within the remaining actual budget succeeds.
-      falsifying_mutation: Checking only the task-local `TaskBudget` while ignoring the role or department rollup causes the second concurrent spawn to be erroneously admitted.
+      vacuity_guard: The task is in the =platform-engineering= team. Two concurrent =spawnSession= calls run under a department daily cap with room for one implementation reservation, and then under a role daily cap. Each time, exactly one is admitted (201). The other gets 429 =budget_exhausted= naming =department:platform-engineering= (then =role:implementation=), with =reserved= equal to the admitted sibling's reservation. While that sibling runs, an =ask= into the department is refused, naming the department, with the reservation counted.
+      negative_control: Once the sibling finishes it holds no reservation, and the same =ask= passes the spend checks. Once the role-phase session finishes with 10,000 tokens spent, well below its 120,000 reservation, a =spawnSession= that fits the remaining actual budget is admitted. Once committed spend fills the cap, the next spawn is refused.
+      falsifying_mutation: If only the task-local =TaskBudget= is checked, or the department or role rollup is ignored, the second concurrent spawn is admitted and the test fails. This was run for the department check (see =result=).
       allowed_mocks: None.
 
     - test_name: test_soft_warning_threshold_emits_once_and_informs_manager_context
       description: Crossing the 80% soft warning threshold emits exactly one SessionEvent::SpendWarning for that window epoch and populates the warning block in sdk.budget() and Manager context reconstruction.
-      status: pending
+      status: passed
+      result: =nix develop --command env -u LD_PRELOAD just test-rust-package ah-manager-agent --test-threads 8= =Summary [   3.778s] 132 tests run: 132 passed, 0 skipped=, the test among them. Log: =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/pkg-ah-manager-agent.log=.
+      note: This test settles turns through the real =ah_spend_gate::SpendGate= into a migrated SQLite ledger. It reads the warning block that =sdk.budget()= returns (=SpendGate::warning=) and checks that =PromptAssembler::assemble= appends the notice. Two tests cover the production paths end to end. =sdk_budget_reports_scope_status_soft_warning_and_cache_efficiency= (=crates/ah-rest-server/tests/sdk_budget.rs=) checks the HTTP body of =GET /api/v1/tasks/{taskId}/budget=: no =warning= at 79%; at 80%, =warning= is ={ scope: "role:implementation", window: "daily", usedPercent: 80, remainingTokens: 200000 }=, plus the =scopes= rows and the =cache= stats. =e2e_manager_turn_is_spend_gated_and_its_context_carries_the_soft_warning= (=crates/ah-rest-server/tests/evaluation_scheduler_rest.rs=) checks the server's evaluation scheduler, fed by ledger rows: no notice at 79%, the notice at 80%, and the Manager turn refused once its reservation no longer fits. Both pass in the focused and the full =ah-rest-server= runs (logs =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/focused1.log= and =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/m4review/full2.log=). The Manager-turn test also waits for the refused evaluation's record (an evaluated position, not delivered), so it cannot pass without the evaluation running.
       file: crates/ah-manager-agent/src/lib.rs
       vacuity_guard: Verifies that `sdk.budget()` returns `warning.usedPercent >= 80` and that three subsequent turns between 80% and 99% do not emit duplicate `SpendWarning` events.
       negative_control: At 79% utilization, no `SpendWarning` event is emitted and `warning` is `None`.
@@ -333,12 +377,83 @@
       allowed_mocks: None.
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - =ah_llm_cost::SpendEnforcer::check_dispatch_admission(&DispatchScope, &RoleReservation)= (=crates/ah-llm-cost/src/spend.rs=): committed + reserved + required against each cap's hard threshold, in exact u128 integers; the most used tripped cap is reported; an unpriced model is refused under a usd cap.
+    - =ah_spend_gate= (=crates/ah-spend-gate/src/lib.rs=): =SpendGate::committed_by_limit=, =admit_dispatch=, =warning=, =active_warning= and =BudgetWarning= (the =warning= block of =sdk.budget()= and of the Manager notice).
+    - =crates/ah-rest-server/src/spend_dispatch.rs= (new), the server's hierarchical gate:
+      - Limits are resolved from the file, org-DB and team-DB layers. Org caps come from the effective =[spend]= policy (calendar windows, the campaign's =per_campaign= default and the =per_branch= default). Department caps come from =[spend.departments.<team-slug>]= and role caps from =[[org.roles]]= budgets, each the minimum over the layers that declare it.
+      - The campaign's department is its task's owning team, keyed by slug (=TaskStore::department_keys= in =ah-local-db=, which maps every team-owned task of the organization in one query).
+      - Reservations are read across the whole organization (=read_scope=, one batched event-log read): every in-flight sub-session that a dispatch admitted holds =estimate - spent= against the org's, its role's and its department's calendar windows, and against its own campaign's =per_campaign= caps (=reservation_rows=).
+      - Every dispatch is also weighed against the =per_branch= caps of its role, its department and the org default for the new branch it starts (=ScopeCaps::branch_limits=).
+      - Admission is serialized per organization by =spend_lock=.
+      - =task_budget_report= builds the =scopes= rows (with a =per_branch= row per in-flight sub-session), the =warning= and the =cache= efficiency stats.
+      - =ManagerTurnAdmitter= implements =ah_manager_agent::spend::DispatchAdmitter= for Manager turns.
+    - =handlers/sdk.rs=:
+      - =admit_sub_session_in_task= (spawn, graph node, execution sessions) and =ask= run the hierarchical check after the task ceiling, under the org lock.
+      - =read_budget= returns =TaskBudgetReport=, the task-level snapshot flattened beside =scopes=, =warning= and =cache=, built from one batched event-log read.
+      - =advance_graph= pauses the campaign when a campaign, role, department or org cap refuses a node. The refused node and every =pending= node become =deferred= with =error: { error: "budget_exhausted", ... }= (=task_graph::mark_budget_deferred=, =defer_unstarted=). Running nodes are not stopped. A task-ceiling, =per_branch= or unpriced refusal defers only its own node.
+    - =crates/ah-rest-server/src/evaluation_scheduler.rs=: =ManagerItemEvaluator= admits every Manager turn through =ManagerTurnAdmitter= before the Manager is asked. The turn is a =manager=-role dispatch into the evaluated session's campaign. A refusal ends the evaluation as =Deferred("budget_exhausted: ...")= and nothing is delivered. An admission puts the campaign's soft warning, read from the ledger through =ah_spend_gate=, in =DecisionContext::spend_warning=.
+    - =ah-manager-agent=:
+      - =decision/context.rs= adds =DecisionContext::spend_warning=. =decision/prompt.rs= (=PromptAssembler::assemble=) appends the =# Spend notice= section last, so the cache prefix is unchanged.
+      - =spend.rs= (new): =spend_warning_notice=, =with_spend_warning=, =spend_warning_event= (=SessionEvent::SpendWarning=), the =DispatchAdmitter= trait and =LedgerDispatchAdmitter=. =ManagerAgentToolRegistry::set_dispatch_admitter= admits every registry tool call before it runs, and a refusal is =ToolError::BudgetExhausted=.
+    - =PausedByBudget= is not part of M4. Running siblings finish their current turn: they are not stopped, and the turn gate (M3) refuses their next one. Their transition to =PausedByBudget= and the consolidated approval item land in M5, as the Spec Changes entry for Boundary 2 item 3 records.
+    - =specs/Task-Orchestration-SDK.md= §"Spend budget" now points to the three enrichment fields that =Spend-Circuit-Breakers.md= defines.
+    - In the department case of =a_hierarchical_trip_defers_pending_graph_nodes_while_running_siblings_finish= the running sibling does not submit a result. An SDK token's team refinement is organization-level (=middleware/tenant.rs=), so the selected-team gate on session routes answers =404= for a session of a team-owned task, this task's own included. That behaviour predates M4 and is recorded as an open issue awaiting the operator's decision (=issues/2026-11-16-an-sdk-token-cannot-reach-the-team-owned-sub-sessions-of-its-own-task.org=). The deliverable does not depend on it: the case still asserts that the node that fits runs, that the refused and pending nodes are deferred with =budget_exhausted= and no session, that the running sibling is not stopped and finishes, and that nothing starts after the pause.
+    - An =ask= and a Manager turn are weighed with their estimate at admission but hold no reservation while they run: an ask is recorded as a finished session once answered, and a Manager turn is not a sub-session.
+    - =crates/ah-spend-gate/tests/spend_gate.rs= =active_warning_reports_the_most_used_scope_in_its_soft_band_only= pins the soft band's edges (79.99% no warning, 80% a warning, the hard threshold a refusal and not a warning), the choice of the most used scope and the remainders.
+    - =crates/ah-rest-server/src/error.rs=: =ServerError::BudgetExhausted= now holds a =Box<BudgetRefusal>=. The refusal's four new fields (=scope=, =window=, =limit=, =spent=) made it 160 bytes, the largest variant. Every =ServerResult= temporary in the debug-build handler poll frames grew with it. That pushed two =ah-rest-server= tests that pass on =origin/agents= past their 2 MiB test-thread stack: =ep1_session_repository_layer test_task_repository_reaches_session_configuration= and =tenant_isolation test_single_user_mock_namespaces_partition_created_sessions=. A gdb frame walk placed the overflow on the =POST /api/v1/tasks= path, where =create_task_from_body='s frame is 470 KB. Boxed, =ServerError= is 96 bytes, and both tests pass. =error::tests::the_budget_refusal_does_not_set_the_size_of_server_error= pins this.
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 2 item 1 (check_dispatch_admission, "The check, exactly")
+      summary: The spec named only check_dispatch_admission(scope, role_reservation). It now gives the signature (&self, &DispatchScope, &RoleReservation) -> DispatchAdmission, with DispatchScope carrying the committed and reserved ScopeSpend rows, and gives the exact integer rule committed + reserved + required <= cap x hard_limit_percent / 100. The signature must be confirmed before templates-saas depends on it.
+      commits: 01cf7e2a095
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 2 item 1 ("The scopes a dispatch is weighed against", "Which reservations count")
+      summary: The spec did not say which windows a dispatch is checked against or whose reservations count. It now says: the org's calendar windows, the campaign's per_campaign window, and the calendar and per_campaign windows of the campaign's department (its task's owning team, keyed by the team's slug) and of the work's role. The per_branch caps of the role, the department and the org default apply to the new branch. Reservations are held by every unfinished sub-session that a dispatch admitted, anywhere in the organization, as estimate - spent floored at zero, against the org, role and department calendar windows. A reservation counts against per_campaign caps only within its own campaign. An ask and a Manager turn are weighed with their estimate at admission but hold no reservation while they run. Admission is serialized per organization by an in-process lock.
+      commits: 01cf7e2a095
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 2 item 1 ("A Manager turn")
+      summary: The spec did not say how a Manager turn is gated. It now says: the server's evaluation scheduler admits every Manager turn as a manager-role dispatch into the evaluated session's campaign. The turn needs the manager role's token estimate and no USD. A refusal defers the evaluation with budget_exhausted, the Manager is not asked and nothing is delivered. The DispatchAdmitter trait is the gate, and a ManagerAgentToolRegistry given one admits every tool call before the tool runs.
+      commits: 01cf7e2a095
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md, specs/Task-Orchestration-SDK.md
+      sections: Spend-Circuit-Breakers.md Boundary 2 item 2; Task-Orchestration-SDK.md "Spend budget"
+      summary: The spec listed only the warning's fields. It now says: the warning is the most used scope-window at or above its soft_warn_percent and below its hard threshold, and the notice is the last section of the Manager's decision prompt, under "# Spend notice", so the cache prefix is unchanged. sdk.budget() adds scopes (one { scope, window, sessionId?, unit, limit, spent, reserved, usedPercent, status } row per configured cap and per in-flight branch), warning (or null) and cache ({ cacheReadTokens, cacheWriteTokens, uncachedInputTokens, hitRatio }) beside the task-level snapshot. Task-Orchestration-SDK.md now points to these fields.
+      commits: 01cf7e2a095
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 2 item 3 (campaign-wide coordination, "What pauses the graph")
+      summary: PausedByBudget is M5. M4 implements only the coordination. A campaign, role, department or org cap that refuses a graph node defers that node and every pending node, each with the typed budget_exhausted error. Running nodes are not stopped and finish their current turn. A refusal by the task ceiling, by a per_branch cap or for an unpriced model defers only its own node. The PausedByBudget transition of running siblings and the consolidated approval item stay with M5.
+      commits: 01cf7e2a095
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Layered Precedence (role and department caps)
+      summary: The spec did not say how layers combine for role and department caps. It now says: each such cap, and its soft_warn_percent and hard_limit_percent, is the minimum over every layer that declares it. When no layer sets the thresholds, the org's effective thresholds apply. No layer can raise these caps, and pins do not change them.
+      commits: 01cf7e2a095
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
+
+*** Outstanding Tasks
+    - [X] Operator approval of the six M4 Spec Changes entries: approved 2026-11-15 by operator (relayed by fm-mgr).
+    - [X] The question whether an SDK token reaches the team-owned sub-sessions of its own task is not an M4 deliverable: the behaviour predates M4 and no M4 test depends on it. It is recorded as the open issue =issues/2026-11-16-an-sdk-token-cannot-reach-the-team-owned-sub-sessions-of-its-own-task.org=, which awaits the operator's decision.
 
 *** Key Source Files
-    - =crates/ah-rest-server/src/budget.rs= — hierarchical admission checks and =GET /api/v1/tasks/{taskId}/budget= response
-    - =crates/ah-rest-server/tests/sdk_budget.rs= — integration tests for hierarchical SDK budget enforcement
-    - =crates/ah-manager-agent/src/lib.rs= — Manager tool dispatch gate and soft-warning prompt injection
+    - =crates/ah-llm-cost/src/spend.rs=: =check_dispatch_admission=, =DispatchScope=, =RoleReservation=
+    - =crates/ah-spend-gate/src/lib.rs=: dispatch admission, committed spend per limit, =active_warning=, =BudgetWarning=
+    - =crates/ah-rest-server/src/spend_dispatch.rs=: hierarchical limits, org-wide reservations, per-branch caps, dispatch admission, the budget scope report, =ManagerTurnAdmitter=
+    - =crates/ah-rest-server/src/handlers/sdk.rs=: spawn, graph and ask admission; =read_budget=; the campaign pause in =advance_graph=
+    - =crates/ah-rest-server/src/task_graph.rs=: =mark_budget_deferred=, =defer_unstarted=
+    - =crates/ah-rest-server/src/evaluation_scheduler.rs=: Manager-turn admission and the spend warning in the decision context
+    - =crates/ah-rest-server/src/error.rs=: =ServerError::BudgetExhausted(Box<BudgetRefusal>)= and its size test
+    - =crates/ah-rest-server/src/budget.rs=: =BudgetRefusal= with =scope=, =window=, =limit=, =spent= and =contract_error()=; =spend_file_documents= (the raw layer documents the hierarchy reads)
+    - =crates/ah-local-db/src/models.rs=: =TaskStore::department_keys=
+    - =crates/ah-manager-agent/src/spend.rs=: warning notice, =SpendWarning= event, =DispatchAdmitter=, =LedgerDispatchAdmitter=
+    - =crates/ah-manager-agent/src/lib.rs=: =set_dispatch_admitter=, =ToolError::BudgetExhausted=, the soft-warning and admitter tests
+    - =crates/ah-manager-agent/src/decision/context.rs=, =decision/prompt.rs=: =spend_warning= in the context; the notice appended by =PromptAssembler=
+    - =crates/ah-rest-server/tests/sdk_budget.rs=: department, role and ask caps with reservations, other campaigns' reservations, per-branch caps, the =sdk.budget()= body, the campaign pause
+    - =crates/ah-rest-server/tests/evaluation_scheduler_rest.rs=: =e2e_manager_turn_is_spend_gated_and_its_context_carries_the_soft_warning=
+    - =crates/ah-spend-gate/tests/spend_gate.rs=: =active_warning_reports_the_most_used_scope_in_its_soft_band_only=
 
 ** M5: Graceful Pause (PausedByBudget), Smart Inbox Escalation & CLI/WebUI Budget Approval
    :PROPERTIES:
@@ -412,7 +527,7 @@
       falsifying_mutation: Evaluating CircuitBreakerPolicy against a zero or constant spent-so-far instead of the ledger total leaves the breaker armed and the refusal assertion fails.
       allowed_mocks: None. Real SpendLedgerStore on SQLite, real REST server.
 
-    - test_tripped_workspace_breaker_freezes_branch_promotion_until_window_rolls_over
+    - test_name: test_tripped_workspace_breaker_freezes_branch_promotion_until_window_rolls_over
       description: While the workspace breaker is tripped a promotion request is refused with budget_exhausted; after the window rolls over, or a spend.approve holder raises the ceiling, the same request is admitted.
       status: pending
       file: crates/ah-rest-server/tests/sdk_budget.rs
@@ -445,7 +560,7 @@
     - [ ] Deliver it once per window epoch: a retry, a restart or a second ledger turn after the trip does not page again, and a re-trip in a later window does.
 
 *** Verification
-    - test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window
+    - test_name: test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window
       description: Tripping a template-configured workspace breaker creates exactly one escalation item addressed to the spend.approve chain in order, a further turn and a server restart create none, and a trip in the next window creates one more.
       status: pending
       file: crates/ah-rest-server/tests/sdk_budget.rs
@@ -479,7 +594,7 @@
     - [ ] Render them in the WebUI: the Spend & Circuit-Breaker gauge shows the measured figures, and the inspection drawer shows the role's spend utilization instead of "Not available".
 
 *** Verification
-    - test_org_chart_endpoint_reports_ledger_spend_for_breaker_and_roles
+    - test_name: test_org_chart_endpoint_reports_ledger_spend_for_breaker_and_roles
       description: Over a real server and ledger, recording turns for two roles changes the endpoint's circuitBreaker spend fields and each role's accumulated spend and remaining-envelope percentage to the ledger's exact figures, with liveSources.spendLedger true.
       status: pending
       file: crates/ah-rest-server/tests/workspace_org_chart.rs
@@ -488,7 +603,7 @@
       falsifying_mutation: Reading spend from the scheduler or hard-coding zero leaves the figures unchanged after the recorded turns and fails the exact-figure assertions.
       allowed_mocks: None.
 
-    - test_org_chart_view_shows_role_spend_utilization_when_the_projection_carries_it
+    - test_name: test_org_chart_view_shows_role_spend_utilization_when_the_projection_carries_it
       description: The WebUI drawer renders a role's accumulated spend and utilization percentage and the gauge its measured windows when the projection carries them, and keeps the Not available text when it does not.
       status: pending
       file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx

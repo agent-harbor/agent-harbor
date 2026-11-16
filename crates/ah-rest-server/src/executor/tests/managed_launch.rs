@@ -1,0 +1,1517 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Agent Session Supervision M1: the REST executor's first launch persists the
+//! redacted launch capsule through the ledger's write-ahead start fence before
+//! it spawns the agent launcher, pins the runtime payload, and never lets a
+//! secret value reach the durable record
+//! (`specs/Agent-Session-Supervision.md` SS-1 and section 3).
+//!
+//! These tests drive the real `TaskExecutor::start_task` over a real SQLite
+//! database and the real durable session store: claim, in-place workspace,
+//! launch construction, the supervision ledger and the real process spawn
+//! (`spawn_agent_process_with_env_scrubbed`) are all production code.
+//!
+//! The capability-probe tests also name a stand-in agent executable
+//! (`AH_CLAUDE_BINARY`, a shell script printing a version): which version is
+//! installed decides what is recorded, and only a stand-in can answer both an
+//! in-range and an out-of-range version on demand. It is probed through the
+//! production resolution and runner, never started as an agent.
+//!
+//! Mocks, and why: the `ah` binary the executor launches through (`AH_BIN`,
+//! honoured by `ah_core::agent_executor::ah_full_path`) is a shell script. A
+//! real `ah <agent> --no-record` would start a real third-party agent, and the
+//! assertions here are about what the executor persisted and did around that
+//! spawn, not about the agent. The script records what the launched process
+//! observed (its environment, argv, pid and the wall-clock time it started) and
+//! then waits for a gate file, so the process is alive while its identity is
+//! read and the test can compare "persisted before spawn" against the child's
+//! own clock. Nothing else is faked.
+//!
+//! The same script also answers `ah branch create` (the workspace provisioning
+//! of an isolated launch): the real command allocates AgentHarborFS, ZFS or Git
+//! workspaces under the user's profile, and these tests assert what the executor
+//! committed around that call (the obligation naming the branch, the id it
+//! handed the allocator, the capsule it bound afterwards), so the script creates
+//! a real Git worktree under the test's directory and prints the real
+//! command's JSON. The real command's handling of `--branch-id` is proven
+//! against the real `ah` in `ah-cli`'s `branch_create_m17_tests`.
+
+use super::*;
+
+// The tests that read the ledger and the activation store, and the helpers
+// below that only they use, are Linux-only: Linux is the one platform that
+// publishes a launch's process identity (`local_process_identity`).
+#[cfg(target_os = "linux")]
+use ah_activation_store::{ActivationStore, LiveReferenceKind, VersionId};
+#[cfg(target_os = "linux")]
+use ah_local_db::{PayloadPinState, SessionObligation, SessionObligationStore, StartPhase};
+
+/// A distinctive credential-shaped value. It is planted in every place a
+/// launch can receive a secret (the daemon's environment overrides, the
+/// request's provider key, the inherited process environment) and must never
+/// appear in any durable supervision column.
+#[cfg(target_os = "linux")]
+const PLANTED_OVERRIDE_SECRET: &str = "sk-planted-override-5e0a1c7f9d2b4a68";
+#[cfg(target_os = "linux")]
+const PLANTED_PROVIDER_SECRET: &str = "sk-planted-provider-0b9d8c7a6e5f4d3c";
+/// A secret a user pasted into the task prompt itself.
+#[cfg(target_os = "linux")]
+const PLANTED_PROMPT_SECRET: &str = "sk-planted-prompt-7c6b5a4d3e2f1a09";
+
+/// Process environment variables that mark an installed runtime. Cleared so a
+/// development-source launch is the default and an installed one is explicit.
+const RUNTIME_MARKERS: &[&str] = &[
+    "AH_ACTIVATION_STORE",
+    "AH_RUNTIME_ROOT",
+    "AH_RUNTIME_ROOT_CHANNEL",
+    "AH_RUNTIME_GC_ROOT",
+    "AH_RUNTIME_VERSION",
+    "AH_DAEMON_PAYLOAD_VERSION",
+    "AH_RUNNER_VERSION",
+];
+
+/// Writes the gate file when dropped so a failing assertion never leaves a
+/// stand-in launcher waiting (and its process group alive) behind the test.
+struct ReleaseStub(PathBuf);
+
+impl Drop for ReleaseStub {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("go"), b"go");
+    }
+}
+
+/// The stand-in `ah`: it records its start time, environment, argv and pid,
+/// then waits for `go` in its own directory. The pid file is written last, so
+/// its presence means the other records are complete. Asked
+/// `--print-launch-secret-needs` (the executor asks when the server holds a
+/// launch secret), it answers at once that nothing is needed, as a real `ah`
+/// with no credential-bearing or paid Extension does, rather than recording
+/// the question as the launch and waiting out the executor's bound.
+///
+/// `ah branch create --json ...` (the workspace provisioning the executor runs
+/// before it launches an isolated session) is the other invocation it
+/// serves: it records its argv in `branch-create-args`, fails when the test
+/// created `fail-branch-create`, and otherwise really creates a git worktree
+/// of `--cwd` under `worktrees/<--branch-id>` and prints the
+/// `WorkspacePrepareOutput` JSON the real command prints. The git repository,
+/// the worktree and the filesystem are real; only the `ah` binary is a script.
+///
+/// `ignore-term` in the launcher's directory makes the launcher ignore
+/// `SIGTERM`, so retiring it needs the containment's escalation and a test can
+/// observe a process that is still alive after a stop returned.
+#[cfg(unix)]
+fn gated_recording_ah(dir: &Path) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = dir.join("ah");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         dir=\"$(dirname \"$0\")\"\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = --print-launch-secret-needs ]; then\n\
+             echo '{\"vault_passphrase\":false,\"platform_token\":false}'; exit 0\n\
+           fi\n\
+         done\n\
+         if [ \"$1\" = branch ] && [ \"$2\" = create ]; then\n\
+           printf '%s\\n' \"$@\" > \"$dir/branch-create-args\"\n\
+           if [ -e \"$dir/fail-branch-create\" ]; then echo 'injected branch create failure' >&2; exit 1; fi\n\
+           while [ $# -gt 0 ]; do\n\
+             case \"$1\" in --cwd) cwd=\"$2\"; shift ;; --branch-id) id=\"$2\"; shift ;; esac\n\
+             shift\n\
+           done\n\
+           wt=\"$dir/worktrees/$id\"\n\
+           git -C \"$cwd\" worktree add -q --detach \"$wt\" HEAD >&2 || exit 1\n\
+           printf '{\"exec_path\":\"%s\",\"working_copy\":\"worktree\",\"provider\":\"git\",\"branch_id\":\"%s\"}\\n' \"$wt\" \"$id\"\n\
+           exit 0\n\
+         fi\n\
+         if [ -e \"$dir/ignore-term\" ]; then trap '' TERM; fi\n\
+         date -u +%Y-%m-%dT%H:%M:%S.%3NZ > \"$dir/started-at\"\n\
+         env > \"$dir/env\"\n\
+         printf '%s\\n' \"$@\" > \"$dir/args\"\n\
+         echo \"$$\" > \"$dir/pid.partial\" && mv \"$dir/pid.partial\" \"$dir/pid\"\n\
+         while [ ! -e \"$dir/go\" ]; do sleep 0.05; done\n",
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    Ok(script)
+}
+
+/// Wait for the stand-in launcher to report its pid, and return it.
+#[cfg(target_os = "linux")]
+async fn wait_for_launcher_pid(dir: &Path) -> anyhow::Result<i64> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(dir.join("pid")) {
+            return Ok(text.trim().parse()?);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the executor never launched the stand-in `ah`"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// One development-source REST launch fixture: a real database and session
+/// store, an executor whose launcher is [`gated_recording_ah`], and the
+/// environment the process must have for the launch to be deterministic.
+#[cfg(unix)]
+struct LaunchFixture {
+    db: Arc<Database>,
+    store: Arc<DatabaseSessionStore>,
+    executor: Arc<TaskExecutor>,
+    launcher_dir: tempfile::TempDir,
+    _release: ReleaseStub,
+    _sockets: tempfile::TempDir,
+    _ah_home: tempfile::TempDir,
+    _workspace: tempfile::TempDir,
+    workspace_path: PathBuf,
+    _restore: EnvRestore,
+}
+
+#[cfg(unix)]
+impl LaunchFixture {
+    async fn new(env_overrides: Vec<(String, String)>) -> anyhow::Result<Self> {
+        let mut names: Vec<&'static str> = vec!["AH_HOME", "AH_BIN"];
+        names.extend_from_slice(RUNTIME_MARKERS);
+        let restore = EnvRestore::take(&names);
+        let ah_home = tempfile::tempdir()?;
+        let launcher_dir = tempfile::tempdir()?;
+        let ah = gated_recording_ah(launcher_dir.path())?;
+        // SAFETY: every test using this fixture runs `serial(env)`; the
+        // variables are restored by `_restore`.
+        unsafe {
+            std::env::set_var("AH_HOME", ah_home.path());
+            std::env::set_var("AH_BIN", &ah);
+            for marker in RUNTIME_MARKERS {
+                std::env::remove_var(marker);
+            }
+        }
+        let sockets = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let workspace_path = workspace.path().to_path_buf();
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::with_agent_env_overrides(
+            Arc::clone(&db),
+            Arc::clone(&store),
+            None,
+            env_overrides,
+        )
+        .with_socket_dir(sockets.path());
+        Ok(Self {
+            db,
+            store,
+            executor: Arc::new(executor),
+            _release: ReleaseStub(launcher_dir.path().to_path_buf()),
+            launcher_dir,
+            _sockets: sockets,
+            _ah_home: ah_home,
+            _workspace: workspace,
+            workspace_path,
+            _restore: restore,
+        })
+    }
+
+    /// A queued in-place session for `agent`, as `POST /api/v1/tasks` makes it.
+    async fn create_session(
+        &self,
+        agent: AgentSoftware,
+        llm_provider: Option<LlmProviderConfig>,
+    ) -> anyhow::Result<String> {
+        self.create_session_with_prompt(agent, llm_provider, "hello").await
+    }
+
+    async fn create_session_with_prompt(
+        &self,
+        agent: AgentSoftware,
+        llm_provider: Option<LlmProviderConfig>,
+        prompt: &str,
+    ) -> anyhow::Result<String> {
+        let mut request = make_request();
+        request.prompt = prompt.to_string();
+        request.workspace_path = Some(self.workspace_path.to_string_lossy().into_owned());
+        request.working_copy_mode = Some("in_place".to_string());
+        request.agents[0].agent.software = agent;
+        request.llm_provider = llm_provider;
+        Ok(self.store.create_session(&request).await?.pop().expect("a session"))
+    }
+
+    /// Install a launch probe (the executor is not yet shared).
+    #[cfg(target_os = "linux")]
+    fn with_launch_probe(mut self, probe: Arc<dyn crate::launch_fence::LaunchProbe>) -> Self {
+        let executor = Arc::try_unwrap(self.executor)
+            .unwrap_or_else(|_| panic!("the fixture's executor is not shared yet"));
+        self.executor = Arc::new(executor.with_launch_probe(probe));
+        self
+    }
+
+    /// Make the fixture's workspace a git repository with one commit, so the
+    /// stand-in `ah branch create` can really add a worktree of it.
+    #[cfg(target_os = "linux")]
+    fn init_git_workspace(&self) -> anyhow::Result<()> {
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&self.workspace_path)
+                .status()?;
+            anyhow::ensure!(
+                status.success(),
+                "git {args:?} failed in the fixture workspace"
+            );
+        }
+        Ok(())
+    }
+
+    /// A queued `git_worktree` session: the executor provisions its workspace
+    /// through `ah branch create` before it launches the agent.
+    #[cfg(target_os = "linux")]
+    async fn create_worktree_session(&self) -> anyhow::Result<String> {
+        let mut request = make_request();
+        request.workspace_path = Some(self.workspace_path.to_string_lossy().into_owned());
+        request.working_copy_mode = Some("git_worktree".to_string());
+        request.agents[0].agent.software = AgentSoftware::Claude;
+        Ok(self.store.create_session(&request).await?.pop().expect("a session"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn obligations(&self) -> SessionObligationStore {
+        SessionObligationStore::for_database(self.db.as_ref(), &TenantContext::default())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn obligation(&self, session_id: &str) -> anyhow::Result<SessionObligation> {
+        self.obligations()
+            .get(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the launch left no obligation for {session_id}"))
+    }
+
+    /// Every durable supervision value of `session_id`, rendered as text: the
+    /// raw capsule column and the whole decoded row. A secret that reached any
+    /// of it is found here.
+    #[cfg(target_os = "linux")]
+    async fn persisted_text(&self, session_id: &str) -> anyhow::Result<String> {
+        let capsule_json: String = sqlx::query_scalar(
+            "SELECT launch_capsule_json FROM session_obligations WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(format!(
+            "{capsule_json}\n{:#?}",
+            self.obligation(session_id).await?
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn provider_with_key(api_key: &str) -> LlmProviderConfig {
+    serde_json::from_value(serde_json::json!({
+        "baseUrl": "http://127.0.0.1:9/v1",
+        "apiKey": api_key,
+    }))
+    .expect("a provider configuration")
+}
+
+/// SS-1 and section 3: the redacted capsule is committed, the one-shot launch
+/// fence consumed and the activation payload decision recorded *before* the
+/// launcher process exists, and the live identity read from the spawned
+/// process is published afterwards.
+///
+/// "Before" is proven against the child's own clock: the launcher records the
+/// time it began executing, and the ledger's `launch_fence_consumed_at` (taken
+/// from the database clock inside the consuming transaction) is not later.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_persists_capsule_before_spawn() -> anyhow::Result<()>
+{
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+
+    fixture.executor.start_task(&session_id).await?;
+    let pid = wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let obligation = fixture.obligation(&session_id).await?;
+    assert_eq!(obligation.session_id, session_id);
+    assert_eq!(
+        obligation.start_phase,
+        StartPhase::Live,
+        "the spawned launcher's identity must be acknowledged"
+    );
+    assert_eq!(obligation.launch_surface_id, "rest-task");
+    assert_eq!(obligation.agent_software, Some(AgentSoftware::Claude));
+    let capsule = obligation.launch_capsule.as_ref().expect("a persisted launch capsule");
+    assert_eq!(
+        capsule.working_directory,
+        fixture.workspace_path.to_string_lossy(),
+        "the capsule names the directory the agent was launched in"
+    );
+    assert!(
+        capsule.arguments.iter().any(|argument| argument == "claude")
+            && capsule.arguments.iter().any(|argument| argument == "--no-record"),
+        "the capsule records the launcher command line: {:?}",
+        capsule.arguments
+    );
+    assert!(
+        matches!(
+            capsule.runtime_payload,
+            ah_local_db::RuntimePayloadClassification::DevelopmentSource { .. }
+        ),
+        "no installed-runtime marker: an explicit development/source runtime"
+    );
+    assert_eq!(
+        obligation.payload_pin_state,
+        PayloadPinState::NotRequired,
+        "a development runtime owns no activation pins"
+    );
+
+    // The identity of the process the executor spawned, not of any other.
+    let identity = obligation.execution_identity.as_ref().expect("the live execution identity");
+    assert_eq!(identity.process_id, Some(pid));
+    assert_eq!(
+        identity.unix_process_group_id,
+        Some(pid),
+        "the executor starts the launcher as the leader of its own process group"
+    );
+    assert!(identity.process_birth_identity.is_some());
+    assert_eq!(
+        Some(identity.executor_id.as_str()),
+        obligation.executor_id.as_deref()
+    );
+
+    // Persisted before the spawn: the fence was consumed no later than the
+    // launcher's first instruction.
+    let consumed_at: String = sqlx::query_scalar(
+        "SELECT launch_fence_consumed_at FROM session_obligations WHERE session_id = ?",
+    )
+    .bind(&session_id)
+    .fetch_one(fixture.db.pool())
+    .await?;
+    let started_at = std::fs::read_to_string(fixture.launcher_dir.path().join("started-at"))?;
+    assert!(
+        consumed_at.as_str() <= started_at.trim(),
+        "the launch fence ({consumed_at}) must be consumed before the launcher started \
+         ({})",
+        started_at.trim()
+    );
+    Ok(())
+}
+
+/// SS-1 and section 3: a secret value never reaches the persisted capsule. The
+/// same planted values are visible to the launched process (the control that
+/// proves they were really in the launch), yet no durable supervision column
+/// holds them: environment *names* are recorded, and an explicit provider key
+/// passed on argv is dropped, not stored.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(vec![
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            PLANTED_OVERRIDE_SECRET.to_string(),
+        ),
+        (
+            "AH_PLANTED_SERVICE_TOKEN".to_string(),
+            PLANTED_OVERRIDE_SECRET.to_string(),
+        ),
+    ])
+    .await?;
+    // `CursorCli` still takes its provider key on argv (`--llm-api-key`), so
+    // the same launch also exercises the argv redaction.
+    let prompt = format!("deploy with the key {PLANTED_PROMPT_SECRET} please");
+    let session_id = fixture
+        .create_session_with_prompt(
+            AgentSoftware::CursorCli,
+            Some(provider_with_key(PLANTED_PROVIDER_SECRET)),
+            &prompt,
+        )
+        .await?;
+
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    // Control: the secrets really were handed to the launched process.
+    let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
+    assert!(child_env.contains(PLANTED_OVERRIDE_SECRET));
+    let child_args = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
+    assert!(
+        child_args.contains(PLANTED_PROVIDER_SECRET),
+        "the compatibility argv transport still carries the key to the launcher"
+    );
+
+    assert!(
+        child_args.contains(PLANTED_PROMPT_SECRET),
+        "the prompt really reached the launcher on argv"
+    );
+
+    let persisted = fixture.persisted_text(&session_id).await?;
+    for secret in [
+        PLANTED_OVERRIDE_SECRET,
+        PLANTED_PROVIDER_SECRET,
+        PLANTED_PROMPT_SECRET,
+    ] {
+        assert!(
+            !persisted.contains(secret),
+            "a secret value reached the durable supervision record"
+        );
+    }
+    let obligation = fixture.obligation(&session_id).await?;
+    let capsule = obligation.launch_capsule.as_ref().expect("a persisted launch capsule");
+    for name in ["ANTHROPIC_API_KEY", "AH_PLANTED_SERVICE_TOKEN"] {
+        assert!(
+            capsule.environment_key_allowlist.iter().any(|key| key == name),
+            "the capsule records the environment key name {name}"
+        );
+    }
+    assert!(
+        capsule.arguments.iter().all(|argument| argument != "--llm-api-key"),
+        "the sensitive option is dropped with its value: {:?}",
+        capsule.arguments
+    );
+    assert!(
+        capsule.arguments.iter().any(|argument| argument.starts_with("prompt:sha256:")),
+        "the prompt is recorded by its digest only: {:?}",
+        capsule.arguments
+    );
+    assert!(
+        capsule.credential_references.is_empty(),
+        "an unregistered one-off key has no credential reference to record"
+    );
+    Ok(())
+}
+
+/// Section 3: the runtime/installed-version payload named by an open obligation
+/// is a live resource reference, pinned before the first allocation and held
+/// while the obligation is open.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_pins_installed_runtime_payload() -> anyhow::Result<()>
+{
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    let activation_root = tempfile::tempdir()?;
+    let activations = ActivationStore::open(activation_root.path())?;
+    let version = VersionId::new("runtime-v1")?;
+    let staged = activations.stage_version(version.clone())?;
+    std::fs::write(staged.path().join("ah"), b"installed runtime")?;
+    let runtime_root = staged.commit()?;
+    activations.activate_version(&version)?;
+    // SAFETY: `serial(env)`; the fixture's `_restore` puts the variable back.
+    unsafe { std::env::set_var("AH_ACTIVATION_STORE", activation_root.path()) };
+
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let obligation = fixture.obligation(&session_id).await?;
+    assert_eq!(obligation.payload_pin_state, PayloadPinState::Pinned);
+    let capsule = obligation.launch_capsule.as_ref().expect("a persisted launch capsule");
+    assert_eq!(
+        capsule.runtime_payload,
+        ah_local_db::RuntimePayloadClassification::InstalledManaged
+    );
+    assert_eq!(capsule.activation_payloads.len(), 1);
+    assert_eq!(capsule.activation_payloads[0].version, "runtime-v1");
+    assert_eq!(
+        Path::new(&capsule.activation_payloads[0].root),
+        runtime_root.as_path()
+    );
+    let pins: Vec<_> = activations
+        .live_references()?
+        .into_iter()
+        .filter(|reference| {
+            reference.kind == LiveReferenceKind::SessionObligation
+                && reference.metadata.get("session_id").map(String::as_str)
+                    == Some(session_id.as_str())
+        })
+        .collect();
+    assert_eq!(
+        pins.len(),
+        1,
+        "the open obligation holds exactly one live reference on the runtime payload"
+    );
+    // The runtime moves on to v2 while the session's launcher still runs v1:
+    // v1 is no longer current, yet its open obligation must keep it alive.
+    let next = VersionId::new("runtime-v2")?;
+    let staged = activations.stage_version(next.clone())?;
+    std::fs::write(staged.path().join("ah"), b"next runtime")?;
+    staged.commit()?;
+    activations.activate_version(&next)?;
+    assert!(
+        matches!(
+            activations.cleanup_version(&version),
+            Err(ah_activation_store::ActivationStoreError::LiveReferences { .. })
+        ),
+        "activation cleanup must not remove a payload an open obligation pins"
+    );
+    Ok(())
+}
+
+/// SS-1: a launch whose obligation cannot be committed is refused. Nothing is
+/// spawned, because an execution AH could not record would be untracked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_refused_when_ledger_unavailable() -> anyhow::Result<()>
+{
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    sqlx::query("DROP TABLE session_obligations").execute(fixture.db.pool()).await?;
+
+    let refused = fixture.executor.start_task(&session_id).await;
+    assert!(
+        refused.is_err(),
+        "a launch that cannot persist its obligation must not start"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !fixture.launcher_dir.path().join("pid").exists(),
+        "no launcher process may exist for an unrecorded launch"
+    );
+    assert!(!fixture.executor.running_tasks.read().await.contains_key(&session_id));
+    Ok(())
+}
+
+/// Section 3 and the start-transition rule: a spawn that fails after the
+/// consumed launch fence leaves a reconcilable `launching` intent, not a
+/// terminal outcome and not a licence to launch again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_spawn_failure_leaves_reconcilable_intent()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    // Command assembly still resolves the launcher (it exists), but the kernel
+    // refuses to execute it: the failure is in the spawn itself.
+    let launcher = fixture.launcher_dir.path().join("ah");
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o644))?;
+
+    let failed = fixture.executor.start_task(&session_id).await;
+    assert!(
+        failed.is_err(),
+        "the failed spawn is reported to the caller"
+    );
+
+    let obligation = fixture.obligation(&session_id).await?;
+    assert_eq!(
+        obligation.start_phase,
+        StartPhase::Launching,
+        "the consumed launch fence stays outstanding for reconciliation"
+    );
+    let fence = obligation.launch_fence.as_ref().expect("the durable launch fence");
+    assert!(fence.is_consumed() && fence.is_outstanding());
+    assert!(
+        obligation.execution_identity.is_none(),
+        "no identity may be invented for a process that never started"
+    );
+    assert_eq!(
+        obligation.desired_progress(),
+        ah_domain_types::DesiredProgress::Progressing,
+        "a failed spawn is not a terminal outcome"
+    );
+    assert!(!fixture.launcher_dir.path().join("pid").exists());
+
+    // The one-shot fence cannot be consumed again: nothing can launch a second
+    // process under it without independent reconciliation.
+    let again = fixture.obligation(&session_id).await?;
+    assert_eq!(again.launch_fence, obligation.launch_fence);
+    Ok(())
+}
+
+/// An ACP launch that names no model (`rest_launch_model` yields an empty
+/// string for it) is admitted with the agent's default model rather than
+/// refused: the capsule never holds an empty explicit model. Regression for
+/// the real-`ah` ACP stand-in launches that failed before this was handled.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_acp_launch_without_model_is_admitted() -> anyhow::Result<()>
+{
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    let mut request = make_request();
+    request.workspace_path = Some(fixture.workspace_path.to_string_lossy().into_owned());
+    request.working_copy_mode = Some("in_place".to_string());
+    request.agents[0].agent.software = AgentSoftware::Acp;
+    request.agents[0].model = String::new();
+    request.agents[0].acp_stdio_launch_command = Some(AcpLaunchCommand {
+        binary: PathBuf::from("/bin/true"),
+        args: vec!["--disable-follower".to_string()],
+    });
+    let session_id = fixture.store.create_session(&request).await?.pop().expect("a session");
+
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let obligation = fixture.obligation(&session_id).await?;
+    assert_eq!(obligation.integration_kind.as_deref(), Some("acp-client"));
+    assert_eq!(
+        obligation.launch_capsule.as_ref().expect("capsule").model,
+        ah_local_db::LaunchModelSelection::AgentDefault
+    );
+    assert_eq!(obligation.start_phase, StartPhase::Live);
+    Ok(())
+}
+
+/// What the launch probe saw the moment a session's workspace intent had been
+/// committed and its workspace did not exist yet.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct IntentObservation {
+    obligation: Option<SessionObligation>,
+    worktree_exists: bool,
+    branch_create_ran: bool,
+}
+
+/// Observes (and can "crash") a launch at
+/// [`crate::launch_fence::LaunchStage::WorkspaceIntentCommitted`]: after the
+/// obligation naming the session's branch was committed, before the executor
+/// runs `ah branch create`. It reads the real ledger and the real filesystem;
+/// for a session marked with [`Self::crash_at_intent`] it never returns, which
+/// is what a daemon dying at that instant looks like to the durable state (the
+/// test then drops the launch future).
+#[cfg(target_os = "linux")]
+struct WorkspaceIntentProbe {
+    db: Arc<Database>,
+    launcher_dir: PathBuf,
+    crash: std::sync::Mutex<HashSet<String>>,
+    observed: std::sync::Mutex<HashMap<String, IntentObservation>>,
+    reached: tokio::sync::Notify,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for WorkspaceIntentProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkspaceIntentProbe")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WorkspaceIntentProbe {
+    fn new(db: Arc<Database>, launcher_dir: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            launcher_dir: launcher_dir.to_path_buf(),
+            crash: Default::default(),
+            observed: Default::default(),
+            reached: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn crash_at_intent(&self, session_id: &str) {
+        self.crash.lock().expect("probe lock").insert(session_id.to_string());
+    }
+
+    fn observation(&self, session_id: &str) -> Option<IntentObservation> {
+        self.observed.lock().expect("probe lock").get(session_id).cloned()
+    }
+
+    /// Wait until the launch of `session_id` reached the stage.
+    async fn wait_for(&self, session_id: &str) -> anyhow::Result<IntentObservation> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let notified = self.reached.notified();
+            if let Some(seen) = self.observation(session_id) {
+                return Ok(seen);
+            }
+            anyhow::ensure!(
+                tokio::time::timeout_at(deadline, notified).await.is_ok(),
+                "the launch of {session_id} never reached the workspace intent stage"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl crate::launch_fence::LaunchProbe for WorkspaceIntentProbe {
+    async fn reached(&self, session_id: &str, stage: crate::launch_fence::LaunchStage) {
+        if stage != crate::launch_fence::LaunchStage::WorkspaceIntentCommitted {
+            return;
+        }
+        let obligation =
+            SessionObligationStore::for_database(self.db.as_ref(), &TenantContext::default())
+                .get(session_id)
+                .await
+                .expect("read the ledger at the intent stage");
+        let branch = ah_session_supervision::workspace_branch_id(session_id);
+        self.observed.lock().expect("probe lock").insert(
+            session_id.to_string(),
+            IntentObservation {
+                obligation,
+                worktree_exists: self.launcher_dir.join("worktrees").join(branch).exists(),
+                branch_create_ran: self.launcher_dir.join("branch-create-args").exists(),
+            },
+        );
+        self.reached.notify_waiters();
+        if self.crash.lock().expect("probe lock").contains(session_id) {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The value after `option` in a line-per-argument record (`args`,
+/// `branch-create-args`) the stand-in `ah` wrote.
+#[cfg(target_os = "linux")]
+fn option_value(record: &str, option: &str) -> Option<String> {
+    let mut lines = record.lines();
+    lines.find(|line| *line == option)?;
+    lines.next().map(str::to_string)
+}
+
+/// The workspace obligation of a worktree session as it must look from the
+/// moment the workspace intent is committed until a launch fence exists: open,
+/// planned, owning its branch, with a provisional capsule over the source
+/// directory and nothing allocated or launched under it.
+#[cfg(target_os = "linux")]
+fn assert_workspace_intent(
+    obligation: &SessionObligation,
+    session_id: &str,
+    source: &Path,
+) -> anyhow::Result<String> {
+    let branch = ah_session_supervision::workspace_branch_id(session_id);
+    assert_eq!(obligation.session_id, session_id);
+    assert_eq!(obligation.branch_id.as_deref(), Some(branch.as_str()));
+    assert_eq!(
+        obligation.owner_id.as_deref(),
+        Some(branch.as_str()),
+        "the branch is the ownership root, so its id is the owner identity"
+    );
+    assert_eq!(obligation.start_phase, StartPhase::Planned);
+    assert_eq!(
+        obligation.desired_progress(),
+        ah_domain_types::DesiredProgress::Progressing,
+        "an intent is an open obligation, not a terminal outcome"
+    );
+    assert!(obligation.allocation_fence.is_none() && obligation.launch_fence.is_none());
+    assert!(
+        obligation.execution_identity.is_none(),
+        "nothing was launched under it"
+    );
+    let capsule = obligation.launch_capsule.as_ref().expect("a provisional capsule");
+    assert!(
+        ah_session_supervision::capsule_is_provisional(capsule),
+        "the capsule is provisional until the workspace exists: {:?}",
+        capsule.policy_settings
+    );
+    assert_eq!(
+        capsule.working_directory,
+        source.to_string_lossy(),
+        "a provisional capsule names the directory the workspace is derived from"
+    );
+    assert_eq!(
+        capsule.policy_settings.get(ah_session_supervision::WORKSPACE_BRANCH_SETTING),
+        Some(&branch)
+    );
+    Ok(branch)
+}
+
+/// SS-1 and section 3.1 rule 7 (write-ahead before allocation): the obligation
+/// that owns a launch-allocated workspace, naming the branch and its owner, is
+/// committed before `ah branch create` runs.
+///
+/// Three launches of real `git_worktree` sessions over a real git repository
+/// and database, with the stand-in `ah` creating real worktrees:
+///
+/// 1. a launch that "crashes" after the intent commit and before provisioning
+///    leaves a durable, open, reconcilable obligation naming a branch that
+///    does not exist, and nothing launched;
+/// 2. a provisioning failure leaves the same open intent, no fence and no
+///    process, and a second start cannot launch the session;
+/// 3. a normal launch continues the same obligation (same id, no second one):
+///    the allocator is handed the obligation's branch, the provisional capsule
+///    is replaced by the final one naming the realized worktree, the launcher
+///    runs there, and the obligation, which names the branch for as long as it
+///    is open, still does after the launcher is gone.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_workspace_intent_precedes_provisioning() -> anyhow::Result<()>
+{
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    fixture.init_git_workspace()?;
+    let probe = WorkspaceIntentProbe::new(Arc::clone(&fixture.db), fixture.launcher_dir.path());
+    let fixture = fixture.with_launch_probe(probe.clone());
+    let source = fixture.workspace_path.clone();
+    let worktrees = fixture.launcher_dir.path().join("worktrees");
+    let create_args = fixture.launcher_dir.path().join("branch-create-args");
+    let guard = |branch: String| {
+        let db = Arc::clone(&fixture.db);
+        async move { SessionObligationStore::open_obligation_names_branch(db.pool(), &branch).await }
+    };
+
+    // 1. The daemon dies after the intent commit and before provisioning.
+    let crashed = fixture.create_worktree_session().await?;
+    probe.crash_at_intent(&crashed);
+    let launch = tokio::spawn({
+        let executor = Arc::clone(&fixture.executor);
+        let session_id = crashed.clone();
+        async move { executor.start_task(&session_id).await }
+    });
+    let seen = probe.wait_for(&crashed).await?;
+    launch.abort();
+    assert!(launch.await.is_err_and(|error| error.is_cancelled()));
+    let committed = seen.obligation.as_ref().expect("the intent is committed at the stage");
+    let branch = assert_workspace_intent(committed, &crashed, &source)?;
+    assert!(
+        !seen.worktree_exists && !seen.branch_create_ran,
+        "the obligation must be durable before any workspace allocation starts"
+    );
+    let after_crash = fixture.obligation(&crashed).await?;
+    assert_eq!(
+        &after_crash, committed,
+        "the intent survives the launch that wrote it"
+    );
+    assert!(
+        guard(branch.clone()).await?,
+        "an open obligation names the branch"
+    );
+    assert!(!worktrees.join(&branch).exists() && !create_args.exists());
+    assert!(
+        !fixture.launcher_dir.path().join("pid").exists(),
+        "nothing was launched"
+    );
+
+    // 2. Provisioning fails: the intent stays open, nothing launches, and a
+    // second start cannot launch the session either.
+    let failing = fixture.create_worktree_session().await?;
+    std::fs::write(fixture.launcher_dir.path().join("fail-branch-create"), b"")?;
+    let error = fixture
+        .executor
+        .start_task(&failing)
+        .await
+        .expect_err("a failed workspace provisioning fails the start");
+    assert!(
+        format!("{error:#}").contains("injected branch create failure"),
+        "the provisioning failure is reported: {error:#}"
+    );
+    std::fs::remove_file(fixture.launcher_dir.path().join("fail-branch-create"))?;
+    let failed = fixture.obligation(&failing).await?;
+    let failed_branch = assert_workspace_intent(&failed, &failing, &source)?;
+    let args = std::fs::read_to_string(&create_args)?;
+    assert_eq!(
+        option_value(&args, "--branch-id").as_deref(),
+        Some(failed_branch.as_str()),
+        "the allocator was handed the branch the obligation names"
+    );
+    assert!(guard(failed_branch.clone()).await?);
+    assert!(!worktrees.join(&failed_branch).exists());
+    assert!(matches!(
+        fixture.store.get_session(&failing).await?.expect("session").session.status,
+        SessionStatus::Failed
+    ));
+    fixture.executor.start_task(&failing).await?;
+    assert_eq!(
+        fixture.obligation(&failing).await?,
+        failed,
+        "a second start neither re-admits nor advances the obligation"
+    );
+    assert!(
+        !fixture.launcher_dir.path().join("pid").exists(),
+        "no duplicate launch"
+    );
+
+    // 3. A normal launch continues the very obligation the intent committed.
+    // (Forget the failed attempt's record of the allocator invocation so the
+    // stage observation below is about this launch only.)
+    std::fs::remove_file(&create_args)?;
+    let launched = fixture.create_worktree_session().await?;
+    fixture.executor.start_task(&launched).await?;
+    let pid = wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+    let seen = probe.observation(&launched).expect("the stage was reached");
+    let intent = seen.obligation.as_ref().expect("committed before provisioning");
+    let branch = assert_workspace_intent(intent, &launched, &source)?;
+    assert!(!seen.worktree_exists && !seen.branch_create_ran);
+
+    let live = fixture.obligation(&launched).await?;
+    assert_eq!(
+        live.obligation_id, intent.obligation_id,
+        "one obligation, not two"
+    );
+    assert_eq!(live.start_effect_root_id, intent.start_effect_root_id);
+    assert_eq!(live.branch_id.as_deref(), Some(branch.as_str()));
+    assert_eq!(live.start_phase, StartPhase::Live);
+    let capsule = live.launch_capsule.as_ref().expect("the final capsule");
+    let worktree = worktrees.join(&branch);
+    assert!(
+        worktree.join(".git").exists(),
+        "the stand-in made a real git worktree"
+    );
+    assert!(!ah_session_supervision::capsule_is_provisional(capsule));
+    assert_eq!(
+        capsule.policy_settings.get(ah_session_supervision::WORKSPACE_BINDING_SETTING),
+        Some(&ah_session_supervision::WORKSPACE_BOUND.to_string())
+    );
+    assert_eq!(
+        capsule.policy_settings.get(ah_session_supervision::WORKSPACE_BRANCH_SETTING),
+        Some(&branch)
+    );
+    assert_eq!(
+        capsule.working_directory,
+        worktree.to_string_lossy(),
+        "the final capsule names the realized workspace"
+    );
+    assert_eq!(
+        option_value(&capsule.arguments.join("\n"), "--cwd").as_deref(),
+        Some(worktree.to_string_lossy().as_ref())
+    );
+    let args = std::fs::read_to_string(&create_args)?;
+    assert_eq!(
+        option_value(&args, "--branch-id").as_deref(),
+        Some(branch.as_str())
+    );
+    let launched_args = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
+    assert_eq!(
+        option_value(&launched_args, "--cwd").as_deref(),
+        Some(worktree.to_string_lossy().as_ref()),
+        "the launcher ran in the workspace the obligation's capsule names"
+    );
+
+    // The launcher dies; the obligation is still open and still names the
+    // branch, so the owner-death reapers keep the workspace.
+    std::fs::write(fixture.launcher_dir.path().join("go"), b"go")?;
+    wait_until_gone(pid).await?;
+    assert!(
+        guard(branch).await?,
+        "the open obligation outlives its launcher"
+    );
+    Ok(())
+}
+
+/// Whether `pid` no longer runs (absent, or a zombie awaiting its reaper).
+#[cfg(target_os = "linux")]
+fn process_is_gone(pid: i64) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next())
+            .is_some_and(|state| state == 'Z' || state == 'X'),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_until_gone(pid: i64) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !process_is_gone(pid) {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "process {pid} is still running"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+/// Section 3 (vendor-native model omission): a REST launch that names no model
+/// does not invent one. The capsule records the agent's own default and the
+/// independently re-prepared command (and the command the launcher really
+/// received) carries no `--model`; a named model is recorded verbatim and
+/// reaches both unchanged.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_does_not_invent_default_models() -> anyhow::Result<()>
+{
+    for (named, expected) in [
+        (None, ah_local_db::LaunchModelSelection::AgentDefault),
+        (
+            Some("sonnet"),
+            ah_local_db::LaunchModelSelection::Explicit {
+                model: "sonnet".to_string(),
+            },
+        ),
+    ] {
+        let fixture = LaunchFixture::new(Vec::new()).await?;
+        let mut request = make_request();
+        request.workspace_path = Some(fixture.workspace_path.to_string_lossy().into_owned());
+        request.working_copy_mode = Some("in_place".to_string());
+        request.agents[0].agent.software = AgentSoftware::Claude;
+        request.agents[0].model = named.unwrap_or_default().to_string();
+        let session_id = fixture.store.create_session(&request).await?.pop().expect("a session");
+
+        fixture.executor.start_task(&session_id).await?;
+        wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+        let obligation = fixture.obligation(&session_id).await?;
+        let capsule = obligation.launch_capsule.as_ref().expect("a persisted launch capsule");
+        assert_eq!(capsule.model, expected, "model named: {named:?}");
+        let received = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
+        let recorded = capsule.arguments.join("\n");
+        assert_eq!(
+            option_value(&recorded, "--model").as_deref(),
+            named,
+            "the capsule's re-prepared command carries the named model and no other"
+        );
+        assert_eq!(
+            option_value(&received, "--model").as_deref(),
+            named,
+            "the launcher received the named model and no other"
+        );
+        if named.is_none() {
+            assert!(
+                !recorded.lines().any(|line| line == "--model")
+                    && !received.lines().any(|line| line == "--model"),
+                "no `--model` appears when none was named"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// SS-1 and section 4: the interval between the spawn and the registration of
+/// the running task is not a gap in the stop/cancel guarantee. A launch whose
+/// future is dropped (a shutdown, a timeout, an aborted request task) after its
+/// process is running, while the registry's write lock is still contended,
+/// leaves the process registered and joinable: a later REST cancel finds it,
+/// waits for its retirement (the launcher ignores `SIGTERM`, so that takes the
+/// containment's escalation), and the obligation, which published the live
+/// identity, stays open and reconcilable.
+///
+/// Before the registration was made independent of the launch future, the
+/// dropped future dropped the only handle: the drop requested the process'
+/// retirement, but nothing registered gave a later stop or cancel a barrier,
+/// so it returned while the process tree still ran.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_handoff_is_discoverable_after_cancel()
+-> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    std::fs::write(fixture.launcher_dir.path().join("ignore-term"), b"")?;
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+
+    // Contend the registry: the launch can spawn its process but not publish it.
+    let registry = Arc::clone(&fixture.executor.running_tasks).write_owned().await;
+    let launch = tokio::spawn({
+        let executor = Arc::clone(&fixture.executor);
+        let session_id = session_id.clone();
+        async move { executor.start_task(&session_id).await }
+    });
+    let pid = wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+    assert!(
+        !process_is_gone(pid),
+        "the launcher is running while the registry is still contended"
+    );
+    launch.abort();
+    let _ = launch.await;
+    drop(registry);
+
+    // The process is discoverable by a later caller although the launch that
+    // started it is gone.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if fixture.executor.running_tasks.read().await.contains_key(&session_id) {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the running launcher (pid {pid}) was never published to the registry after its \
+             launch was cancelled: a later cancel has no retirement barrier to join"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !process_is_gone(pid),
+        "the launcher is still running before the cancel"
+    );
+
+    fixture.executor.cancel_task(&session_id).await?;
+    assert!(
+        process_is_gone(pid),
+        "the cancel returned before the launcher's retirement was joined"
+    );
+    assert!(!fixture.executor.running_tasks.read().await.contains_key(&session_id));
+
+    let obligation = fixture.obligation(&session_id).await?;
+    assert_eq!(obligation.start_phase, StartPhase::Live);
+    assert_eq!(
+        obligation.execution_identity.as_ref().and_then(|identity| identity.process_id),
+        Some(pid),
+        "the identity of the process the launch started was published"
+    );
+    assert_eq!(
+        obligation.desired_progress(),
+        ah_domain_types::DesiredProgress::Progressing,
+        "a cancelled launch does not close the obligation; reconciliation owns that"
+    );
+    Ok(())
+}
+
+/// A source-built daemon, a launch that really runs a loaded installed
+/// runtime, and an installation that is incomplete, from the one place the
+/// runtime payload is decided.
+#[cfg(target_os = "linux")]
+struct InstalledRuntimeFixture {
+    _directory: tempfile::TempDir,
+    store: ActivationStore,
+    v1: VersionId,
+    v1_root: PathBuf,
+    v2_root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl InstalledRuntimeFixture {
+    /// An activation store holding runtime v1 and v2, with v2 current: the
+    /// activation moved on while a process that loaded v1 still runs.
+    fn with_v2_current() -> anyhow::Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let store = ActivationStore::open(directory.path())?;
+        let mut roots = Vec::new();
+        for name in ["runtime-v1", "runtime-v2"] {
+            let version = VersionId::new(name)?;
+            let staged = store.stage_version(version.clone())?;
+            std::fs::write(staged.path().join("ah"), name.as_bytes())?;
+            roots.push(staged.commit()?);
+            store.activate_version(&version)?;
+        }
+        let v2_root = roots.pop().expect("v2");
+        let v1_root = roots.pop().expect("v1");
+        Ok(Self {
+            _directory: directory,
+            store,
+            v1: VersionId::new("runtime-v1")?,
+            v1_root,
+            v2_root,
+        })
+    }
+}
+
+/// Section 3 (the runtime payload named by an open obligation is a live
+/// resource reference) with the payload decided by the runtime the launching
+/// process loaded:
+///
+/// 1. an activation that moved the current runtime to v2 while the daemon still
+///    runs v1 (`AH_RUNTIME_ROOT` names v1): the launch pins v1, never v2, so
+///    v1's cleanup stays blocked while v2's is not, even though the source
+///    daemon's `AH_DAEMON_PAYLOAD_VERSION` fingerprint is also exported;
+/// 2. `AH_DAEMON_PAYLOAD_VERSION` alone (a source-built daemon, whose spawner
+///    always computes it) is not an installed-runtime marker: the launch is an
+///    explicit development/source launch that owns no pins;
+/// 3. an installation that is genuinely incomplete (a loaded runtime root with
+///    no activation store) fails closed: nothing starts and no obligation is
+///    admitted.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_activation_pin_binds_loaded_runtime_identity()
+-> anyhow::Result<()> {
+    const SOURCE_FINGERPRINT: &str = "0.0.0-dev|bin:/src/ah:1:2:3:4:5|runtime-tools:abc";
+
+    // 1. v1 loaded, v2 current.
+    {
+        let fixture = LaunchFixture::new(Vec::new()).await?;
+        let installed = InstalledRuntimeFixture::with_v2_current()?;
+        // SAFETY: `serial(env)`; the fixture's `_restore` puts the variables back.
+        unsafe {
+            std::env::set_var("AH_ACTIVATION_STORE", installed.store.root());
+            std::env::set_var("AH_RUNTIME_ROOT", &installed.v1_root);
+            std::env::set_var("AH_DAEMON_PAYLOAD_VERSION", SOURCE_FINGERPRINT);
+        }
+        let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+        fixture.executor.start_task(&session_id).await?;
+        wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+        let obligation = fixture.obligation(&session_id).await?;
+        assert_eq!(obligation.payload_pin_state, PayloadPinState::Pinned);
+        let capsule = obligation.launch_capsule.as_ref().expect("a persisted launch capsule");
+        assert_eq!(
+            capsule.runtime_payload,
+            ah_local_db::RuntimePayloadClassification::InstalledManaged
+        );
+        assert_eq!(capsule.activation_payloads.len(), 1);
+        assert_eq!(capsule.activation_payloads[0].version, "runtime-v1");
+        assert_eq!(
+            Path::new(&capsule.activation_payloads[0].root),
+            installed.v1_root.as_path(),
+            "the pin names the runtime the process loaded, not the current activation"
+        );
+        assert!(
+            matches!(
+                installed.store.cleanup_version(&installed.v1),
+                Err(ah_activation_store::ActivationStoreError::LiveReferences { .. })
+            ),
+            "the loaded runtime's cleanup is blocked by the open obligation"
+        );
+        assert!(
+            installed.store.blockers_for_root(&installed.v2_root)?.is_empty(),
+            "the current runtime, which this process never loaded, is not pinned"
+        );
+    }
+
+    // 2. A source-built daemon's payload fingerprint alone installs nothing.
+    {
+        let fixture = LaunchFixture::new(Vec::new()).await?;
+        // SAFETY: as above.
+        unsafe { std::env::set_var("AH_DAEMON_PAYLOAD_VERSION", SOURCE_FINGERPRINT) };
+        let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+        fixture.executor.start_task(&session_id).await?;
+        wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+        let obligation = fixture.obligation(&session_id).await?;
+        assert_eq!(obligation.start_phase, StartPhase::Live);
+        assert_eq!(obligation.payload_pin_state, PayloadPinState::NotRequired);
+        assert!(matches!(
+            obligation.launch_capsule.as_ref().expect("capsule").runtime_payload,
+            ah_local_db::RuntimePayloadClassification::DevelopmentSource { .. }
+        ));
+    }
+
+    // 3. A loaded runtime root with no activation store is an incomplete
+    // installation, not a development runtime.
+    {
+        let fixture = LaunchFixture::new(Vec::new()).await?;
+        let installed = InstalledRuntimeFixture::with_v2_current()?;
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("AH_RUNTIME_ROOT", &installed.v1_root);
+            std::env::set_var("AH_DAEMON_PAYLOAD_VERSION", SOURCE_FINGERPRINT);
+        }
+        let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+        let error = fixture
+            .executor
+            .start_task(&session_id)
+            .await
+            .expect_err("an incomplete installation must not launch");
+        assert!(
+            format!("{error:#}").contains("may not downgrade"),
+            "the refusal names the missing activation store: {error:#}"
+        );
+        assert!(!fixture.launcher_dir.path().join("pid").exists());
+        assert!(fixture.obligations().get(&session_id).await?.is_none());
+    }
+    Ok(())
+}
+
+/// Section 6 and SS-7: a REST first launch probes the agent executable its
+/// launcher will run (here the `AH_CLAUDE_BINARY` the launch hands it) and
+/// records what the recovery registry selects: the entry's revision, the
+/// exact version and the executable's digest. A version outside the tested
+/// range is recorded as refused, with the requested version, and the launch
+/// still proceeds (the open decision of SS-7).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_records_probed_capability() -> anyhow::Result<()> {
+    use sha2::Digest as _;
+    let agents = tempfile::tempdir()?;
+    let stand_in = |name: &str, version: &str| -> anyhow::Result<PathBuf> {
+        let path = agents.path().join(name);
+        ah_test_process_tree::write_executable(
+            &path,
+            format!("#!/bin/sh\necho '{version} (Claude Code)'\n"),
+        )?;
+        Ok(path)
+    };
+    let digest = |path: &Path| -> anyhow::Result<String> {
+        Ok(format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(std::fs::read(path)?))
+        ))
+    };
+    let entry = ah_recovery_capability::registry()
+        .classification(
+            AgentSoftware::Claude,
+            ah_recovery_capability::Backend::NativeCli,
+        )
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+
+    for (name, version, selected) in [
+        ("claude-in-range", "2.1.312", true),
+        ("claude-newer", "2.1.313", false),
+    ] {
+        let binary = stand_in(name, version)?;
+        let fixture = LaunchFixture::new(vec![(
+            "AH_CLAUDE_BINARY".to_string(),
+            binary.display().to_string(),
+        )])
+        .await?;
+        let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+        fixture.executor.start_task(&session_id).await?;
+        wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+        let obligation = fixture.obligation(&session_id).await?;
+        assert_eq!(
+            obligation.capability_revision.as_deref(),
+            Some(entry.revision_id().as_str()),
+            "{name}: the classified entry's revision"
+        );
+        let settings = &obligation
+            .launch_capsule
+            .as_ref()
+            .expect("a persisted launch capsule")
+            .policy_settings;
+        assert_eq!(
+            settings.get(ah_session_supervision::AGENT_EXECUTABLE_SETTING),
+            Some(&digest(&binary)?),
+            "{name}: the probed executable's digest"
+        );
+        let selection = settings.get(ah_session_supervision::CAPABILITY_SELECTION_SETTING);
+        if selected {
+            assert_eq!(selection.map(String::as_str), Some("selected"));
+            assert_eq!(
+                obligation.agent_version_constraint.as_deref(),
+                Some("=2.1.312")
+            );
+        } else {
+            assert_eq!(
+                selection.map(String::as_str),
+                Some("refused:version_outside_range")
+            );
+            assert_ne!(
+                obligation.agent_version_constraint.as_deref(),
+                Some("=2.1.313"),
+                "a refused selection never records the probed version as selected"
+            );
+        }
+        assert_eq!(
+            obligation.start_phase,
+            StartPhase::Live,
+            "{name}: the launch proceeds"
+        );
+    }
+    Ok(())
+}
+
+/// The launch secrets (`ah_proc_contain::launch_secrets`) go through the managed
+/// launch: a launch that needs the vault passphrase gets it on its descriptor,
+/// and neither the value nor the descriptor's variable reaches the durable
+/// supervision record, whose capsule is projected before the descriptor exists.
+///
+/// The stand-in `ah` (a shell script, for the reason the module comment gives)
+/// also answers the executor's `--print-launch-secret-needs` question: it says
+/// the launch needs the passphrase, as a real `ah` does for an effective set
+/// that declares credentials. As the launcher it copies what it reads on
+/// `AH_LAUNCH_SECRETS_FD`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_hands_over_its_secrets_outside_the_capsule()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    const PLANTED_PASSPHRASE: &str = "planted-vault-passphrase-3f8e2d1c9b7a";
+    let _restore = EnvRestore::take(&[
+        "AH_VAULT_PASSPHRASE",
+        "AH_VAULT_PASSPHRASE_FILE",
+        "AH_PLATFORM_TOKEN",
+        "CREDENTIALS_DIRECTORY",
+    ]);
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    // SAFETY: `serial(env)`; restored by `_restore`.
+    unsafe {
+        std::env::set_var("AH_VAULT_PASSPHRASE", PLANTED_PASSPHRASE);
+        std::env::remove_var("AH_VAULT_PASSPHRASE_FILE");
+        std::env::remove_var("AH_PLATFORM_TOKEN");
+        std::env::remove_var("CREDENTIALS_DIRECTORY");
+    }
+    let dir = fixture.launcher_dir.path();
+    std::fs::write(
+        dir.join("ah"),
+        "#!/bin/sh\n\
+         dir=\"$(dirname \"$0\")\"\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = --print-launch-secret-needs ]; then\n\
+             echo '{\"vault_passphrase\":true,\"platform_token\":false}'; exit 0\n\
+           fi\n\
+         done\n\
+         env > \"$dir/env\"\n\
+         if [ -n \"$AH_LAUNCH_SECRETS_FD\" ]; then eval \"cat <&$AH_LAUNCH_SECRETS_FD\" > \"$dir/handed\"; fi\n\
+         echo \"$$\" > \"$dir/pid.partial\" && mv \"$dir/pid.partial\" \"$dir/pid\"\n\
+         while [ ! -e \"$dir/go\" ]; do sleep 0.05; done\n",
+    )?;
+    std::fs::set_permissions(dir.join("ah"), std::fs::Permissions::from_mode(0o755))?;
+
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(dir).await?;
+
+    let child_env = std::fs::read_to_string(dir.join("env"))?;
+    assert!(
+        child_env.contains("AH_LAUNCH_SECRETS_FD="),
+        "vacuity guard: the launch needed something and was given a descriptor\n{child_env}"
+    );
+    let handed = std::fs::read_to_string(dir.join("handed")).unwrap_or_default();
+    assert!(
+        handed.contains(PLANTED_PASSPHRASE),
+        "the managed launch hands the passphrase over on its descriptor: {handed:?}"
+    );
+    assert!(
+        !child_env.contains(PLANTED_PASSPHRASE) && !child_env.contains("AH_VAULT_PASSPHRASE="),
+        "the passphrase is not in the launcher's environment"
+    );
+    let persisted = fixture.persisted_text(&session_id).await?;
+    assert!(
+        !persisted.contains(PLANTED_PASSPHRASE),
+        "a handed-over secret reached the durable supervision record"
+    );
+    assert!(
+        !persisted.contains("AH_LAUNCH_SECRETS_FD"),
+        "the descriptor's variable is set on the process only, after the capsule: {persisted}"
+    );
+    Ok(())
+}
+
+/// The capability probe of a managed launch runs the agent's binary from the
+/// server, before the launch exists, so it removes what the launch removes:
+/// a server secret set in the server's environment never reaches the probed
+/// binary. The stand-in `claude` (the launch's `AH_CLAUDE_BINARY`) records its
+/// environment and answers a version in the tested range.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_probes_its_agent_without_the_servers_secrets()
+-> anyhow::Result<()> {
+    const PLANTED_PASSPHRASE: &str = "planted-vault-passphrase-6a1c0e9f4d2b";
+    let _restore = EnvRestore::take(&["AH_VAULT_PASSPHRASE"]);
+    let agents = tempfile::tempdir()?;
+    let probed_env = agents.path().join("probed-env");
+    let binary = agents.path().join("claude");
+    ah_test_process_tree::write_executable(
+        &binary,
+        format!(
+            "#!/bin/sh\nenv > '{}'\necho '2.1.312 (Claude Code)'\n",
+            probed_env.display()
+        ),
+    )?;
+    let fixture = LaunchFixture::new(vec![(
+        "AH_CLAUDE_BINARY".to_string(),
+        binary.display().to_string(),
+    )])
+    .await?;
+    // SAFETY: `serial(env)`; restored by `_restore`.
+    unsafe { std::env::set_var("AH_VAULT_PASSPHRASE", PLANTED_PASSPHRASE) };
+
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let probed = std::fs::read_to_string(&probed_env)
+        .map_err(|error| anyhow::anyhow!("vacuity guard: the probe ran the binary: {error}"))?;
+    assert!(
+        probed.contains("AH_CLAUDE_BINARY="),
+        "vacuity guard: the probe ran in the launch's environment\n{probed}"
+    );
+    assert!(
+        !probed.contains(PLANTED_PASSPHRASE) && !probed.contains("AH_VAULT_PASSPHRASE="),
+        "the capability probe inherited the server's vault passphrase"
+    );
+    Ok(())
+}

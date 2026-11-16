@@ -309,15 +309,21 @@ package agentHarbor:
     "taplo >=0.10"
     "cargo-sort >=2"
 
-    ## The four archives electron-builder's MSI and NSIS targets resolve
-    ## from their OWN cache rather than from PATH, pinned to the
-    ## byte-identical artifacts it would otherwise download at build time.
+    ## The archives electron-builder's NSIS target and Windows signing would
+    ## otherwise download at build time, pinned to the byte-identical
+    ## artifacts. electron-builder does not look at PATH for them:
+    ## electron-builder 26 takes them from ELECTRON_BUILDER_NSIS_DIR,
+    ## ELECTRON_BUILDER_NSIS_RESOURCES_DIR and SIGNTOOL_PATH, which
+    ## `scripts/electron-builder-windows-toolsets.sh` sets from these
+    ## packages' realized prefixes (`REPRO_PREFIX_*`) for the
+    ## `build-electron-windows-*` recipes.
     ##
-    ## Measured: with `ELECTRON_BUILDER_CACHE` empty, a Windows MSI build
-    ## downloads all four -- 9.8 MB -- and with it populated it downloads
-    ## nothing. `scripts/materialize-electron-builder-cache.sh` links the
-    ## realized prefixes into the layout it reads, and `devEnv:` below points
-    ## the variable at a directory under `.repro/`.
+    ## `wix` has no such variable in electron-builder 26.18.1: its MSI target
+    ## downloads `wix-4.0.0.5512.2.7z` into ELECTRON_BUILDER_CACHE (below) and
+    ## checks it against the SHA-256 built into it. It stays declared for the
+    ## Windows verification of specs/Packaging.md § "The AppImage runtime and
+    ## the electron-builder toolset" (Other platforms), which settles each
+    ## package's variable.
     ##
     ## `electron-builder-nsis` is NOT the `nsis` package: that one pins
     ## upstream's 3.12 from SourceForge, while electron-builder wants its
@@ -439,28 +445,21 @@ package agentHarbor:
     ## electron-builder's binary cache.
     ## ---------------------------------------------------------------
     ##
-    ## Unlike Playwright, this one IS worth provisioning: the four archives
-    ## are small, pinned by digest, and version-coupled to electron-builder
-    ## itself rather than to anything that moves. The reason it needs a
-    ## variable at all is that electron-builder does not look at PATH -- its
-    ## MSI and NSIS targets read `<cache>/<name>/<name>-<version>/` and
-    ## download when the directory is absent, so having `candle.exe` and
-    ## `makensis.exe` on PATH buys nothing.
+    ## What electron-builder still downloads lands here: the WiX archive
+    ## and any toolset whose package is not realized (see the `uses:` entries
+    ## above). electron-builder 26 keeps each download as
+    ## `<cache>/<release>/<archive>` plus an extracted
+    ## `<cache>/<release>/<file stem>-<URL hash>/` with a state file of its
+    ## own, and checks every archive against a SHA-256 built into it. (The
+    ## `<cache>/<name>/<name>-<version>/` layout that a task here used to
+    ## populate with junctions to the realized prefixes was electron-builder
+    ## 25's, and 26 no longer reads it.)
     ##
     ## Pointed under `.repro/` rather than at the user-global default so a
-    ## `repro clean` takes it, and so the contents are the store's
-    ## realizations rather than whatever a previous ad-hoc build downloaded.
-    ##
-    ## Populated by a task rather than at activation, for the same reason
-    ## the Python and agent tool trees are: a dev env must not do work every
-    ## time a shell opens. The task is cheap and idempotent -- it links four
-    ## junctions and skips any that exist.
+    ## `repro clean` takes it, and so nothing a previous ad-hoc build
+    ## downloaded elsewhere is reused.
     setEnv "ELECTRON_BUILDER_CACHE",
       projectRoot / ".repro" / "electron-builder-cache"
-
-    task("setup-electron-builder-cache",
-      "bash scripts/materialize-electron-builder-cache.sh",
-      "Link the realized electron-builder archives into its cache layout")
 
     ## ---------------------------------------------------------------
     ## The locked Python tool environment.

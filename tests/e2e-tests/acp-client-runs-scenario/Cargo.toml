@@ -356,6 +356,12 @@ name = "sandboxed_matrix_sandbox_properties"
 path = "tests/sandboxed_matrix_sandbox_properties.rs"
 harness = true
 
+[build-dependencies]
+# build.rs takes the resume matrix's cells from the recovery capability
+# registry (src/resume_cells.rs).
+ah-domain-types = { workspace = true }
+ah-recovery-capability = { workspace = true }
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
@@ -412,6 +418,7 @@ ah-manager-agent = { workspace = true }
 ah-migrate = { path = "../../../crates/ah-migrate" }
 ah-mux-core = { workspace = true }
 ah-platform-api = { path = "../../../platform/crates/ah-platform-api" }
+ah-recovery-capability = { workspace = true }
 ah-running-agent = { workspace = true }
 # Agent Activity UI view model + catch-up hydration (Session-Viewer-UI-Extensions M1).
 ah-tui = { workspace = true }
@@ -545,7 +552,16 @@ ah-fs-snapshots-traits = { workspace = true }
 anti-halting-recorded-harness = { workspace = true }
 stuck-binaries = { workspace = true }
 
+[features]
+# TEST-ONLY: the Manager technique G checks (manager_fork.rs,
+# manager_seed_prefix.rs) use llm-api-proxy's test-only normalizer; run them
+# with `--features manager-feed-poc`. No shipped binary enables it.
+manager-feed-poc = ["llm-api-proxy/manager-feed-poc"]
+
 [dev-dependencies]
+# NI-M5 (`ni_m5_real_claude_lab`): the task ledger the recorder runs, replayed
+# over real Claude Code's transcript lines.
+ah-agent-activity = { workspace = true }
 # Agent Notification Channel M4 (`notification_hook_matrix`): the real
 # notification schema and queue the installed hook drains, and the
 # `sessions` record it resolves the session against.
@@ -667,12 +683,27 @@ name = "agent_fork"
 path = "tests/agent_fork.rs"
 harness = true
 
+# M12 (Inbox Prioritization): Manager fork mechanisms, option E -- a baseline
+# fed scripted journal turns by the proxy, forked in process.
+[[test]]
+name = "manager_fork"
+path = "tests/manager_fork.rs"
+harness = true
+
 # EP16 (Enabled Practices): triggering and observing compaction in real agents
 # (Claude Code, Codex, Gemini CLI) against the scenario LLM mock, and the
 # per-agent, per-provider compaction capability matrix.
 [[test]]
 name = "agent_compaction"
 path = "tests/agent_compaction.rs"
+harness = true
+
+# NI-M5 (milestones/2026-11-05-Needs-Input-Classifier.milestones.org): real
+# Claude Code's background sub-agent, command and Monitor lines, compared with
+# the stand-in's and replayed through the task ledger.
+[[test]]
+name = "ni_m5_real_claude_lab"
+path = "tests/ni_m5_real_claude_lab.rs"
 harness = true
 
 # Agent Notification Channel M4: per agent (Codex, Gemini CLI, Cline), a fake

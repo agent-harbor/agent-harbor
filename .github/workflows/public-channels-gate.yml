@@ -1,0 +1,96 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The release gate (PKG-AREQ3, specs/Packaging.md, "Release gate and daily
+# check"): fails when a public release channel does not serve the release,
+# naming the channel. Reusable, so one definition serves
+#   - release.yml, as its last job (workflow_call), after the publishing jobs;
+#   - a manual run on a branch (workflow_dispatch), including the dry run
+#     against recorded fixtures that proves the gate fails on a lagging
+#     channel (`fixtures_dir`).
+# The daily check shares the engine (scripts/wait-for-public-channels.sh), not
+# this workflow, because it must keep the probe's report to write an issue.
+#
+# Nothing here can cancel or delay a release: the job has its own
+# timeout-minutes, the workflow declares no `concurrency` group (a group here
+# would be shared with the caller's), and the job only reads public URLs and
+# the repository's scripts.
+#
+# `fixtures_dir` is an input of workflow_dispatch ONLY. It is deliberately not
+# a workflow_call input, so release.yml cannot be made to probe fixtures.
+
+name: Public Channels Gate
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag the channels must serve (for example v0.6.17)'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag the channels must serve (for example v0.6.17)'
+        required: true
+        type: string
+      fixtures_dir:
+        description: 'Dry run: serve every channel from recorded files in this repository directory (for example tests/fixtures/public-channels/v0.6.17-recorded-2026-11-13) instead of the network. Leave empty to probe the live channels.'
+        type: string
+        default: ''
+      attempts:
+        description: 'Probe runs before giving up (default 25; a dry run needs only 2)'
+        type: string
+        default: '25'
+      interval_seconds:
+        description: 'Seconds between probe runs (default 60)'
+        type: string
+        default: '60'
+
+permissions:
+  contents: read
+
+jobs:
+  public-channels-gate:
+    name: Public channels serve the release
+    # Policy switch (ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode
+    # switch"). The job needs only curl, tar and zstd.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    # 25 attempts one minute apart end in about 25 to 30 minutes; this is the
+    # backstop above that, so the gate can never hold a runner for hours.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # No submodules (the default) and no stored credential.
+          persist-credentials: false
+
+      - name: Probe the public channels until they serve the release
+        env:
+          # Inputs reach the shell through env: only, never interpolated.
+          GATE_TAG: ${{ inputs.tag }}
+          GATE_FIXTURES_DIR: ${{ inputs.fixtures_dir }}
+          GATE_ATTEMPTS: ${{ inputs.attempts || '25' }}
+          GATE_INTERVAL: ${{ inputs.interval_seconds || '60' }}
+        run: |
+          if [[ ! "${GATE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like v1.2.3, got '${GATE_TAG}'"
+            exit 2
+          fi
+          if [[ -n "${GATE_FIXTURES_DIR}" ]]; then
+            # A path inside the checkout only.
+            if [[ "${GATE_FIXTURES_DIR}" == /* || "${GATE_FIXTURES_DIR}" == *..* ]]; then
+              echo "::error::fixtures_dir must be a relative path inside the repository"
+              exit 2
+            fi
+            echo "::notice::DRY RUN: channels are read from ${GATE_FIXTURES_DIR}, not from the network"
+            export CHANNEL_FIXTURES_DIR="${PWD}/${GATE_FIXTURES_DIR}"
+          fi
+          # The probe reads a compressed index, so it needs zstd; the project
+          # dev shell carries it where the runner image does not.
+          if command -v zstd >/dev/null 2>&1; then
+            exec ./scripts/wait-for-public-channels.sh "${GATE_TAG}"
+          fi
+          exec nix develop --accept-flake-config -c ./scripts/wait-for-public-channels.sh "${GATE_TAG}"

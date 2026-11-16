@@ -53,6 +53,7 @@ fn anthropic(
         started_at_ms,
         completed_at_ms,
         first_usage_at_ms: 0,
+        context_window_tokens: None,
     }
 }
 

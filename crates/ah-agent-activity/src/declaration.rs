@@ -34,6 +34,14 @@ pub struct ResumeBehavior {
 pub enum DraftSource {
     /// The input row of the screen shows a one-row draft whole.
     Screen,
+    /// As `Screen`, and the agent may draw a suggestion after the prompt of its
+    /// empty input row in dim (faint, SGR 2) text (Claude Code). Dim text in
+    /// the input row is that suggestion, not typed text, so a reader given the
+    /// cells' attributes leaves it out of the draft
+    /// (`read_draft_undimmed`); one given only the text reads the row as
+    /// `Screen` does. Not measured against a real Claude Code: the
+    /// suggestion's appearance is modelled on dim-SGR rendering.
+    ScreenDimSuggestion,
     /// The agent keeps its draft only in memory and draws no edge that shows
     /// where its composer ends (codex), so the screen cannot show a draft
     /// whole: an empty composer is readable, anything else is not. The
@@ -126,10 +134,17 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         }),
         idle_prompt: "❯ ",
         prompt_frame: PromptFrame::Ruled,
-        draft: DraftSource::Screen,
+        draft: DraftSource::ScreenDimSuggestion,
         turn_end_report: Some("Stop hook"),
+        // NI-M5: the task ledger, measured against real Claude Code 2.1.312
+        // (tests/e2e-tests/acp-client-runs-scenario/tests/ni_m5_real_claude_lab.rs)
+        // and exercised by the version probe's sub-agent check
+        // (`LabScreenDriver::sub_agent_check`). The PreToolUse / SubagentStop
+        // hooks are no longer the report: they are not applied while the
+        // ledger runs (Session-Activity-States.md § Where the state is
+        // computed and how it travels).
         sub_agent_report: Some(
-            "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
+            "the task ledger (transcripts): a tool_result whose toolUseResult has status async_launched starts sub-agent agentId, and a <task-notification> with its <task-id> and a <status> ends it (Session-Activity-States.md T1, T4)",
         ),
         background_store: "background shells are relay keepers reparented to the supervisor; tasks, Monitors and wakeups are in the transcripts (the task ledger, Session-Activity-States.md T1-T9)",
         watcher_classes: "a non-relayed child shell of claude is a Monitor",
@@ -154,6 +169,16 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "codex",
         resume_argv: "codex resume {id}",
+        // `/exit` quits codex at its idle prompt (lab, 0.165.0, typed by hand),
+        // but the runner types the line and its Enter as one write, and codex's
+        // composer reads such a stream as a paste burst whose Enter inserts a
+        // newline instead of submitting (codex rust-v0.165.0,
+        // `codex-rs/tui/src/bottom_pane/paste_burst.rs`,
+        // `PasteBurst::on_plain_char` and `PASTE_ENTER_SUPPRESS_WINDOW`;
+        // `chat_composer.rs`, `handle_key_event_without_popup`). Not declared
+        // until a delivery that submits, and the keys that empty the composer,
+        // are measured (specs/3rd-Party-Agents/Codex.md § Live-upgrade
+        // declaration, amendment "LU-M6 other agents").
         quit: None,
         idle_prompt: "› ",
         prompt_frame: PromptFrame::Bare,
@@ -183,6 +208,8 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "grok",
         resume_argv: "grok --resume {id}",
+        // The lab quit 1.0.70 with Ctrl+q, a key, not a line the runner can
+        // type (specs/evidence/live-upgrades-lu-m5/resume-behavior.md).
         quit: None,
         idle_prompt: "❯ ",
         prompt_frame: PromptFrame::Boxed,
@@ -210,6 +237,8 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "opencode",
         resume_argv: "opencode --session {id}",
+        // `/exit` quits 1.19.4 (lab, typed by hand); as one write with its
+        // Enter, and the keys that empty the input box, it is unmeasured.
         quit: None,
         idle_prompt: "┃",
         prompt_frame: PromptFrame::BarBlock,

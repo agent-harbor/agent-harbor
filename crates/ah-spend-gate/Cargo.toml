@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-spend-gate"
+description = "Spend circuit-breaker turn gate: pre-turn admission and post-turn settlement of one session's LLM turns against the spend ledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Settlement's cost and the pre-turn decision (`specs/Spend-Circuit-Breakers.md`
+# §"Boundary 1").
+ah-domain-types = { workspace = true }
+ah-llm-cost = { workspace = true }
+# The spend ledger the gate reads and writes (`SpendLedgerStore`).
+ah-local-db = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }

@@ -116,7 +116,7 @@ pub const REQUIREMENT_TEST_MANIFEST: &[RequirementTestMapping] = &[
         4,
         "test_session_supervision_stale_epoch_outputs_rejected"
     ),
-    planned!(
+    passing!(
         "ASS-14.5",
         "specs/Agent-Session-Supervision.md",
         "14",

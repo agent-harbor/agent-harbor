@@ -202,6 +202,29 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah workspace org-chart",
         argv: &["workspace", "org-chart"],
     },
+    // Department SaaS Connectors M3: the proposals queue and the Connector Tool
+    // Gateway. Pinned so the documented filters, `--note` and the gateway's
+    // `--extension`/`--session` are the flags the binary accepts.
+    DocumentedCommand {
+        heading: "ah proposals list",
+        argv: &["proposals", "list"],
+    },
+    DocumentedCommand {
+        heading: "ah proposals show",
+        argv: &["proposals", "show"],
+    },
+    DocumentedCommand {
+        heading: "ah proposals approve",
+        argv: &["proposals", "approve"],
+    },
+    DocumentedCommand {
+        heading: "ah proposals reject",
+        argv: &["proposals", "reject"],
+    },
+    DocumentedCommand {
+        heading: "ah extensions connector-gateway",
+        argv: &["extensions", "connector-gateway"],
+    },
     // Account Limits AL4, AL11 and AL18. Pinned so the documented flags (AL11
     // adds `--refresh` and `--timeout-seconds`, AL18 `--history`, `--since`,
     // `--scope` and `--limit`) are the ones the binary accepts.
@@ -526,11 +549,6 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Local-State-Isolation milestones build it.
     "ah db repair",
     "ah db import",
-    // The operator's note on an account, specified in specs/CLI/credentials.md
-    // (RLP-AREQ7, 6e271354f4) ahead of its implementation; ORT1 of
-    // milestones/2026-11-08-Organization-Refusal-Tracking.milestones.org
-    // builds it.
-    "ah credentials note",
     // Streaming access to the inbox and its cursors, specified in
     // specs/CLI/inbox.md ("☐ Proposed (2026-10-23)") and not implemented yet;
     // FM9 of milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org

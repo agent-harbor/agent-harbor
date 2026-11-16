@@ -8,6 +8,7 @@
 
 pub mod account_limit_changes;
 pub mod account_limits;
+pub mod account_standings;
 pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
@@ -22,12 +23,17 @@ pub mod compaction_events;
 pub mod config_files;
 pub mod config_fragments;
 pub mod connection;
+pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
 pub mod direct_sessions;
+pub mod email_agent_messages;
+pub mod email_outbound;
+pub mod email_suppressions;
+pub mod email_threads;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -88,6 +94,11 @@ pub mod team_members;
 pub mod team_membership;
 pub mod telemetry_badges;
 pub mod tenant;
+/// The per-test log helper of the integration tests, shared with the unit
+/// tests (`tests/support/test_log.rs`).
+#[cfg(test)]
+#[path = "../tests/support/test_log.rs"]
+mod test_log;
 pub mod vault_storage;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
@@ -227,6 +238,9 @@ pub use account_limits::{
     LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
     RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
+/// The hub's copy of each account's standing record
+/// (specs/Account-Onboarding.md § The standing record, MAS-AREQ8).
+pub use account_standings::AccountStandingStore;
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from
 /// which the cache-warmth estimate fits a surface's lifetime
@@ -322,10 +336,26 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
 };
+pub use connector_proposals::{
+    ConnectorProposalEffect, ConnectorProposalFilter, ConnectorProposalRow, ConnectorProposalStore,
+    EffectOutcome, NewEffectClaim, ProposalOutcomeWrite,
+};
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
-pub use direct_sessions::{DirectSessionRecord, DirectSessions};
+pub use direct_sessions::{DirectSessionDeletions, DirectSessionRecord, DirectSessions};
+pub use email_agent_messages::{
+    EmailAgentMessages, EmailThreadOwner, EmailThreadOwnerKind, NewAgentMessage,
+    StoredAgentMessage, normalize_message_id,
+};
+pub use email_outbound::{EmailOutbound, NewOutbound, OutboundState, ReplyTarget, StoredOutbound};
+pub use email_suppressions::{
+    EmailSuppressions, MAX_ADDRESS_LEN, Suppression, SuppressionReason, normalize_address,
+};
+pub use email_threads::{
+    EmailThreads, MAX_REPLIES_PER_THREAD, NewReply, ReplyReceipt, ReplyRecordOutcome, ReplyState,
+    SentOnThread, StoredReply, StoredThread, ThreadOutcome, ThreadTurn,
+};
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
 };
@@ -427,7 +457,8 @@ pub use session_obligations::{
     RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
     RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation,
+    StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
+    redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so
@@ -444,10 +475,10 @@ pub use session_workspace_cleanups::{
 /// materialized per-user rollup.
 pub use telemetry_badges::{
     BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
-    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
-    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, connect_badge_service_pool,
-    hosted_badge_service_role,
+    BadgeOwnedSessionRow, BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome,
+    HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY, HostedBadgeRelation, HostedBadgeScope,
+    MaterializedBadgeRollup, PullRequestLedgerOutcome, StoredTelemetryBadgeConfig,
+    TelemetryBadgeConfigStore, connect_badge_service_pool, hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
@@ -555,14 +586,23 @@ pub use crash_recovery::{
 pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
     HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
+    HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH, HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY,
+    HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY,
+    HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENT_TYPES,
+    HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENTS, HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_BODY,
+    HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION, HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_RESULT,
+    HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENT_TYPES,
+    HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENTS, HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_BODY,
+    HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION, HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_RESULT,
     HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
     HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS, HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
     HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION, HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
     HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT, HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
-    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, hosted_executor_gateway_presence_body,
-    hosted_executor_gateway_role, hosted_gateway_session_placement_is_live,
+    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, HostedComputeOrder, hosted_compute_orders_for_enrollment,
+    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    hosted_gateway_session_placement_is_live, hosted_record_compute_order_enrollment,
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
@@ -692,10 +732,11 @@ pub use models::{
     ChannelMessageFilter,
     ChannelMessageRecord,
     ChannelMessageStore,
+    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
+    CreateApprovalRequestParams,
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
-    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
     CreateLoginRequestParams,
     // Starting point types (M7 — Session Starting Points)
     CreateStartingPointArtifactParams,
@@ -743,6 +784,7 @@ pub use models::{
     RepositoryCatalogRecord,
     RepositoryCatalogStore,
     RepositoryMetadataRecord,
+    RequestKind,
     RuntimeRecord,
     RuntimeStore,
     SessionListFilter,
@@ -791,9 +833,9 @@ pub use vm_lifecycle::{
 /// (`specs/Fleet-Session-Archive.md` §4, FSA5).
 pub use chat_history::session_index::{
     IndexedTurnKind, MatchTier, PreparedSessionIndex, SessionExcerptTurn, SessionExcerptWindow,
-    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument,
-    SessionIndexEntry, SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata,
-    SessionIndexQuery, SessionIndexSearch,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem,
+    SessionIndexBacklogScope, SessionIndexDocument, SessionIndexEntry, SessionIndexExcerpt,
+    SessionIndexHit, SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background

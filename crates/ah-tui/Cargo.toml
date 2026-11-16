@@ -37,6 +37,9 @@ ah-command-trace-server = { workspace = true }
 # session and redacts it again before writing it to the AHR file
 # (`src/record.rs`, `RecorderLlmTrafficPolicy`).
 ah-config-types = { workspace = true }
+# LRC-AREQ4: the live recorder's ask of a local capture for the context
+# breakdown (`local_context_source`).
+ah-context-channel = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
@@ -145,6 +148,9 @@ acp-raw-log = []
 # The in-process OTLP collector the passthrough recorder's span export test
 # exports to.
 ah-otel = { workspace = true, features = ["test-support"] }
+# Which session resource samplers a recorder test started
+# (`ah_recorder::resource_sampler::test_support`, OpenTelemetry M7).
+ah-recorder = { workspace = true, features = ["test-support"] }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-server = { workspace = true, features = ["test-support"] }

@@ -69,6 +69,74 @@ pub struct Adopted {
     /// Its `NAME=value` entries are in the launch environment and are left
     /// out of the environment this runner hands on.
     pub agent_pin: Option<ah_agents::runner_handoff::AgentPin>,
+    /// Claude Code's task ledger as the recording the runner continues holds
+    /// it (`specs/Session-Activity-States.md` T10): read before this runner
+    /// writes to the recording. `None` for an agent without the ledger.
+    pub ledger_rebuild: Option<LedgerRebuild>,
+}
+
+/// The ledger projections a runner that continues a recording read from it
+/// (`specs/Session-Activity-States.md` T10).
+#[derive(Debug, Clone)]
+pub enum LedgerRebuild {
+    /// Every projection the recording holds, in recorded order, each with the
+    /// time the recorder applied its line.
+    Read(Vec<(serde_json::Value, u64)>),
+    /// The projections could not all be read: why. The ledger's classes stay
+    /// unobservable until the followed transcript reaches a quiescent turn
+    /// end (Session-Activity-States.md T10).
+    Unreadable(String),
+}
+
+impl LedgerRebuild {
+    /// The projections `recording` holds: every `session.activity.ledger-line`
+    /// observation, in recorded order. A record that names the event and does
+    /// not decode, and a recording that cannot be read to its end, make it
+    /// [`LedgerRebuild::Unreadable`]: a rebuild from part of the ledger
+    /// would count what the missing part ended. Only the agent-event records
+    /// are decoded, and only those that name the event.
+    pub fn read(recording: &std::path::Path) -> Self {
+        match read_ledger_projections(recording) {
+            Ok(projections) => Self::Read(projections),
+            Err(error) => Self::Unreadable(format!("{}: {error:#}", recording.display())),
+        }
+    }
+}
+
+fn read_ledger_projections(recording: &std::path::Path) -> Result<Vec<(serde_json::Value, u64)>> {
+    use ah_rest_api_contract::SessionEvent;
+    let needle = ah_agent_activity::LEDGER_LINE_EVENT.as_bytes();
+    let mut reader = ah_recorder::AhrReader::new(recording)?;
+    let mut projections = Vec::new();
+    reader.visit_agent_event_records(|_, _, _, payload| {
+        if !payload.windows(needle.len()).any(|window| window == needle) {
+            return Ok(());
+        }
+        // A record that only mentions the name (a tool call's text, an event
+        // this build cannot decode) is no projection: every projection is an
+        // observation this build's types decode.
+        let Ok(SessionEvent::SessionActivityObservation(observed)) =
+            serde_json::from_slice::<SessionEvent>(payload)
+        else {
+            return Ok(());
+        };
+        if observed.name != needle {
+            return Ok(());
+        }
+        let projection =
+            serde_json::from_slice(&observed.payload).map_err(std::io::Error::other)?;
+        projections.push((projection, observed.timestamp));
+        Ok(())
+    })?;
+    Ok(projections)
+}
+
+/// Whether the recorded agent is Claude Code, the one agent with the task
+/// ledger.
+fn runs_claude_code(agent_software: Option<&str>) -> bool {
+    agent_software
+        .and_then(ah_agent_activity::declaration_for_software)
+        .is_some_and(|declaration| declaration.agent == "claude-code")
 }
 
 /// Apply the recorder settings the old runner handed over to `args`: the
@@ -160,6 +228,15 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
     args.session_id = Some(handoff.session_id.clone());
     args.command = handoff.command;
     args.args = handoff.args;
+    // The resumed agent goes on writing a transcript that exists before this
+    // runner starts, which its session watcher follows only when told the id
+    // (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant");
+    // while it follows none, the task ledger's classes are unobservable and
+    // the resume is never confirmed (`specs/Session-Activity-States.md` T0).
+    // A session the command line already names is the operator's.
+    if args.resume_native_session.is_none() && args.follow_native_session.is_none() {
+        args.resume_native_session = in_place_resume_id(args.agent_software.as_deref(), &args.args);
+    }
     // The old runner's own launch settled where the agent file goes and named
     // it in the environment; this runner settles it again (and a new
     // launch records the new executable in it), so the old assignment goes.
@@ -193,6 +270,25 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
         )
     }));
     let previous_manifest = handoff.predecessor_manifest.clone();
+    // The ledger's projections, read before this runner appends to the
+    // recording (Session-Activity-States.md T10), for the agent that has the
+    // ledger.
+    // A Claude Code runner that continues a session always rebuilds, whatever
+    // its argv resumes: until it has, its ledger's classes are unobservable,
+    // and one with no recording to read stays so.
+    let ledger_rebuild = runs_claude_code(args.agent_software.as_deref()).then(|| {
+        args.out_file.as_deref().map_or_else(
+            || LedgerRebuild::Unreadable("the session has no recording to read".into()),
+            LedgerRebuild::read,
+        )
+    });
+    if let Some(LedgerRebuild::Unreadable(why)) = &ledger_rebuild {
+        tracing::warn!(
+            %why,
+            "the task ledger's projections could not all be read from the recording; its \
+             classes stay unobservable until the followed transcript reaches a quiescent turn end"
+        );
+    }
     args.adoption.adopted = Some(Adopted {
         runner_generation: handoff.runner_generation,
         predecessor_manifest: handoff.predecessor_manifest,
@@ -209,8 +305,22 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
         previous_manifest,
         rollback_reason: handoff.rollback_reason,
         agent_pin: handoff.agent_pin,
+        ledger_rebuild,
     });
     Ok(())
+}
+
+/// The native session a hand-off's resume argv continues in place: what an
+/// `ah claude` launch hands the agent after `--` (`--resume <id>`, without
+/// `--fork-session`), as the launcher itself reads it
+/// (`ah_agents::passthrough_args::claude_in_place_resume_id`). Only a Claude
+/// Code recorder resumes a native session by id; every other agent has none.
+fn in_place_resume_id(agent_software: Option<&str>, args: &[String]) -> Option<String> {
+    if agent_software != Some(ah_domain_types::AgentSoftware::Claude.cli_arg()) {
+        return None;
+    }
+    let agent_args = &args[args.iter().position(|arg| arg == "--")? + 1..];
+    ah_agents::passthrough_args::claude_in_place_resume_id(agent_args)
 }
 
 /// Whether the process `pid`, started at `start_ticks` where that is known,
@@ -311,6 +421,46 @@ mod tests {
         assert!(!plain.passthrough && !plain.headless && !plain.no_monitoring);
         assert_eq!(plain.task_manager_socket, None);
         assert_eq!(plain.brotli_q, 4, "the default stays");
+    }
+
+    /// The new runner follows the transcript its resumed Claude Code agent goes
+    /// on writing: the id comes from the agent's own `--resume` after `--`;
+    /// a fork, another agent, a picker and the launcher's own words name none.
+    #[test]
+    fn the_resumed_claude_session_is_taken_from_the_resume_argv() {
+        let id = "0B7E6C1E-AAAA-BBBB-CCCC-123456789ABC";
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let resume = argv(&[
+            "claude",
+            "--no-record",
+            "--cwd",
+            "/ws",
+            "--",
+            "--resume",
+            id,
+        ]);
+        assert_eq!(
+            in_place_resume_id(Some("claude"), &resume).as_deref(),
+            Some("0b7e6c1e-aaaa-bbbb-cccc-123456789abc")
+        );
+        assert_eq!(in_place_resume_id(Some("codex"), &resume), None);
+        assert_eq!(in_place_resume_id(None, &resume), None);
+        assert_eq!(
+            in_place_resume_id(
+                Some("claude"),
+                &argv(&["claude", "--", "--resume", id, "--fork-session"])
+            ),
+            None
+        );
+        assert_eq!(
+            in_place_resume_id(Some("claude"), &argv(&["claude", "--", "--resume"])),
+            None
+        );
+        assert_eq!(
+            in_place_resume_id(Some("claude"), &argv(&["claude", "--resume", id])),
+            None,
+            "a word before `--` is the launcher's"
+        );
     }
 
     /// A predecessor is a process: this one, by its start time, runs; the same

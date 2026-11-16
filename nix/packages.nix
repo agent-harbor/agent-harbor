@@ -34,11 +34,16 @@
         else
           "/lib64/ld-linux-x86-64.so.2";
       remoteSessionDaemonArtifact = "ah-remote-session-daemon-${pkgs.stdenv.hostPlatform.system}";
-      remoteSessionDaemonRustTarget =
+      # The static musl Rust target for the package's own architecture. Every
+      # `*-musl` package below builds for it, so the aarch64 portable release
+      # job (build-portable-linux-aarch64) gets aarch64 binaries instead of a
+      # hardcoded x86_64 target that cannot even be evaluated on aarch64.
+      muslRustTarget =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "aarch64-unknown-linux-musl"
         else
           "x86_64-unknown-linux-musl";
+      remoteSessionDaemonRustTarget = muslRustTarget;
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -125,6 +130,10 @@
           rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca";
           hash = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
         };
+        "oq-core-0.1.0" = {
+          rev = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8";
+          hash = "sha256-nvKBdu/PZ/b0UHGQxqPRw1GAfDtxJENQwGgmEUcG66Y=";
+        };
         "tokio-1.52.3" = {
           rev = "15756c882a7b9ab8e0a7bb51972e708a45e5afb1";
           hash = "sha256-Jhr5NX4ZrTr0w+WZy5HlM8vQC9fmPtoS8YMnrz6Uj8M=";
@@ -184,11 +193,68 @@
         outputHashes = gitDepHashes;
       };
 
+      # The aarch64 release guests cannot compile the big crates (ah-rest-server)
+      # with the release profile's codegen-units = 1; see
+      # workspace-rust-platform.nix. x86_64 keeps the profile's value.
+      releaseCodegenUnits =
+        if pkgs.stdenv.hostPlatform.isAarch64 && pkgs.stdenv.hostPlatform.isLinux then 16 else null;
+
       workspaceRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs) rustPlatform fetchurl;
         inherit (pkgs.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };
+
+      # The `oq` CLI (https://github.com/agent-harbor/oq), which the TypeScript
+      # packages run as a subprocess (`js-libs/milestones-file`,
+      # `packages/workflow-sdk/src/manager-journal.ts`; operator decision
+      # 2026-11-08, ah-lib/specs/Milestones-Files.md § "Declarative
+      # Org-Document Schema & oq"). It is built from the SAME source the Rust
+      # side links as `oq-core`: the URL and revision come from that crate's
+      # Cargo.lock entry and the source hash from `gitDeps` above (already
+      # checked against the lock), so the CLI and the crate cannot drift apart:
+      # a pin move is the Cargo.lock change, the `gitDeps` source hash and the
+      # `cargoHash` below.
+      #
+      # `cargoHash` vendors oq's own Cargo.lock (registry crates only) without
+      # import-from-derivation. When the pin moves and this hash is not
+      # updated, cargoSetupHook refuses the build because the vendored
+      # Cargo.lock differs from the source's, so a stale hash cannot silently
+      # build the previous dependency set.
+      oq =
+        let
+          lockEntry =
+            lib.findFirst (package: package.name == "oq-core" && lib.hasPrefix "git+" (package.source or ""))
+              (throw "nix/packages.nix: Cargo.lock has no git-sourced oq-core entry")
+              (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
+          # `git+<url>?rev=<rev>#<rev>`
+          sourceUrl = lib.removePrefix "git+" (lib.head (lib.splitString "?" lockEntry.source));
+          src = pkgs.fetchgit {
+            url = sourceUrl;
+            rev = lockGitRevs."oq-core-${lockEntry.version}";
+            inherit (gitDeps."oq-core-${lockEntry.version}") hash;
+          };
+        in
+        workspaceRustPlatform.buildRustPackage {
+          pname = "oq";
+          inherit (lockEntry) version;
+          inherit src;
+          cargoHash = "sha256-pL3MU21k+qPpePoQYSHb5czFPaSnz+EfoeduJUYqaK0=";
+          cargoBuildFlags = [
+            "-p"
+            "oq"
+          ];
+          # oq's own suite runs in its repository's CI; here it would only
+          # re-test a reviewed, published revision on every dev-shell build.
+          doCheck = false;
+          meta = {
+            description = "Query, edit and validate Org documents (jq for Org)";
+            homepage = "https://github.com/agent-harbor/oq";
+            license = lib.licenses.asl20;
+            mainProgram = "oq";
+          };
+        };
 
       # LC_RPATH to the Nix ONNX Runtime for every darwin binary that links it.
       #
@@ -227,6 +293,7 @@
         inherit (pkgs.pkgsStatic) rustPlatform;
         inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
         inherit (pkgs.pkgsStatic.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };
 
       # The upstream claude-agent-acp npm package, as nix/package-sets/tools.nix
@@ -464,6 +531,55 @@
               cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"
               chmod -R u+w "$out/webui/app/dist/client"
       '';
+
+      # The scheduled cleanup of the shared cargo-target root (#692;
+      # specs/Cargo-Target-Lifetime.md CTL-AREQ6..9): scripts/prune-cargo-target-root.sh
+      # and the two scripts and two libraries it runs, wrapped so that a
+      # systemd user timer or a launchd agent can call `ah-cargo-target-prune`
+      # with no checkout and no dev shell. The scripts need GNU coreutils,
+      # findutils, grep, sed and awk (`stat -c`, `find -printf`, `mv -T`,
+      # `rm --one-file-system`, `date -d`) and util-linux's flock(1) on both
+      # systems. Holders are read from /proc on Linux; procps and lsof are
+      # there too for the lsof backend (AH_CARGO_TARGET_HOLDERS=lsof). On macOS
+      # the lsof backend uses the system's lsof, ps and mount, which the
+      # wrapper appends to PATH: they are the ones written against its
+      # kernel (and the ones the backend's ps flags were chosen for).
+      cargoTargetPruneScripts = pkgs.runCommand "cargo-target-prune-scripts" { } ''
+        dir=$out/libexec/ah-cargo-target-prune
+        mkdir -p $dir/lib
+        cp ${../scripts/prune-cargo-target-root.sh} $dir/prune-cargo-target-root.sh
+        cp ${../scripts/sweep-cargo-target-lru.sh} $dir/sweep-cargo-target-lru.sh
+        cp ${../scripts/prune-cargo-target-units.sh} $dir/prune-cargo-target-units.sh
+        cp ${../scripts/lib/cargo-target-holders.sh} $dir/lib/cargo-target-holders.sh
+        cp ${../scripts/lib/cargo-target-root.sh} $dir/lib/cargo-target-root.sh
+        chmod +x $dir/*.sh
+      '';
+      cargo-target-prune = pkgs.writeShellApplication {
+        name = "ah-cargo-target-prune";
+        runtimeInputs = [
+          pkgs.bash
+          pkgs.coreutils
+          pkgs.findutils
+          pkgs.gnugrep
+          pkgs.gnused
+          pkgs.gawk
+          (import ./flock-only.nix { inherit pkgs; })
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.procps
+          pkgs.lsof
+        ];
+        text = ''
+          ${pkgs.lib.optionalString isDarwin ''export PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin"''}
+          exec bash ${cargoTargetPruneScripts}/libexec/ah-cargo-target-prune/prune-cargo-target-root.sh "$@"
+        '';
+        meta = {
+          description = "Scheduled cleanup of Agent Harbor's shared cargo-target root: evict idle target dirs, prune unused Cargo units";
+          license = pkgs.lib.licenses.agpl3Only;
+          mainProgram = "ah-cargo-target-prune";
+          platforms = pkgs.lib.platforms.linux ++ pkgs.lib.platforms.darwin;
+        };
+      };
 
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
       sandbox-tools = pkgs.symlinkJoin {
@@ -777,6 +893,12 @@
         inherit pkgs lib;
         binaryBase = ah-binary-unwrapped;
       };
+      # The AppImage runtime we build (type2-runtime with the teardown fix) and
+      # the electron-builder AppImage toolset that carries it
+      # (specs/Packaging.md § "The AppImage runtime and the electron-builder
+      # toolset").
+      appimageRuntime = import ./appimage-runtime.nix { inherit pkgs lib; };
+
       linuxBackgroundRelease = withReleaseChannel (releaseOutputName "ah-background-release") linuxBackground.binary;
 
       # The postInstall of an `ah` package (see `ah-binary`), bundling the
@@ -1784,7 +1906,7 @@
           doCheck = false;
 
           # Force static linking where possible
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_TARGET = muslRustTarget;
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
 
           nativeBuildInputs = with staticPkgs; [
@@ -1801,7 +1923,10 @@
           meta = with pkgs.lib; {
             description = "AgentHarborFS FUSE filesystem host (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 
@@ -1828,7 +1953,7 @@
           doCheck = false;
 
           # Force static linking
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_TARGET = muslRustTarget;
           # -C target-feature=+crt-static: Link CRT statically
           # -C link-arg=-static: Tell linker to produce static binary
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
@@ -1871,7 +1996,10 @@
           meta = with pkgs.lib; {
             description = "Agent Harbor CLI (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 
@@ -2267,7 +2395,7 @@
           doCheck = false;
 
           # Force static linking
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_TARGET = muslRustTarget;
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
 
           nativeBuildInputs = with staticPkgs; [
@@ -2284,7 +2412,10 @@
           meta = with pkgs.lib; {
             description = "Agent Harbor filesystem snapshots daemon (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 
@@ -2361,7 +2492,7 @@
           doCheck = false;
 
           # Force static linking
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_TARGET = muslRustTarget;
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
 
           nativeBuildInputs = with staticPkgs; [
@@ -2372,6 +2503,11 @@
             openssl.out
             libseccomp.dev
             libseccomp.lib
+            # alsa-sys needs alsa.pc: llm-api-proxy reaches ah-voice (cpal)
+            # through ah-server -> ah-rest-server since e5d11e52fab, as the
+            # ah-musl derivation above does.
+            alsa-lib.dev
+            alsa-lib.out
           ];
 
           PKG_CONFIG_ALL_STATIC = "1";
@@ -2388,7 +2524,10 @@
           meta = with pkgs.lib; {
             description = "LLM API proxy (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 
@@ -2718,6 +2857,18 @@
         webui-csr-offline = webuiCsr.webui-csr;
       }
       // lib.optionalAttrs isLinux {
+        # Both runtimes and the toolset: static PIEs of the right machine with
+        # no interpreter, NEEDED or RUNPATH, the magic bytes, the four
+        # zero-filled sections, the fork's commit as the version (run for the
+        # host's architecture), and the manifest's hashes
+        # (scripts/appimage-toolset.py verify-toolset).
+        appimage-toolset =
+          pkgs.runCommand "appimage-toolset-check" { nativeBuildInputs = [ pkgs.python3 ]; }
+            ''
+              python3 -I ${../scripts/appimage-toolset.py} verify-toolset --run-version ${appimageRuntime.toolset}
+              touch "$out"
+            '';
+
         # Compile the production custody crate against musl's ancillary-header
         # field widths and execute the real recvmsg/SCM_RIGHTS kernel tests.
         # The rest of the crate's integration suite runs natively via just;
@@ -3092,7 +3243,12 @@
 
         # Supporting packages (cross-platform)
         sandbox-tools = sandbox-tools;
+        # #692: `nix build .#cargo-target-prune`; what a host timer runs.
+        inherit cargo-target-prune;
         pjdfstest = pjdfstest;
+        # The `oq` Org query/validation CLI at the revision Cargo.lock pins for
+        # `oq-core`; on the dev shell's PATH for the TypeScript oq consumers.
+        inherit oq;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         doc2dash = doc2dash;
         # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
@@ -3117,6 +3273,11 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
+        # teardown test's negative control.
+        appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;
+        appimage-runtime-aarch64 = appimageRuntime.runtimes.aarch64;
+        appimage-toolset = appimageRuntime.toolset;
         ah-background = linuxBackground.native;
         ah-background-portable = linuxBackground.portable;
         ah-background-release = linuxBackground.mkNative linuxBackgroundRelease;

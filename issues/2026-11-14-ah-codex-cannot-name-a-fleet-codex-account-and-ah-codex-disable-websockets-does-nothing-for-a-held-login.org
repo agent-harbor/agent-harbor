@@ -1,0 +1,120 @@
+#+TITLE: ah codex cannot name a fleet Codex account, and AH_CODEX_DISABLE_WEBSOCKETS does nothing for a held login
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 050432fe8e (agents); ah 0.6.17-dev (channel release); codex 0.167.1; hub macbook-2012
+  :area: crates/ah-cli/src/agent/account_resolution.rs; crates/ah-cli/src/agent/remote_llm_proxy.rs; crates/ah-agents/src/codex.rs (configure_no_websocket_provider)
+  :END:
+
+* Observed
+
+** No form of a Codex account's name is accepted by =--account=
+
+  =ah credentials status --json= (the hub's fleet view) lists three Codex
+  accounts, each signed in, with a =rotating-token= credential. =ah
+  accounts list= on this host lists none of them. A
+  launch that names one is refused, in every form:
+
+  #+begin_example
+  $ ah codex --account <a codex account> --home-isolation host --no-sandbox \
+      --name <run name> -- exec --json --skip-git-repo-check hi
+  Error: the remote LLM proxy https://<hub>:18443 cannot be used, so the agent is
+  not started (there is no fallback to direct provider access for this failure):
+  the remote LLM proxy refused the capture session (403):
+  remote_proxy_account_not_found
+  #+end_example
+
+  - The bare =name= of each of the three accounts: 403
+    =remote_proxy_account_not_found=.
+  - The label form =codex:<name>=, and the =account_id=: 400
+    =remote_proxy_invalid_capture_session_request=, the opaque refusal
+    that 141650eed3 (=--account= takes the label =ah accounts list=
+    prints) fixed on =agents=; the channel =ah= used here may predate it.
+
+  The same launch without =--account= starts Codex: the hub picks a Codex
+  account itself. So a run cannot pin its baseline and its forks to one
+  Codex account, which every Manager fork mechanism needs (the provider's
+  cache is per account).
+
+** =AH_CODEX_DISABLE_WEBSOCKETS=1= does not change the provider
+
+  In that hub-selected launch, with =AH_CODEX_DISABLE_WEBSOCKETS=1=, =ah=
+  passes =--disable responses_websockets --disable responses_websockets_v2=
+  but not its HTTP-only provider (=-c model_provider="agent_harbor_openai_http"=).
+  Codex therefore stays on the built-in =openai= provider, which speaks
+  Responses over a WebSocket. =configure_no_websocket_provider= returns
+  without a provider, with only a =warn!=, when the =auth.json= it reads has
+  no ChatGPT access token. The =auth.json= Codex itself is given (in its
+  =CODEX_HOME=) does have =auth_mode= and =tokens=, so the function reads
+  a different file, or reads it before =ah= writes it.
+
+* Expected
+
+  - A Codex account the fleet view lists as signed in can be named with
+    =--account=, as Claude and agy accounts can. Where it cannot be
+    served, it is refused before launch, saying why.
+  - =AH_CODEX_DISABLE_WEBSOCKETS=1= either puts Codex on the HTTP-only
+    provider or fails the launch, saying why. It does not quietly leave
+    the WebSocket transport in place.
+
+* Repro
+
+  1. On a host with no local Codex account: pick a Codex account name from
+     =ah credentials status --json= (field =name=, agent =codex=).
+  2. Run the command above, with the name, with =codex:<name>= and with
+     the =account_id=.
+  3. Run it without =--account=, with =AH_CODEX_DISABLE_WEBSOCKETS=1= and
+     =AH_CODEX_BINARY= set to a script that records its arguments. The
+     arguments carry the =--disable= flags and no =model_provider=.
+
+* Evidence
+
+  - M12 live measurement, 2026-11-14 (specs/Manager-Agent.md § Results
+    (2026-11-14, part 3)): Codex option E ran hub-selected, on a provider
+    the measurement shim added
+    (scripts/measure_manager_fork_live.py, =codex-inner=).
+
+* Diagnosis (2026-11-15)
+
+** =AH_CODEX_DISABLE_WEBSOCKETS=1= on a held login: fixed
+
+  =prepare_launch= (=crates/ah-agents/src/codex.rs=) chose the HTTP-only
+  provider from the =auth.json= of the configuration directory it prepared.
+  The held login's placeholder is written afterwards, into a session-scoped
+  =held-login-*= directory that becomes =CODEX_HOME=
+  (=held_placeholder::write_placeholder_home=). At preparation that
+  directory therefore held either no login, in which case no provider was
+  added and Codex stayed on the WebSocket transport (the case observed), or
+  the device's own ChatGPT login, whose access token the provider would
+  then have carried instead of the placeholder's.
+
+  =wrap_in_relay= (=crates/ah-cli/src/agent/remote_llm_proxy.rs=) now binds
+  the provider to the placeholder after it is written
+  (=ah_agents::codex::bind_http_provider_to_login=). It places the overrides
+  among Codex's own arguments: a non-interactive launch runs Codex under the
+  prompt-stdin =sh -c= wrapper, whose first arguments are the shell's. With
+  the WebSocket transport off and no ChatGPT token in the placeholder, the
+  launch is refused, saying why. Regression test:
+  =e2e_codex_without_websockets_on_a_held_login_runs_the_http_provider_on_the_placeholder=
+  (=crates/ah-cli/tests/held_login_remote_launch_e2e.rs=). It fails without
+  the fix ("Codex runs on the HTTP-only provider") and passes with it.
+
+** =--account=: not the ordering
+
+  The 403 =remote_proxy_account_not_found= comes from the hub's own
+  account registry (=named_serving_account=,
+  =crates/llm-api-proxy/src/remote/injection.rs=): it has no Codex account
+  of the name given. On 2026-11-15 the hub's fleet view
+  (=ah credentials status --json=) lists no Codex account at all, yet the
+  hub serves Codex launches from three ChatGPT logins. The held
+  placeholders' account ids, compared by hash, show the 2026-11-14 runs
+  rotating across all three, launch by launch. So no name the operator can
+  see selects one of them. What remains is on the hub: its Codex accounts
+  must appear in the fleet view under the names =--account= accepts.
+
+  Until then, decision Q119 keeps a run on one account. A Codex
+  =exec resume <id>= or =exec fork <id>= lands on the account that served
+  the conversation it continues. The Manager measurements check this per
+  call through the held placeholder's account-id hash.

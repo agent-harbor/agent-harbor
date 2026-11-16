@@ -485,6 +485,34 @@ impl<'a> TaskStore<'a> {
         Ok(scope)
     }
 
+    /// The department key of every team-owned task of the tenant: the slug of
+    /// the task's owning team, keyed by task id.
+    ///
+    /// A department's spend caps are written `[spend.departments.<slug>]`
+    /// (`specs/Spend-Circuit-Breakers.md` §"Declarative Budget Configuration")
+    /// and the spend ledger keys the department scope by that same slug, while
+    /// a task stores its team by id. One query maps every task, so a dispatch
+    /// that weighs the in-flight work of the whole organization does not look
+    /// each task's team up on its own. An org-level task is absent.
+    pub async fn department_keys(&self) -> crate::Result<HashMap<String, String>> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            SELECT CAST(k.id AS TEXT), t.slug
+            FROM tasks k
+            JOIN teams t ON CAST(t.id AS TEXT) = CAST(k.team_id AS TEXT)
+            WHERE CAST(k.org_id AS TEXT) = ? AND k.team_id IS NOT NULL
+            "#,
+        );
+        let rows = sqlx::query_as::<_, (String, String)>(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Update a task with the given parameters.
     ///
     /// Only updates the task if it belongs to the current tenant.
@@ -3319,6 +3347,12 @@ impl SessionStore {
               AND status IN (
                   'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
                   'stopping',
+                  -- `stopped` and `interrupted` are dormant and resumable: a
+                  -- deliberate stop or a lost execution neither ends the
+                  -- session nor releases its resources
+                  -- (`specs/Agent-Session-Supervision.md` SS-6), so the clone
+                  -- a resume needs must keep its origin.
+                  'stopped', 'interrupted',
                   -- `finished` means the WORK ended and this session's resources have
                   -- NOT been released, so it is still in use. It is the one terminal
                   -- status on this list, and leaving it off is how a starting point
@@ -3356,6 +3390,12 @@ impl SessionStore {
               AND status IN (
                   'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
                   'stopping',
+                  -- `stopped` and `interrupted` are dormant and resumable: a
+                  -- deliberate stop or a lost execution neither ends the
+                  -- session nor releases its resources
+                  -- (`specs/Agent-Session-Supervision.md` SS-6), so the clone
+                  -- a resume needs must keep its origin.
+                  'stopped', 'interrupted',
                   -- `finished` means the WORK ended and this session's resources have
                   -- NOT been released, so it is still in use. It is the one terminal
                   -- status on this list, and leaving it off is how a starting point
@@ -6239,6 +6279,60 @@ impl FromStr for LoginStatus {
     }
 }
 
+/// What a `login_requests` row is (migration `20261113000200_approval_requests`).
+///
+/// One durable request substrate serves four kinds, all with the lifecycle
+/// of [`LoginStatus`] (`specs/Interactive-Login-Requests.md` § Approval
+/// requests, APR-AREQ2 and APR-AREQ4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    /// A provider login (every row that predates the approval kinds).
+    #[default]
+    Login,
+    /// An irreversible outward step an agent prepared, waiting on a person.
+    Approval,
+    /// A capability granted to one session (APR-AREQ4). `Pending` means in
+    /// force, `Withdrawn` revoked, `Expired` past its expiry.
+    CapabilityGrant,
+    /// A capability policy of one scope (organization or workspace): its
+    /// ceiling, defaults and profiles. A single `Pending` record per scope,
+    /// edited in place.
+    CapabilityPolicy,
+}
+
+impl RequestKind {
+    /// The kind's stored spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestKind::Login => "login",
+            RequestKind::Approval => "approval",
+            RequestKind::CapabilityGrant => "capability_grant",
+            RequestKind::CapabilityPolicy => "capability_policy",
+        }
+    }
+}
+
+impl std::fmt::Display for RequestKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RequestKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "login" => Ok(RequestKind::Login),
+            "approval" => Ok(RequestKind::Approval),
+            "capability_grant" => Ok(RequestKind::CapabilityGrant),
+            "capability_policy" => Ok(RequestKind::CapabilityPolicy),
+            _ => Err(format!("Unknown request kind: {s}")),
+        }
+    }
+}
+
 /// Unique identifier for a login request in the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LoginRequestId(pub i64);
@@ -6279,6 +6373,12 @@ pub struct LoginRequestRecord {
     pub completed_at: Option<String>,
     /// Optional generous outer bound (ISO 8601 format).
     pub expires_at: Option<String>,
+    /// What this row is; [`RequestKind::Login`] for a provider login.
+    pub kind: RequestKind,
+    /// The JSON document of an approval, grant or policy (the step, its
+    /// evidence, the decision and the audit trail); `None` for a login. The
+    /// store keeps it opaque: its shape is the REST contract's.
+    pub approval: Option<serde_json::Value>,
 }
 
 impl LoginRequestRecord {
@@ -6315,9 +6415,30 @@ pub struct CreateLoginRequestParams {
     pub expires_at: Option<String>,
 }
 
+/// Parameters for creating an approval request, a capability grant or a
+/// capability policy.
+#[derive(Debug, Clone)]
+pub struct CreateApprovalRequestParams {
+    /// Any kind but [`RequestKind::Login`].
+    pub kind: RequestKind,
+    /// Optional owning task.
+    pub task_id: Option<String>,
+    /// Optional session parked on the request.
+    pub session_id: Option<String>,
+    /// Who raised it (an agent) or granted it (a person).
+    pub owner: Option<String>,
+    /// The approval document (opaque to the store).
+    pub approval: serde_json::Value,
+    /// The expiry (ISO 8601), after which a pending row becomes `expired`.
+    pub expires_at: Option<String>,
+}
+
 /// Filter options for listing login requests.
 #[derive(Debug, Clone, Default)]
 pub struct LoginRequestFilter {
+    /// Filter by kind; `None` lists every kind (the expiry sweep). The login
+    /// routes pass [`RequestKind::Login`].
+    pub kind: Option<RequestKind>,
     /// Filter by task ID.
     pub task_id: Option<String>,
     /// Filter by session ID.
@@ -6373,7 +6494,8 @@ impl<'a> LoginRequestStore<'a> {
     fn row_projection(is_postgres: bool) -> String {
         if !is_postgres {
             return "id, provider, status, task_id, session_id, \
-                    owner, surface, profile_path, created_at, completed_at, expires_at"
+                    owner, surface, profile_path, created_at, completed_at, expires_at, \
+                    kind, approval"
                 .to_string();
         }
         let iso = |column: &str| {
@@ -6384,7 +6506,7 @@ impl<'a> LoginRequestStore<'a> {
         };
         format!(
             "CAST(id AS BIGINT) AS id, provider, status, task_id, session_id, \
-             owner, surface, profile_path, {}, {}, {}",
+             owner, surface, profile_path, {}, {}, {}, kind, approval",
             iso("created_at"),
             iso("completed_at"),
             iso("expires_at")
@@ -6470,6 +6592,14 @@ impl<'a> LoginRequestStore<'a> {
         Ok(record)
     }
 
+    /// Get a **login** request by its ID: a row of another kind (an approval
+    /// request, a grant, a policy) is absent here, so the login routes can
+    /// never read or move one (an approval is decided only by a person holding
+    /// its grant, which `/login-requests/{id}/transition` does not check).
+    pub async fn get_login(&self, id: LoginRequestId) -> crate::Result<Option<LoginRequestRecord>> {
+        Ok(self.get(id).await?.filter(|record| record.kind == RequestKind::Login))
+    }
+
     /// List login requests with optional filtering (scoped to the current tenant).
     pub async fn list(
         &self,
@@ -6492,6 +6622,9 @@ impl<'a> LoginRequestStore<'a> {
         }
         if filter.status.is_some() {
             sql.push_str(" AND status = ?");
+        }
+        if filter.kind.is_some() {
+            sql.push_str(" AND kind = ?");
         }
 
         // Order by the stored column, not the PostgreSQL text projection that
@@ -6527,6 +6660,9 @@ impl<'a> LoginRequestStore<'a> {
         }
         if let Some(status) = filter.status {
             query = query.bind(status.to_string());
+        }
+        if let Some(kind) = filter.kind {
+            query = query.bind(kind.as_str());
         }
 
         let rows = query.fetch_all(transaction.as_mut()).await?;
@@ -6618,6 +6754,157 @@ impl<'a> LoginRequestStore<'a> {
         )))
     }
 
+    /// Create an approval request, a capability grant or a capability policy and
+    /// return the created record. It starts `Pending`; it has no provider and
+    /// no profile, so the login columns hold the placeholders
+    /// `approval` and the empty string.
+    pub async fn create_approval(
+        &self,
+        params: &CreateApprovalRequestParams,
+    ) -> crate::Result<LoginRequestRecord> {
+        if params.kind == RequestKind::Login {
+            return Err(crate::Error::generic(
+                "create_approval needs an approval kind; use create for a login",
+            ));
+        }
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let document = serde_json::to_string(&params.approval)
+            .map_err(|error| crate::Error::generic(format!("Unserializable approval: {error}")))?;
+
+        let mut transaction = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let timestamp = Self::timestamp_parameter(is_postgres);
+        let projection = Self::row_projection(is_postgres);
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            INSERT INTO login_requests (
+                org_id, provider, status, task_id, session_id,
+                owner, surface, profile_path, created_at, completed_at, expires_at,
+                kind, approval
+            )
+            VALUES (?, 'approval', 'pending', ?, ?, ?, NULL, '', {timestamp}, NULL, {timestamp}, ?, ?)
+            RETURNING {projection}
+            "#
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&params.task_id)
+            .bind(&params.session_id)
+            .bind(&params.owner)
+            .bind(&now)
+            .bind(&params.expires_at)
+            .bind(params.kind.as_str())
+            .bind(document)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let record = Self::map_row(&row)?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    /// Read, change and write back one row's approval document in a single
+    /// tenant transaction, optionally moving the row out of `Pending` in the
+    /// same step.
+    ///
+    /// `change` receives the row as stored and its document, edits the
+    /// document in place (a decision, an audit entry) and returns the terminal
+    /// status to move to, or `None` to leave the status alone. It runs with the
+    /// row locked: the first statement is a no-op `UPDATE` of the row, which
+    /// takes SQLite's writer lock (a deferred transaction that reads first and
+    /// then promotes itself fails with `SQLITE_BUSY` instead of waiting) and
+    /// PostgreSQL's row lock, so two concurrent changes (two audit entries, or
+    /// an approval racing a revocation) apply one after the other and each
+    /// sees the other's result. A status change applies only to a `Pending`
+    /// row and only to a terminal target, as in [`Self::transition`]; an error
+    /// from `change` rolls the whole step back.
+    pub async fn update_approval<F>(
+        &self,
+        id: LoginRequestId,
+        change: F,
+    ) -> crate::Result<LoginRequestRecord>
+    where
+        F: FnOnce(
+            &LoginRequestRecord,
+            &mut serde_json::Value,
+        ) -> crate::Result<Option<LoginStatus>>,
+    {
+        let mut transaction = self.begin_operation().await?;
+        let lock = portable_conn(
+            transaction.as_mut(),
+            "UPDATE login_requests SET approval = approval WHERE id = ? AND org_id = ?",
+        );
+        sqlx::query(&lock)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(transaction.as_mut())
+            .await?;
+        let current = self
+            .get_on(transaction.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic(format!("Login request {} not found", id)))?;
+        let mut document = current.approval.clone().unwrap_or(serde_json::Value::Null);
+        let next = change(&current, &mut document)?;
+        if let Some(next) = next {
+            if !current.is_pending() {
+                return Err(crate::Error::generic(format!(
+                    "Cannot transition login request in '{}' status",
+                    current.status
+                )));
+            }
+            if matches!(next, LoginStatus::Pending) {
+                return Err(crate::Error::generic(format!(
+                    "Invalid login request transition target '{}'",
+                    next
+                )));
+            }
+        }
+        let serialized = serde_json::to_string(&document)
+            .map_err(|error| crate::Error::generic(format!("Unserializable approval: {error}")))?;
+        let timestamp =
+            Self::timestamp_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
+        match next {
+            Some(next) => {
+                let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+                let sql = portable_conn(
+                    transaction.as_mut(),
+                    &format!(
+                        "UPDATE login_requests SET status = ?, completed_at = {timestamp}, \
+                         approval = ? WHERE id = ? AND org_id = ? AND status = 'pending'"
+                    ),
+                );
+                sqlx::query(&sql)
+                    .bind(next.to_string())
+                    .bind(&now)
+                    .bind(serialized)
+                    .bind(id.0)
+                    .bind(self.tenant.org_id().as_str())
+                    .execute(transaction.as_mut())
+                    .await?;
+            }
+            None => {
+                let sql = portable_conn(
+                    transaction.as_mut(),
+                    "UPDATE login_requests SET approval = ? WHERE id = ? AND org_id = ?",
+                );
+                sqlx::query(&sql)
+                    .bind(serialized)
+                    .bind(id.0)
+                    .bind(self.tenant.org_id().as_str())
+                    .execute(transaction.as_mut())
+                    .await?;
+            }
+        }
+        let record = self
+            .get_on(transaction.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated login request"))?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
     /// Complete a login request (transition to `Completed`).
     pub async fn complete(&self, id: LoginRequestId) -> crate::Result<LoginRequestRecord> {
         self.transition(id, LoginStatus::Completed).await
@@ -6664,9 +6951,11 @@ impl<'a> LoginRequestStore<'a> {
     ///
     /// Expected column order:
     /// id, provider, status, task_id, session_id, owner, surface,
-    /// profile_path, created_at, completed_at, expires_at
+    /// profile_path, created_at, completed_at, expires_at, kind, approval
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<LoginRequestRecord> {
         let status_str: String = row.try_get(2)?;
+        let kind_str: String = row.try_get(11)?;
+        let approval_str: Option<String> = row.try_get(12)?;
 
         Ok(LoginRequestRecord {
             id: LoginRequestId(row.try_get(0)?),
@@ -6680,6 +6969,13 @@ impl<'a> LoginRequestStore<'a> {
             created_at: row.try_get(8)?,
             completed_at: row.try_get(9)?,
             expires_at: row.try_get(10)?,
+            kind: RequestKind::from_str(&kind_str).map_err(crate::Error::generic)?,
+            approval: approval_str
+                .map(|document| serde_json::from_str(&document))
+                .transpose()
+                .map_err(|error| {
+                    crate::Error::generic(format!("Malformed approval document: {error}"))
+                })?,
         })
     }
 }
@@ -7650,6 +7946,43 @@ mod tests {
         assert!(!store.compare_and_set_status(&id, &observed, "completed").await.unwrap());
         assert_eq!(store.get(&id).await.unwrap().unwrap().status, "failed");
         log.record("stale terminal reconciliation did not overwrite operator outcome");
+    }
+
+    /// `department_keys` maps a team-owned task to its team's slug and leaves
+    /// an org-level task out, so a spend dispatch keys the department by the
+    /// `[spend.departments.<slug>]` name rather than by the team's id.
+    #[tokio::test]
+    async fn task_department_keys_map_team_owned_tasks_to_their_team_slug() {
+        let mut log = TestLog::new("task-department-keys");
+        let db = Database::open_in_memory().await.unwrap();
+        insert_test_task(&db, "team-task").await;
+        insert_test_task(&db, "org-task").await;
+        let tenant = TenantContext::default();
+        let team = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, ?, ?, 'active')",
+        )
+        .bind(team)
+        .bind(tenant.org_id().as_str())
+        .bind("Platform Engineering")
+        .bind("platform-engineering")
+        .execute(db.pool())
+        .await
+        .expect("insert the team");
+        sqlx::query("UPDATE tasks SET team_id = ? WHERE id = ?")
+            .bind(team)
+            .bind("team-task")
+            .execute(db.pool())
+            .await
+            .expect("assign the task to the team");
+        log.record("one team-owned task and one org-level task");
+
+        let keys = TaskStore::new(db.pool(), &tenant).department_keys().await.unwrap();
+        assert_eq!(
+            keys,
+            HashMap::from([("team-task".to_string(), "platform-engineering".to_string())]),
+            "the team-owned task maps to its team's slug; the org-level task is absent"
+        );
     }
 
     #[tokio::test]
@@ -14152,9 +14485,13 @@ impl StartingPointStore {
                     -- session's resources are still held; see
                     -- `starting_point_in_use`. `reclaimed` is not, because it
                     -- means they were given back.
+                    -- `stopped` and `interrupted` are on it for the reason
+                    -- `starting_point_in_use` gives: dormant, resumable,
+                    -- nothing released (SS-6).
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
-                        'paused', 'resuming', 'stopping', 'finished'
+                        'paused', 'resuming', 'stopping', 'stopped',
+                        'interrupted', 'finished'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -14777,9 +15114,13 @@ impl StartingPointStore {
                     -- session's resources are still held; see
                     -- `starting_point_in_use`. `reclaimed` is not, because it
                     -- means they were given back.
+                    -- `stopped` and `interrupted` are on it for the reason
+                    -- `starting_point_in_use` gives: dormant, resumable,
+                    -- nothing released (SS-6).
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
-                        'paused', 'resuming', 'stopping', 'finished'
+                        'paused', 'resuming', 'stopping', 'stopped',
+                        'interrupted', 'finished'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -16524,6 +16865,183 @@ mod starting_point_store_tests {
             "rejected claims must leave the closure protected; log={}",
             log.display()
         );
+    }
+
+    /// SS-6 (`specs/Agent-Session-Supervision.md`): a `stopped` or an
+    /// `interrupted` session is dormant and resumable, and neither releases
+    /// its resources, so each still pins the starting point and the image
+    /// artifact its clone came from. The outcome statuses (`completed`,
+    /// `failed`, `cancelled`) and `reclaimed` still do not, or nothing would
+    /// ever be collectable.
+    ///
+    /// Real SQLite database and the real store; no mocks.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    #[tokio::test]
+    async fn test_ss6_a_stopped_or_interrupted_session_still_pins_its_starting_point() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        for (status, pins) in [
+            ("stopped", true),
+            ("interrupted", true),
+            ("completed", false),
+            ("failed", false),
+            ("cancelled", false),
+            ("reclaimed", false),
+        ] {
+            let session_id = format!("ss6-pin-{status}");
+            let snapshot = format!("sp-ss6-{status}");
+            let artifact = format!("sp-artifact-ss6-{status}");
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .expect("insert the session row");
+            let mut record = sessions.get(&session_id).await.unwrap().unwrap();
+            record.status = status.to_string();
+            record.base_snapshot_id = Some(snapshot.clone());
+            record.starting_point_artifact_identity = Some(artifact.clone());
+            sessions.update(&record).await.unwrap();
+            assert_eq!(
+                sessions.starting_point_in_use(&snapshot).await.unwrap(),
+                pins,
+                "`{status}` and the starting point it holds"
+            );
+            assert_eq!(
+                sessions.starting_point_artifact_in_use(&artifact).await.unwrap(),
+                pins,
+                "`{status}` and the image artifact it holds"
+            );
+        }
+    }
+
+    /// The destructive half of the SS-6 guard: the garbage collector's atomic
+    /// tombstone claim (`claim_for_gc_if_not_in_use`) and the ZFS closure
+    /// deletion claim (`claim_zfs_closure_for_delete`) each carry their own
+    /// copy of the status list, and each must refuse a starting point that a
+    /// `stopped` or `interrupted` session still holds, leave the record
+    /// active, and take it once that session ends with an outcome.
+    ///
+    /// Real SQLite database and the real stores; no mocks.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    #[tokio::test]
+    async fn test_ss6_a_stopped_or_interrupted_session_refuses_the_tombstone_claims() {
+        let log = zfs_publication_log("ss6-dormant-session-tombstone-claims");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        for status in ["stopped", "interrupted"] {
+            // GC claim, by record id and by artifact identity.
+            let id = format!("sp-ss6-gc-{status}");
+            let identity = format!("sp-artifact-sha256-ss6-gc-{status}");
+            store
+                .insert(&CreateStartingPointParams {
+                    id: Some(id.clone()),
+                    kind: "clean-build".to_string(),
+                    repo_url: "https://example.invalid/ss6.git".to_string(),
+                    base_commit: format!("ss6-commit-{status}"),
+                    working_copy_patch: None,
+                    storage_json: serde_json::json!({
+                        "type": "image-artifact",
+                        "layer": 4,
+                        "provider": "oci",
+                        "reference": format!("registry.test/ss6-{status}:validated"),
+                    })
+                    .to_string(),
+                    disk_usage_bytes: 4096,
+                    creation_duration_ms: 1,
+                    artifact: Some(CreateStartingPointArtifactParams {
+                        artifact_json: serde_json::json!({"id": identity, "kind": "oci-image"})
+                            .to_string(),
+                        artifact_kind: "oci-image".to_string(),
+                        artifact_identity: identity.clone(),
+                        parent_artifact_identity: None,
+                        recipe_cache_key: Some(format!("ss6-key-{status}")),
+                        resolved_source_commit: format!("ss6-commit-{status}"),
+                        source_ref: Some("refs/heads/dev".to_string()),
+                        execution_environment_json: serde_json::json!({
+                            "kind": "devcontainer",
+                            "name": "docker",
+                        })
+                        .to_string(),
+                        architecture_json: serde_json::json!({
+                            "os": "linux",
+                            "arch": std::env::consts::ARCH,
+                        })
+                        .to_string(),
+                        provider_artifact_ref_json: serde_json::json!({
+                            "provider": "oci",
+                            "reference": format!("registry.test/ss6-{status}:validated"),
+                            "metadata": {},
+                        })
+                        .to_string(),
+                        artifact_size_bytes: 4096,
+                        artifact_build_duration_ms: 1,
+                        artifact_created_at: "2026-08-09T00:00:00Z".to_string(),
+                        artifact_last_used_at: None,
+                        artifact_use_count: 0,
+                        retention_class: "cache".to_string(),
+                    }),
+                })
+                .await
+                .unwrap();
+            let session_id = format!("session-ss6-gc-{status}");
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .unwrap();
+            let mut session = sessions.get(&session_id).await.unwrap().unwrap();
+            session.base_snapshot_id = Some(id.clone());
+            session.starting_point_artifact_identity = Some(identity.clone());
+            session.status = status.to_string();
+            sessions.update(&session).await.unwrap();
+            assert!(
+                store.claim_for_gc_if_not_in_use(&id, Some(&identity)).await.unwrap().is_none(),
+                "a `{status}` session is resumable and holds its clone, so the GC claim must \
+                 be refused; log={}",
+                log.display()
+            );
+            assert_eq!(store.get(&id).await.unwrap().unwrap().status, "active");
+            session.status = "completed".to_string();
+            sessions.update(&session).await.unwrap();
+            assert!(
+                store.claim_for_gc_if_not_in_use(&id, Some(&identity)).await.unwrap().is_some(),
+                "an outcome releases the hold, so the claim must now succeed; log={}",
+                log.display()
+            );
+
+            // ZFS closure deletion claim.
+            let (zfs_id, closure, _intent) =
+                publish_test_zfs_closure(&db, &store, &format!("ss6-{status}")).await;
+            let zfs_session = format!("session-ss6-zfs-{status}");
+            test_insert_minimal_session_row(db.pool(), &zfs_session, tenant.org_id().as_str())
+                .await
+                .unwrap();
+            let mut holder = sessions.get(&zfs_session).await.unwrap().unwrap();
+            holder.base_snapshot_id = Some(zfs_id.clone());
+            holder.status = status.to_string();
+            sessions.update(&holder).await.unwrap();
+            assert!(
+                store.claim_zfs_closure_for_delete(&zfs_id, &closure).await.unwrap().is_none(),
+                "a `{status}` session still holds the ZFS closure; log={}",
+                log.display()
+            );
+            assert!(
+                store.get(&zfs_id).await.unwrap().is_some(),
+                "the record stays active"
+            );
+            holder.status = "completed".to_string();
+            sessions.update(&holder).await.unwrap();
+            assert!(
+                store.claim_zfs_closure_for_delete(&zfs_id, &closure).await.unwrap().is_some(),
+                "an outcome releases the hold; log={}",
+                log.display()
+            );
+        }
     }
 
     /// The garbage collector's atomic tombstone claim refuses a starting point

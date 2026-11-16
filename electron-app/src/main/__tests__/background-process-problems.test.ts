@@ -35,7 +35,13 @@
  * - `execFile` is a recorder that never runs: in a packaged app it would run
  *   `ah-background install`, which writes the user's login registration
  *   (blast-radius containment); here the "binary" is a test script, and
- *   running it twice would blur the marker count. `spawn` is the real one,
+ *   running it twice would blur the marker count. The same recorder answers
+ *   `systemctl --user show agent-harbor-background.service` for the
+ *   AppImage's login unit (§ Detection, "The AppImage's login unit") with
+ *   the properties a case sets: the real `systemctl` would read the
+ *   developer's own user manager, whose unit this test must neither depend
+ *   on nor start. `install`'s `running: yes` answer is how the real
+ *   `install` reports a started unit. `spawn` is the real one,
  *   wrapped only to refuse any path outside the test's temporary directory
  *   and to remember the child for clean-up.
  * - The startup window is injected (200 ms) instead of 10 s (duration).
@@ -285,6 +291,10 @@ interface Fixture {
   warnings: string[];
   spawned: ChildProcess[];
   installs: string[][];
+  /** `systemctl` calls the GUI made (the unit-state check). */
+  systemctlCalls: string[][];
+  /** `install`'s stdout, and what `systemctl --user show` answers (null: it fails). */
+  answers: { install: string; systemctlShow: string | null };
   log(line: string): void;
   logger: Pick<Console, 'log' | 'warn' | 'error'>;
   /** A fake macOS app; the LoginItems bundle exists, its binary does not. */
@@ -323,6 +333,11 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
   const spawned: ChildProcess[] = [];
   const statuses: StatusHandle[] = [];
   const installs: string[][] = [];
+  const systemctlCalls: string[][] = [];
+  const answers: Fixture['answers'] = {
+    install: 'install recorded by the test',
+    systemctlShow: null,
+  };
   const format = (args: unknown[]) =>
     args.map(arg => (arg instanceof Error ? arg.stack : String(arg))).join(' ');
   const logger = {
@@ -352,8 +367,17 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
     _options: unknown,
     callback: (error: Error | null, stdout: string, stderr: string) => void,
   ) => {
+    if (file === 'systemctl') {
+      systemctlCalls.push(args);
+      if (answers.systemctlShow === null) {
+        callback(new Error('Failed to connect to bus'), '', 'Failed to connect to bus');
+      } else {
+        callback(null, answers.systemctlShow, '');
+      }
+      return;
+    }
     installs.push([file, ...args]);
-    callback(null, 'install recorded by the test', '');
+    callback(null, answers.install, '');
   };
 
   const fixture: Fixture = {
@@ -363,6 +387,8 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
     warnings,
     spawned,
     installs,
+    systemctlCalls,
+    answers,
     log,
     logger,
     async macLayout() {
@@ -892,6 +918,99 @@ test.describe('gui_reports_missing_background_process', () => {
         // The launcher in the GUI's own mount only registers; it is not spawned.
         expect(await f.markerLines(launcherMarker)).toEqual([]);
         expect(f.installs).toEqual([[launcher, 'install', '--appimage', image]]);
+      });
+    });
+
+    // § Detection, "The AppImage's login unit": install started the unit,
+    // so the GUI spawns nothing and reads the unit once when the window ends.
+    test('an AppImage whose login unit runs is checked through systemctl, not spawned', async () => {
+      const appImage = async (f: Fixture) => {
+        const appDir = join(f.root, '.mount_AgentHaQ1w2E3');
+        const resourcesPath = join(appDir, 'resources');
+        await mkdir(join(resourcesPath, 'cli'), { recursive: true });
+        const launcher = join(resourcesPath, 'cli', 'ah-background');
+        const launcherMarker = await f.script(launcher, 'exit 0');
+        await mkdir(join(f.root, 'Applications'));
+        const image = join(f.root, 'Applications', 'Agent Harbor-0.6.17.AppImage');
+        const imageMarker = await f.script(image, 'sleep 5');
+        f.answers.install = 'ah-background install: installed\nrunning: yes\n';
+        const layout: Layout = { isPackaged: true, platform: 'linux', resourcesPath };
+        const environment = { APPIMAGE: image, APPDIR: appDir, PATH: process.env['PATH'] };
+        return { image, layout, environment, markers: [launcherMarker, imageMarker] };
+      };
+      const show = (properties: string) => `${properties.split(' ').join('\n')}\n`;
+      const expectedCall = [
+        '--user',
+        'show',
+        'agent-harbor-background.service',
+        '--property=ActiveState,Result,ExecMainCode,ExecMainStatus',
+      ];
+
+      // Active: healthy.
+      await withFixture(async f => {
+        const { layout, environment, markers } = await appImage(f);
+        f.answers.systemctlShow = show(
+          'ActiveState=active Result=success ExecMainCode=0 ExecMainStatus=0',
+        );
+        await f.launch(layout, { environment });
+        const record = await f.waitForRecord(r => r.lastHealthyAt !== null);
+        expect(record.problem).toBeNull();
+        expect(f.systemctlCalls).toEqual([expectedCall]);
+        for (const marker of markers) expect(await f.markerLines(marker)).toEqual([]);
+      });
+
+      // A restart pending after exit code 3: failed-to-start, against the image.
+      await withFixture(async f => {
+        const { image, layout, environment, markers } = await appImage(f);
+        f.answers.systemctlShow = show(
+          'ActiveState=activating Result=exit-code ExecMainCode=1 ExecMainStatus=3',
+        );
+        await f.launch(layout, { environment });
+        const record = await f.waitForRecord(r => r.problem !== null);
+        expect(record.problem).toMatchObject({
+          state: 'failed-to-start',
+          expectedPath: image,
+          exitCode: 3,
+          signal: null,
+          ranForMs: null,
+          lastOutput: [
+            "unavailable: the login unit's output is in the systemd journal (journalctl --user -u agent-harbor-background.service)",
+          ],
+        });
+        for (const marker of markers) expect(await f.markerLines(marker)).toEqual([]);
+      });
+
+      // Killed by signal 6: SIGABRT.
+      await withFixture(async f => {
+        const { layout, environment } = await appImage(f);
+        f.answers.systemctlShow = show(
+          'ActiveState=failed Result=core-dump ExecMainCode=3 ExecMainStatus=6',
+        );
+        await f.launch(layout, { environment });
+        const record = await f.waitForRecord(r => r.problem !== null);
+        expect(record.problem).toMatchObject({ exitCode: null, signal: 'SIGABRT' });
+      });
+
+      // Exit 0 (already running, or the tray's Quit): healthy.
+      await withFixture(async f => {
+        const { layout, environment } = await appImage(f);
+        f.answers.systemctlShow = show(
+          'ActiveState=inactive Result=success ExecMainCode=1 ExecMainStatus=0',
+        );
+        await f.launch(layout, { environment });
+        const record = await f.waitForRecord(r => r.lastHealthyAt !== null);
+        expect(record.problem).toBeNull();
+      });
+
+      // systemctl does not answer: nothing is recorded, and it is logged.
+      await withFixture(async f => {
+        const { layout, environment } = await appImage(f);
+        f.answers.systemctlShow = null;
+        const { status } = await f.launch(layout, { environment });
+        await expect.poll(() => f.systemctlCalls.length).toBe(1);
+        await status?.whenIdle();
+        expect(await f.record()).toBeNull();
+        expect(f.warnings.join('\n')).toContain('could not read the login unit');
       });
     });
 

@@ -873,10 +873,13 @@ fn test_session_supervision_surface_and_agent_inventory_exhaustive() {
     }
     assert_eq!(AGENT_RECOVERY_INVENTORY.len(), AgentSoftware::all().len());
     assert!(
-        AGENT_RECOVERY_INVENTORY
-            .iter()
-            .all(|entry| entry.evidence == CapabilityEvidence::Unproven),
-        "M0 must not claim support before real-agent interruption evidence"
+        AGENT_RECOVERY_INVENTORY.iter().all(|entry| match entry.evidence {
+            CapabilityEvidence::Unproven => true,
+            CapabilityEvidence::Supported { evidence_test, .. } =>
+                evidence_test == "test_session_supervision_native_resume_history_matrix",
+        }),
+        "support is claimed only with the M2 real-agent evidence, the native resume history \
+         matrix"
     );
     for alias in AgentSoftware::canonical_aliases() {
         let spelling = match alias.match_rule {
@@ -1070,7 +1073,7 @@ fn test_session_supervision_current_behavior_characterizations() {
 fn test_session_supervision_capability_output_is_generated() {
     let log = unique_log("test_session_supervision_capability_output_is_generated");
     let output = render_capability_report_markdown();
-    assert!(output.contains("Generated from `ah_session_supervision::AGENT_RECOVERY_INVENTORY`"));
+    assert!(output.contains("Generated from `ah_recovery_capability::registry()`"));
     assert_eq!(
         output.lines().filter(|line| line.starts_with("| ")).count(),
         AgentSoftware::all().len() + 1

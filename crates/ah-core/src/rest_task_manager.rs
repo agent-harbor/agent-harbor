@@ -600,6 +600,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::SpendWarning(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "spend warning: {} {} at {}% of {} {} limit (spent {})",
+                String::from_utf8_lossy(&event.scope),
+                String::from_utf8_lossy(&event.window),
+                event.soft_warn_percent,
+                String::from_utf8_lossy(&event.unit),
+                event.limit,
+                event.spent
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
             level: LogLevel::Info,
             message: format!(
@@ -684,6 +698,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             message: format!(
                 "login required for {} (request {})",
                 String::from_utf8_lossy(&event.provider),
+                String::from_utf8_lossy(&event.request)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // An approval-required park (APR-AREQ1) is bridged to an informational
+        // log, as a login park is; the inbox card is built from the event by the
+        // server's inbox fold, not from this projection.
+        ah_rest_api_contract::SessionEvent::ApprovalRequired(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "approval required ({}): {} (request {})",
+                String::from_utf8_lossy(&event.category),
+                String::from_utf8_lossy(&event.summary),
                 String::from_utf8_lossy(&event.request)
             ),
             tool_execution_id: None,
@@ -825,6 +853,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         | ah_rest_api_contract::SessionEvent::SessionPullRequestAttributed(_)
         | ah_rest_api_contract::SessionEvent::SessionRepoInventorySample(_)
         | ah_rest_api_contract::SessionEvent::SessionGitCommitPatchId(_)
+        | ah_rest_api_contract::SessionEvent::SessionGitCommitMessageDigest(_)
         | ah_rest_api_contract::SessionEvent::SessionDeepResearchCompleted(_) => {
             SessionEvent::Log {
                 level: LogLevel::Debug,

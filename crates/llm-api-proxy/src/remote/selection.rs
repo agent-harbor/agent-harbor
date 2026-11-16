@@ -6,18 +6,32 @@
 //! RLP-AREQ1, RLP-AREQ6, `RAR-AREQ4`, `RAR-AREQ6`).
 //!
 //! The selection policy is the one local launches use
-//! (`ah_credentials::selection`, `SelectionStrategy::Auto`); this module
+//! (`ah_credentials::selection`, `SelectionStrategy::Balanced`); this module
 //! feeds it what the proxy host knows and orders the accounts a capture
 //! session tries:
 //!
 //! 1. a named account (resolved by the caller, never here);
-//! 2. the proxy's affinity record for the AH session id, then the device's
-//!    `associated_account` hint — when still a permitted, active account;
+//! 2. the proxy's affinity record for the AH session id, then its record of
+//!    the agent conversation the launch continues (decision Q119), then the
+//!    device's `associated_account` hint — when still a permitted, active
+//!    account;
 //! 3. the scored selection over the permitted, active accounts that the
 //!    [`LimitBook`] does not hold as limited, with the fleet-wide live load,
 //!    the per-account cap and preference tiers (policy-preferred, then the
 //!    host's configured default);
-//! 4. the load fallback: the least-loaded permitted account.
+//! 4. the load fallback: the least-loaded permitted account; ties among the
+//!    least-loaded go by preference tier, then earliest weekly reset, then
+//!    name ([`ah_credentials::rank_load_fallback`], `MAS-AREQ7`).
+//!
+//! [`candidate_order_admitted`] adds the five-hour admission stage (stage 2 of
+//! `MAS-INV1`) to step 3, through the selection library's own entry point
+//! ([`ah_credentials::select_assignments_admitted`]), so the proxy host and
+//! the local launcher decide admission with the same code (`MAS-INV7`): an
+//! account the gate denies is never ranked by the score, a tier or the
+//! overdue boost, and never reached by the load fallback; when nothing passes,
+//! an interactive opening is overridden onto the lowest-load account
+//! (`five_hour_override`) and any other opening is deferred (`409
+//! remote_proxy_admission_deferred`, [`AdmittedOrder::deferred`]).
 //!
 //! [`candidate_order`] is pure (no I/O, no clock but `now`), so the order is
 //! unit-tested here; `RegistryCredentialSource::select` (`super::injection`)
@@ -40,9 +54,14 @@ use ah_credentials::account_health::HealthSettings;
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::routing::ConfiguredAccount;
 use ah_credentials::{
-    Account, AccountCandidate, AccountStatus, LiveSessionCounts, NoPermittedAccountError,
-    PolicyWeights, RotationState, StoreLimitSnapshots, filter_candidates_by_repo_policy,
-    select_assignments_with_tiers,
+    Account, AccountCandidate, AccountStatus, LiveSessionCounts, LoadFallbackDecider,
+    NoPermittedAccountError, OverdueBoostSettings, PolicyWeights, RotationState,
+    StoreLimitSnapshots, filter_candidates_by_repo_policy, rank_load_fallback,
+    reset_ordering_decided_with_tiers, select_assignments_with_tiers,
+};
+use ah_credentials::{
+    AdmissionInputs, AdmissionWait, SlotAdmission, admission::GateStateRow,
+    reset_ordering_decided_admitted, select_assignments_admitted,
 };
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
@@ -97,6 +116,9 @@ pub enum SelectionReason {
     Named,
     /// The proxy's affinity record for the AH session id.
     SessionAffinity,
+    /// The proxy's record of the agent conversation the launch continues
+    /// (`continues_native_session`, decision Q119).
+    NativeSessionAffinity,
     /// The device's persisted `associated_account` hint.
     AssociatedAccount,
     /// The scored selection had one candidate.
@@ -108,6 +130,10 @@ pub enum SelectionReason {
     LoadFallback,
     /// A runtime switch moved the session to it.
     Switched,
+    /// No account passed the five-hour admission gate and the opening is
+    /// never refused (an interactive one, or a runtime re-bind): the account
+    /// with the lowest gate load (`#mas-admission` § When no account passes).
+    FiveHourOverride,
 }
 
 impl SelectionReason {
@@ -116,11 +142,13 @@ impl SelectionReason {
         match self {
             Self::Named => "named",
             Self::SessionAffinity => "session_affinity",
+            Self::NativeSessionAffinity => "native_session_affinity",
             Self::AssociatedAccount => "associated_account",
             Self::OnlyAccount => "only_account",
             Self::Policy => "policy",
             Self::LoadFallback => "load_fallback",
             Self::Switched => "switched",
+            Self::FiveHourOverride => "five_hour_override",
         }
     }
 
@@ -129,11 +157,13 @@ impl SelectionReason {
         [
             Self::Named,
             Self::SessionAffinity,
+            Self::NativeSessionAffinity,
             Self::AssociatedAccount,
             Self::OnlyAccount,
             Self::Policy,
             Self::LoadFallback,
             Self::Switched,
+            Self::FiveHourOverride,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == text)
@@ -143,10 +173,15 @@ impl SelectionReason {
 /// The selection and switching settings of the proxy host's configuration
 /// file (`serve-remote --credentials-config`): `[credentials.selection]`,
 /// `[credentials.switching]` and `[credentials.interventions]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectionSettings {
     /// `max-concurrent-per-account` (at least 1).
     pub max_concurrent_per_account: u32,
+    /// `[credentials.selection.overdue-boost]`: the depletion target, time
+    /// constant and scale per agent and the target per account of the
+    /// expiry-weighted ordering (`MAS-AREQ7`). The defaults when unset or
+    /// unusable.
+    pub overdue: OverdueBoostSettings,
     /// `wait-out-session-limit-up-to`.
     pub wait_out_up_to: Duration,
     /// `auth-failure-persists-for` and `auth-failure-min-count`: when `401`s
@@ -198,6 +233,7 @@ impl Default for SelectionSettings {
     fn default() -> Self {
         Self {
             max_concurrent_per_account: PolicyWeights::default().max_concurrent_per_account,
+            overdue: OverdueBoostSettings::default(),
             wait_out_up_to: crate::rate_limit_wait::DEFAULT_WAIT_OUT_SESSION_LIMIT_UP_TO,
             health: HealthSettings::default(),
             interventions: InterventionSettings::default(),
@@ -219,10 +255,20 @@ impl SelectionSettings {
                     if let Some(cap) = selection.max_concurrent_per_account {
                         settings.max_concurrent_per_account = cap.max(1);
                     }
+                    // A table that cannot be used keeps the defaults (the
+                    // boost stays on its shipped N, τ and B); the error
+                    // names the key and never quotes a value of the file.
+                    match OverdueBoostSettings::from_config(selection.overdue_boost.as_ref()) {
+                        Ok(overdue) => settings.overdue = overdue,
+                        Err(error) => tracing::warn!(
+                            %error,
+                            "the proxy host's overdue-boost settings are invalid; using the defaults"
+                        ),
+                    }
                 }
                 Err(_) => tracing::warn!(
                     "[credentials.selection] of the proxy host's configuration is invalid; \
-                     using the default cap"
+                     using the default cap and overdue-boost settings"
                 ),
             }
         }
@@ -235,6 +281,11 @@ impl SelectionSettings {
                     settings.health = HealthSettings::from_config(
                         switching.auth_failure_persists_for.map(|window| window.duration()),
                         switching.auth_failure_min_count,
+                    )
+                    .with_recheck_interval(
+                        switching
+                            .organization_refusal_recheck_interval
+                            .map(|every| every.duration()),
                     );
                 }
                 Err(_) => tracing::warn!(
@@ -299,12 +350,20 @@ impl SelectionSettings {
         }
     }
 
-    /// The scored selection's weights under these settings.
+    /// The scored selection's weights under these settings, before any
+    /// agent's overdue-boost override ([`Self::weights_for`]).
     pub fn weights(&self) -> PolicyWeights {
         PolicyWeights {
             max_concurrent_per_account: self.max_concurrent_per_account.max(1),
             ..PolicyWeights::default()
         }
+    }
+
+    /// The scored selection's weights for sessions of `agent`: [`Self::weights`]
+    /// with the operator's overdue-boost `N`, `τ` and `B` for that agent
+    /// (`MAS-AREQ7`), by the library the local launcher uses too (`MAS-INV7`).
+    pub fn weights_for(&self, agent: &AgentSoftware) -> PolicyWeights {
+        self.overdue.weights_for(self.weights(), agent)
     }
 }
 
@@ -327,6 +386,11 @@ struct BookInner {
     limited_until: HashMap<String, i64>,
     /// `<agent>:<name>` -> (window kind, scope) -> latest values.
     windows: HashMap<String, HashMap<(WindowKind, String), WindowValues>>,
+    /// `<agent>:<name>` -> the account's closed state of the five-hour
+    /// admission gate (`account_gate_state`, in memory at the proxy host:
+    /// `specs/Credentials-Management.md` § Five-hour admission). No row is
+    /// open, so a restart only forgets the hysteresis.
+    gate_states: HashMap<String, GateStateRow>,
 }
 
 impl LimitBook {
@@ -397,6 +461,47 @@ impl LimitBook {
         let holds = values.status == ah_account_limits::WindowStatus::Limited
             && values.reset_at_ms.is_some_and(|reset| reset > now_ms);
         Some((values.observed_at_ms, holds))
+    }
+
+    /// The closed-state rows of `accounts` (`(account agent, name)`), by
+    /// name, for the admission stage of the next selection.
+    pub fn gate_states<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = (AgentSoftware, &'a str)>,
+    ) -> HashMap<String, GateStateRow> {
+        let inner = self.lock();
+        accounts
+            .into_iter()
+            .filter_map(|(agent, name)| {
+                let row = inner.gate_states.get(&account_id(agent, name))?;
+                Some((name.to_string(), *row))
+            })
+            .collect()
+    }
+
+    /// Keep the closed-state rows a selection returned: a row replaces the
+    /// account's, `None` opens it. `agent_of` gives an account's own agent by
+    /// name; a name it does not know is skipped.
+    pub fn store_gate_states(
+        &self,
+        rows: &[(String, Option<GateStateRow>)],
+        agent_of: impl Fn(&str) -> Option<AgentSoftware>,
+    ) {
+        let mut inner = self.lock();
+        for (name, row) in rows {
+            let Some(agent) = agent_of(name) else {
+                continue;
+            };
+            let id = account_id(agent, name);
+            match row {
+                Some(row) => {
+                    inner.gate_states.insert(id, *row);
+                }
+                None => {
+                    inner.gate_states.remove(&id);
+                }
+            }
+        }
     }
 
     /// Hand every window this book records from now on to `reporter` too
@@ -523,6 +628,8 @@ pub struct OrderInputs<'a> {
     pub default_account: Option<&'a str>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<&'a str>,
+    /// The proxy's record of the agent conversation the session continues.
+    pub native_session_affinity: Option<&'a str>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<&'a str>,
     /// Accounts never to return (a runtime switch's current account).
@@ -536,12 +643,121 @@ pub struct OrderInputs<'a> {
     pub limited: &'a HashSet<String>,
     /// Usage windows.
     pub limits: &'a dyn ah_credentials::LimitSnapshotSource,
-    /// Weights (with the configured cap).
+    /// Weights (with the configured cap and the agent's overdue-boost settings).
     pub weights: &'a PolicyWeights,
+    /// The operator's per-account overdue targets (`N`); the default sets none.
+    pub overdue: &'a OverdueBoostSettings,
     /// Rotation tie-break state.
     pub rotation: &'a RotationState,
     /// Now.
     pub now: DateTime<Utc>,
+}
+
+/// One account of the order [`candidate_order_explained`] returns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedAccount {
+    /// The account name.
+    pub name: String,
+    /// Why it is tried (the wire `selection_reason` when it is bound).
+    pub reason: SelectionReason,
+    /// For a [`SelectionReason::LoadFallback`] account, the key of the
+    /// fallback order that put it ahead of the next account: the decision
+    /// reason that says when the weekly reset ordering decided
+    /// ([`LoadFallbackDecider::WeeklyReset`]). `None` for every other reason.
+    pub decided_by: Option<LoadFallbackDecider>,
+    /// The decision reason of `MAS-AREQ7`: the reset ordering decided this
+    /// account's place. For a scored pick that is
+    /// [`ah_credentials::reset_ordering_decided_with_tiers`] (the overdue boost
+    /// changed the choice, the same question the local launcher asks); for a
+    /// load-fallback account it is `decided_by == Some(WeeklyReset)`. It is
+    /// not on the wire: the capture-session answer's `selection_reason` is
+    /// unchanged.
+    pub reset_ordering_decided: bool,
+    /// The account's weekly expiry when it was ranked: the reset of its
+    /// account-wide **weekly** window, the unspent share and the days to the
+    /// reset ([`ah_credentials::weekly_expiry`]). `None` without a weekly
+    /// reading (neutral, `MAS-INV4`).
+    pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
+    /// How a scored account passed the five-hour admission stage
+    /// ([`candidate_order_admitted`]): `Admitted`, `Unavailable` (the shipped
+    /// cap applied) or `Overridden` (with its warning). `None` for an account
+    /// the stage did not rank (a named, affinity or hint binding, the load
+    /// fallback) and for every account of [`candidate_order_explained`].
+    pub admission: Option<SlotAdmission>,
+}
+
+/// What [`candidate_order_admitted`] decided for one opening.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AdmittedOrder {
+    /// The accounts to try, in order, each with why.
+    pub ranked: Vec<RankedAccount>,
+    /// Set when nothing passed the gate, no hint applies and the opening is
+    /// not interactive: the opening is answered `409
+    /// remote_proxy_admission_deferred` with this wait, and `ranked` is
+    /// empty.
+    pub deferred: Option<AdmissionWait>,
+    /// The closed-state rows after the decision, by account name (`None`:
+    /// open), for the proxy host's in-memory gate state.
+    pub gate_states: Vec<(String, Option<GateStateRow>)>,
+}
+
+/// What `rank_candidates` collects beside the order.
+#[derive(Default)]
+struct RankNotes {
+    decided: HashMap<String, LoadFallbackDecider>,
+    scored_by_reset: HashSet<String>,
+    admission: HashMap<String, SlotAdmission>,
+    deferred: Option<AdmissionWait>,
+    gate_states: Vec<(String, Option<GateStateRow>)>,
+}
+
+/// How one capture session came to be bound to its account, as the
+/// observability of `MAS-AREQ7` exports it: the decision reason (the
+/// `selection_reason` of the answer), whether the weekly reset ordering decided
+/// it, and the account's weekly expiry at that moment. None of it names an
+/// account; the metric carries the existing account label only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BindingDecision {
+    /// The decision reason: why this account.
+    pub reason: SelectionReason,
+    /// The weekly reset ordering decided the binding
+    /// ([`RankedAccount::reset_ordering_decided`]).
+    pub reset_ordering_decided: bool,
+    /// The account's weekly window at the binding.
+    pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
+}
+
+impl BindingDecision {
+    /// The decision of binding `ranked`.
+    pub fn of(ranked: &RankedAccount) -> Self {
+        Self {
+            reason: ranked.reason,
+            reset_ordering_decided: ranked.reset_ordering_decided,
+            weekly_expiry: ranked.weekly_expiry,
+        }
+    }
+
+    /// A binding no ranking decided (a named account), with the account's
+    /// weekly window as read now.
+    pub fn unranked(
+        reason: SelectionReason,
+        weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
+    ) -> Self {
+        Self {
+            reason,
+            reset_ordering_decided: false,
+            weekly_expiry,
+        }
+    }
+
+    /// The days-to-reset bucket of the account's **weekly** window: the metric
+    /// label ([`ah_account_limits::DAYS_TO_RESET_BUCKETS`]).
+    pub fn days_to_reset_bucket(&self) -> &'static str {
+        self.weekly_expiry.as_ref().map_or(
+            ah_account_limits::DAYS_UNKNOWN,
+            ah_account_limits::WeeklyExpiry::bucket,
+        )
+    }
 }
 
 /// The accounts to try for a capture session, in order, each with why.
@@ -552,6 +768,132 @@ pub struct OrderInputs<'a> {
 pub fn candidate_order(
     inputs: &OrderInputs<'_>,
 ) -> Result<Vec<(String, SelectionReason)>, NoPermittedAccountError> {
+    Ok(candidate_order_explained(inputs)?
+        .into_iter()
+        .map(|ranked| (ranked.name, ranked.reason))
+        .collect())
+}
+
+/// [`candidate_order`] with the decision reason of each load-fallback
+/// account ([`RankedAccount::decided_by`]). The first account's reason is
+/// also logged, so an operator can see when the reset ordering decided a
+/// binding.
+pub fn candidate_order_explained(
+    inputs: &OrderInputs<'_>,
+) -> Result<Vec<RankedAccount>, NoPermittedAccountError> {
+    Ok(explain(inputs, None)?.ranked)
+}
+
+/// [`candidate_order_explained`] with the five-hour admission stage
+/// (`MAS-INV1` stage 2, `specs/Remote-LLM-Proxy-Account-Selection.md` step 4,
+/// `specs/Credentials-Management.md` § Five-hour admission) applied to the
+/// scored selection by the selection library itself
+/// ([`ah_credentials::select_assignments_admitted`]):
+///
+/// - the gate tests every eligible account before the score and the overdue
+///   boost rank them; the accounts it denies are never ranked and never
+///   reached by the load fallback (`MAS-INV2`, `MAS-INV28`);
+/// - named, affinity and hint bindings (steps 1 to 3) are not gated, and the
+///   load fallback of step 5 is not either (`MAS-INV5`); they reach the gate
+///   as live load through `inputs.live` at the next opening;
+/// - when nothing passes: an interactive opening, or a runtime re-bind
+///   (`alternates_only`, which fails open: SEL-T-114), is offered the denied
+///   accounts by lowest load with [`SelectionReason::FiveHourOverride`] and
+///   the warning in [`RankedAccount::admission`]; any other opening with no
+///   hint is [`AdmittedOrder::deferred`].
+///
+/// `admission.launch_class` is the opening's class; the clock is
+/// `inputs.now`.
+pub fn candidate_order_admitted(
+    inputs: &OrderInputs<'_>,
+    admission: &AdmissionInputs,
+) -> Result<AdmittedOrder, NoPermittedAccountError> {
+    explain(inputs, Some(admission))
+}
+
+fn explain(
+    inputs: &OrderInputs<'_>,
+    admission: Option<&AdmissionInputs>,
+) -> Result<AdmittedOrder, NoPermittedAccountError> {
+    let mut notes = RankNotes::default();
+    let order = rank_candidates(inputs, admission, &mut notes)?;
+    let ranked: Vec<RankedAccount> = order
+        .into_iter()
+        .map(|(name, reason)| {
+            let decided_by = notes
+                .decided
+                .get(&name)
+                .copied()
+                .filter(|_| reason == SelectionReason::LoadFallback);
+            let reset_ordering_decided = decided_by == Some(LoadFallbackDecider::WeeklyReset)
+                || notes.scored_by_reset.contains(&name);
+            let weekly_expiry =
+                inputs.accounts.iter().find(|account| account.name == name).and_then(|account| {
+                    ah_credentials::weekly_expiry(
+                        &inputs.limits.account_limits(account),
+                        inputs.now,
+                    )
+                });
+            let admission = notes.admission.get(&name).copied();
+            RankedAccount {
+                name,
+                reason,
+                decided_by,
+                reset_ordering_decided,
+                weekly_expiry,
+                admission,
+            }
+        })
+        .collect();
+    if let Some(first) = ranked.first() {
+        if let Some(outcome) = first.admission {
+            match outcome.warning() {
+                Some(warning) => tracing::warn!(
+                    agent = inputs.agent.cli_arg(),
+                    account = %first.name,
+                    admission = outcome.as_str(),
+                    %warning,
+                    "remote proxy: no account passes the five-hour admission gate; overriding"
+                ),
+                None => tracing::info!(
+                    agent = inputs.agent.cli_arg(),
+                    account = %first.name,
+                    admission = outcome.as_str(),
+                    "remote proxy: the five-hour admission stage passed the session's account"
+                ),
+            }
+        }
+    }
+    if let Some(wait) = &notes.deferred {
+        tracing::info!(
+            agent = inputs.agent.cli_arg(),
+            retry_after_ms = wait.retry_after_ms,
+            eta_account = %wait.account_name,
+            cause = wait.cause,
+            "remote proxy: no account passes the five-hour admission gate; the opening waits"
+        );
+    }
+    if let Some(first) = ranked.first().filter(|first| first.reset_ordering_decided) {
+        tracing::info!(
+            agent = inputs.agent.cli_arg(),
+            account = %first.name,
+            selection_reason = first.reason.as_str(),
+            decided_by = first.decided_by.map_or("overdue_boost", LoadFallbackDecider::as_str),
+            "remote proxy: the weekly reset ordering decided the session's account"
+        );
+    }
+    Ok(AdmittedOrder {
+        ranked,
+        deferred: notes.deferred,
+        gate_states: notes.gate_states,
+    })
+}
+
+fn rank_candidates(
+    inputs: &OrderInputs<'_>,
+    admission: Option<&AdmissionInputs>,
+    notes: &mut RankNotes,
+) -> Result<Vec<(String, SelectionReason)>, NoPermittedAccountError> {
     let eligible: Vec<&Account> = inputs
         .accounts
         .iter()
@@ -559,14 +901,18 @@ pub fn candidate_order(
         .filter(|account| !inputs.exclude.contains(&account.name))
         .collect();
     let as_candidates = |accounts: &[&Account]| -> Vec<AccountCandidate> {
-        accounts
+        let mut candidates: Vec<AccountCandidate> = accounts
             .iter()
             .map(|account| AccountCandidate {
                 account: (*account).clone(),
                 limits: inputs.limits.account_limits(account),
                 concurrent_sessions: inputs.live.get(&account.name).copied().unwrap_or(0),
+                overdue_target_seconds: None,
             })
-            .collect()
+            .collect();
+        // The operator's per-account depletion targets (`MAS-AREQ7`).
+        inputs.overdue.apply_to_candidates(&mut candidates);
+        candidates
     };
     // Policy first: nothing it excludes is ever returned.
     let permitted: Vec<AccountCandidate> = match inputs.policy {
@@ -602,6 +948,10 @@ pub fn candidate_order(
         for (hint, reason) in [
             (inputs.session_affinity, SelectionReason::SessionAffinity),
             (
+                inputs.native_session_affinity,
+                SelectionReason::NativeSessionAffinity,
+            ),
+            (
                 inputs.associated_account,
                 SelectionReason::AssociatedAccount,
             ),
@@ -623,38 +973,140 @@ pub fn candidate_order(
     } else {
         SelectionReason::Policy
     };
+    // A runtime re-bind fails open: a limited account cannot continue, so the
+    // switch never fails for admission (`#mas-admission` § What the gate does
+    // not touch, SEL-T-114).
+    let admission: Option<AdmissionInputs> = admission.map(|admission| AdmissionInputs {
+        launch_class: if inputs.alternates_only {
+            ah_credentials::LaunchClass::Interactive
+        } else {
+            admission.launch_class
+        },
+        ..admission.clone()
+    });
+    // The accounts stage 2 denied: never ranked, never a load fallback.
+    let mut denied: HashSet<String> = HashSet::new();
+    let mut first_pass = true;
+    let mut admitted_any = false;
     while !pool.is_empty() {
         let tiers: Vec<usize> = pool.iter().map(|candidate| tier(&candidate.account)).collect();
-        let picked = select_assignments_with_tiers(
-            &pool,
-            1,
-            inputs.weights,
-            inputs.rotation,
-            &inputs.agent,
-            inputs.now,
-            &tiers,
-        );
-        let Some(first) = picked.into_iter().next() else {
+        let (picked, admitted_as) = match &admission {
+            None => (
+                select_assignments_with_tiers(
+                    &pool,
+                    1,
+                    inputs.weights,
+                    inputs.rotation,
+                    &inputs.agent,
+                    inputs.now,
+                    &tiers,
+                )
+                .into_iter()
+                .next(),
+                None,
+            ),
+            Some(admission) => {
+                let selection = select_assignments_admitted(
+                    &pool,
+                    1,
+                    inputs.weights,
+                    inputs.rotation,
+                    &inputs.agent,
+                    inputs.now,
+                    &tiers,
+                    admission,
+                );
+                // The first pass tests every account of the pool on the
+                // opening's snapshot; later passes repeat it on fewer.
+                if first_pass {
+                    denied.extend(selection.denied.iter().map(|(name, _)| name.clone()));
+                    notes.gate_states = selection.gate_states.clone();
+                }
+                if let Some(wait) = selection.deferred {
+                    // Nothing passed: an opening with an account already in
+                    // the order (a hint, or an admitted account an earlier
+                    // pass ranked) is bound to it; otherwise it waits.
+                    if order.is_empty() {
+                        notes.deferred = Some(wait);
+                        return Ok(Vec::new());
+                    }
+                    break;
+                }
+                (
+                    selection.assignments.into_iter().next(),
+                    selection.admissions.into_iter().next(),
+                )
+            }
+        };
+        first_pass = false;
+        let Some(first) = picked else {
             break;
         };
-        push(&mut order, &first.account_name, scored_reason);
+        let reset_decided = match &admission {
+            None => reset_ordering_decided_with_tiers(
+                &pool,
+                inputs.weights,
+                inputs.rotation,
+                &inputs.agent,
+                inputs.now,
+                &tiers,
+                &first.account_name,
+            ),
+            Some(admission) => reset_ordering_decided_admitted(
+                &pool,
+                inputs.weights,
+                inputs.rotation,
+                &inputs.agent,
+                inputs.now,
+                &tiers,
+                admission,
+                &first.account_name,
+            ),
+        };
+        if reset_decided {
+            notes.scored_by_reset.insert(first.account_name.clone());
+        }
+        let reason = match admitted_as {
+            Some(SlotAdmission::Overridden { .. }) => {
+                // An override is the fail-open of a launch nothing admits;
+                // once the gate admitted an account, the accounts it denied
+                // are not alternates of it.
+                if admitted_any {
+                    break;
+                }
+                SelectionReason::FiveHourOverride
+            }
+            Some(_) => {
+                admitted_any = true;
+                scored_reason
+            }
+            None => scored_reason,
+        };
+        if let Some(admitted_as) = admitted_as {
+            notes.admission.insert(first.account_name.clone(), admitted_as);
+        }
+        push(&mut order, &first.account_name, reason);
         pool.retain(|candidate| candidate.account.name != first.account_name);
     }
 
     // What the scored selection excluded (at the cap, backed off, limited).
-    let mut rest: Vec<&AccountCandidate> = permitted
+    // An account the gate denied is not among them (`MAS-INV2`): it is
+    // reached only by the reasoned override above.
+    let rest: Vec<AccountCandidate> = permitted
         .iter()
         .filter(|candidate| !order.iter().any(|(name, _)| *name == candidate.account.name))
+        .filter(|candidate| !denied.contains(&candidate.account.name))
+        .cloned()
         .collect();
-    rest.sort_by(|a, b| {
-        let limited = |c: &AccountCandidate| usize::from(inputs.limited.contains(&c.account.name));
-        limited(a)
-            .cmp(&limited(b))
-            .then(a.concurrent_sessions.cmp(&b.concurrent_sessions))
-            .then(tier(&a.account).cmp(&tier(&b.account)))
-            .then(a.account.name.cmp(&b.account.name))
-    });
-    for candidate in rest {
+    let limited: Vec<bool> = rest
+        .iter()
+        .map(|candidate| inputs.limited.contains(&candidate.account.name))
+        .collect();
+    let tiers: Vec<usize> = rest.iter().map(|candidate| tier(&candidate.account)).collect();
+    // The one ranking library decides: limited last, least loaded, tier,
+    // earliest weekly reset, name.
+    for (index, decider) in rank_load_fallback(&rest, &limited, &tiers, inputs.weights) {
+        let candidate = &rest[index];
         // A switch never moves to a limited account; at the cap it may.
         if inputs.alternates_only && inputs.limited.contains(&candidate.account.name) {
             continue;
@@ -664,6 +1116,7 @@ pub fn candidate_order(
         } else {
             SelectionReason::LoadFallback
         };
+        notes.decided.insert(candidate.account.name.clone(), decider);
         push(&mut order, &candidate.account.name, reason);
     }
     Ok(order)
@@ -710,6 +1163,7 @@ mod tests {
         limited: HashSet<String>,
         limits: StoreLimitSnapshots,
         weights: PolicyWeights,
+        overdue: OverdueBoostSettings,
         rotation: RotationState,
     }
 
@@ -725,6 +1179,7 @@ mod tests {
                     ..SelectionSettings::default()
                 }
                 .weights(),
+                overdue: OverdueBoostSettings::default(),
                 rotation: RotationState::default(),
             }
         }
@@ -740,6 +1195,7 @@ mod tests {
                 policy,
                 default_account,
                 session_affinity: None,
+                native_session_affinity: None,
                 associated_account: None,
                 exclude: &[],
                 alternates_only: false,
@@ -747,6 +1203,7 @@ mod tests {
                 limited: &self.limited,
                 limits: &self.limits,
                 weights: &self.weights,
+                overdue: &self.overdue,
                 rotation: &self.rotation,
                 now: now(),
             }
@@ -812,6 +1269,43 @@ mod tests {
         assert_eq!(&names(&order)[..2], &["c", "b"]);
         assert_eq!(order[0].1, SelectionReason::SessionAffinity);
         assert_eq!(order[1].1, SelectionReason::AssociatedAccount);
+    }
+
+    /// Decision Q119: the conversation record ranks after the AH session's
+    /// affinity record and before the device's hint, even at the cap; it
+    /// yields to a free account when the limit book holds its account as
+    /// limited, like every affinity step; and its reason round-trips.
+    #[test]
+    fn the_conversation_record_ranks_between_affinity_and_the_hint() {
+        let mut fixture = Fixture::new(&["a", "b", "c"], 2);
+        fixture.live.insert("a".into(), 2);
+        let mut inputs = fixture.inputs(None, None);
+        inputs.session_affinity = Some("c");
+        inputs.native_session_affinity = Some("a");
+        inputs.associated_account = Some("b");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(&names(&order)[..3], &["c", "a", "b"]);
+        assert_eq!(order[1].1, SelectionReason::NativeSessionAffinity);
+
+        let mut inputs = fixture.inputs(None, None);
+        inputs.native_session_affinity = Some("a");
+        inputs.associated_account = Some("b");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(
+            order[0],
+            ("a".to_string(), SelectionReason::NativeSessionAffinity)
+        );
+
+        fixture.limited.insert("a".into());
+        let mut inputs = fixture.inputs(None, None);
+        inputs.native_session_affinity = Some("a");
+        let order = candidate_order(&inputs).expect("order");
+        assert_ne!(order[0].0, "a", "{order:?}");
+
+        assert_eq!(
+            SelectionReason::parse("native_session_affinity"),
+            Some(SelectionReason::NativeSessionAffinity)
+        );
     }
 
     /// FC10, requirement 3: neither the session's affinity record nor the

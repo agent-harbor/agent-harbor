@@ -33,8 +33,19 @@ It fails (exit 1, one line per problem) unless:
 - no run's brain turn is a provider usage-limit refusal
   (brain_bench.run_limit, by way of brain_bench.measurement_reasons): such a
   run failed outright, it is not an unanswered result;
+- an export whose brain route (brain_bench.brain_route) is
+  brain_bench.AH_ACP_ROUTE, Agent Harbor's ACP server, records how: the
+  brain agent argv (`brain_agent_argv`, carrying --ah-acp-server, and every
+  run's the same), and the ah build (`ah_build`: its `ah --version` output,
+  and the commit, null when the bench was not given one through AH_COMMIT);
+  its markdown names the route (brain_bench.route_line). Then the results
+  can state that the bench ran through ah's account selection. An export
+  that names no route predates the record and is not checked for it;
 - the markdown next to the JSON has the validity section and a summary row
-  per case, and the README links it.
+  per case, and the README links it. Table rows are compared cell by cell
+  (markdown_rows), so the padding the repository's prettier hook adds to a
+  committed export's tables does not matter, as in check_turn_results and
+  check_stt_prompt_results.
 It prints the first useful event per case, late against early.
 
 With --host-mode m1-mini (the benches run on m1-mini under its everyday
@@ -249,6 +260,38 @@ def check_order(doc: dict, repeat: int) -> list[str]:
     return []
 
 
+def check_route(doc: dict) -> list[str]:
+    """The brain's route, required in full when it is brain_bench.AH_ACP_ROUTE."""
+    route = doc.get("brain_route")
+    if route is None:
+        return []
+    problems = []
+    argv = doc.get("brain_agent_argv")
+    if not isinstance(argv, list):
+        problems.append("the export names its brain route but not its brain_agent_argv")
+    for r in (doc.get("runs") or []) + (doc.get("rejected") or []):
+        # A run recorded before runs carried their argv counts only off the
+        # ah route, which must be shown run by run.
+        if r.get("brain_agent_argv") is None and route != brain_bench.AH_ACP_ROUTE:
+            continue
+        if isinstance(argv, list) and r.get("brain_agent_argv") != argv:
+            problems.append(f"{r.get('name')}: brain agent argv {r.get('brain_agent_argv')!r}, the export "
+                            f"says {argv!r}")
+    if route != brain_bench.AH_ACP_ROUTE:
+        return problems
+    if isinstance(argv, list) and "--ah-acp-server" not in argv:
+        problems.append(f"brain route {route}, but the brain agent argv {argv!r} has no --ah-acp-server")
+    build = doc.get("ah_build")
+    if not isinstance(build, dict):
+        return problems + [f"brain route {route}, but no ah_build recorded"]
+    if not isinstance(build.get("version"), str) or not build["version"].strip():
+        problems.append(f"brain route {route}, but no `ah --version` recorded in ah_build")
+    if "commit" not in build or not (build["commit"] is None or
+                                     (isinstance(build["commit"], str) and build["commit"].strip())):
+        problems.append(f"brain route {route}: ah_build's commit must be recorded (null when not given)")
+    return problems
+
+
 def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
     problems = []
     if doc.get("host_mode", "m4") != host_mode:
@@ -264,6 +307,7 @@ def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
         problems.append(f"partials every {doc.get('partials_secs')} s, brain_bench uses {brain_bench.PARTIALS}")
     threshold, more = check_threshold(doc, host_mode)
     problems += more
+    problems += check_route(doc)
     problems += check_runs(doc, repeat, threshold)
     if host_mode == "m1-mini":
         problems += check_order(doc, repeat)
@@ -272,23 +316,41 @@ def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
     return problems
 
 
+def markdown_rows(text: str) -> list[tuple[str, ...]]:
+    """Every markdown table row in `text` as a tuple of its cells, each
+    stripped. The bench writes `| a | b |`; a formatter such as prettier (the
+    repository's pre-commit hook, https://prettier.io/docs/en/rationale.html)
+    pads each cell to its column's width when the export is committed, which
+    changes the spacing but not the cells."""
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("|") and line.endswith("|") and len(line) > 1:
+            rows.append(tuple(cell.strip() for cell in line[1:-1].split("|")))
+    return rows
+
+
 def check_markdown(doc: dict, md: Path, readme: Path, host_mode: str = "m4") -> list[str]:
     if not md.exists():
         return [f"{md.name}: missing"]
     text = md.read_text()
+    rows = markdown_rows(text)
     out = []
     if host_mode == "m1-mini":
         if guard.EVERYDAY_LABEL not in " ".join(text.split()):
             out.append(f"{md.name}: does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
         for r in doc.get("runs") or []:
             sb = brain_bench.fmt((r.get("server_before") or {}).get("loadavg", [None])[0])
-            row = next((ln for ln in text.splitlines() if ln.startswith(f"| {r.get('name')} |")), None)
-            if row is None or f"| {r['load_before']['loadavg'][0]:.2f} / " not in row or f"| {sb} / " not in row:
+            row = next((cells for cells in rows if cells and cells[0] == r.get("name")), None)
+            if (row is None or not any(c.startswith(f"{r['load_before']['loadavg'][0]:.2f} / ") for c in row)
+                    or not any(c.startswith(f"{sb} / ") for c in row)):
                 out.append(f"{md.name}: no row for {r.get('name')} with both hosts' load")
     if "## Validity" not in text:
         out.append(f"{md.name}: no validity section")
+    if doc.get("brain_route") == brain_bench.AH_ACP_ROUTE and brain_bench.route_line(doc) not in text:
+        out.append(f"{md.name}: does not name the brain route ({brain_bench.AH_ACP_ROUTE})")
     for row in brain_bench.table_rows(doc):
-        if row not in text:
+        if markdown_rows(row)[0] not in rows:
             out.append(f"{md.name}: summary row missing: {row}")
     if not readme.exists() or md.name not in readme.read_text():
         out.append(f"{readme.name}: does not link {md.name}")
@@ -330,6 +392,10 @@ def main(argv=None) -> int:
     print(f"ok: {len(doc['runs'])} accepted runs ({len(brain_bench.CASES)} cases × {args.repeat}), "
           f"{len(doc.get('rejected') or [])} rejected attempts recorded, load fraction "
           f"{doc['threshold']['load_fraction']}{' (load control passed)' if doc.get('load_control') else ''}")
+    if doc.get("brain_route") == brain_bench.AH_ACP_ROUTE:
+        build = doc["ah_build"]
+        print(f"brain route: {brain_bench.AH_ACP_ROUTE} (ah's account selection), ah {build['version']!r}, "
+              f"commit {build.get('commit') or 'not given'}")
     return 0
 
 

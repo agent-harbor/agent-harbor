@@ -1,0 +1,125 @@
+#+TITLE: A stopped or interrupted session loses its Git worktree, at the recorder's report and at daemon restart, though SS-6 and §2.1 say neither releases its resources
+
+* Issue
+  :PROPERTIES:
+  :status: open (specs conflict; needs an operator decision)
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 0057af44cf6 (agents)
+  :area: crates/ah-core/src/session_workspace_cleanup.rs (=SessionWorkspaceLifecycle::release_at_session_end=, =reconcile=), crates/ah-core/src/local_task_manager.rs (=settle_terminal_state=), crates/ah-cli/src/daemon/runtime.rs (=reconcile_session_workspaces=), specs/FS-Snapshots/Git-Based-Snapshots.md § Task session worktrees
+  :END:
+
+* Observed
+
+  Found while checking that no lost execution releases a session's resources
+  (supervision M1 item 4). Two paths remove the Git worktree a task session owns
+  (a =git:worktree:...= or =git:branch:...= workspace) for a session that is still
+  resumable:
+
+  1. *Daemon restart* (reproduced). =SessionWorkspaceLifecycle::reconcile= removes the
+     worktree of every recorded session that is not in =live_sessions= and not
+     prepared by this instance. It reads no session status. The daemon calls it after
+     the startup grace period (=spawn_startup_stale_recording_reconciliation_then= in
+     =daemon/runtime.rs=), and the set it removes from is the set the same startup
+     marks =interrupted= (=SessionStore::mark_running_sessions_interrupted_except=).
+  2. *Session end* (read from code, not run). =GenericLocalTaskManager::settle_terminal_state=
+     calls =release_at_session_end= whenever the recorder reports =Stopped= (the
+     reporting match in =local_task_manager.rs= lists =Completed=, =Failed=,
+     =Cancelled=, =Stopped=, =Merged=) and in the recorder-disconnect fallback, which
+     marks the task =Failed= locally. So a deliberate stop removes the worktree, and a
+     lost recorder (the =interrupted= causes of §2.1) does too. =TaskState= has no
+     =Interrupted= variant, so this layer cannot tell a lost execution from a failure.
+
+* Expected
+
+  Two specifications disagree, so this is not yet a defect that either one alone decides.
+
+  - =specs/Agent-Session-Supervision.md= SS-6 and §2.1: =stopped= and =interrupted= are
+    dormant and resumable and "neither releases the session's resources nor claims an
+    outcome".
+  - =specs/FS-Snapshots/Git-Based-Snapshots.md= § Task session worktrees says the
+    worktree is removed when the session reaches =Stopped= (reported by the recorder)
+    and, at daemon start, for "every recorded session that has no live recorder".
+
+  Not specified: which wins for a Git worktree. Proposed: a worktree stays until the
+  session reaches an outcome (=completed=, =failed=, =cancelled=), is reclaimed or is
+  deleted, and Git-Based-Snapshots.md is amended to say so. The trade-off is that the
+  worktree of a session nobody resumes stays until someone deletes or abandons it, and
+  that =2026-09-30-rest-dormant-session-resume-rejects-git-provider.org= says a
+  dormant Git-provider session cannot be resumed through REST delivery today, so the
+  kept worktree has no resume path for those sessions yet.
+
+* Evidence
+
+  Reproduced path 1 on 2026-11-13 with a scratch unit test beside the code (not
+  committed, because it asserts the expected behaviour and fails): a real SQLite
+  database, a worktree obligation recorded through =SessionWorkspaceLifecycle::record=,
+  the real =SessionStore::mark_running_sessions_interrupted= (session status read back
+  as =interrupted=), then a second =SessionWorkspaceLifecycle= (a restarted daemon,
+  nothing prepared in memory) calling =reconcile(&HashSet::new())=. =AH_BIN= pointed at
+  a shell script that logs its arguments; it is the only stand-in, standing for the
+  =ah agent workspace cleanup= subprocess. The run:
+
+  #+begin_example
+  just test-rust-package-focused ah-core -E 'test(scratch_reconcile_keeps)'
+  assertion `left == right` failed: the interrupted session's worktree was removed;
+  fake ah saw: "agent workspace cleanup --cleanup-token git:worktree:ah_1_2_0:main --exec-path .../wt\n"
+  FAIL ... 1 test run: 0 passed, 1 failed   (exit 100)
+  #+end_example
+
+  So the production command that deletes the worktree is issued for an =interrupted=
+  session. A daemon with a live Git worktree session was not killed and restarted, so
+  the end-to-end loss on a real checkout is not observed, and the "live recorder
+  reconnected within the grace period" exemption was not exercised.
+
+  Path 2 is from reading =settle_terminal_state= and its four callers; not run.
+
+  *Which supervision M1 tests depend on the outcome (audit of 2026-11-14, from
+  reading the 129 verification entries and the tests they name).* None. M1 proves
+  that the ledger and the pins keep a =stopped= or =interrupted= obligation open
+  and never close one on a status string; it does not assert what happens to a Git
+  worktree when a session stops, is lost or the daemon restarts. Either way the
+  issue is decided, these entries pass unchanged:
+
+  - the =ah-local-db= and =ah-session-supervision= packages, including the legacy
+    classification of =stopped= and =interrupted= rows as =legacy_unmanaged=, which
+    concerns the obligation row and the payload pins, not the worktree;
+  - =test_session_supervision_owner_death_keeps_a_workspace_while_obligation_open=
+    (=ah-cli=, =crates/ah-cli/src/agent/workspace.rs=) and
+    =test_session_supervision_open_obligation_branch_protected_from_every_tier=
+    (=ah-snapshot-service=): both decide whether the owner-death teardown or the leak
+    collector may take a branch an open obligation names, and neither runs the
+    session-end release or the daemon-restart reconcile this issue is about;
+  - =test_session_supervision_rest_workspace_intent_precedes_provisioning=,
+    =test_session_supervision_rest_launch_handoff_is_discoverable_after_cancel=,
+    =e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation= and
+    =test_session_supervision_branch_id_must_be_named_by_open_obligation=: they
+    create a worktree or cancel a launch (a cancelled session is an outcome, which
+    both readings release) and never stop or lose a session whose worktree then
+    has to stay or go;
+  - the =test_cancelled_*= and =test_panicked_process_owner_*= entries of
+    =ah-rest-server=: process-owner retirement; their cleanup stand-in is the image
+    launcher, not a Git worktree.
+
+  Three tests outside the entries, =rest_session_releases_its_git_workspace_on_stop_after_a_restart=,
+  =..._on_cancel_after_a_restart= and =..._on_stop_without_a_restart=
+  (=crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs=),
+  shared the =ah-rest-server= filter the plan recorded for some entries. No M1 entry
+  names them. By their source they start a session that has already reached
+  =completed= and then request stop or cancel, so a worktree release after an outcome
+  is what both readings expect; they would change only if the test were extended to
+  stop a session that has not reached an outcome. On 2026-11-15 all three pass again (the REST server's workspace obligation is found by the allocator, specification §3.1 rule 7).
+
+* Suggested direction
+
+  Have =release_at_session_end= and =reconcile= keep the record, and the worktree, of a
+  session whose stored status is =stopped= or =interrupted=, and remove it at an outcome
+  or deletion. For path 2 the task manager needs the recorder's distinction between
+  =stopped= and =interrupted= (NI-M7), or to read the stored row. Owner on the
+  supervision side: M1 (retention ownership) and M5 (fenced terminal cleanup), see
+  =milestones/Agent-Session-Supervision.milestones.org= M1 Outstanding Tasks.
+
+* Related
+
+  =specs/Session-Activity-States.md= § How an execution ends (operator decisions,
+  2026-11-12). =issues/2026-11-02-a-git-worktree-launched-through-ah-task-is-removed-by-nobody.org=
+  (the opposite leak, for =ah task=). =issues/2026-09-30-rest-dormant-session-resume-rejects-git-provider.org=.

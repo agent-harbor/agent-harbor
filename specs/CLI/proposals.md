@@ -1,0 +1,209 @@
+# AH CLI: Proposals (`ah proposals`)
+
+[← Back to CLI Overview](README.md)
+
+---
+
+> **Status:** ✓ Implemented (2026-11-05, Department SaaS Connectors M3). Behaviour
+> is specified in
+> [Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md#read-only-default-vs-write-gated-tool-policies);
+> the server side is
+> [REST-Service/API.md](../REST-Service/API.md#proposals-write-gated-connector-tool-calls).
+> ☐ Proposed, approval pending (2026-11-16): `list` shows each proposal's
+> capability in place of its approval category, with a `--capability <NAME>`
+> filter, and `show` prints the capability, its grant bundle and the condition
+> that selected it
+> ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+
+A write-gated tool of a Department SaaS connector (a Stripe refund, a QuickBooks
+journal entry, a CMS post, a DocuSign envelope) is never run by the agent that
+calls it. The [Connector Tool Gateway](#ah-extensions-connector-gateway) holds
+each call as a **proposal**: a Markdown artifact in the workspace
+(`departments/<dept>/outbox/…/prop_<ULID>.md`) and a record in the server's
+database (its proposal store), routed to the approvers of its category
+(`spend.approve`, `publication.approve` or `legal.approve`) and announced with a
+`DraftApproval` notification. These commands list, show, approve and reject
+proposals.
+
+Every command goes through the server's `/api/v1/proposals` endpoints and takes
+the shared REST client flags. `approve` is the only command with an external
+effect; it runs on the server, once, under the proposal id as the idempotency
+key, and a replay is refused.
+
+## ah proposals list
+
+```text
+ah proposals list [OPTIONS]
+
+DESCRIPTION
+  One row per proposal, oldest first: its id, its status (`pending`, `rejected`,
+  or `approved/<execution state>`), its department, approval category, amount in
+  USD (`-` when the tool has none) and tool.
+
+OPTIONS
+  --department <DEPT>        Only proposals of this department (`finance`,
+                             `marketing`, `legal`, ...)
+  --status <STATUS>          Only proposals in this state: `pending`, `approved`
+                             or `rejected`
+  --server <NAME|URL>        The server to talk to (default: this machine's daemon)
+  --json                     A JSON array of the proposal objects (REST
+                             `Proposal`)
+```
+
+With no proposals the list is empty and stderr says so.
+
+## ah proposals show
+
+```text
+ah proposals show <PROPOSAL_ID>
+
+DESCRIPTION
+  One proposal in full: the connector and tool, the approval category and
+  amount, the workspace artifact, the approval route (the escalation chain and
+  the level approvers were told at), the decision, any escalations, where the
+  effect stands (with its receipt once it ended), and the exact payload that is
+  sent to the connector if the proposal is approved. `--json` prints the REST
+  `Proposal` object.
+
+OPTIONS
+  --json                     Print the REST `Proposal` object instead of text
+  --server <NAME|URL>        The server to talk to (default: this machine's daemon)
+
+ARGUMENTS
+  <PROPOSAL_ID>              The proposal id, `prop_` and a ULID
+```
+
+## ah proposals approve
+
+```text
+ah proposals approve <PROPOSAL_ID> [OPTIONS]
+
+DESCRIPTION
+  Approve a proposal and execute the held tool call once, with the proposal id
+  as its idempotency key, through the server's shared operation executor
+  (Graph-Workflows.md): the call is sent to the integration action the operator
+  registered under the tool's name. The execution receipt is appended to the
+  proposal artifact and printed.
+
+  Only a person in the category's escalation chain, or holding its grant, may
+  approve; approving a spend also needs a `[spend]` envelope that covers the
+  amount. A request over the caller's envelope is refused and escalated to the
+  next chain level whose envelope covers it, never approved. A proposal that was
+  already approved, executed or rejected is refused, and nothing is sent again.
+
+  An unauthenticated owner is recognised by the local approver credential
+  (`approver.token` in the connector proposal directory beside the database of
+  this machine's running daemon, as its PID file advertises it). The daemon
+  creates it when it starts; the command only reads it, and sends it only to
+  that daemon, never to another server (`--server` naming another server sends
+  no credential, and that server decides on its own sign-in). Aimed at this
+  daemon with no credential readable, the command fails and says so. The
+  directory is hidden from every sandbox, so run from inside one the command
+  cannot present it and is refused; decide from the owner's own shell or sign in
+  to the server. `reject` needs the same.
+
+  The decision is recorded even when the call then fails, and the command exits
+  non-zero: `failed` with a retryable send that never left (approve again to
+  retry), `failed` when the connector refused the call (not retried), and
+  `ambiguous` when the call may have reached the connector and no answer came
+  back, or a gateway in front of it answered `502`, `503` or `504` (not re-sent,
+  because that could do the effect twice).
+
+OPTIONS
+  --note <TEXT>              A note recorded with the decision
+  --server <NAME|URL>        The server to talk to (a `[servers.<name>]` catalog name or
+                             a URL); default: this machine's daemon
+
+ARGUMENTS
+  <PROPOSAL_ID>              The proposal id, `prop_` and a ULID
+```
+
+## ah proposals reject
+
+```text
+ah proposals reject <PROPOSAL_ID> --note <REASON>
+
+DESCRIPTION
+  Reject a proposal. It will never run. The reason is recorded with the decision
+  and in the proposal artifact. The same people may reject as may approve, with
+  no spend-envelope requirement.
+
+OPTIONS
+  --note <REASON>            Why it is rejected (required)
+  --server <NAME|URL>        The server to talk to (default: this machine's daemon)
+
+ARGUMENTS
+  <PROPOSAL_ID>              The proposal id, `prop_` and a ULID
+```
+
+## ah extensions connector-gateway
+
+The Connector Tool Gateway's interceptor. The launch path wraps every connector's
+stdio MCP server in it, so the agent has no route to the connector that does not
+pass through the connector's `[connector_policy]`; it is run by hand only to test
+a policy.
+
+```text
+ah extensions connector-gateway --extension <NAME> [OPTIONS] -- <COMMAND> [ARGS]...
+
+DESCRIPTION
+  Run the connector's real MCP server (COMMAND) as a child and sit between it and
+  the agent on stdio. The agent's messages are read as JSON and re-serialized, so
+  the server sees exactly what the policy decided on. Each `tools/call` is
+  decided by the Extension's `[connector_policy]`:
+
+    read-only tools    forwarded to the real server and run immediately
+    write-gated tools  NOT forwarded: held as an approval proposal by the server
+                       (`POST /api/v1/proposals`), and the agent receives the
+                       structured result { "status": "proposal_queued",
+                       "proposal_id": ..., "artifact_path": ... } so its session
+                       finishes cleanly
+    forbidden tools    refused with a tool error; the real server never sees the
+                       call. A tool no tier lists is refused too (an unclassified
+                       tool fails closed), and so is a connector whose
+                       `forbidden_tools` is `["*"]` for everything it does not
+                       list as read-only
+
+  The server's output reaches the agent unchanged, except its answers to the
+  agent's `tools/list` requests: those list only the tools the policy
+  classifies read-only or write-gated (forbidden and unclassified tools, and
+  under `forbidden_tools = ["*"]` everything not read-only, are removed), on
+  every page, with `nextCursor` kept and each kept tool object as the server
+  wrote it. An answer the gateway cannot filter (not JSON, over 16 MiB, no
+  `result.tools` array) is replaced by a JSON-RPC error and none of it is
+  relayed; at most 32 `tools/list` requests may be pending, and a batch
+  containing one is refused (the full rules are in
+  `specs/Department-SaaS-Connectors.md`, "The interceptor"). A server line over
+  16 MiB is not relayed. A call to a hidden tool is still refused when made.
+  An agent line that is not JSON, or
+  not UTF-8, gets a parse error and is not forwarded; a line over 16 MiB is
+  refused while it is read, without being buffered; the proxy goes on with the
+  next line after each; a batch that contains a `tools/call` or a
+  `tools/list` is refused; a `tools/call` without an id is dropped. The gateway refuses to start
+  when the Extension is not installed, is not a `saas-connector` or declares no
+  `[connector_policy]`: a gateway without a policy would be no gateway. It only
+  interposes on a stdio MCP server; a connector that declares an `http` or `sse`
+  one cannot be launched. An agent may list the documents a write-gated call cites
+  in `params._meta["ah.supportingDocuments"]`; they appear in the proposal.
+
+  A write-gated call is held only for a session the server knows and that is
+  still live: the server takes the proposal's workspace, and the organization
+  context that routes it, from its own record of that session, never from the
+  gateway. A gateway started without `--session` refuses every write-gated call
+  with a tool error (nothing is held or run), and a launch that would start a
+  connector with write-gated tools without a session is refused. A connector
+  with write-gated tools that declares a credential is refused at launch until
+  credential brokering exists (`specs/Department-SaaS-Connectors.md`, "The
+  interceptor").
+
+OPTIONS
+  --extension <NAME>         The connector Extension whose policy governs the
+                             tools
+  --session <ID>             The requesting session, which every held proposal
+                             is bound to: the server writes the proposal into
+                             the workspace it recorded for that session. Both
+                             launch paths pass the launch's session id. Without
+                             it a write-gated call is refused, not held
+  --server <NAME|URL>        The server that holds the proposals (default: this
+                             machine's daemon)
+```

@@ -6,14 +6,25 @@
 //! later milestones; this crate makes M0 coverage omissions fail closed.
 
 pub mod canonical_launch;
+pub mod capability_selection;
 pub mod inventory;
 pub mod launch;
 pub mod model_check;
 pub mod production_inventory;
+pub mod production_launch;
+pub mod recovery_registry_report;
 pub mod requirements;
 pub mod runtime;
 
-pub use canonical_launch::{CanonicalLaunchIntent, CanonicalLaunchPolicyInputs};
+pub use canonical_launch::{
+    CanonicalLaunchIntent, CanonicalLaunchPolicyInputs, WORKSPACE_BINDING_SETTING, WORKSPACE_BOUND,
+    WORKSPACE_BRANCH_SETTING, WORKSPACE_PROVISIONAL, capsule_is_provisional, workspace_branch_id,
+};
+pub use capability_selection::{
+    ACP_CLIENT_INTEGRATION, AGENT_EXECUTABLE_SETTING, AdmissionCapability,
+    CAPABILITY_SELECTION_SETTING, NATIVE_CLI_INTEGRATION, admission_capability,
+    integration_backend, integration_kind, recovery_capability, recovery_capability_in,
+};
 pub use inventory::{
     AGENT_RECOVERY_INVENTORY, AgentRecoveryInventoryEntry, COMMON_COORDINATOR_PATH,
     CURRENT_BEHAVIOR_CHARACTERIZATIONS, CapabilityEvidence, CurrentBehaviorCharacterization,
@@ -34,9 +45,21 @@ pub use production_inventory::{
     PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification, ProductionLaunchInventoryEntry,
     ProductionLaunchSurface, validate_production_launch_inventory,
 };
+#[cfg(target_os = "linux")]
+pub use production_launch::local_process_identity;
+pub use production_launch::{
+    capability_revision, daemon_boot_id, environment_key_allowlist, local_executor_id,
+    prompt_placeholder, redact_launch_arguments,
+};
+pub use recovery_registry_report::{
+    RegistryCapabilityRow, registry_capability_rows, render_registry_capability_report_markdown,
+    validate_inventory_against_registry,
+};
 pub use requirements::{
     REQUIREMENT_TEST_MANIFEST, RequirementOwner, RequirementOwnerStatus, RequirementTestMapping,
     RequirementValidationError, VerificationRegistryEntry, parse_milestone_verification_registry,
     validate_requirement_manifest,
 };
-pub use runtime::{ResolvedManagedRuntime, resolve_current_managed_runtime};
+pub use runtime::{
+    ResolvedManagedRuntime, resolve_current_managed_runtime, resolve_managed_runtime_for_executable,
+};

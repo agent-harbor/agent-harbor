@@ -1,7 +1,24 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Cloud-VM-backed provider-native launcher placeholder for Layer-4 cloud image artifacts.
+//! Cloud-VM-backed provider-native launcher for Layer-4 cloud image artifacts.
+//!
+//! A task whose selected starting-point artifact is a `cloud-vm-image` routes
+//! here (`ProviderNativeImageLauncherRoute::cloud_vm_image`). The launcher
+//! validates the request and hands it to the [`CloudVmImageLaunchBackend`]
+//! the host installed for the artifact's provider; with none installed (the
+//! standalone REST server, or a provider no backend serves) the route fails
+//! closed with a configuration error, as it always did.
+//!
+//! The daemon installs a backend after it builds its cloud VM session
+//! launcher, which is why the backend lives in a [`CloudVmImageBackendSlot`]
+//! shared between the task executor (built first) and the daemon: the AWS
+//! backend (`ah_cli::agent::cloud_image_task_backend`) launches the instance
+//! from the artifact's AMI through the same path as
+//! `POST /api/v1/vm-sessions/launch` (`specs/Cloud-VM-Adapters.md`
+//! § "Cloud VM image starting points").
+
+use std::sync::{Arc, RwLock};
 
 use ah_domain_types::starting_point::StartingPointArtifactKind;
 use ah_rest_api_contract::RuntimeType;
@@ -39,19 +56,76 @@ pub enum CloudVmImageLaunchError {
     LauncherUnavailable { reason: String },
 }
 
+/// Launches validated `cloud-vm-image` requests for the providers it serves.
+#[async_trait]
+pub trait CloudVmImageLaunchBackend: Send + Sync {
+    /// Whether this backend launches images of `provider` (a normalized
+    /// cloud orchestrator id such as `aws-ec2`).
+    fn serves(&self, provider: &str) -> bool;
+
+    /// Launch the artifact's image for the request's session. The request
+    /// has been validated: a `cloud-vm-image` artifact of a served provider
+    /// with a non-empty image reference.
+    async fn launch(
+        &self,
+        request: ProviderNativeImageLaunchRequest,
+    ) -> Result<ProviderNativeImageLaunchOutcome>;
+}
+
+/// The backend a host installs after the task executor is built; empty until
+/// then (and for good on a host that installs none).
+#[derive(Clone, Default)]
+pub struct CloudVmImageBackendSlot(Arc<RwLock<Option<Arc<dyn CloudVmImageLaunchBackend>>>>);
+
+impl CloudVmImageBackendSlot {
+    /// An empty slot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Install `backend`, replacing any installed before.
+    pub fn install(&self, backend: Arc<dyn CloudVmImageLaunchBackend>) {
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = Some(backend);
+    }
+
+    /// The installed backend, if any.
+    pub fn get(&self) -> Option<Arc<dyn CloudVmImageLaunchBackend>> {
+        self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl std::fmt::Debug for CloudVmImageBackendSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudVmImageBackendSlot")
+            .field("installed", &self.get().is_some())
+            .finish()
+    }
+}
+
 /// Provider-native launcher for cloud VM image starting points.
 ///
-/// The current production default intentionally installs this as an unavailable
-/// launcher so routed cloud image artifacts fail closed with a provider-specific
-/// configuration error instead of falling through as an unregistered route.
+/// Requests are validated, then launched by the backend installed in the
+/// launcher's [`CloudVmImageBackendSlot`] for the artifact's provider. When
+/// no backend serves the provider the launch fails closed with a
+/// provider-specific configuration error instead of falling through as an
+/// unregistered route.
 pub struct CloudVmImageLauncher {
     unavailable_reason: String,
+    backend: CloudVmImageBackendSlot,
 }
 
 impl CloudVmImageLauncher {
+    /// A launcher that fails every launch closed with `reason`.
     pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::with_backend_slot(reason, CloudVmImageBackendSlot::new())
+    }
+
+    /// A launcher that launches through the backend installed in `backend`,
+    /// failing closed with `reason` while none serves the provider.
+    pub fn with_backend_slot(reason: impl Into<String>, backend: CloudVmImageBackendSlot) -> Self {
         Self {
             unavailable_reason: reason.into(),
+            backend,
         }
     }
 }
@@ -63,10 +137,21 @@ impl ProviderNativeImageLauncher for CloudVmImageLauncher {
         request: ProviderNativeImageLaunchRequest,
     ) -> Result<ProviderNativeImageLaunchOutcome> {
         validate_launch_request(&request)?;
-        Err(CloudVmImageLaunchError::LauncherUnavailable {
-            reason: self.unavailable_reason.clone(),
+        let provider = request.provider_ref.provider.trim().to_ascii_lowercase();
+        match self.backend.get() {
+            Some(backend) if backend.serves(&provider) => backend.launch(request).await,
+            Some(_) => Err(CloudVmImageLaunchError::LauncherUnavailable {
+                reason: format!(
+                    "{}; the installed cloud VM image launcher does not launch `{provider}` images",
+                    self.unavailable_reason
+                ),
+            }
+            .into()),
+            None => Err(CloudVmImageLaunchError::LauncherUnavailable {
+                reason: self.unavailable_reason.clone(),
+            }
+            .into()),
         }
-        .into())
     }
 }
 
@@ -204,6 +289,100 @@ mod tests {
             "unexpected error: {message}; {}",
             log.context()
         );
+    }
+
+    /// A backend that records what it was asked to launch (the real one,
+    /// `ah_cli::agent::cloud_image_task_backend`, is driven end to end by
+    /// `ah-cli`'s `nsp10_cloud_image_route` test; this one isolates the
+    /// launcher's routing).
+    struct RecordingBackend {
+        launched: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl CloudVmImageLaunchBackend for RecordingBackend {
+        fn serves(&self, provider: &str) -> bool {
+            provider == "aws-ec2"
+        }
+
+        async fn launch(
+            &self,
+            request: ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            self.launched.lock().unwrap().push(request.provider_ref.reference.clone());
+            Ok(ProviderNativeImageLaunchOutcome::delegated_vm_session(
+                "child",
+                "executor",
+                "agent_exited",
+                Some(0),
+                "",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn installed_backend_launches_the_providers_it_serves() {
+        let mut log = TestLog::create("installed_backend_launches_the_providers_it_serves");
+        let slot = CloudVmImageBackendSlot::new();
+        let launcher = CloudVmImageLauncher::with_backend_slot("no backend yet", slot.clone());
+
+        // Before the backend is installed the route fails closed.
+        let before = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "aws-ec2",
+                "ami-0before",
+            ))
+            .await
+            .expect_err("no backend installed yet");
+        log.record(format!("before={before:#}"));
+        assert!(
+            format!("{before:#}").contains("no backend yet"),
+            "{before:#}; {}",
+            log.context()
+        );
+
+        let backend = Arc::new(RecordingBackend {
+            launched: std::sync::Mutex::new(Vec::new()),
+        });
+        slot.install(backend.clone());
+        let outcome = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "AWS-EC2",
+                "ami-0after",
+            ))
+            .await
+            .expect("an installed backend launches its provider");
+        assert!(matches!(
+            outcome.handoff,
+            crate::starting_point_image_launcher::ProviderNativeImageLaunchHandoff::DelegatedVmSession { .. }
+        ));
+        assert_eq!(
+            *backend.launched.lock().unwrap(),
+            vec!["ami-0after".to_string()]
+        );
+
+        // A provider the backend does not serve still fails closed, naming it.
+        let other = launcher
+            .launch_image_starting_point(launch_request(
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "gcp-compute",
+                "projects/p/global/images/i",
+            ))
+            .await
+            .expect_err("gcp-compute is not served");
+        log.record(format!("other={other:#}"));
+        assert!(
+            format!("{other:#}").contains("does not launch `gcp-compute` images"),
+            "{other:#}; {}",
+            log.context()
+        );
+        assert_eq!(backend.launched.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

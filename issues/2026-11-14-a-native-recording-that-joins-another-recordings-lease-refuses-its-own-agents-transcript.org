@@ -1,0 +1,55 @@
+#+TITLE: A native recording that joins another recording's lease refuses its own agent's transcript
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agents d7a7f8df84 on home-pc (clean tree), and every tree after b8f83ef467 run there since 2026-11-12
+  :area: crates/ah-agents/src/session_watchers/recorder_ingest.rs (the native-home lease join and the "child's agent" ownership check), crates/ah-tui/src/record.rs (the native recorder's watcher)
+  :related: b8f83ef467 (fix(record): every recording runs its own ledger (NI-M8)), cd1970cc94 (NI-M8 rule 3)
+  :END:
+
+* Observed
+
+  =ah-cli::runner_prepare_upgrade_lu_m6
+  test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native=
+  fails on a clean =origin/agents= (d7a7f8df84). It is the only case of that
+  binary to do so; its passthrough twin passes:
+
+  #+begin_example
+  assertion `left == right` failed: the subject's ledger counts its own one sub-agent, not the other's two
+    left: None
+   right: Some(1)
+  [note] subject 5314ac45-…: None; other e4c14c59-…: Some(2);
+         listed [("sess-prepare", "native-1"), ("sess-other", "e4c14c59-…")]
+  #+end_example
+
+  The subject's native recorder log shows why:
+
+  #+begin_example
+  recorder_ingest.rs:1983: another recording holds this native home's lease for the workspace; joining it, following only the sessions the agent …
+  recorder_ingest.rs:5049: recorder session watcher: waiting for native source identity to stabilize … (twice)
+  recorder_ingest.rs:5085: recorder session watcher: not following a native session of this workspace that is not this recording's child's agent (twice)
+  #+end_example
+
+  Having joined the other recording's lease, the subject's watcher refuses
+  both transcripts, including the one its own agent writes (the session the
+  agent named in its =session-id= file). So its ledger counts nothing and
+  publishes no state, which is the failure b8f83ef467 set out to fix ("Before
+  the fix the second recording lost the native session lease and ran no
+  ledger"), now on the native recorder only.
+
+* Expected
+
+  As the test states, and as NI-M8 rule 3 requires: each concurrent
+  recording counts the sub-agents of its own agent's transcript. The native
+  recorder's subject counts =Some(1)=, as the passthrough recorder's does.
+
+* Notes
+
+  - Found by the Live Upgrades LU-M6 work while comparing against a clean
+    base (the standing rule: compare a failure against clean =origin/agents=
+    before calling it unrelated). It is not caused by the LU-M6 test changes:
+    the run on the clean tree (=logs/rv0.log= on home-pc) fails the same way.
+  - Not fixed here: it is NI-M8's ownership logic, and the LU-M6 changes do
+    not touch it.

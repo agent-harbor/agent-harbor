@@ -113,6 +113,20 @@ tree.
 - When AgentHarborFS requests fail, consult the daemon log for structured warnings and
   errors (all emitted via `tracing`). The harness propagates the error string
   back to the test output for quick scanning.
+- Dogfooding a locally-rebuilt FUSE host through a **detached** managed session
+  (`ah claude --detach --fs-snapshots agentharborfs --working-copy cow-overlay`)
+  does not reach a custom `ah-fs-snapshots` daemon, even with
+  `AH_FS_SNAPSHOTS_DAEMON_SOCKET` exported in the launching shell. The on-demand
+  overlay provider (`ensure_fuse_host_for_workspace`) builds its client with
+  `DaemonClient::new()`, which _does_ honour `AH_FS_SNAPSHOTS_DAEMON_SOCKET`, but
+  the detached launch scrubs its environment before the run
+  (`crates/ah-cli/src/session_report.rs:809`) and the socket variable does not
+  survive, so the provider falls back to the default socket and the session
+  overlays through the system `agentharborfsd` (and whatever host binary that
+  daemon was started with). To field-test a locally-built host binary, drive it
+  with a direct `agentharborfs-fuse-host --config … <mount>` mount (it runs your
+  exact binary), or deploy the binary to the system daemon — do not assume the
+  detached session picks up a per-shell socket override.
 
 This runbook will be extended with Windows/Linux parity steps in the follow-up
 milestones that add WinFSP and FUSE coverage. For now it captures the macOS

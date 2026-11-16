@@ -78,7 +78,7 @@ use crate::apply_recorded_child_logging_defaults;
 use crate::command_exec::{SpawnAck, SpawnRequest};
 #[cfg(unix)]
 use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
-use crate::screen_snapshot::ScreenModel;
+use crate::screen_snapshot::{ScreenModel, ScreenText};
 use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
 #[cfg(not(windows))]
 use crate::{PtyRecorder, PtyRecorderConfig};
@@ -698,6 +698,12 @@ impl SessionBacklog {
     /// The text of the modelled screen, without formatting.
     pub fn screen_text(&self) -> String {
         self.screen.screen().contents()
+    }
+
+    /// The text of the modelled screen, and the same text with every dim cell
+    /// blank, read under one lock so they describe the same frame.
+    pub fn screen_texts(&self) -> ScreenText {
+        ScreenText::of(self.screen.screen())
     }
 
     /// Resize the terminal model to the agent's new grid.
@@ -1530,6 +1536,40 @@ pub struct RecordingResult {
     pub handed_over: bool,
 }
 
+/// How long a recorder waits, after a remote `PtyExit`, for the
+/// [`TaskManagerMessage::PtyExitSignal`] the remote-session daemon sends
+/// right after it. A daemon that predates the frame closes the channel
+/// instead, which ends the wait at once; the bound only matters for a
+/// channel that neither sends the frame nor closes.
+const REMOTE_EXIT_SIGNAL_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether the remote child whose `PtyExit` was just read died by a signal:
+/// the next frame on the command-exec channel, when it is a
+/// [`TaskManagerMessage::PtyExitSignal`] of a version this build knows
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 4).
+/// Anything else (the channel closing, as a daemon that predates the frame
+/// does; another frame; nothing within [`REMOTE_EXIT_SIGNAL_WAIT`]) means
+/// no signal is known, which reads the exit by its code alone, as before
+/// the frame existed.
+pub(crate) async fn read_remote_exit_signal<R>(reader: &mut R) -> bool
+where
+    R: tokio::io::AsyncReadExt + Unpin,
+{
+    match tokio::time::timeout(
+        REMOTE_EXIT_SIGNAL_WAIT,
+        TaskManagerMessage::read_from(reader),
+    )
+    .await
+    {
+        Ok(Ok(TaskManagerMessage::PtyExitSignal(payload))) => payload.signaled().unwrap_or(false),
+        Ok(Ok(other)) => {
+            trace!(?other, "no PtyExitSignal after the remote PtyExit");
+            false
+        }
+        Ok(Err(_)) | Err(_) => false,
+    }
+}
+
 /// Diagnostics survive successful physical retirement, but cannot themselves
 /// create a never-finishable cleanup obligation for already-joined resources.
 fn append_recording_error(errors: &mut Option<String>, error: String) {
@@ -1700,6 +1740,13 @@ impl FollowerFeed {
     /// (the activity record reads the idle prompt from it).
     pub fn screen_text(&self) -> String {
         self.backlog.lock().map(|backlog| backlog.screen_text()).unwrap_or_default()
+    }
+
+    /// [`Self::screen_text`] with the dim-blanked text beside it, from one look
+    /// at the screen (the draft reader needs both, Live-Upgrades.md § Safe
+    /// checkpoint, "Capture").
+    pub fn screen_texts(&self) -> ScreenText {
+        self.backlog.lock().map(|backlog| backlog.screen_texts()).unwrap_or_default()
     }
 
     /// Send `message` to the followers connected now. It is **not** kept in the
@@ -2573,11 +2620,8 @@ impl PassthroughRecorder {
                     }
                     Ok(TaskManagerMessage::PtyExit(code)) => {
                         let code = if code == u32::MAX { None } else { Some(code) };
-                        // The wire carries the code only.
-                        let _ = event_tx.send(PtyEvent::Exit {
-                            code,
-                            signaled: false,
-                        });
+                        let signaled = read_remote_exit_signal(&mut reader).await;
+                        let _ = event_tx.send(PtyEvent::Exit { code, signaled });
                         break;
                     }
                     Ok(other) => {

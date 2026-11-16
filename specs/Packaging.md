@@ -61,7 +61,10 @@ be read. A lagging channel fails the release visibly and names the channel. A ch
 that falls behind after a release is reported until it is current.
 _Why:_ a Homebrew tap was eight months stale without anyone noticing, because the
 release counted as done without it. _Observed by:_ the release workflow's final gate
-and a scheduled check failing on a lagging fixture.
+(the job `public-channels-gate`) and the daily check, both described in
+[Release gate and daily check](#release-gate-and-daily-check), each failing or opening
+an issue on a lagging channel; the gate's workflow can be dispatched against recorded
+fixtures that lag.
 
 ### PKG-AREQ4: macOS releases are Apple Silicon only, and every channel says so `[status:proposed]`
 
@@ -96,7 +99,7 @@ not reused.
 | 7   | Alpine (apk)                                                               | `https://apk.agent-harbor.com` (root answers 404)                                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                  |
 | 8   | Homebrew tap: formula `agent-harbor`, cask `agent-harbor`                  | `https://github.com/agent-harbor/homebrew-tap` (`brew install agent-harbor/tap/agent-harbor`; `brew install --cask agent-harbor/tap/agent-harbor`) | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the formula                                                                                                                                                                                                                                                                                                            | Formula: `RELEASE_VERSION` in `Formula/agent-harbor.rb`, plus the tap's latest release tag. Cask: `version` in `Casks/agent-harbor.rb`.                                                                                                                                                                                                                                                                                                                                                                                            |
 | 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`)                                                                                            | `.github/workflows/release.yml` job `generate-install-script` bundles `install/install.sh` and `install/lib/*` with the Nix store paths of the release's build (`scripts/generate-install-script.sh`) and deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`): a release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain (the live script carries the store paths of v0.6.17 while `dev` is at 0.6.16) | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; the Nix path installs a store path baked in when the script was built. The probe checks that the defaults resolve to the latest version.                                                                                                                                  |
-| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                                       | By hand today; the release workflow does not update it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                       |
+| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                                       | `release.yml` job `nixpkgs-package-bump` (reusable `nixpkgs-package-bump.yml`, `scripts/publish-nixpkgs-package-bump.sh`): after `publish`, a pull request into branch `agent-harbor`, merged by the job                                                                                                                                                                                                                                                                                                                                                            | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                       |
 
 Not in the table, and outside [PKG-AREQ1](#pkg-areq1-every-public-channel-serves-the-latest-release-statusproposed)
 until this spec adds them: the Docker image (`ghcr.io/agent-harbor/agent-harbor`) and
@@ -171,54 +174,120 @@ as follows:
   Apple Silicon in its text (a link target such as `...-arm64.dmg` is not
   wording).
 
-### Observed state (2026-11-12)
+### Observed state (2026-11-13)
 
-What was true when this section was written, from the repository and by anonymous
-requests to the live URLs. The contract above is the target; this list is the evidence
-the later milestones start from, and it is replaced as the findings are fixed.
+What was true on 2026-11-13, after v0.6.17 was republished through the repositories and
+the Homebrew tap, from anonymous requests to the live URLs (`scripts/check-public-channels.sh 0.6.17`).
+The contract above is the target; this list is replaced as the findings change.
 
-- Release v0.6.17 (2026-11-08) is the latest tag. Channel 3, channels 4 to 7 (all `0.6.17` for `agent-harbor-cli`, `agent-harbor-ai-tools`)
-  and the Homebrew formula (`RELEASE_VERSION = "0.6.17"`, republished 2026-11-12) serve it.
-  The nixpkgs fork package is at `0.6.16`.
-- **No download page exists at `agent-harbor.com/download`.** That host is the hosted
-  WebUI behind the front-door Worker; every path (including `/download`) returns the same
-  960-byte client-side shell with HTTP 200, and that shell contains no download data. The
-  marketing site is `get.agent-harbor.com` (`/download` answers 404 there). It renders
-  no version and no per-platform downloads, only the install one-liner and links to
-  `releasesUrl`.
-- `releasesUrl` points at `github.com/agent-harbor/agent-harbor/releases/latest`, the
-  internal repository, which answers 404 to an anonymous visitor. The releases
-  are in `agent-harbor/agent-harbor-public`, which `release.yml` calls the public release
-  repository but whose GitHub visibility is `internal`: its `releases/latest` also
-  answers 404 anonymously. The site's download links are therefore dead for the people
-  the primary channel is for. There is no anonymous Windows download (the DMG does,
-  through `downloads.agent-harbor.com`).
-- The website says "Linux and macOS" without saying Apple Silicon only
-  (PKG-AREQ4).
-- `install.sh` maps an Intel Mac to `AgentHarbor-latest-x86_64.dmg`, which answers 404,
-  and to the `x86_64-darwin` Nix platform.
-- The Homebrew cask is not in the tap (`Casks/` does not exist):
-  `stage-homebrew-tap-release-assets.sh` stages it only when both the arm64 and the
-  x86_64 DMG hashes are present, and no x86_64 DMG has been released since v0.4.0. The
-  cask template (`packaging/homebrew/agent-harbor.rb.cask`) still declares an Intel
-  checksum and `x86_64` URL.
-- APT carries `agent-harbor` and `agent-harbor-fs` only at version `1.0` (no `0.6.17`
-  build of either), and YUM carries each of them at both `1.0` and `0.6.17`. Because `1.0`
-  sorts above `0.6.17`, `apt install agent-harbor` installs the stale `1.0` package.
-- The Arch and Alpine repositories have only `x86_64` indexes, and the public key
-  files that the documentation points at (`arch.agent-harbor.com/gpg-key.asc`,
-  `apk.agent-harbor.com/keys/agent-harbor.rsa.pub`) answer 404; the release workflow
-  builds both repositories unsigned (`just build-arch-repo-unsigned`,
-  `just build-alpine-repo-unsigned`).
+- Release v0.6.17 (2026-11-08) is the latest tag. The website (channel 1), the downloads
+  host (channel 3), APT, YUM, Arch and APK (channels 4 to 7), the tap's release, formula
+  and cask (channel 8) all serve `0.6.17`.
+- The website at `get.agent-harbor.com` links the anonymous `latest` aliases on
+  `downloads.agent-harbor.com` (the macOS Apple Silicon DMG and the Linux portable
+  archive) and says "Apple Silicon only" for macOS. It has no download page of its own;
+  `agent-harbor.com` is the hosted WebUI.
+- APT and YUM carry `agent-harbor` only at `0.6.17`. The stale `1.0` packages are gone:
+  the `1.0` `.deb` answers 404.
+- The Homebrew cask is in the tap (`Casks/agent-harbor.rb`, `0.6.17`, Apple Silicon only).
+- **The install script still sends an Intel Mac to an `x86_64` DMG that does not exist**
+  (the probe reports `MACOS`). The fix is in the repository and goes live with the next
+  release, v0.6.18 (decision 2026-11-13: postponed from v0.6.17).
+- The nixpkgs fork package (channel 10) was at `0.6.16` until it was bumped by hand to `0.6.17` (pull request agent-harbor/nixpkgs#7); from the next release the `nixpkgs-package-bump` job does it. It builds on `x86_64-linux`, and that `ah` reports version `0.6.17` with the published tarball's own `-dev` channel marker (tracked in `issues/2026-11-13-the-published-linux-portable-ah-reports-version-dev-and-channel-dev-instead-of-the-release-version-and-channel.org`).
+- The GitHub release repository `agent-harbor/agent-harbor-public` is internal: its
+  `releases/latest` answers 404 anonymously and there is no anonymous Windows download
+  (informational row; making it public is a human decision).
+- The Arch and Alpine repositories have only `x86_64` indexes and are unsigned; the
+  public key files that the documentation points at
+  (`arch.agent-harbor.com/gpg-key.asc`, `apk.agent-harbor.com/keys/agent-harbor.rsa.pub`)
+  answer 404.
 - The website is published by promotion to `live-marketing-website`, outside the
   release workflow, so a release can finish while the website lags.
 
+### Release gate and daily check
+
+Two checks enforce [PKG-AREQ3](#pkg-areq3-a-release-is-not-complete-while-a-public-channel-lags-statusproposed)
+with the [channel probe](#channel-probe). Both treat the same statuses as failures,
+through one piece of code (`scripts/lib/public-channels-report.sh`): every status
+except `OK` and `INFO` fails, including a status the probe may add later.
+
+- **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
+  the reusable workflow `public-channels-gate.yml` with the release tag (or, for a
+  `republish_tag` run, that tag). It runs `scripts/wait-for-public-channels.sh`,
+  which runs the probe up to 25 times, 60 seconds apart (both are inputs of the
+  script), and stops at the first run in which every channel is current, because a
+  CDN, an R2 bucket or a package index can take minutes to serve a file that was
+  just published. If a channel is still not current after the last run, the job
+  fails, names each such channel with its status line (as `::error` annotations and
+  in the final line), and so the release run fails; the wait is about 25 to 30
+  minutes at most; a wall-clock budget (40 minutes, `GATE_MAX_SECONDS`) stops the
+  retries before the job's own `timeout-minutes` (45) could cancel it, so the failure
+  still names the channel. A
+  probe that cannot run (a usage error) fails at once without retries.
+- **Position and scope.** The gate waits for every job that publishes a channel
+  (`publish`, the package repositories, the Homebrew staging, the install script and
+  the Docker manifest) and for nothing else, and no job waits for the gate; the
+  nixpkgs bump (`nixpkgs-package-bump`) is one of them. It runs after a failed
+  or skipped publishing job, because a channel that job left behind must fail the
+  release and be named, but it does not run when the run was cancelled
+  (`!cancelled()`, not `always()`): the gate never revives or prolongs a cancelled
+  run, holds no concurrency group, and cannot be the reason a release is cancelled.
+  It is skipped for a dry run, and it runs for `republish_tag`, where it checks the
+  channels the republish refreshed; the republish still creates no tag and no
+  release, and the gate has read-only permissions.
+- **Dry run on a lagging fixture.** The gate workflow also has a manual trigger
+  with a `fixtures_dir` input, which makes the probe read recorded responses
+  (`tests/fixtures/public-channels`) instead of the network. Only that trigger has
+  the input: `release.yml` cannot be told to use fixtures.
+- **The daily check.** `public-channels-daily.yml` runs every day and on request. It
+  takes the highest `vX.Y.Z` tag, runs the same probe loop (three runs one minute
+  apart, so a normal release is not reported as lagging while an index settles) and
+  calls `scripts/sync-public-channels-issue.sh`, which keeps one issue (label
+  `public-channels-lag`) in agent-harbor/agent-harbor: it opens the issue while a
+  channel is not current, listing each such channel with its status line and its
+  source URL; it edits the issue and adds a comment when the set of lagging channels
+  or the tag changes, and does nothing while the state is identical; and it closes
+  the issue when every channel is current. It needs `issues: write` only. A channel
+  that is not current for a known reason (the install script until the first release
+  with the Apple Silicon fix) keeps the issue open, correctly, until that reason is gone.
+
+- **The nixpkgs bump.** Channel 10 is the package expression in the public fork
+  `agent-harbor/nixpkgs` (branch `agent-harbor`). After `publish` has uploaded the
+  tarballs to `downloads.agent-harbor.com`, the job `nixpkgs-package-bump` calls the
+  reusable workflow `nixpkgs-package-bump.yml` with the tag. `scripts/publish-nixpkgs-package-bump.sh`
+  downloads the `x86_64-linux` portable tarball and the `aarch64-darwin`
+  `ah-macos-arm64` tarball as published, checks they are whole gzip files, computes
+  their SRI sha256 (never a hash taken from build output), and edits only `version` and the
+  two `hash` lines through `scripts/bump-nixpkgs-package.sh`, which fails when the
+  expression does not have the expected shape and refuses to move the package to an
+  older version. It then commits the file to a branch `bump/agent-harbor-<version>`
+  through the GitHub API (no clone of the fork), opens a pull request into `agent-harbor`,
+  waits for the pull request's checks, and merges it as a merge commit. The fork's
+  `agent-harbor` branch requires no check, but the fork's own workflows run a few jobs on
+  a pull request (a skipped job counts as done), so the job waits for the checks that
+  appear, merges when they are all done and green, and stops without merging, leaving
+  the pull request open, when one fails or they do not finish in 25 minutes. It waits
+  up to two minutes for a first check to appear and merges if none does. A version the package
+  already serves is a no-op (`already <version>`), which makes the job safe to re-run.
+  The job runs for `republish_tag` as well: the bump needs only published files and is the
+  way to repair a failed bump, and it creates no tag and no release in this repository.
+  A dispatch of `nixpkgs-package-bump.yml` with an already-served version exercises the
+  whole route without a release.
+- **Token for the nixpkgs bump.** The job's own token stays read-only. It writes to the
+  fork with an installation token of the CI Token Provider GitHub App that the release
+  workflow already uses for the public release repository, limited to the repository
+  `agent-harbor/nixpkgs` and to `contents: write` (create the branch, commit, merge) and
+  `pull_requests: write` (open the pull request). The App's installation already
+  covers the fork with both permissions, so nothing about it changes. A bump branch name
+  must not end in `-agent-harbor`: the fork's branch rules forbid creating, updating and
+  deleting branches that match `*-agent-harbor`.
+
 ### Causes and repository fixes (2026-11-13)
 
-The causes behind the observed state, as found in the release workflow runs and
-the code, and the fix for each. The list above stays as measured on 2026-11-12;
-a channel changes only when the fix is published (a release or a republish of
-v0.6.17 with `republish_tag`).
+The causes behind the state first measured on 2026-11-12, as found in the release
+workflow runs and the code, and the fix for each. A channel changes only when the fix is
+published (a release or a republish of v0.6.17 with `republish_tag`); each item says
+whether that has happened.
 
 - **APT and YUM, stale `1.0`.** `NixOS/bundlers` names its packages
   `agent-harbor_1.0_amd64.deb` and `agent-harbor-1.0-1.x86_64.rpm` (placeholder
@@ -228,10 +297,12 @@ v0.6.17 with `republish_tag`).
   `rclone sync` made the buckets match. Fixed: the bundler outputs are renamed
   `<package>-nix...`, the repository artifact excludes them, and
   `scripts/check-repo-package-versions.sh` fails the repository job on any package
-  file that is not the release version, before a repository is built.
+  file that is not the release version, before a repository is built. Published
+  2026-11-13 by the v0.6.17 republish; the stale files are gone.
 - **Website.** The links pointed at the internal repository. Fixed: they are the
   anonymous `latest` aliases on channel 3, the text says Apple Silicon, and the
-  Windows installer claim is gone (see the next item).
+  Windows installer claim is gone (see the next item). Live on
+  2026-11-13.
 - **Windows installers and the release repository.** The Windows installers and the
   distro package files exist only in the GitHub releases of
   `agent-harbor/agent-harbor` and `agent-harbor/agent-harbor-public`, both
@@ -242,11 +313,12 @@ v0.6.17 with `republish_tag`).
   the installers are also published on channel 3. That is a human decision.
 - **Homebrew cask.** The staging script required an x86_64 DMG hash. Fixed: it stages
   an Apple Silicon cask from the arm64 DMG and fails without one. The tap's
-  `publish-release-assets.yml` still copies only the formula to `main`, so the staged
-  cask never reaches the tap until that workflow also installs it (a change in
-  `agent-harbor/homebrew-tap`).
-- **Install script.** Fixed: an Intel Mac gets one message and a non-zero exit before
-  any download or Nix step; Apple Silicon under Rosetta 2 is still Apple Silicon.
+  `publish-release-assets.yml` also copied only the formula to `main`; the tap now
+  installs the staged cask too (a change in `agent-harbor/homebrew-tap`). Live on
+  2026-11-13.
+- **Install script.** Fixed in the repository, not yet live (it goes live with
+  v0.6.18): an Intel Mac gets one message and a non-zero exit before any
+  download or Nix step; Apple Silicon under Rosetta 2 is still Apple Silicon.
 
 ## Related Hot-Upgrade Specs
 
@@ -307,6 +379,19 @@ Build contract:
   no git-tracked bundle the flake builds the CSR bundle itself and embeds that
   (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
   job, which has no embed step.
+- The amd64 Docker image is built in the Linux packages job, after that job's
+  embed and after its Nix-bundler `agent-harbor` packages, and reaches the
+  Docker amd64 job as the `docker-image-amd64` artifact. That job loads, tags,
+  pushes and verifies the image, and builds nothing with Nix. The image's
+  `ah` (`ah-binary` in `nix/packages.nix`) is then the same derivation as the
+  bundler packages' `ah`, so assembling the image compiles no second CLI. An
+  embed run in another job builds a bundle that is not byte-identical, and so
+  a different `ah` derivation: in v0.6.17 the Docker job's own embed led to an
+  `ah` that its ephemeral runner never finished compiling within the job's
+  time limit. The release workflow holds only the pull credential of the
+  binary cache, so the cache cannot carry the CLI from one job to the other.
+  The arm64 image is still built in its own job, after an embed there,
+  because no aarch64 job builds its `ah`.
 - `crates/ah-rest-server/build.rs` declares `rerun-if-changed` on
   `webui/app/dist/client/`, so incremental builds re-embed a rebuilt bundle.
 - The embed is `#[allow_missing = true]` (a missing bundle does not fail
@@ -498,6 +583,14 @@ Installers and package post-install hooks activate a new version as follows:
    `2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
 6. Leave older activation directories in place while runner manifests or daemon
    PID files reference them.
+
+**System-managed hosts.** A system activation runs as root and cannot perform
+step 4 for a user's daemon. On such hosts the system integration arranges for
+step 4 to run as each user, in the user's own session, and never runs it as
+root: NixOS through `system.userActivationScripts` (run per user by
+`switch-to-configuration`), nix-darwin through a run-once LaunchAgent that
+nix-darwin loads in the primary user's GUI session when the package changes.
+Details are in `specs/Daemon-Hot-Upgrades.md`, "Nix".
 
 Cleanup is a separate operation. It removes only activation directories with no
 live references and an age greater than the configured retention window. Manual
@@ -800,7 +893,7 @@ the entire Nix closure — all dependencies are bundled from `/nix/store`.
   placeholder version `1.0`). They are release assets only and are never input to
   the APT, YUM, Arch or Alpine repositories: a placeholder `1.0` outranks every
   `0.x` release, so one stray file there makes `apt install agent-harbor` install the
-  bundle ([Observed state](#observed-state-2026-11-12), APT and YUM).
+  bundle ([Observed state](#observed-state-2026-11-13), APT and YUM).
 - Pro: zero external dependencies — works on any Linux regardless of system packages
 - Con: large (~77 MB) because the full Nix closure is embedded
 - AppImage variant uses squashfs for faster startup vs extraction
@@ -874,7 +967,7 @@ The root URL of the Arch and Alpine repositories is not a page and answers 404; 
 files that clients and probes read are listed in
 [Public Release Channels](#public-release-channels). Packages are GPG-signed. Alpine uses
 RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
-Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-12)).
+Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)).
 
 ### Linux Hot-Upgrade Requirements
 
@@ -943,6 +1036,22 @@ Code that runs the installed Electron app (for example `ah ask`, which uses its
 binary as a Node.js runtime) looks for it by electron-builder's `productName`,
 `Agent Harbor.app/Contents/MacOS/Agent Harbor`, and never under the SwiftUI
 app's name, whose executable is not Electron.
+
+Finding the app is not enough to run the ah-lib loop driver with it. The
+driver compiles to CommonJS and `require()`s the ESM-only
+`@agent-harbor/sdk`, `@agent-harbor/workflow-sdk` and
+`@agent-harbor/milestones-file`, which needs a runtime with `require(esm)`
+(Node.js 20.19, 22.12, 23 or newer). The automatic interpreter choice
+(`NodejsInterpreter::Auto`, `crates/ah-core/src/nodejs_interpreter.rs`)
+therefore runs each runtime it finds, Electron first and then `node` on
+`PATH`, with a probe that reads Node.js's `process.features.require_module`,
+and takes the first that reports it. The Electron 33 the app pins embeds
+Node.js 20.18, which does not, so today the installed app is skipped and a
+system Node.js is required: see
+[the open issue](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+Before the probe existed, finding the app (since the lookup used its real
+name) made every `ah review` and `ah exec` workflow on a Mac with the app
+installed fail with `ERR_REQUIRE_ESM` before any agent started.
 
 ```
 Agent Harbor.app/                    # Electron app bundle (one per architecture)
@@ -2820,6 +2929,132 @@ A Nix output that a release recipe copies stays rooted until the copy has finish
 (`scripts/lib/nix-gc-roots.sh`). Any Nix command on the host can start an automatic
 garbage collection, and an output with no root does not survive one.
 
+### The AppImage runtime and the electron-builder toolset
+
+> **Status: Approved 2026-11-16 by Zahary Karadjov (operator answer in the bg-packaging driver session).**
+> This is the build half of design D in
+> [Agent-Harbor-GUI.md § Our own AppImage runtime](Agent-Harbor-GUI.md#our-own-appimage-runtime-design-d),
+> which holds the facts (D1 to D10) this rests on. Implemented 2026-11-16
+> (BPP-M2i deliverable 5); the macOS and Windows verification in a release
+> dry run (deliverable 6) is pending. Amended during implementation: how the
+> recipes get the toolset, the build details of the runtime, and the
+> Windows variables (BPP-M2i Spec Changes).
+
+The Linux AppImage is built by electron-builder 26.18.1 with
+`toolsets.appimage: "1.0.3"`. electron-builder takes the whole toolset from
+the directory named by `APPIMAGE_TOOLS_PATH` (D3). That directory is a Nix
+output, so the runtime at the start of every AppImage is one we built from a
+pinned source.
+
+**The runtime** (`nix/appimage-runtime.nix`, flake packages
+`appimage-runtime-x86_64` and `appimage-runtime-aarch64`). The source is the
+commit of our fork of AppImage/type2-runtime that carries the teardown fix,
+fetched with a fixed hash. The derivation follows upstream's
+`scripts/common/install-dependencies.sh`, `src/runtime/Makefile` and
+`scripts/build-runtime.sh` (D7), restated in Nix; upstream's scripts are not
+run, because they download over the network. It builds:
+
+- libfuse 3.15.0 (upstream's tarball and SHA-256
+  `70589cfd…2ca0`), with upstream's `patches/libfuse/mount.c.diff`, as a static
+  library;
+- squashfuse 0.5.2 (SHA-256 `db0238c5…43d3`, as upstream pins it),
+  statically;
+- the runtime against those and nixpkgs' `pkgsStatic` zstd, zlib and
+  mimalloc, with musl, as a static PIE with upstream's `data_sections.ld`. It
+  is compiled with clang, as upstream's Makefile sets: its `-Wall -Werror`
+  holds with clang, and GCC 15 rejects `runtime.c` (`-Wformat-overflow`). The
+  build compares the Makefile's `CFLAGS` and `LIBS` lines with the ones it
+  restates and fails when upstream changes them. No `RUNPATH` is written (a
+  static PIE loads nothing). The binary is then stripped, its debug
+  information is kept as the `debug` output, and `AI\x02` is written at
+  offset 8.
+
+The `version` file, which `--appimage-version` prints, is the fork's commit
+URL. Each architecture is built natively on its own host, and with
+`pkgsCross.aarch64-multiplatform-musl` or `pkgsCross.musl64` on the other
+(libfuse's configure-time test program then runs under the emulator, as
+nixpkgs' fuse3 does), so either host can build both images. The same
+derivation built from the upstream commit under the fork's is
+`passthru.unpatched`, the runtime teardown test's negative control. Upstream builds with Alpine's packages of zstd, zlib and
+mimalloc, so our binary is not byte-identical to upstream's even without the
+patch; it is reproducible from its own inputs.
+
+**The toolset** (`appimage-toolset`): the layout electron-builder reads for a
+toolset other than `0.0.0` (D3):
+
+| Path                                    | Content                                                                                                         |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `mksquashfs`                            | nixpkgs `squashfsTools` (4.7.5, gzip and zstd), for the build host                                              |
+| `desktop-file-validate`                 | nixpkgs `desktop-file-utils`; electron-builder only checks that it exists                                       |
+| `runtimes/runtime-x64`, `runtime-arm64` | Our runtime, both architectures                                                                                 |
+| `lib/x64`, `lib/arm64`                  | Copied unchanged from electron-builder-binaries `appimage@1.0.3` (fetched with its SHA-256 `84021a78…7665`, D4) |
+| `agent-harbor-toolset.json`             | The manifest: each runtime's SHA-256, the fork commit, the source hashes and the `appimage@1.0.3` asset hash    |
+
+**How electron-builder gets it.** The Linux AppImage recipes
+(`build-electron-linux-*`) set `APPIMAGE_TOOLS_PATH` to the toolset's store
+path. They depend on `just build-appimage-toolset`, which builds it with
+`nix build .#appimage-toolset`, keeps it as a GC root at
+`.result/appimage-toolset` and runs the toolset check on it. (The approved
+text had the Nix dev shell build and root it. That would put a cross build
+and a GitHub fetch in front of every entry into the shell, by every Linux CI
+job and developer, for what only the Electron Linux recipes use.) They no
+longer set
+`USE_SYSTEM_MKSQUASHFS` or `USE_SYSTEM_7ZA`, which electron-builder 26 does
+not read (D5). They keep `USE_SYSTEM_FPM`, and they set
+`ELECTRON_BUILDER_7ZIP_PATH` to nixpkgs' 7-Zip should a Linux target need
+one. `beforePack.cjs` (through `build-resources/appimage-toolset.cjs`)
+refuses a Linux build without `APPIMAGE_TOOLS_PATH`, with a relative one,
+with a directory that is not our toolset, with a toolset whose runtime does
+not match its manifest, or with a `toolsets.appimage` other than `"1.0.3"`.
+After electron-builder, the recipe compares the image's first bytes with the
+runtime for its architecture (`scripts/appimage-toolset.py verify-release`),
+and a mismatch fails the build.
+
+**Verification.** The flake's `checks` build both runtimes and the toolset.
+For each runtime they check a static PIE with no `PT_INTERP`, no `DT_NEEDED`
+and no `RUNPATH`, the right ELF machine, the magic bytes, the `.appimage`
+and `.static` markers, the four zero-filled sections of D7 at their sizes,
+and the version string: `--appimage-version` is run for the host's
+architecture, and the other's binary must contain the fork's commit URL
+(`scripts/appimage-toolset.py verify-toolset`, also run by
+`tests/appimage_toolset_test.py`). `nix build --rebuild`
+must reproduce each runtime bit for bit. No release signature exists for our
+binary. Its provenance is the fixed-hash fork commit and inputs, recorded in
+the manifest. electron-builder embeds no update information or signature
+into the image (D7). The behavioural tests are the runtime teardown test and
+the Incus run of
+[the GUI spec's design D](Agent-Harbor-GUI.md#our-own-appimage-runtime-design-d).
+
+**Other platforms.** electron-builder 26 is one version for every target, so
+the macOS DMG and pkg and the Windows NSIS and MSI are built by it too (D5).
+On Windows, `scripts/materialize-electron-builder-cache.sh` and the
+`electron-builder-*` catalog packages in `repro.nim` no longer matched the
+cache layout. The script is replaced by
+`scripts/electron-builder-windows-toolsets.sh`, which the
+`build-electron-windows-*` recipes run electron-builder through. It sets the
+variables electron-builder 26 reads to the realized prefixes
+(`REPRO_PREFIX_*`): `ELECTRON_BUILDER_NSIS_DIR` to `electron-builder-nsis`
+(`Bin/makensis.exe`, run with `NSISDIR`, and `elevate.exe`),
+`ELECTRON_BUILDER_NSIS_RESOURCES_DIR` to `electron-builder-nsis-resources`
+(`plugins/`), and `SIGNTOOL_PATH` to `windows-10/x64/signtool.exe` of
+`electron-builder-win-code-sign`, the one the default `winCodeSign` toolset
+picks. A prefix that lacks that file fails the build; an unset one is
+reported, and electron-builder downloads that toolset and checks its
+built-in SHA-256, as 25 did with an empty cache.
+`ELECTRON_BUILDER_WINDOWS_KITS_PATH` is not set: 26.18.1 reads it only for
+AppX and for a non-default `winCodeSign` toolset. WiX has no variable in
+26.18.1 (`MsiTarget.js` calls `getBinFromUrl("wix-4.0.0.5512.2", …)`), so
+the MSI target downloads it into `ELECTRON_BUILDER_CACHE` and checks it
+against its built-in SHA-256; the `wix` package stays declared. The release
+dry run of BPP-M2i settles the mapping (operator decision, 2026-11-16). `nix/macos-app.nix` does not run electron-builder, and the
+lines of `electron-builder.yml` it restates are unchanged.
+
+**Exit.** When upstream releases the fix and our runtime teardown test
+passes against the release binary, `nix/appimage-runtime.nix` is replaced by
+that binary, fetched with a fixed hash and checked against upstream's GPG
+signature (`signing-pubkey.asc`). The toolset, the `beforePack.cjs` check and
+the post-build check stay, so the runtime keeps a known source.
+
 ## Key Source Files
 
 | File                                                          | Purpose                                                                      |
@@ -2827,6 +3062,10 @@ garbage collection, and an output with no root does not survive one.
 | `electron-app/electron-builder.yml`                           | Electron packaging config (macOS, Linux, Windows targets)                    |
 | `electron-app/build-resources/afterPack.cjs`                  | electron-builder hook: signs FSKit extension & embeds provisioning profiles  |
 | `electron-app/build-resources/beforePack.cjs`                 | electron-builder hook: refuses a build missing a preload or renderer         |
+| `electron-app/build-resources/appimage-toolset.cjs`           | beforePack's refusal of a Linux build without our AppImage toolset           |
+| `nix/appimage-runtime.nix`                                    | Our type2-runtime build and the electron-builder AppImage toolset            |
+| `scripts/appimage-toolset.py`                                 | Checks the toolset, and that an AppImage starts with its runtime             |
+| `scripts/electron-builder-windows-toolsets.sh`                | Points electron-builder's Windows toolsets at the realized packages          |
 | `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |
 | `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + FSKit + system-extension)            |
 | `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                    |

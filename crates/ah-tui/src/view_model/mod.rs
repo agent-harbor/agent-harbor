@@ -55,6 +55,7 @@
 //! - **Testability**: Fully headless testing with mocked external APIs
 //!   and simulated time
 
+pub mod account_picker;
 pub mod agent_session_model;
 pub mod agents_selector_model;
 pub mod analytics_model;
@@ -64,6 +65,8 @@ pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod changes_modal;
 pub mod context_breakdown;
+pub mod context_endpoint;
+pub mod contributed_widgets;
 pub mod cost_popup;
 pub mod credentials_model;
 pub mod dashboard_inbox;
@@ -89,6 +92,11 @@ pub mod team_management;
 pub mod token_usage;
 
 // Re-export the main types
+pub use account_picker::{
+    AccountPickerApi, AccountPickerSource, AccountPickerState, AgentAccountChoice, SystemWallClock,
+    WallClock, account_picker_items, account_picker_options, account_rows_for,
+    apply_account_choices, choice_of_item_id, item_id_of_choice,
+};
 pub use agent_session_model::AGENT_ACTIVITY_RETAIN_MAX;
 pub use agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
 pub use agents_selector_model::{

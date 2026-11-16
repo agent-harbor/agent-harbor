@@ -1,7 +1,7 @@
 ---
 title: Issue Files Specification
 status: Draft, Needs-Implementation
-last_updated: 2026-10-07
+last_updated: 2026-11-15
 ---
 
 <!-- cspell:words beads uninvestigated misreadable unpushed checkability parentheticals unconfirmable -->
@@ -328,7 +328,7 @@ transliterating the Markdown table it replaces.
 
 * Issue
   :PROPERTIES:
-  :status: filed|open|in_progress
+  :status: filed|provisional|open|in_progress
   :recorded: YYYY-MM-DD
   :observed_in: <repo> @ <short sha>
   :area: <path or subsystem>[, <path or subsystem>...]
@@ -418,9 +418,14 @@ Top-level `*` headings, in this order:
 | `* Evidence`            | always                   | The command or file that produced the observation. Inferred claims are labelled as such.                                     |
 | `* Suggested direction` | optional                 | A view on the fix and its trade-off. The heading is exactly `* Suggested direction`.                                         |
 | `* Related`             | always; may read `None.` | Other issues, plans or specifications this touches.                                                                          |
+| `* Confirmation`        | in `provisional`         | What would demonstrate the finding, and, once a test has, the record of it (§ "The provisional state").                      |
 
 - **Section order is the table's order.** Unlisted sections are permitted after
   `* Related`.
+- **`* Confirmation` follows `* Related`**, where a section the base rule set
+  does not list is already admitted. A record promoted from `provisional` keeps
+  the section, because it then holds the evidence that the defect was
+  demonstrated.
 - **`* Suggested direction` carries no parenthetical.** The Markdown guide's
   template renders the heading as `## Suggested direction (optional)`, and 18 of
   52 live files copied that parenthetical into the artifact. `(optional)` is an
@@ -446,7 +451,7 @@ because the lifecycles differ; the mechanism does not.
 | Artifact  | `:status:` values                                                                     |
 | --------- | ------------------------------------------------------------------------------------- |
 | Milestone | `planned`, `in_progress`, `partially_completed`, `completed`, `blocked`, `superseded` |
-| **Issue** | **`filed`, `open`, `in_progress`**                                                    |
+| **Issue** | **`filed`, `provisional`, `open`, `in_progress`**                                     |
 
 Note the deliberate overlap: `in_progress` means the same thing in both, in the
 same spelling. And note the deliberate absence: an issue has **no terminal
@@ -471,13 +476,14 @@ third instance of the forbidden value.
 
 ### The states
 
-The vocabulary is closed. Three values, in lifecycle order:
+The vocabulary is closed. Four values, in lifecycle order:
 
-| Value         | Meaning                                                                                                     | `* Expected`                            | Confirmable |
-| ------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------- | ----------- |
-| `filed`       | Filed on discovery; **not yet investigated**. Nobody has established that the expectation is grounded.      | May read `Not yet investigated.`        | **no**      |
-| `open`        | Investigated. The expectation is grounded in a cited document, or explicitly declared unspecified. Unowned. | Grounded, or `Not specified. Proposed:` | yes         |
-| `in_progress` | Someone is working on it. The qualifier **must** carry a pointer to the branch, plan, or milestone.         | Grounded, as `open`                     | yes         |
+| Value         | Meaning                                                                                                                      | `* Expected`                            | Confirmable |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | ----------- |
+| `filed`       | Filed on discovery; **not yet investigated**. Nobody has established that the expectation is grounded.                       | May read `Not yet investigated.`        | **no**      |
+| `provisional` | Investigated **by reading**; **not demonstrated**. The expectation is grounded, and nobody has watched the defect happen.    | Grounded, or `Not specified. Proposed:` | **no**      |
+| `open`        | Investigated and demonstrated. The expectation is grounded in a cited document, or explicitly declared unspecified. Unowned. | Grounded, or `Not specified. Proposed:` | yes         |
+| `in_progress` | Someone is working on the fix. The qualifier **must** carry a pointer to the branch, plan, or milestone.                     | Grounded, as `open`                     | yes         |
 
 `filed` is first in the ordering because it is the state immediate filing
 produces. An agent that discovers something while doing other work files the
@@ -487,6 +493,42 @@ dies; the artifact at that moment is honest about being uninvestigated.
 **No terminal value exists.** `fixed`, `invalid`, `wont_fix`, `duplicate` and
 `closed` are not `:status:` values, because an issue in any of those conditions
 has no file.
+
+### The provisional state
+
+`open` says that someone watched the defect happen: `* Observed` quotes the
+output of a run, or a test fails for the stated reason. A finding recorded from
+reading specifications or code has quotes and reasoning and no such
+observation. `provisional` is the state that says so on the record's face, so
+that a reader, a status report and a fix session can each tell a demonstrated
+defect from a suspected one with a property read.
+
+A `provisional` record differs from an `open` one in three places:
+
+- **`:status:`** is `provisional`. The qualifier says what the record waits on,
+  in one of two conventional forms:
+  - `provisional (confirming: <pointer>, <date>)` while someone is writing the
+    test that would demonstrate the finding. The date is when the claim was
+    made, so that a claim nobody is working on can be seen and released.
+    `in_progress` stays reserved for the fix.
+  - `provisional (awaiting decision)` when no test can be written until the
+    owner chooses between the answers the record lists. Such a record states
+    its question under `* Decision needed`, placed after `* Confirmation`.
+- **`* Confirmation`** is required, after `* Related`, and non-empty. Before a
+  test exists it says what would demonstrate the finding. Once a test fails for
+  the stated reason it records the test's location, the commit it ran at, the
+  command, the platform, the failing output and what the test does not cover,
+  and the record moves to `open`. Where the test could not be committed to the
+  owning repository, the section carries it as a patch, in a source block, with
+  the commit the patch applies to.
+- **Three optional properties** are conventional after the required four:
+  `:kind:`, `:severity:` and `:source:`. Their values are the guide's
+  ([`Provisional-Issues.md`](../guides/Provisional-Issues.md) § "Writing a
+  provisional issue"); this specification only reserves the names.
+
+What counts as a demonstration, and which findings have none to offer, is
+judgement and lives in that guide. That a `provisional` record carries a
+non-empty `* Confirmation` is checkable and lives here.
 
 ### The qualifier
 
@@ -505,16 +547,27 @@ newline. That is a second, structural reason for the bound.
 
 ### Transitions
 
-- `filed` → `open`: the investigation completed and `* Expected` is now
-  grounded. **This is the transition that makes the finding confirmable.**
+- `filed` → `open`: the investigation completed, `* Expected` is now grounded,
+  and the observation was measured. **This is the transition that makes the
+  finding confirmable.**
+- `filed` → `provisional`: the investigation completed and `* Expected` is
+  grounded, but the observation is a reading and nothing was run. A review may
+  also create a record directly in this state.
 - `filed` → _deleted_: the investigation concluded the behaviour is conformant,
   already planned, or not a defect. The closure obligations in § "Closure Is Deletion" apply in full — a `filed` record closing as `invalid` still owes
   the specification clarification.
+- `provisional` → `open`: a test built to make the claimed failure happen fails
+  for the stated reason, and `* Confirmation` records it. **This transition
+  makes the finding confirmable too.** A session that confirms a finding and
+  goes on to fix it may write `in_progress` in the same commit: the record has
+  passed through `open`, and `* Confirmation` shows that it did.
+- `provisional` → _deleted_: the finding could not be demonstrated, duplicates
+  another record, or is declined. The closure obligations apply in full.
 - `open` ↔ `in_progress`: work started or stopped.
 - `open` or `in_progress` → _deleted_: closure.
 
-There is no transition **back** to `filed`. A record that was investigated and
-is now in doubt is `open` with a qualifier saying so.
+There is no transition **back** to `filed` or to `provisional`. A record that
+was investigated and is now in doubt is `open` with a qualifier saying so.
 
 ## Closure Is Deletion
 
@@ -615,9 +668,10 @@ workspace's repository set.
    outside a code block.
 5. **Required properties.** `:status:`, `:recorded:`, `:observed_in:` and
    `:area:` are all present, in that order, each with a non-empty value.
-6. **Status value.** `:status:`'s first token is one of `filed`, `open`,
-   `in_progress`. Its qualifier, if any, is at most 30 words and contains no
-   newline.
+6. **Status value.** `:status:`'s first token is one of `filed`, `provisional`,
+   `open`, `in_progress`. Its qualifier, if any, is at most 30 words and
+   contains no newline. A `provisional` record also carries a non-empty
+   `* Confirmation` section after `* Related`.
 7. **Date agreement.** `:recorded:` parses as a date and equals the filename's
    date.
 8. **Required sections.** `* Observed`, `* Expected`, `* Evidence` and
@@ -643,6 +697,12 @@ prevent. The refusal names the path and the `:status:` value it read.
 makes a finding confirmable**, which puts the cost of the interruption on the
 agent that wants to raise it.
 
+**It refuses a `provisional` artifact for the same reason, one step later.** A
+`provisional` record says on its face that nobody has watched the defect
+happen. Telling a parent that an issue is confirmed while the record says it is
+not would make the event mean less than its name. The `provisional` → `open`
+transition, which a failing test earns, is what makes it confirmable.
+
 The symmetry holds: `ah agent issue withdrawn` is the same check read backwards,
 admitted exactly when the substrate can no longer see the artifact, because
 closing an issue is deleting its file.
@@ -663,6 +723,7 @@ finding is a defect belongs there.
 | Filename pattern and date semantics                           | Whether this finding deserves a file at all                                     |
 | Required properties and their order                           | How to phrase a defect as a proposition                                         |
 | The `:status:` vocabulary and its transitions                 | What the `in_progress` pointer should point at                                  |
+| That a `provisional` record carries `* Confirmation`          | What counts as a test that demonstrates the finding                             |
 | Required sections and their order                             | What makes an `* Expected` citation actually ground the expectation             |
 | That a closure reason obligates an artifact outside the issue | Which closure reason applies, and how to clarify the misreadable specification  |
 | That `Observed in` names the owning repository                | Which repository owns a defect whose blame is genuinely unclear                 |
@@ -880,11 +941,39 @@ and the section:
   Not yet investigated.
 ```
 
+A record in the `provisional` state is investigated, so `* Expected` is
+grounded. It differs in the drawer and in one added section:
+
+```org
+  :status: provisional
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 91996f7691
+  :area: specs/Session-Forking.md
+  :kind: divergence
+  :severity: medium
+  :source: specification review, 2026-11-11
+```
+
+```org
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an integration test in
+  `crates/ah-cli` that forks a daemon-launched session and asserts the fork can
+  fork again. It fails today with the refusal quoted under `* Observed`.
+```
+
 ## Cross-References
 
 - [`ah-lib/guides/Recording-Issues.md`](../guides/Recording-Issues.md) — the
   method: searching before filing, grounding an expectation, and the archive
   commands.
+- [`ah-lib/guides/Provisional-Issues.md`](../guides/Provisional-Issues.md) — the
+  method for a finding recorded from reading: the test that confirms it, and
+  how that test becomes the regression test.
 - [`specs/Agentic-Issue-Tracking.md`](../../specs/Agentic-Issue-Tracking.md) —
   the process and command surface that produce these files.
 - [`specs/Agent-Notification-Channel.md`](../../specs/Agent-Notification-Channel.md)
@@ -1022,6 +1111,28 @@ rule it failed.
 `filed`, naming the token it read and the transition that would make it
 confirmable. With the drawer specified this is a property read, not prose
 parsing, so it depends on the item above only for the drawer parser.
+
+### ☐ The `provisional` state
+
+§ "The provisional state" is specified and not implemented. Three sites move
+with it:
+
+- **The linter's vocabulary.** `ISSUE_STATUS_VALUES`
+  (`crates/ah-cli/src/lint/rules.rs`) gains `provisional` between `filed` and
+  `open`. Until it does, `ah lint issues/` reports a `provisional` record's
+  status as outside the vocabulary.
+- **A rule for the section.** A record whose `:status:` token is `provisional`
+  carries a non-empty `* Confirmation` after `* Related`. The rule has no
+  backlog, so by § "Posture" it fails rather than warns. The section's position
+  needs no change to the order rule, which already admits an unlisted section
+  after `* Related`.
+- **The confirmation refusal.** `ah agent issue confirmed` refuses a
+  `provisional` artifact as it refuses a `filed` one, naming the token it read
+  and the transition that would make the record confirmable.
+
+`ah agent issue new` takes `--status provisional` with the rest of its surface
+([`specs/Agentic-Issue-Tracking.md`](../../specs/Agentic-Issue-Tracking.md)
+§ "`ah agent issue new`").
 
 ### ☑ `ah lint` over `issues/`
 

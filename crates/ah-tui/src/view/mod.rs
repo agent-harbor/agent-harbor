@@ -84,6 +84,11 @@ pub struct TuiDependencies {
     /// priority (Inbox-Prioritization M7): the remote server's REST API, or
     /// the local daemon's. `None` keeps the dashboard's own order.
     pub inbox: Option<crate::view_model::dashboard_inbox::InboxSource>,
+    /// Where the account picker reads its items (`GET /api/v1/account-picker`,
+    /// ACCP-AREQ1): the remote server's REST API, or the local daemon's.
+    /// `None` shows an error in the picker's place and keeps the Account rows
+    /// at the default strategy.
+    pub account_picker: Option<crate::view_model::account_picker::AccountPickerSource>,
 }
 pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering

@@ -38,6 +38,7 @@ use ah_local_db::{
     CreateTaskParams, SessionRecord, TaskFilter, TaskId, TaskLaunchParamsRecord,
     TaskLaunchParamsStore, TaskStore, TeamContext, TenantContext, UpdateTaskParams,
 };
+use ah_rest_api_contract::execution_profiles::LaunchCallerKind;
 use ah_rest_api_contract::{
     AgentChoice, CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, FilterQuery, FleetAssignment, ListAgentHarborFsBranchesQuery, LlmApiStyle,
@@ -1006,6 +1007,110 @@ pub(crate) fn validate_allowed_tools(
     Ok(())
 }
 
+/// Refuse an `agents[]` account choice the launch could not honour
+/// (ACCP-AREQ2; `specs/REST-Service/API.md` § "Create Task / Session: the
+/// account of a launch").
+///
+/// `settings.account` pins the entry's launch to an account (the REST
+/// counterpart of `--account NAME`) and `settings.accountsStrategy` names a
+/// selection strategy (`--accounts-strategy NAME`); at most one of them, and a
+/// strategy must be one this server serves (`balanced`, `highest-limit`,
+/// `round-robin`, or `auto` as the alias of `balanced`). Each refusal is a
+/// `400` that says why, and the unknown-strategy one lists the served names.
+///
+/// Like the tool allow-list, only this server's own native launch carries the
+/// choice to the agent (`executor::account_choice_cli_args`): a session placed
+/// on an enrolled executor is launched there from a request with no field for
+/// it, and an orchestrated engine starts its sub-sessions itself. Either would
+/// run the agent on an account the caller did not choose, so a choice other
+/// than the default is refused for them until they carry it.
+pub(crate) fn validate_account_choice(
+    request: &CreateTaskRequest,
+    placed_on_executor: bool,
+) -> ServerResult<()> {
+    let engine_is_native = request
+        .task_executor
+        .as_ref()
+        .is_none_or(|te| te.engine == TaskExecutorEngineConfig::Native);
+    for (index, agent) in request.agents.iter().enumerate() {
+        let choice = agent
+            .account_choice()
+            .map_err(|error| ServerError::BadRequest(format!("agents[{index}]: {error}")))?;
+        let chose_something = !choice.cli_args().is_empty();
+        if chose_something && placed_on_executor {
+            return Err(ServerError::BadRequest(format!(
+                "agents[{index}]: an account choice is not supported for a session placed on an \
+                 enrolled executor: the executor's launch does not carry it yet, and the agent \
+                 would run on an account you did not choose"
+            )));
+        }
+        if chose_something
+            && (agent.acp_stdio_launch_command.is_some()
+                || agent.agent.software == AgentSoftware::Acp)
+        {
+            return Err(ServerError::BadRequest(format!(
+                "agents[{index}]: an account choice is not supported for an agent launched over \
+                 ACP: `ah acp client` has no account flags"
+            )));
+        }
+        if chose_something && !engine_is_native {
+            return Err(ServerError::BadRequest(format!(
+                "agents[{index}]: an account choice is supported only for task_executor.engine \
+                 'native': an orchestrated task's sub-sessions do not carry it"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a `managerFeed` setting (`ah_domain_types::manager_feed_launch`)
+/// that this launch must not carry. It names a process of the Manager's
+/// proxy-fed baseline conversation (`specs/Manager-Agent.md` § "the proxy-fed
+/// baseline host"), and only the Manager's own host sets it: from any other
+/// caller it would let a client start, resume or fork a Claude Code
+/// conversation by id. It is rendered only by this server's native launch of
+/// Claude Code (`executor::manager_feed_cli_args`), so it is refused for
+/// every other agent, for a session placed on an enrolled executor and for an
+/// orchestrated engine, which would run the agent without it. A setting that
+/// does not parse is refused saying why.
+pub(crate) fn validate_manager_feed(
+    request: &CreateTaskRequest,
+    caller: LaunchCallerKind,
+    placed_on_executor: bool,
+) -> ServerResult<()> {
+    let engine_is_native = request
+        .task_executor
+        .as_ref()
+        .is_none_or(|te| te.engine == TaskExecutorEngineConfig::Native);
+    for (index, agent) in request.agents.iter().enumerate() {
+        let launch =
+            ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(&agent.settings)
+                .map_err(|error| ServerError::BadRequest(format!("agents[{index}]: {error}")))?;
+        if launch.is_none() {
+            continue;
+        }
+        let refusal = if caller != LaunchCallerKind::Manager {
+            Some("only the Manager's own launches may name a baseline conversation")
+        } else if agent.agent.software != AgentSoftware::Claude
+            || agent.acp_stdio_launch_command.is_some()
+        {
+            Some("a baseline conversation is a Claude Code conversation")
+        } else if placed_on_executor {
+            Some("a session placed on an enrolled executor is launched without it")
+        } else if !engine_is_native {
+            Some("an orchestrated task's sub-sessions are launched without it")
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return Err(ServerError::BadRequest(format!(
+                "agents[{index}]: settings.managerFeed is not supported here: {refusal}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a sandbox posture the launch could not enforce: a read-only
 /// workspace for an agent launched as `ah acp client`, whose flags carry no
 /// sandbox posture (`executor::sandbox_posture_cli_args`). Accepting it would
@@ -1526,6 +1631,8 @@ pub(crate) async fn create_task_from_body(
         request.sandbox = Some(sandbox);
     }
     validate_allowed_tools(&request, hosted_byo_request)?;
+    validate_account_choice(&request, hosted_byo_request)?;
+    validate_manager_feed(&request, origin.caller.kind, hosted_byo_request)?;
     validate_sandbox_posture(&request)?;
     // Determine the execution mode before any task side effects. Foreground
     // agent executors use `workspace_path` as their working directory; falling
@@ -2092,10 +2199,13 @@ pub(crate) async fn create_task_from_body(
                 ServerError::Internal(format!("Failed to build executor config: {e}"))
             })?;
 
-            let executor = ah_core::task_executor::AgentHarborExecutor::new(
+            // Off the async worker: the lookup probes each runtime it finds,
+            // and waits up to 20 s for one that hangs.
+            let executor = ah_core::task_executor::AgentHarborExecutor::new_async(
                 &ah_domain_types::NodejsInterpreter::Auto,
                 server_port,
             )
+            .await
             .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
 
             task_store_db
@@ -2376,10 +2486,13 @@ pub(crate) async fn create_task_from_body(
                 ServerError::Internal(format!("Failed to build executor config: {e}"))
             })?;
 
-            let executor = ah_core::task_executor::ManagerHarnessExecutor::new(
+            // Off the async worker: the lookup probes each runtime it finds,
+            // and waits up to 20 s for one that hangs.
+            let executor = ah_core::task_executor::ManagerHarnessExecutor::new_async(
                 &ah_domain_types::NodejsInterpreter::Auto,
                 server_port,
             )
+            .await
             .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
 
             let task_id_for_bg = task_id.clone();
@@ -2727,19 +2840,39 @@ pub async fn list_tasks(
     validate_task_list_pagination(filters.limit, filters.offset)?;
 
     // Status and loop type are projected fields: durable session history and
-    // loop state can supersede the task row. Project the complete
-    // workspace-scoped candidate set before filtering and pagination so total,
-    // page membership, and next_page all describe the same lifecycle view.
+    // loop state can supersede the task row. A request filtering on either
+    // projects the complete workspace-scoped candidate set before filtering and
+    // pagination so total, page membership, and next_page all describe the same
+    // lifecycle view; one that does not projects only its page (below).
     let filter = TaskFilter {
         status: None,
         workspace_path_prefix: filters.workspace_path.clone(),
         limit: None,
         offset: None,
     };
-    let records = task_store
+    let mut records = task_store
         .list(&filter)
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tasks: {e}")))?;
+    let offset = usize::try_from(filters.offset.unwrap_or(0))
+        .map_err(|_| ServerError::BadRequest("offset must be non-negative".to_string()))?;
+    let limit =
+        filters.limit.map(usize::try_from).transpose().map_err(|_| {
+            ServerError::BadRequest("limit must be between 0 and 10000".to_string())
+        })?;
+
+    // Without a filter on a projected field (status, loop type), page
+    // membership does not depend on the projection, so only the page's rows
+    // are projected: the projection reads every candidate session's history
+    // (durable events and AHR recordings), and doing that for the whole
+    // tenant made `?limit=50` cost the history (5 to 9 s on m1,
+    // issues/2026-11-14-get-api-v1-tasks-projects-every-task-before-it-takes-the-page.org).
+    // The projection keeps the records' order, so the page is the same one.
+    let paged_before_projection = filters.status.is_none() && filters.loop_type.is_none();
+    let unfiltered_total = records.len();
+    if paged_before_projection {
+        records = records.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    }
 
     // Build the per-task responses without an N+1 query and without blocking the
     // async runtime. Session ids come from one grouped query instead of a
@@ -2770,15 +2903,17 @@ pub async fn list_tasks(
         let requested_loop_type = parse_loop_type(loop_type);
         tasks.retain(|task| requested_loop_type == Some(task.loop_type));
     }
-    let total = i64::try_from(tasks.len())
-        .map_err(|_| ServerError::Internal("task count exceeds API range".to_string()))?;
-    let offset = usize::try_from(filters.offset.unwrap_or(0))
-        .map_err(|_| ServerError::BadRequest("offset must be non-negative".to_string()))?;
-    let limit =
-        filters.limit.map(usize::try_from).transpose().map_err(|_| {
-            ServerError::BadRequest("limit must be between 0 and 10000".to_string())
-        })?;
-    let tasks = tasks.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    let total = i64::try_from(if paged_before_projection {
+        unfiltered_total
+    } else {
+        tasks.len()
+    })
+    .map_err(|_| ServerError::Internal("task count exceeds API range".to_string()))?;
+    let tasks = if paged_before_projection {
+        tasks
+    } else {
+        tasks.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect()
+    };
 
     Ok(Json(LongHorizonTaskListResponse {
         total,
@@ -5732,6 +5867,73 @@ mod tests {
             acp_stdio_launch_command: None,
             tier: None,
         }
+    }
+
+    /// `managerFeed` names a process of the Manager's baseline conversation:
+    /// only the Manager's own launch of Claude Code on this server may carry
+    /// it, a malformed one is refused saying why, and a launch without it is
+    /// untouched (`validate_manager_feed`).
+    #[test]
+    fn a_manager_feed_launch_is_the_managers_own() {
+        let feed = serde_json::json!({
+            "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+            "launch": "fork",
+            "stateDir": "/var/lib/ah/manager-feed",
+        });
+        let request_with = |software: AgentSoftware, setting: serde_json::Value| {
+            let mut request = minimal_create_task_request();
+            let mut agent = test_agent_choice(software);
+            agent.settings.insert("managerFeed".to_string(), setting);
+            request.agents.push(agent);
+            request
+        };
+        let refusal = |result: ServerResult<()>| match result {
+            Err(ServerError::BadRequest(message)) => message,
+            other => panic!("expected a 400, got {other:?}"),
+        };
+
+        let mut plain = minimal_create_task_request();
+        plain.agents.push(test_agent_choice(AgentSoftware::Claude));
+        assert!(validate_manager_feed(&plain, LaunchCallerKind::Manual, false).is_ok());
+
+        let claude = request_with(AgentSoftware::Claude, feed.clone());
+        assert!(validate_manager_feed(&claude, LaunchCallerKind::Manager, false).is_ok());
+        for caller in [
+            LaunchCallerKind::Manual,
+            LaunchCallerKind::Schedule,
+            LaunchCallerKind::Conversation,
+        ] {
+            let message = refusal(validate_manager_feed(&claude, caller, false));
+            assert!(
+                message.contains("only the Manager's own launches"),
+                "{caller:?}: {message}"
+            );
+        }
+        let message = refusal(validate_manager_feed(
+            &claude,
+            LaunchCallerKind::Manager,
+            true,
+        ));
+        assert!(message.contains("enrolled executor"), "{message}");
+
+        let codex = request_with(AgentSoftware::Codex, feed.clone());
+        let message = refusal(validate_manager_feed(
+            &codex,
+            LaunchCallerKind::Manager,
+            false,
+        ));
+        assert!(message.contains("Claude Code conversation"), "{message}");
+
+        let malformed = request_with(AgentSoftware::Claude, serde_json::json!({"launch": "fork"}));
+        let message = refusal(validate_manager_feed(
+            &malformed,
+            LaunchCallerKind::Manager,
+            false,
+        ));
+        assert!(
+            message.contains("settings.managerFeed: conversation"),
+            "{message}"
+        );
     }
 
     /// `allowedTools` is accepted only for agents whose launcher enforces it,

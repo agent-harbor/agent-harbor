@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words splitlines lstrip rclone
+
+# Structure contract of the release gate and the daily check (PKG-AREQ3,
+# specs/Packaging.md, "Release gate and daily check"), by reading the real
+# workflow files (the repository's style for release.yml; there is no YAML
+# parser in the CI dev shell's Python, so the reads are textual and anchored).
+#
+#   release.yml  the last job `public-channels-gate` calls the reusable gate,
+#                waits for EVERY publishing job, runs after a failed or skipped
+#                publishing job but never after a cancellation, is skipped for
+#                a dry run, runs for a republish_tag, holds no concurrency
+#                group, and nothing waits for it (so it cannot hold up or
+#                cancel a publish job); release.yml cannot be told to use
+#                fixtures.
+#   gate         the reusable workflow has its own timeout-minutes, no
+#                concurrency group, read-only permissions, takes fixtures only
+#                from its own workflow_dispatch, and reaches the shell through
+#                env only.
+#   daily        a cron schedule and a manual trigger, issues: write on its one
+#                job only, env-only inputs, the issue script.
+#
+# No mock: the workflow files are the real ones.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/public-channels-workflow-contract.XXXXXX.log")"
+
+if ! python3 -I - "$root" >"$log_file" 2>&1 <<'PY'; then
+import re
+import sys
+
+root = sys.argv[1]
+checks = 0
+
+
+def read(path):
+    with open(f"{root}/{path}", encoding="utf-8") as f:
+        return f.read()
+
+
+def code(text):
+    """The text without comment lines."""
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+
+
+def check(cond, msg):
+    global checks
+    checks += 1
+    assert cond, msg
+
+
+def jobs_of(text):
+    body = text[re.search(r"^jobs:$", text, re.M).end():]
+    parts = re.split(r"^  ([a-z0-9-]+):$", body, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def header(job_text):
+    return job_text.split("\n    steps:")[0] + "\n"
+
+
+def key(h, k):
+    m = re.search(r"^    " + k + r":(.*?)(?=^    [a-z-]+:|\Z)", h, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+release = read(".github/workflows/release.yml")
+gate_wf = read(".github/workflows/public-channels-gate.yml")
+daily = read(".github/workflows/public-channels-daily.yml")
+rjobs = jobs_of(release)
+
+# ---- release.yml: the gate job ------------------------------------------------
+check("public-channels-gate" in rjobs, "release.yml has no public-channels-gate job")
+g = header(rjobs["public-channels-gate"])
+gc = code(g)
+check("uses: ./.github/workflows/public-channels-gate.yml" in gc, "the gate job must call the reusable gate workflow")
+check("tag: ${{ inputs.republish_tag || github.ref_name }}" in gc, "the gate must check the republished tag, else the pushed tag")
+check("fixtures" not in code(release).lower(), "release.yml must not be able to name fixtures")
+check(not re.search(r"^    (concurrency|timeout-minutes|runs-on):", g, re.M),
+      "a caller job holds no concurrency group (and cannot hold a timeout or runner)")
+check(re.search(r"^    permissions:\n      contents: read\n", g, re.M), "the gate job is read-only")
+check("write" not in gc, "the gate job has no write permission")
+
+# It waits for every publishing job: the four that publish, found by what they
+# do, plus the docker manifest.
+PUBLISHING_TOKENS = ("rclone", "wrangler", "just upload-repos", "gh release create", "gh release upload", "-cloudflare.sh",
+                     "HOMEBREW_TAP", "docker manifest", "nixpkgs-package-bump.yml")
+publishing = sorted(n for n, b in rjobs.items() if n != "public-channels-gate"
+                    and any(t in code(b) for t in PUBLISHING_TOKENS))
+check(len(publishing) >= 6, f"expected at least six publishing jobs, found {publishing}")
+check("nixpkgs-package-bump" in publishing, "the nixpkgs bump job must be recognised as a publishing job")
+needs = re.findall(r"[a-z0-9-]+", key(g, "needs"))
+for n in publishing:
+    check(n in needs, f"the gate must need the publishing job {n} (needs: {needs}); add it to `needs` of public-channels-gate")
+check("publish" in needs, "the gate must need `publish`")
+check("public-channels-gate" not in needs and len(needs) == len(set(needs)), "needs is a plain set of other jobs")
+
+# always()-correct: runs after failure or skip, never after a cancellation.
+cond = key(g, "if")
+check("!cancelled()" in cond, "the gate must use !cancelled(), so a cancelled run stays cancelled")
+check("always()" not in cond, "always() would run the gate after a cancellation")
+check("!inputs.dry_run" in cond, "a dry run publishes nothing: the gate must be skipped")
+check("inputs.republish_tag != ''" in cond and "startsWith(github.ref, 'refs/tags/v')" in cond,
+      "the gate runs for a republish_tag or a release tag, and for nothing else")
+check("success()" not in cond and ".result" not in cond,
+      "the gate must not require any upstream result to be success: a failed publishing job must make it fail, not skip it")
+
+# Nothing waits for the gate and nothing is cancelled because of it.
+for n, b in rjobs.items():
+    if n != "public-channels-gate":
+        # code(): the comment that introduces the gate trails the previous job's text.
+        check("public-channels-gate" not in code(header(b)), f"{n} must not depend on the gate")
+check(re.search(r"^concurrency:\n  group: release-.*\n  # [^\n]*\n  cancel-in-progress: true", release, re.M),
+      "release.yml's own concurrency (cancel stale runs of a ref) is untouched")
+
+# A republish adds the gate, and still creates no tag or release (the job
+# graph under republish_tag is derived in tests/release-linux-repo-packages-test).
+check("inputs.republish_tag == ''" in key(header(rjobs["publish"]), "if"), "publish must stay closed to a republish")
+
+# ---- the reusable gate -----------------------------------------------------------
+gjobs = jobs_of(gate_wf)
+check(list(gjobs) == ["public-channels-gate"], f"the gate workflow has one job, got {list(gjobs)}")
+gh_ = header(gjobs["public-channels-gate"])
+check(not re.search(r"^concurrency:", gate_wf, re.M) and not re.search(r"^    concurrency:", gh_, re.M),
+      "the gate must hold no concurrency group (it would be shared with the caller's)")
+m = re.search(r"^    timeout-minutes: (\d+)$", gh_, re.M)
+check(m and 30 <= int(m.group(1)) <= 60, "the gate job needs its own timeout-minutes, above the retry budget and below an hour")
+check(re.search(r"^permissions:\n  contents: read\n", gate_wf, re.M) and re.search(r"^    permissions:\n      contents: read\n", gh_, re.M),
+      "the gate is read-only at both levels")
+check("write" not in code(gate_wf).replace("workflow_dispatch", ""), "the gate has no write permission")
+on = gate_wf[re.search(r"^on:$", gate_wf, re.M).start():re.search(r"^permissions:$", gate_wf, re.M).start()]
+call_part, dispatch_part = on.split("  workflow_dispatch:")
+check("workflow_call:" in call_part and "tag:" in call_part, "the gate is callable with a tag")
+check("fixtures_dir" not in call_part, "fixtures_dir must not be a workflow_call input")
+check("fixtures_dir:" in dispatch_part and "tag:" in dispatch_part, "the dispatch run takes a tag and a fixtures_dir")
+run = re.search(r"        run: \|\n((?:          [^\n]*\n|\n)+)", gate_wf).group(1)
+check("${{" not in run, "inputs must reach the shell through env, not interpolation")
+check('== /*' in run and "*..*" in run, "fixtures_dir is confined to the checkout")
+check("scripts/wait-for-public-channels.sh" in run, "the gate runs the retrying probe script")
+check("CHANNEL_FIXTURES_DIR" in run and "GATE_FIXTURES_DIR" in run, "the dry run feeds the probe fixtures")
+check(re.search(r"\^v\[0-9\]\+", run), "the tag is validated")
+
+# ---- release.yml: the nixpkgs package bump job (PRC4) ----------------------------
+check("nixpkgs-package-bump" in rjobs, "release.yml has no nixpkgs-package-bump job")
+nb = header(rjobs["nixpkgs-package-bump"])
+nbc = code(nb)
+check("uses: ./.github/workflows/nixpkgs-package-bump.yml" in nbc, "the bump job calls the reusable workflow")
+check("tag: ${{ inputs.republish_tag || github.ref_name }}" in nbc, "the bump serves the republished tag, else the pushed tag")
+check(re.findall(r"[a-z0-9-]+", key(nb, "needs")) == ["publish"],
+      "the bump needs exactly `publish`: the files it hashes are uploaded to downloads.agent-harbor.com there")
+ncond = key(nb, "if")
+check("!cancelled()" in ncond and "always()" not in ncond, "a cancelled run stays cancelled")
+check("!inputs.dry_run" in ncond, "a dry run publishes nothing: no pull request in the fork")
+check("inputs.republish_tag != ''" in ncond, "a republish repairs a failed bump (it needs only the published files)")
+check("startsWith(github.ref, 'refs/tags/v')" in ncond and "needs.publish.result == 'success'" in ncond,
+      "a tag run bumps only after `publish` succeeded; without it the files may not exist and the gate names the lagging channel")
+check(re.search(r"^    permissions:\n      contents: read\n", nb, re.M) and "write" not in nbc, "the caller job is read-only")
+check("secrets: inherit" in nbc, "the reusable workflow receives the App credentials")
+check(not re.search(r"^    (concurrency|timeout-minutes|runs-on):", nb, re.M), "a caller job holds no concurrency group, timeout or runner")
+for n, b in rjobs.items():
+    if n not in ("nixpkgs-package-bump", "public-channels-gate"):
+        check("nixpkgs-package-bump" not in code(header(b)), f"{n} must not depend on the bump")
+
+nbw = read(".github/workflows/nixpkgs-package-bump.yml")
+nbj = jobs_of(nbw)
+check(list(nbj) == ["nixpkgs-package-bump"], f"the bump workflow has one job, got {list(nbj)}")
+nbh = header(nbj["nixpkgs-package-bump"])
+non = nbw[re.search(r"^on:$", nbw, re.M).start():re.search(r"^permissions:$", nbw, re.M).start()]
+ncall, ndispatch = non.split("  workflow_dispatch:")
+check("workflow_call:" in ncall and "tag:" in ncall and "tag:" in ndispatch, "callable and dispatchable with a tag")
+check("fixtures" not in code(nbw).lower(), "the bump has no fixture route: it always reads the published files")
+check("access_check:" in ndispatch and "access_check" not in ncall,
+      "the access check exists on the dispatch trigger only, so release.yml cannot skip a bump with it")
+check("--verify-access" in code(nbw), "the access check runs the script's --verify-access")
+check(re.search(r"^permissions:\n  contents: read\n", nbw, re.M) and re.search(r"^    permissions:\n      contents: read\n", nbh, re.M),
+      "the job token is read-only at both levels")
+check("write" not in code(nbw).replace("permission-contents: write", "").replace("permission-pull-requests: write", ""),
+      "the only write permissions are the two on the App token")
+check("actions/create-github-app-token@" in nbw, "the fork is written with a CI Token Provider App token")
+check(re.search(r"^          owner: agent-harbor$", nbw, re.M) and re.search(r"^          repositories: nixpkgs$", nbw, re.M),
+      "the App token is limited to the one repository agent-harbor/nixpkgs")
+check(sorted(re.findall(r"^          (permission-[a-z-]+): (\w+)$", nbw, re.M)) ==
+      [("permission-contents", "write"), ("permission-pull-requests", "write")],
+      "the App token asks for exactly contents: write and pull_requests: write")
+check("GH_TOKEN: ${{ steps.app-token.outputs.token }}" in nbw, "the script runs with the App token, not the job token")
+check("CI_TOKEN_PROVIDER_APP_ID" in nbw and "CI_TOKEN_PROVIDER_PRIVATE_KEY" in nbw, "the App's credentials are the repository secrets")
+m = re.search(r"^    timeout-minutes: (\d+)$", nbh, re.M)
+check(m and 30 <= int(m.group(1)) <= 60, "the job has a timeout above the script's check budget and below an hour")
+check(re.search(r"^      group: nixpkgs-package-bump\n      cancel-in-progress: false$", nbh, re.M),
+      "bumps are serialised under their own job-level group and never cancelled midway")
+run = re.search(r"        run: \|\n((?:          [^\n]*\n|\n)+)", nbw).group(1)
+check("${{" not in run, "the tag reaches the shell through env, not interpolation")
+check(re.search(r"^        shell: bash$", nbw, re.M), "shell: bash, so the pipe to tee keeps the script's exit status (-o pipefail)")
+check("scripts/publish-nixpkgs-package-bump.sh" in run and re.search(r"\^v\[0-9\]\+", run), "runs the script, after validating the tag")
+
+# ---- CI runs the tests of the gate -------------------------------------------------
+ci = read(".github/workflows/ci.yml")
+for recipe in ("test-check-public-channels", "test-public-channels-gate", "test-sync-public-channels-issue",
+               "test-public-channels-workflow-contract", "test-bump-nixpkgs-package"):
+    check(re.search(r"^\s+run: just " + recipe + r"$", ci, re.M), f"ci.yml must run `just {recipe}`")
+
+# ---- the daily check -----------------------------------------------------------------
+m = re.search(r"^  schedule:\n(?:    #[^\n]*\n)*    - cron: '([^']+)'", daily, re.M)
+check(m and len(m.group(1).split()) == 5, "the daily check needs a five-field cron")
+check(m.group(1).split()[2:] == ["*", "*", "*"], "the cron runs every day")
+check(re.search(r"^  workflow_dispatch:", daily, re.M), "the daily check can be run by hand")
+check(re.search(r"^permissions:\n  contents: read\n", daily, re.M), "read-only by default")
+djobs = jobs_of(daily)
+check(list(djobs) == ["check"], "one job")
+dh = header(djobs["check"])
+check(re.search(r"^    permissions:\n      contents: read\n      issues: write\n", dh, re.M), "issues: write on the job, nothing broader")
+check(len(re.findall(r"write", code(daily))) == 1, "exactly one write permission in the daily workflow")
+check(re.search(r"^    timeout-minutes: \d+$", dh, re.M), "the daily job has a timeout")
+check(re.search(r"^concurrency:\n  group: public-channels-daily\n  cancel-in-progress: false", daily, re.M),
+      "runs are serialised, never cancelled midway through an issue update")
+check("scripts/sync-public-channels-issue.sh" in daily and "scripts/wait-for-public-channels.sh" in daily,
+      "the daily check uses the shared probe loop and the issue script")
+check("GH_TOKEN: ${{ github.token }}" in daily, "the issue script runs with the job token")
+for run_block in re.findall(r"        run: \|\n((?:          [^\n]*\n|\n)+)", daily):
+    check("${{" not in run_block, "inputs and outputs must reach the shell through env, not interpolation")
+check("fixtures" not in code(daily).lower(), "the daily check always reads the live channels")
+check("git ls-remote --tags" in code(daily) and "git tag --list" not in code(daily) and "fetch-tags" not in code(daily),
+      "the daily check must read the release tags from the remote: actions/checkout's fetch-tags does not fetch them for a branch run, so a fresh runner has none")
+
+print(f"{checks} checks")
+PY
+  printf 'public-channels workflow contract failed; log: %s\n' "$log_file" >&2
+  tail -n 5 "$log_file" >&2
+  exit 1
+fi
+
+printf 'ok: public-channels workflow contract (%s)\n' "$(tail -n 1 "$log_file")"

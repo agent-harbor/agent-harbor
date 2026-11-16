@@ -128,15 +128,32 @@ start_mocks() {
   done
 
   # Seed Moto with a tagged AH base AMI so the adapter's DescribeImages
-  # base-image resolution returns a concrete ami-….
+  # base-image resolution returns a concrete ami-…. It carries the tags the
+  # launcher selects by, and an EC2 architecture, which the launcher checks
+  # too (specs/Cloud-VM-Adapters.md § "Base image lookup"). Moto's
+  # RegisterImage keeps no architecture, so the AMI is made the way a real
+  # one is: CreateImage from an instance of one of Moto's x86_64 AMIs. That
+  # instance is terminated and carries no `ah-vm-id` tag, which the
+  # scenarios' assertions filter on, so it is never taken for the launch.
   local auth='Authorization: AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/ec2/aws4_request'
-  local ami
-  ami="$(curl -s -X POST "http://$MOCK_HOST:$PORT_aws/" -H "$auth" \
-    --data 'Action=RegisterImage&Version=2016-11-15&Name=agent-harbor-base-x86_64&RootDeviceName=/dev/sda1' |
+  local moto="http://$MOCK_HOST:$PORT_aws/"
+  local base seed ami
+  base="$(curl -s -X POST "$moto" -H "$auth" \
+    --data 'Action=DescribeImages&Version=2016-11-15&Owner.1=amazon&Filter.1.Name=architecture&Filter.1.Value.1=x86_64' |
+    sed -n 's/.*<imageId>\(ami-[0-9a-f]*\)<.*/\1/p' | sed -n 1p)"
+  [ -n "$base" ] || fail "Moto lists no x86_64 AMI to build the seed AMI from"
+  seed="$(curl -s -X POST "$moto" -H "$auth" \
+    --data "Action=RunInstances&Version=2016-11-15&ImageId=$base&MinCount=1&MaxCount=1" |
+    grep -oE '<instanceId>i-[0-9a-f]+' | head -n1 | sed 's/<instanceId>//')"
+  [ -n "$seed" ] || fail "could not start the seed instance in Moto"
+  ami="$(curl -s -X POST "$moto" -H "$auth" \
+    --data "Action=CreateImage&Version=2016-11-15&InstanceId=$seed&Name=agent-harbor-base-x86_64-2026.11.15" |
     grep -oE 'ami-[0-9a-f]+' | head -n1)"
-  [ -n "$ami" ] || fail "could not register seed AMI in Moto"
-  curl -sf -o /dev/null -X POST "http://$MOCK_HOST:$PORT_aws/" -H "$auth" \
-    --data "Action=CreateTags&Version=2016-11-15&ResourceId.1=$ami&Tag.1.Key=ah-name&Tag.1.Value=agent-harbor-base-x86_64&Tag.2.Key=ah-channel&Tag.2.Value=stable"
+  [ -n "$ami" ] || fail "could not create the seed AMI in Moto"
+  curl -sf -o /dev/null -X POST "$moto" -H "$auth" \
+    --data "Action=TerminateInstances&Version=2016-11-15&InstanceId.1=$seed"
+  curl -sf -o /dev/null -X POST "$moto" -H "$auth" \
+    --data "Action=CreateTags&Version=2016-11-15&ResourceId.1=$ami&Tag.1.Key=ah-name&Tag.1.Value=agent-harbor-base-x86_64&Tag.2.Key=ah-channel&Tag.2.Value=stable&Tag.3.Key=ah-arch&Tag.3.Value=x86_64&Tag.4.Key=ah-version&Tag.4.Value=2026.11.15"
   log "Moto seeded with AH base AMI $ami"
 }
 

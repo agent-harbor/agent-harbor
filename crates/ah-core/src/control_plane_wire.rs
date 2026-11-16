@@ -667,6 +667,59 @@ pub struct MintSessionCapabilityResponse {
     pub error: Vec<u8>,
 }
 
+/// A sandboxed agent launch that grants a browser profile
+/// (`--data-source browser-profile:<name>`) asks the daemon for its session
+/// capability (`specs/Browser-Automation/Browser-Command.md` § "From inside a
+/// sandbox"): a launch the daemon's executor did not start has no token, so
+/// its `ah browser` could not reach the daemon's browser host. The daemon
+/// records the launch as a live session of its own, for as long as this
+/// control connection stays open (the launcher holds it until its agent
+/// exits), and answers the environment the agent needs: the token, which
+/// lists only the granted `browser-profile:` sources the configuration
+/// offers to agents, the session listener's URL, the grant and the session
+/// id. Only a peer the daemon attests as unsandboxed is answered, as for
+/// [`MintSessionCapabilityRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintBrowserSessionRequest {
+    pub request_id: u64,
+    /// The launch's session id (`AH_SESSION_ID`), or empty for the daemon to
+    /// choose one. An id the daemon already knows is refused.
+    pub session_id: Vec<u8>,
+    /// The granted `browser-profile:<name>` sources, each UTF-8.
+    pub browser_profiles: Vec<Vec<u8>>,
+    /// The launch's `--allow-network`: the session's browser gets no network
+    /// without it.
+    pub allow_network: bool,
+}
+
+/// Reply to [`MintBrowserSessionRequest`]: when `ok`, the session's id and
+/// the agent's environment entries as a JSON array of `[name, value]` pairs
+/// (`env_json`, which carries the token); the refusal in `error` otherwise.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintBrowserSessionResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub session_id: Vec<u8>,
+    /// Never rendered by `Debug`: it holds the token.
+    pub env_json: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+impl std::fmt::Debug for MintBrowserSessionResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintBrowserSessionResponse")
+            .field("request_id", &self.request_id)
+            .field("ok", &self.ok)
+            .field("session_id", &String::from_utf8_lossy(&self.session_id))
+            .field(
+                "env_json",
+                &format_args!("[REDACTED; {} bytes]", self.env_json.len()),
+            )
+            .field("error", &String::from_utf8_lossy(&self.error))
+            .finish()
+    }
+}
+
 // Manual `Debug`, for the reason given at `MintUiCredentialResponse`.
 impl std::fmt::Debug for MintSessionCapabilityResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -888,6 +941,8 @@ pub enum ControlRequest {
     GetFleetEnrollments(GetFleetEnrollmentsRequest),
     // Daemon-as-single-writer: a viewer's queue write. Appended.
     QueueWrite(QueueWriteWireRequest),
+    // AQ6: a directly launched sandboxed agent's browser session. Appended.
+    MintBrowserSession(MintBrowserSessionRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -946,6 +1001,8 @@ pub enum ControlResponse {
     GetFleetEnrollments(GetFleetEnrollmentsResponse),
     // Daemon-as-single-writer: the reply to `QueueWrite`. Appended.
     QueueWrite(QueueWriteWireResponse),
+    // AQ6: the reply to `MintBrowserSession`. Appended.
+    MintBrowserSession(MintBrowserSessionResponse),
 }
 
 impl ControlRequest {
@@ -987,6 +1044,7 @@ impl ControlRequest {
             ControlRequest::DesktopRequestGrant(r) => r.request_id,
             ControlRequest::GetFleetEnrollments(r) => r.request_id,
             ControlRequest::QueueWrite(r) => r.request_id,
+            ControlRequest::MintBrowserSession(r) => r.request_id,
         }
     }
 
@@ -1169,6 +1227,37 @@ mod tests {
         })
         .as_ssz_bytes();
         assert_eq!(ingest[0], ui[0] + 1);
+    }
+
+    /// AQ6: a direct launch's browser session request round-trips, is
+    /// appended after every earlier variant, and its reply never renders the
+    /// environment that carries the token.
+    #[tokio::test]
+    async fn mint_browser_session_round_trips_and_debug_redacts_the_env() {
+        let request = ControlRequest::MintBrowserSession(MintBrowserSessionRequest {
+            request_id: 51,
+            session_id: b"session-fixture".to_vec(),
+            browser_profiles: vec![b"browser-profile:shop".to_vec()],
+            allow_network: true,
+        });
+        round_trip_request(request.clone()).await;
+        let previous = ControlRequest::QueueWrite(QueueWriteWireRequest {
+            request_id: 1,
+            payload_json: Vec::new(),
+        })
+        .as_ssz_bytes();
+        assert_eq!(request.as_ssz_bytes()[0], previous[0] + 1);
+        let reply = MintBrowserSessionResponse {
+            request_id: 51,
+            ok: true,
+            session_id: b"session-fixture".to_vec(),
+            env_json: br#"[["AH_SESSION_TOKEN","invented-session-token"]]"#.to_vec(),
+            error: Vec::new(),
+        };
+        round_trip_response(ControlResponse::MintBrowserSession(reply.clone())).await;
+        let rendered = format!("{:?}", ControlResponse::MintBrowserSession(reply));
+        assert!(!rendered.contains("invented-session-token"), "{rendered}");
+        assert!(rendered.contains("session-fixture"), "{rendered}");
     }
 
     /// GA7 / DMI-AREQ1: the desktop requests round-trip, and the capability

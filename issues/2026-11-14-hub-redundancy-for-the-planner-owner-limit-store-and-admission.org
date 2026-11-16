@@ -1,0 +1,54 @@
+#+TITLE: Hub redundancy is not specified for the fleet hub's planner owner, limit store and admission
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ fb6c91225
+  :area: specs/Credentials-Management.md (Placement, planner owner), specs/Durable-Execution-State-and-HA.md, the fleet hub
+  :END:
+
+* Observed
+
+  The multi-account selection design makes the hub the planner owner (OD-18, 2026-11-14), the
+  holder of the shared limit book and the single admission owner that serializes openings
+  (OD-13). The only high-availability design in the specs, Durable-Execution-State-and-HA.md,
+  covers the hosted server's team-sharded active-active topology over a shared database. Nothing
+  says how the planner owner, the limit store or admission behave when a fleet hub has two
+  replicas or fails over. Not yet investigated in code.
+
+* Expected
+
+  Not specified. Proposed: a design that states, for a fleet with more than one hub replica, who
+  plans (one owner at a time, never two: MAS-INV14 lineage), where the limit book lives, and how
+  admission stays single-writer. Operator, 2026-11-14: "I think there is always a hub, no? How
+  would the agents/sessions communicate otherwise. I think the issues we must be careful about is
+  when hub redundancy is used. We might need some active-active protocols for handling HA for hubs
+  perhaps or a leader-follower mechanism alternatively."
+
+* Evidence
+
+  OD-18 and OD-13 in Credentials-Management.md § Operator decisions; the single-hub assumption
+  is stated there ("until a hub high-availability design exists, the planner owner is the single
+  active hub").
+
+* Suggested direction
+
+  Operator decision, 2026-11-15 (replaces the leader-follower or active-active question): the
+  invariant is that *the hub holds no state that cannot be derived from its database* (MAS-INV29
+  in Credentials-Management.md). Every planning, admission, claim and queue datum is a row or a
+  pure function of rows, so a restarted or replaced hub reaches the same decisions and hub
+  availability reduces to the availability of the database, which is a solved problem (a replicated
+  database with failover). A further step lets several hubs share one database: each learns of
+  changes made by another through the database's change channel (for example LISTEN/NOTIFY or a
+  change feed over versioned rows, repaired by a periodic re-read), runs each singleton job (the
+  planner owner and the claim executor) under a database lease with a fencing term, and writes
+  idempotently with optimistic concurrency, the patterns of long-lived web application servers.
+  Milestone MRP9 of 2026-11-15-Model-Access-And-Reserve-Planning.milestones.org inventories the
+  hub's state against the invariant, lists every datum that is not derivable as a defect, and
+  simulates two hubs on one database (SEL-T-911 to SEL-T-915, SEL-P-L23). The hub is deployed by
+  the infra repository, not by the operator's dotfiles.
+
+* Related
+
+  specs/Durable-Execution-State-and-HA.md; Credentials-Management.md MAS-INV14, OD-13, OD-18.

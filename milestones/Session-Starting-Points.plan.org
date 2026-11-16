@@ -684,6 +684,8 @@
     :platforms: all
     :END:
 
+    *WA3 (2026-11-13), what this milestone contributed:* The workspace session views of WA3 do not read or write =StartingPointStore=: a baseline and its instances are recorded by =ah-session-view='s own store (=baselines/=, =instances/= records with atomic replacement), because a baseline is a workspace (many repositories, a commit map) and the M7 schema stores one repository and commit. Nothing of M7's open read-path self-healing is needed by WA3, NSP3 or NSP4; it stays open.
+
     Store StartingPoint metadata in the local SQLite database for persistence
     across process restarts. The database is a secondary index over the
     filesystem provider (ZFS/Btrfs/AgentHarborFS/Git) which remains the source of
@@ -1130,6 +1132,8 @@
     :platforms: all
     :END:
 
+    *WA3 (2026-11-13), what this milestone contributed:* Not needed by WA3: a workspace session view is selected by its baseline and selection, not by =--starting-point= (one repository). NSP1 adds named starting points and their CLI; =--starting-point= integration stays as audited.
+
     Allow task command to specify starting point for workspace provisioning.
 
 *** Deliverables
@@ -1494,6 +1498,8 @@
     :status: partially_completed
     :platforms: all
     :END:
+
+    *WA3 (2026-11-13), what this milestone contributed:* Not needed by WA3: the cost-based auto selection chooses among single-repository starting points; a workspace baseline is reused by its descriptor's cache key (=WorkspaceStartingPointDescriptor::cache_key=). NSP3's reuse builds on that key, not on M23.
 
     Wire auto selection into task execution flow.
 
@@ -3225,6 +3231,8 @@
     :status: partially_completed
     :platforms: all
     :END:
+
+    *WA3 (2026-11-13), what this milestone contributed:* Not needed by WA3: its end-to-end coverage drives =ah-session-view= and the confined preparer directly (=crates/ah-session-view/tests/wa3_session_views_e2e.rs=, =crates/ah-git-materializer/tests/wa5_confined_fetch_e2e.rs=). A REST task that starts from a workspace view arrives with the executor wiring that remains open in WA3.
 
     End-to-end test for REST server starting point workflow.
 

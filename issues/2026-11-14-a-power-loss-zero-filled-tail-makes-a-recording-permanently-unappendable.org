@@ -1,0 +1,181 @@
+#+TITLE: A power loss leaves a recording's tail zero-filled, and the server then refuses every append of that session forever
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on =hub-health-ahr= (not yet landed)
+  :recorded: 2026-11-14
+  :observed_in: fleet hub on =macbook-2012=, build pin 21 (agent-harbor =0957d4d60c=)
+  :area: =crates/ah-recorder/src/writer.rs= (=recover_append_tail=), =crates/ah-rest-server/src/handlers/recording.rs= (append error logging)
+  :spec: =specs/ah-agent-record.md= § 5.1 "Crash safety"; =specs/Auto-Daemonization.md= § Event writer lifetime ("Reopened on demand"), AD-AREQ3
+  :END:
+
+* Expected
+
+  =specs/ah-agent-record.md= § 5.1: "Each block is self-describing (lengths
+  included). A truncated final block is detectable and ignorable."
+  =specs/Auto-Daemonization.md= § Event writer lifetime: a later event for the
+  session "reopens =events.ahr= in append mode, which recovers the block tail
+  and appends after the records already there".
+
+  So after the host crashes in the middle of an append, the next append
+  discards the torn final block and continues the recording.
+
+* Observed
+
+  The hub logs, for 13 sessions, a WARN/ERROR pair on every append, for more
+  than 30 hours (about 1,100 pairs in two rotated 7-minute log files):
+
+  #+begin_example
+  WARN ah_rest_server::handlers::recording: recording append: failed to persist frame session_id=641cb197-... error=Failed to open events AHR writer at /var/lib/agent-harbor-hub/recordings/641cb197-.../events.ahr
+  ERROR ah_rest_server::error: internal server error suppressed from client response error=persisting AHR frame failed: Failed to open events AHR writer at ...
+  #+end_example
+
+  The logs print the error with =%e=, which drops the =anyhow= cause chain, so
+  the reason was not in them. Running =AhrWriter::open_append= on copies of
+  the affected files gives it:
+
+  #+begin_example
+  Failed to recover AHR append tail: .../events.ahr: Failed to read AHR block header at offset 2789430: Invalid AHR magic: expected 0x43524841, got 0x00000000
+  #+end_example
+
+* Evidence
+
+  - The host lost power or crashed: the previous boot's journal ends at
+    2026-11-13 05:16:37 (=journalctl --list-boots=, boot -1), the next boot
+    is 07:31:24. Every affected =events.ahr= was last modified between
+    05:16:35 and 05:16:48. The file system is ext4 (=/dev/sdb1=, =/var=).
+  - All 13 affected files have the same shape: a run of complete, valid
+    blocks, then 203 to 1,310 bytes that are all zero to the end of the file.
+    Blocks are written one record at a time (≈ 200 bytes each), so that is
+    one to six blocks whose length reached the disk and whose data did not —
+    ext4's delayed allocation after an unclean shutdown.
+
+    | session  | complete blocks | valid prefix (bytes) | zero tail (bytes) |
+    |----------+-----------------+----------------------+-------------------|
+    | 017765c8 |          12,742 |            2,789,430 |               620 |
+    | 03978cac |          15,117 |            4,078,306 |             1,310 |
+    | 105218dd |          16,303 |            3,529,622 |               207 |
+    | 10f110cf |             321 |               75,169 |               431 |
+    | 1953b2a1 |           4,594 |            1,377,266 |               206 |
+    | 1b309820 |          13,259 |            3,006,999 |               433 |
+    | 21391708 |          20,690 |            4,486,305 |               877 |
+    | 3c70b8d8 |          29,693 |            7,414,863 |               205 |
+    | 5bbb359a |          21,296 |            6,330,484 |               621 |
+    | 641cb197 |           8,816 |            2,877,909 |               411 |
+    | 83459ce5 |          13,411 |            4,328,274 |               203 |
+    | 9f2e096d |           4,532 |            1,653,004 |               695 |
+    | c82b90a1 |          21,123 |            4,991,470 |               211 |
+
+  - =recover_append_tail= truncates a final block whose header or payload is
+    /shorter/ than declared, but a zero-filled tail is as long as the data it
+    replaced, so it reads a header there, finds magic =0=, and returns a hard
+    error. The writer is never opened, nothing is cached, and the next append
+    tries again: every append of those 13 sessions answers =500=.
+  - Each session belongs to a different origin device
+    (=direct_sessions.origin_device_id=), and each device's daemon retries it
+    every 2 to 4 seconds (log timestamps of one session: 13:32:12, :16, :18,
+    :21, :24, ...). See "The sender" below.
+
+* Fix
+
+  - =recover_append_tail= treats a block that fails validation as a torn
+    final block when the file from inside that block to its end is all zero
+    bytes: it truncates the file to the start of that block, logs a WARN with
+    the bytes discarded, and appends after the complete blocks. That is the
+    signature of a crash (a block written later than a zero run cannot exist,
+    and no block starts with zero bytes, since its magic is =AHRC=). Every
+    other damage — non-zero garbage, a bad block followed by more data, a
+    record-count or length mismatch with data after it — stays a hard error,
+    as before: a complete block is never silently skipped.
+  - The append handler logs and answers the error with its whole cause chain
+    (={:#}=), so the next such refusal says why.
+
+  Tests:
+  - =ah-recorder=: =append_truncates_a_zero_filled_crash_tail=,
+    =append_truncates_a_final_block_whose_payload_a_crash_zero_filled=,
+    =append_still_refuses_non_zero_damage_after_complete_blocks=,
+    =append_recovers_every_torn_final_block_shape=,
+    =append_refuses_an_invalid_block_followed_by_zeros_at_its_end=,
+    =append_recovers_incomplete_tail_and_preserves_offsets=
+    (=crates/ah-recorder/src/writer.rs=).
+  - =ah-rest-server=: =an_append_recovers_a_recording_whose_tail_a_crash_zero_filled=
+    (=crates/ah-rest-server/tests/recording_append_m4.rs=), through
+    =POST /api/v1/sessions/{id}/recording/append=.
+
+* Not fixed here (follow-ups)
+
+** Records acknowledged before they were durable
+
+   The server acknowledges an append (=recordings_index.acknowledged_seq=,
+   committed to SQLite) after =write(2)= of the blocks but without =fsync=, so
+   a power loss can keep the acknowledgement and lose the records. The
+   senders do not resend acknowledged records, so the server's copy of these
+   sessions has a gap where the zero tail was (AD-AREQ3: "each exactly once
+   in the server's copy of the session ... across a restart of the daemon or
+   of the server"). Closing it needs either an =fsync= of the recording
+   before the acknowledgement is committed, or a reconciliation on open that
+   lowers =acknowledged_seq= to what the file holds. Needs a decision on the
+   =fsync= cost per append.
+
+   Measured on copies of the 13 files after recovery: the highest
+   =event_idx= left in the file is 0 to 5 below the session's
+   =recordings_index.acknowledged_seq= (e.g. =03978cac=: acknowledged 15,122,
+   file ends at 15,117; =21391708=: 18,953 vs 18,949; =c82b90a1=: 21,123 vs
+   21,123), so each lost at most a few acknowledged events.
+
+** A recovered daemon-side file re-issues acknowledged event indices
+
+   The daemon allocates event indices locally as "highest in the file + 1"
+   (=next_event_index_after=, =crates/ah-rest-server/src/ahr_events.rs=). On
+   a daemon-side =events.ahr= whose zero tail recovery discarded, the highest
+   index left in the file can be below indices the hub has already
+   acknowledged, so the next events reuse those indices. The hub drops every
+   record with =seq <= hwm= as a retransmit (=crates/ah-rest-server/src/handlers/recording.rs=,
+   the append loop), so the new events are silently discarded and the two
+   copies of the session diverge with no error on either side. Closing it
+   needs the allocator to start above the acknowledged sequence (or the
+   recovery to report the loss to the sender). Not fixed here.
+
+** An unrecovered zero tail makes the whole recording unreadable
+
+   =AhrReader::read_all_records= and =visit_agent_event_records=
+   (=crates/ah-recorder/src/reader.rs=) treat only =UnexpectedEof= as the
+   end of the stream. A zero-filled tail reads as a full header with a bad
+   magic (=InvalidData=), so every reader of such a file — chat history,
+   replay, event counts — fails outright until a writer reopens the file and
+   recovers it. A session that had ended before the crash never gets another
+   append, so its recording stays unreadable indefinitely. The reader should
+   apply the same torn-tail rule as =recover_append_tail= (read-only: stop at
+   the torn block without truncating). Not fixed here.
+
+** An =Incomplete= verdict truncates without a zero check (pre-existing)
+
+   =recover_append_tail= truncates at any block =scan_block= calls
+   =Incomplete=, which includes a block whose =compressed_len= points past
+   the end of the file. A bit flip in =compressed_len= of a block in the
+   middle of the file therefore truncates the file there, silently dropping
+   every later complete block. This predates the zero-tail fix, which did
+   not change the =Incomplete= path; it should get the same "only zeros or
+   end of file after this block" guard as the =Damaged= path. Not fixed here.
+
+** Genuine damage is still a retried 500
+
+   A recording damaged in a way that is not a crash tail is still refused
+   with =500= on every append, and the sender retries it forever. The answer
+   should be one the sender does not retry (or the server should quarantine
+   the damaged file); either changes the append contract and needs a
+   decision. Not observed on the hub.
+
+** The sender
+
+   The origin daemons upload with =ah_server::direct_upstream=
+   (=run_upload_worker=). A =5xx= is retried with a back-off that doubles
+   from 500 ms to =max_backoff= (30 s), but the wait is a =select!= between
+   that sleep and =inner.wake.notified()=, and the wake is notified for every
+   event any live session of that daemon records (=events_written=), so on a
+   busy daemon the back-off is not applied at all: the log shows a retry
+   every 2 to 4 seconds. The pass also stops at the first session whose
+   upload failed (=Pass::Retry= breaks the loop over sessions in id order),
+   so every session of that daemon ordered after a refused one is not
+   uploaded while it is refused. Both are recorded in
+   [[file:2026-11-14-the-direct-upstream-retry-ignores-its-backoff-and-blocks-later-sessions.org]].

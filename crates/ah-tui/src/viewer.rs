@@ -234,6 +234,19 @@ pub struct ViewerContextBreakdown {
     /// Where the cost popup's checkbox persists its choice
     /// (`tui.status-bar.cost`); `None` keeps it for this viewer only.
     cost_config_path: Option<std::path::PathBuf>,
+    /// `tui.status-bar.gutter`: the row's gutter measured from the recorded
+    /// agent's screen, or set (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ5).
+    gutter: crate::view::status_bar::GutterSetting,
+    /// `tui.status-bar.template`, the native views' templates and
+    /// `drop-order` (SVSB-AREQ8).
+    layout: crate::view::status_bar::StatusBarLayout,
+    /// The status row widgets Extensions contribute and the popup of the one
+    /// whose panel is open (SVSB-AREQ9).
+    widgets: crate::status_widgets::StatusWidgetHost,
+    /// The template the last frame laid the row out from, which a click on
+    /// a contributed widget resolves its index against.
+    last_template: Option<crate::view::status_bar::StatusTemplate>,
 }
 
 /// The one-row status bar of a standalone viewer whose session uses the
@@ -267,6 +280,9 @@ impl ViewerContextBreakdown {
         mut usage: crate::view_model::context_breakdown::SessionUsage,
         settings: &Settings,
     ) -> Self {
+        // A recording has no live session behind it: the breakdown says so and
+        // the viewer asks nothing (SVSB-AREQ3, § Context breakdown).
+        usage.mark_session_ended();
         apply_cost_settings(&mut usage, settings);
         Self {
             usage,
@@ -276,6 +292,10 @@ impl ViewerContextBreakdown {
             cost_popup: false,
             cost_rects: None,
             cost_config_path: settings.status_bar_config_path.clone(),
+            gutter: settings.status_bar_gutter(),
+            layout: settings.status_bar_layout.clone(),
+            widgets: crate::status_widgets::StatusWidgetHost::from_env(),
+            last_template: None,
         }
     }
 
@@ -290,10 +310,23 @@ impl ViewerContextBreakdown {
     }
 
     /// Show the usage source's `N% ctx` and cost segments in `view_model`'s
-    /// status row (none when no source is attached).
+    /// status row (none when no source is attached), in the configured
+    /// gutter.
     pub fn apply_to(&self, view_model: &mut SessionViewerViewModel) {
         view_model.set_footer_context_percent(self.usage.context_percent());
         view_model.set_footer_cost(self.usage.cost_segment());
+        view_model.set_status_row_gutter_setting(self.gutter);
+        view_model.set_status_bar_layout(self.layout.clone());
+    }
+
+    /// The contributed status row widgets and their popup (SVSB-AREQ9).
+    pub fn status_widgets(&self) -> &crate::status_widgets::StatusWidgetHost {
+        &self.widgets
+    }
+
+    /// Replace the contributed widgets' host (a test's own feed).
+    pub fn set_status_widgets(&mut self, widgets: crate::status_widgets::StatusWidgetHost) {
+        self.widgets = widgets;
     }
 
     /// Whether the context breakdown popup is open.
@@ -316,6 +349,19 @@ impl ViewerContextBreakdown {
         theme: &Theme,
     ) {
         self.apply_to(view_model);
+        let now = std::time::Instant::now();
+        self.widgets.pump(now);
+        view_model.set_contributed_widgets(self.widgets.widgets().clone());
+        self.last_template = Some(
+            view_model
+                .status_template()
+                .resolve(
+                    view_model.status_view(),
+                    view_model.contributed_widgets(),
+                    now,
+                )
+                .0,
+        );
         self.hits.clear();
         render_session_viewer(frame, view_model, &mut self.hits, theme);
         self.popup_rect = None;
@@ -330,7 +376,7 @@ impl ViewerContextBreakdown {
                 frame,
                 frame.area(),
                 anchor,
-                self.usage.breakdown(),
+                &self.usage,
                 theme,
             ));
         } else if self.cost_popup {
@@ -343,6 +389,8 @@ impl ViewerContextBreakdown {
                 &model,
                 theme,
             ));
+        } else if self.widgets.popup_open() {
+            self.widgets.render_popup(frame, frame.area(), theme);
         }
     }
 
@@ -359,10 +407,11 @@ impl ViewerContextBreakdown {
     }
 
     /// A left click at (`column`, `row`): on `N% ctx` it opens the
-    /// breakdown, on the cost or the spending rate the cost popup; while a
-    /// popup is open, a click outside it closes it, one on the cost popup's
-    /// checkbox toggles it, and any other inside does nothing else. Returns
-    /// whether the click was taken.
+    /// breakdown, on the cost or the spending rate the cost popup, on a
+    /// contributed widget its action (SVSB-AREQ9); while a popup is open, a
+    /// click outside it closes it, one on the cost popup's checkbox toggles
+    /// it, and any other inside does nothing else. Returns whether the click
+    /// was taken.
     pub fn handle_click(&mut self, column: u16, row: u16) -> bool {
         let contains = |r: ratatui::layout::Rect| {
             column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
@@ -381,7 +430,20 @@ impl ViewerContextBreakdown {
             }
             return true;
         }
-        match self.hits.hit_test(column, row).map(|hit| hit.action.clone()) {
+        // A contributed widget's panel popup: a click outside closes it.
+        if self.widgets.click(column, row) {
+            return true;
+        }
+        let hit = self.hits.hit_test(column, row);
+        if let Some(hit) = &hit {
+            if let SessionViewerMouseAction::ContributedWidget(index) = hit.action {
+                if let Some(template) = &self.last_template {
+                    self.widgets.activate(template, index, hit.rect);
+                }
+                return true;
+            }
+        }
+        match hit.map(|hit| hit.action) {
             Some(SessionViewerMouseAction::OpenContextBreakdown) => {
                 self.popup = true;
                 true
@@ -395,25 +457,25 @@ impl ViewerContextBreakdown {
     }
 
     /// A key: while a popup is open it takes every key and `Esc` closes it
-    /// (`Space` or `Enter` toggles the cost popup's checkbox); otherwise
-    /// `keys:toggle-context-sidebar` (`F2`) opens the breakdown when the row
-    /// shows `N% ctx` (the post-record viewer keeps its bare keys,
-    /// `specs/ah-agent-record.md` §6.0.5). Returns whether the key was taken.
+    /// (`Space` or `Enter` toggles the cost popup's checkbox); otherwise no
+    /// key is taken. The popups open from the row's segments only: the
+    /// context breakdown's key is the live recorder's leader follower `c`, and
+    /// `F2` is the Agent Activity view's context sidebar, not a key of this
+    /// viewer (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3). Returns
+    /// whether the key was taken.
     pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
+        if self.widgets.popup_open() {
+            if key.code == KeyCode::Esc {
+                self.widgets.close_popup();
+            }
+            return true;
+        }
         if self.popup || self.cost_popup {
             match key.code {
                 KeyCode::Esc => self.close(),
                 KeyCode::Char(' ') | KeyCode::Enter if self.cost_popup => self.toggle_real_cost(),
                 _ => {}
             }
-            return true;
-        }
-        let opens = Settings::default().keymap().matches(
-            crate::settings::KeyboardOperation::ToggleContextSidebar,
-            key,
-        );
-        if opens && self.usage.attached() {
-            self.popup = true;
             return true;
         }
         false
@@ -583,7 +645,8 @@ impl ViewerEventLoop {
 
     /// [`Self::set_session_usage`] showing the cost figure and rate window
     /// `settings` configure (`tui.status-bar.cost`,
-    /// `tui.status-bar.cost-rate-window`).
+    /// `tui.status-bar.cost-rate-window`), with the status-row gutter they
+    /// configure (`tui.status-bar.gutter`, see [`ViewerContextBreakdown`]).
     pub fn set_session_usage_with_settings(
         &mut self,
         usage: crate::view_model::context_breakdown::SessionUsage,
