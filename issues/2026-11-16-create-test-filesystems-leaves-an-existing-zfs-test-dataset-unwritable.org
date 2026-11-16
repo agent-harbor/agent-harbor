@@ -1,4 +1,4 @@
-#+TITLE: create-test-filesystems leaves an existing ZFS test dataset unwritable
+#+TITLE: create-test-filesystems can leave the ZFS test dataset shadowed by its parent, and unwritable
 * Issue
   :PROPERTIES:
   :status: open
@@ -25,16 +25,38 @@
   dataset was just created or the delegation was repaired. An existing
   dataset with a complete delegation is never checked for writability.
 
+  After a one-off =chown= of =/zfs_root/AH_test_zfs/test_dataset= the tests
+  got further and showed the deeper fault: =/proc/self/mountinfo= lists
+  =zfs_root/AH_test_zfs/test_dataset= (mount 2576) and then its parent
+  =zfs_root/AH_test_zfs= (mount 2823) on =/zfs_root/AH_test_zfs=, so the
+  parent is mounted *on top of* the child. The path the tests use is a plain
+  directory of the parent dataset: the chown changed that directory, the
+  test dataset reports =written 0=, =.zfs/snapshot= does not exist at the
+  path, and the daemon's snapshots and clones of the real dataset are empty.
+  =e2e_wa3_two_subsets_from_one_baseline= and
+  =e2e_wa3_fallback_without_cow_reports_slower_path= then fail canonicalizing
+  =<clone>/.tmpXXXX/workspace= ("No such file or directory"), and each failed
+  run leaves a mounted clone under =/tmp/ah-zfs-clones/= and its snapshot.
+  The setup's "fix missing mountpoint" path sets the parent's mountpoint
+  after the child's and mounts the child (=ah_mount_native_test_dataset=)
+  without checking the parent is mounted first, which is one way to reach
+  this order.
+
 * Expected
 
-  After =just create-test-filesystems= reports success, the invoking user can
-  create a directory on the ZFS test dataset. The setup checks that (for
-  example =test -w= on the mountpoint as the user) and repairs the ownership
-  of the dataset root when it is not writable, or fails naming the command
-  to run; it does not report a ready filesystem the tests cannot use.
-  Test-Filesystem.md states this alongside the delegation paragraph.
+  After =just create-test-filesystems= reports success, the path the tests
+  use is the test dataset itself (its mount is the topmost at that path,
+  e.g. =.zfs/snapshot= resolves there, or =findmnt -T= names the dataset)
+  and the invoking user can create a directory in it. The setup mounts the
+  parent before the child, verifies both facts, repairs what it can (remount
+  in order, ownership of the dataset root) and otherwise fails naming the
+  command to run; it never reports a ready filesystem the tests cannot use.
+  A real-ZFS test helper could make the same check and fail with that reason
+  instead of a later canonicalize error. Test-Filesystem.md states this
+  alongside the delegation paragraph.
 
 * Workaround on the host
 
-  A one-off =sudo chown zahary:users /zfs_root/AH_test_zfs/test_dataset=
-  (not recursive), asked of the operator on 2026-11-16.
+  Asked of the operator on 2026-11-16: destroy the leaked =ah_wa3= clones
+  and snapshots, =zfs umount= the child then the parent, =zfs mount= the
+  parent then the child, then =chown= the child's root to the test user.
