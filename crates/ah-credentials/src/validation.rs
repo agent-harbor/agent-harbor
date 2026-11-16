@@ -131,6 +131,16 @@ pub fn validate_no_conflicts(account: &Account, registry: &AccountRegistry) -> R
     Ok(())
 }
 
+/// Whether [`cleanup_stale_metadata`] drops `account` from a loaded
+/// registry: an account in `error` status not used for more than 90 days.
+/// A writer that edits `accounts.toml` without loading it through
+/// `storage::load_registry` uses this to treat such an account as absent,
+/// as every reader does.
+pub fn is_stale_account(account: &crate::types::Account) -> bool {
+    account.status == crate::types::AccountStatus::Error
+        && (chrono::Utc::now() - account.last_used).num_days() > 90
+}
+
 /// Clean up stale metadata in the registry
 /// This function identifies and removes accounts that may have become stale
 /// based on various heuristics
@@ -140,14 +150,9 @@ pub fn cleanup_stale_metadata(registry: &mut AccountRegistry) -> Vec<String> {
 
     // Find accounts to remove
     for (index, account) in registry.accounts.iter().enumerate() {
-        // Remove accounts that have been inactive for more than 90 days
-        // and have error status
-        if account.status == crate::types::AccountStatus::Error {
-            let days_since_used = (chrono::Utc::now() - account.last_used).num_days();
-            if days_since_used > 90 {
-                to_remove.push(index);
-                removed_accounts.push(account.name.clone());
-            }
+        if is_stale_account(account) {
+            to_remove.push(index);
+            removed_accounts.push(account.name.clone());
         }
     }
 

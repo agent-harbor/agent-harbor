@@ -19,6 +19,16 @@ and the reply text is all that is kept.
 
 Blocks: nothing; (a) is built unless you choose (b).
 
+**Answered (the operator, 2026-11-16): neither.** "We should definitely be able
+to show the manager session as a regular session (ACP or not, each session
+produces AHR events, it just lacks native TUI recordings; it can be displayed
+with our session viewer TUI and our session viewer WebUI, the task details
+page). The manager forks can be expressed as regular forked sub-agents,
+something that arises naturally in normal agentic sessions, for which we should
+have suitable UI." Recorded in `specs/Manager-Agent.md` § "The long-lived ACP
+agent host", "The Manager session and its forks are sessions"; the missing UI
+is milestone M14.
+
 ## Q2. How does `manager.agent` name an ACP agent?
 
 Today `manager.agent = "acp"` is refused at install ("names no ACP command").
@@ -29,6 +39,10 @@ Today `manager.agent = "acp"` is refused at install ("names no ACP command").
 - (b) Take the command from the `default-agents` entry that names an ACP agent.
 
 Blocks: the install of either agent (the host itself can be built and tested).
+
+**Answered (agent-upgrades, 2026-11-16): (a).** `manager.acp-command` /
+`AH_MANAGER_ACP_COMMAND`, read when `manager.agent` is `acp`, wired as
+`manager.account` is; in `specs/Configuration.md` and `specs/Manager-Agent.md`.
 
 ## Q3. Who builds the proxy side, and when?
 
@@ -52,6 +66,11 @@ Two proxy pieces are needed and neither exists in production:
 
 Blocks: production use of both agents.
 
+**Answered (agent-upgrades, 2026-11-16).** proxy-acp-feed (on nixos-ci-bare-002)
+builds both pieces: rule 4 in production, and one capture wrapper serving a
+baseline and its forks by session id. The host is built against the mocks
+meanwhile, and the interface is agreed through agent-upgrades.
+
 ## Q4. May the server launch the agent process outside task admission?
 
 The host starts the agent under the capture wrapper itself, in the Manager's
@@ -66,3 +85,8 @@ The credential projection for `--account` lives in ah-cli today
   server spawn the wrapper directly.
 
 Blocks: the process start (the ACP side is built first, against the mocks).
+
+**Answered (agent-upgrades, 2026-11-16): (a).** The server runs `ah agent start`
+in a new long-lived ACP mode: one launch path, with its account projection,
+capture wrapper and refusals. Recorded in `specs/Manager-Agent.md` § "The
+long-lived ACP agent host", "Start".
