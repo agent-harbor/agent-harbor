@@ -92,6 +92,11 @@
       summary: The pending item "Capture sessions without a maximum age" is removed because it is implemented, and §4 names the code (=CaptureSessionLimits::max_age=, =is_expired=, the optional =--capture-session-max-age=). No specified behaviour changes; §3.2 and LLM-Request-Capture.md § Capture-session bounds already state it (CSA1).
       commits: 74012f8071
       approval: editorial
+    - spec: specs/Identity-Lifetimes.md, specs/LLM-Request-Capture.md
+      sections: Identity-Lifetimes 3.2 (the capture-session row); LLM-Request-Capture § Capture-session bounds
+      summary: The history clauses "until then 7 days by default" and "Until 2026-11-14 it was seven days by default" are removed now that the code has no default age; the 2026-11-14 arch incident stays as the evidence for the decision. No specified behaviour changes.
+      commits: this commit (docs(specs): drop the seven-day history from capture-session bounds)
+      approval: editorial
 
 *** Implementation Details
     - =CaptureSessionLimits::max_age= is =Option<Duration>=; =Default= sets =None=, and
