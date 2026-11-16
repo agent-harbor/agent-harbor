@@ -29,6 +29,7 @@
 use acp_client_runs_scenario::{
     RestTaskHarnessBuilder,
     test_harness::{TestEvent, TestHarness, TestState},
+    workspace_binaries::resolve_or_build_binary,
 };
 use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{ListSessionFilesQuery, SessionFileDiffQuery};
@@ -390,6 +391,18 @@ async fn e2e_codetracer_m7_worktree_scenario_runs_ct_agent_evidence_command() ->
         "proc featureValue*(): int =\n  1\n",
         "source repo file should stay unchanged under git_worktree isolation"
     );
+    // The scenario scripts the evidence line as stdout, so the assertions on
+    // events and history above hold even when no command runs. The worktree
+    // is what only a real run changes.
+    assert_eq!(
+        fs::read_to_string(worktree.join("src/feature.nim"))?,
+        "proc featureValue*(): int =\n  42\n",
+        "the edit-and-test runCmd must run in the session's worktree"
+    );
+    assert!(
+        worktree.join(".codetracer/agent-evidence-argv.txt").exists(),
+        "the ct agent evidence runCmd must run in the session's worktree"
+    );
 
     let session_id = harness.session_id().context("session id should be available")?.to_string();
     let client = harness.rest_client().context("REST client should be available")?.clone();
@@ -400,6 +413,191 @@ async fn e2e_codetracer_m7_worktree_scenario_runs_ct_agent_evidence_command() ->
     );
 
     harness.cleanup().await?;
+    Ok(())
+}
+
+/// The REST server `codetracer_m7_rest_server` runs for CodeTracer's GUI
+/// scenarios (`RealAgentDependencies`: the server is the ACP client of the
+/// mock agent it spawns) executes a scenario `runCmd` for real in the
+/// session's git worktree, and keeps the command's output in the session
+/// history.
+///
+/// The test drives the same dependencies the binary wires up, through the
+/// same REST request CodeTracer sends, with a fixture whose command is spelled
+/// `command:` and has no scripted stdout. Before the fix the bridge advertised
+/// no terminal capability and answered `terminal/create` as an unknown method,
+/// and mock-agent read only `cmd:`, so the command never ran: the worktree kept
+/// `featureValue` at 1 and no output reached the history. The command sleeps
+/// long enough for the agent's `terminal/output` polls to reach request id 3,
+/// which the bridge used to mistake for the response to its `session/prompt`,
+/// leaving the session running forever.
+///
+/// @tag codetracer
+/// @tag e2e
+/// @tag integration
+/// @tag rest
+/// @tag git_worktree
+/// @spec specs/Scenario-Format.md
+/// @spec specs/REST-Service/API.md
+/// @spec specs/Workspaces.md
+#[tokio::test]
+async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Result<()> {
+    use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use ah_rest_api_contract::{
+        CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    };
+    use ah_rest_client::{RestClient, auth::AuthConfig};
+    use ah_rest_server::{Server, config::ServerConfig, mock_dependencies::RealAgentDependencies};
+
+    init_tracing();
+    skip_if_binary_unavailable!("git", "CodeTracer M7 real-agent E2E requires git worktrees");
+    let mock_agent = resolve_or_build_binary("mock-agent")?;
+    // `ah branch create` provisions the worktree; `ah_full_path` finds the
+    // workspace build next to this test's `deps/` directory.
+    resolve_or_build_binary("ah")?;
+
+    let temp = TempDir::new().context("create temp repo")?;
+    let repo = temp.path().join("repo");
+    let head = seed_git_repo_for_m7(&repo)?;
+    let scenario = scenarios_dir().join("e2e").join("codetracer_m7_real_agent_runcmd.yaml");
+
+    // The dependencies `codetracer_m7_rest_server` builds.
+    let server_dir = TempDir::new().context("create server working dir")?;
+    let mut config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
+        enable_cors: true,
+        ..Default::default()
+    };
+    config.database_path = ":memory:".to_string();
+    let deps = RealAgentDependencies::new(config.clone(), server_dir.path().to_path_buf()).await?;
+    let server = Server::with_state(config, deps.into_state()).await?;
+    let bound = server.bind().await?;
+    let base_url = format!("http://{}", bound.local_addr());
+    let server_task = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let client = RestClient::from_url(&base_url, AuthConfig::default())?;
+    let request = CreateTaskRequest {
+        execution_profile: None,
+        budget: None,
+        org_id: None,
+        project_id: None,
+        prompt: "Make featureValue return 42.".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::Git,
+            url: Some(url::Url::parse(&format!("file://{}", repo.display()))?),
+            branch: Some("main".to_string()),
+            commit: Some(head),
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(repo.to_string_lossy().to_string()),
+        working_copy_mode: Some("git_worktree".to_string()),
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Acp,
+                version: "test".to_string(),
+            },
+            model: "test-model".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("CodeTracer M7 mock agent".to_string()),
+            // As CodeTracer launches it: no `ah show-sandbox-execution`
+            // follower, so the bridge runs the command itself.
+            acp_stdio_launch_command: Some(AcpLaunchCommand {
+                binary: mock_agent,
+                args: vec![
+                    "--disable-follower".to_string(),
+                    "--scenario".to_string(),
+                    scenario.to_string_lossy().to_string(),
+                ],
+            }),
+            tier: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: vec![],
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+        origin: None,
+        sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
+    };
+    let response = client.create_task(&request).await?;
+    let session_id = response.session_ids.first().context("task returned no session")?.clone();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let session = loop {
+        let session = client.get_session(&session_id).await?;
+        if session.status.is_terminal() {
+            break session;
+        }
+        if tokio::time::Instant::now() > deadline {
+            bail!(
+                "session {session_id} did not finish; last status {:?}",
+                session.status
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let worktree = PathBuf::from(&session.workspace.mount_path);
+    let history = client.get_session_events_history(&session_id, Some(200)).await?;
+    let history_text = decoded_history_text(&history).join("\n");
+
+    let feature = fs::read_to_string(worktree.join("src/feature.nim"));
+    let source = fs::read_to_string(repo.join("src/feature.nim"))?;
+
+    let _ = Command::new("git")
+        .args(["worktree", "remove", "--force"])
+        .arg(&worktree)
+        .current_dir(&repo)
+        .reliable_output();
+    server_task.abort();
+
+    assert_eq!(
+        session.status,
+        ah_rest_api_contract::SessionStatus::Completed,
+        "the session must complete once the agent answers session/prompt"
+    );
+    assert_ne!(
+        worktree, repo,
+        "the session must run in an isolated git worktree"
+    );
+    assert_eq!(
+        feature.with_context(|| format!("read {}/src/feature.nim", worktree.display()))?,
+        "proc featureValue*(): int =\n  42\n",
+        "the runCmd must run in the session's git worktree (status {:?})",
+        session.status
+    );
+    assert_eq!(
+        source, "proc featureValue*(): int =\n  1\n",
+        "the source repository must stay unchanged under git_worktree isolation"
+    );
+    assert!(
+        history_text.contains("feature value computed 42"),
+        "the command's real output must reach the session history; history={history:#}"
+    );
     Ok(())
 }
 

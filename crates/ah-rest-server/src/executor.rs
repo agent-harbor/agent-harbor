@@ -1210,7 +1210,12 @@ fn manager_feed_cli_args(
     if resumes_branch {
         anyhow::bail!("settings.managerFeed cannot be combined with a branch resume");
     }
-    Ok(launch.cli_args())
+    // The proxy's feed stage, in the launcher's own options, then the Claude
+    // Code arguments after the `--`.
+    let spec = launch.to_feed_spec()?;
+    let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
+    args.extend(launch.cli_args());
+    Ok(args)
 }
 
 /// The largest prompt the executor passes as an argv element. Linux refuses a
@@ -4364,6 +4369,22 @@ impl TaskExecutor {
         extra_cli_args.extend(account_choice_cli_args(&session.session).with_context(|| {
             format!("refusing to relaunch session {session_id} other than as its task declared")
         })?);
+        // A baseline conversation's session is never relaunched: this relaunch
+        // is a plain native `--resume` with no `--manager-feed`, so the proxy
+        // would run no feed stage and the journal's feed turns would reach the
+        // model. The Manager host starts a new process of the conversation
+        // through a new launch instead.
+        if ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(
+            &session.session.agent.settings,
+        )
+        .with_context(|| format!("refusing to relaunch session {session_id}"))?
+        .is_some()
+        {
+            anyhow::bail!(
+                "refusing to relaunch session {session_id}: it carries settings.managerFeed, \
+                 and a relaunch would run its baseline conversation without the feed stage"
+            );
+        }
         // The task's Extensions reach the relaunched agent as on its first
         // launch: their MCP configuration is rebuilt from the request stored with
         // the session (`stored_task_extras_request`), because the file the first

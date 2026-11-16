@@ -65,7 +65,7 @@
     the always-on offer disabled with "Say the name five times first" when the
     say-it check failed or was skipped (MN-Q5), and a name given with
     =ah onboard --manager-name= counts as skipped (User-Onboarding.md's
-    reading of MN-Q15, awaiting the operator's review). That reason is not
+    reading of MN-Q15, approved 2026-11-15 by Zahary Karadjov). That reason is not
     a =ModeUnavailable= variant, so =detect_modes()= and the tray cannot
     report it as the enum stands.
   - Using =Unmanaged= for "the probe failed" makes a transient failure read as

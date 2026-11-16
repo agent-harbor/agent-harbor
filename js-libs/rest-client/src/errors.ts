@@ -7,6 +7,12 @@
  * Provides structured error handling for API operations.
  */
 
+import type {
+  ContextBodyUnavailableReason,
+  ContextBreakdownErrorCode,
+  ContextBreakdownRefusal,
+} from './types.js';
+
 // =============================================================================
 // API Error Types
 // =============================================================================
@@ -28,6 +34,32 @@ export interface ApiError {
   detail: string;
   /** Field-specific validation errors */
   errors?: Record<string, string[]>;
+}
+
+/**
+ * The context-breakdown refusal an error carries (REST-Service/API.md
+ * § Context Breakdown, Errors): the HTTP status and, where the Problem+JSON
+ * body has them, the `code` and its own fields (`reason` of a `410`,
+ * `latestRequestId` of a `409`, `retryAfterSeconds` of a `429`). An error that
+ * is not an `ApiClientError` (the request never got an answer) is status `0`.
+ */
+export function readContextBreakdownRefusal(error: unknown): ContextBreakdownRefusal {
+  if (!(error instanceof ApiClientError)) return { status: 0 };
+  // The body is parsed JSON, so its extra members are present at run time even
+  // though `ApiError` does not name them; each is checked before it is trusted.
+  const body = (error.apiError ?? {}) as unknown as Record<string, unknown>;
+  const text = (key: string): string | undefined =>
+    typeof body[key] === 'string' && body[key] !== '' ? (body[key] as string) : undefined;
+  const refusal: ContextBreakdownRefusal = { status: error.status };
+  const code = text('code');
+  if (code !== undefined) refusal.code = code as ContextBreakdownErrorCode;
+  const reason = text('reason');
+  if (reason !== undefined) refusal.reason = reason as ContextBodyUnavailableReason;
+  const latest = text('latestRequestId');
+  if (latest !== undefined) refusal.latestRequestId = latest;
+  const retry = body['retryAfterSeconds'];
+  if (typeof retry === 'number' && Number.isFinite(retry)) refusal.retryAfterSeconds = retry;
+  return refusal;
 }
 
 /** How much of a non-JSON body is quoted back in the error detail. */

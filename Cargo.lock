@@ -2076,6 +2076,7 @@ dependencies = [
  "ah-domain-types",
  "ah-local-db",
  "ah-process-output",
+ "ah-rest-api-contract",
  "ah-subscriptions",
  "ah-vault-crypto",
  "anyhow",

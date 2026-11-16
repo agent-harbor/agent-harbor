@@ -42,7 +42,7 @@ use crate::admission::TaskLaunchOrigin;
 use crate::config::DeploymentMode;
 use crate::evaluation_scheduler::ManagerEvaluationSetup;
 use crate::manager_session::{
-    EVALUATION_ROLE, MANAGER_ROLE_LABEL, ManagerMechanisms, ManagerSessionHost,
+    EVALUATION_ROLE, FEED_ROLE, MANAGER_ROLE_LABEL, ManagerMechanisms, ManagerSessionHost,
     SessionSpawnManagerLlm,
 };
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
@@ -159,20 +159,79 @@ impl FreshSpawnHost {
         })
     }
 
-    /// The task request of one spawn.
-    fn request(&self, spawn: &ManagerSpawn) -> serde_json::Value {
+    /// The task request of one Manager session: `prompt` for the Manager's
+    /// agent and model, labelled with its Manager `role`, with `settings` on
+    /// its agent entry when there are any.
+    fn request(
+        &self,
+        prompt: String,
+        role: &str,
+        settings: serde_json::Map<String, serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut agent = serde_json::json!({
+            "agent": { "software": self.choice.agent },
+            "model": self.choice.model.clone().unwrap_or_default(),
+        });
+        if !settings.is_empty() {
+            agent["settings"] = serde_json::Value::Object(settings);
+        }
         serde_json::json!({
-            "prompt": spawn.prompt(),
+            "prompt": prompt,
             "repo": { "mode": "none" },
             "runtime": { "type": "local" },
             "output": { "format": "text", "flavor": "native" },
-            "agents": [{
-                "agent": { "software": self.choice.agent },
-                "model": self.choice.model.clone().unwrap_or_default(),
-            }],
-            "labels": { MANAGER_ROLE_LABEL: EVALUATION_ROLE },
+            "agents": [agent],
+            "labels": { MANAGER_ROLE_LABEL: role },
             "workspace_path": self.workdir,
             "working_copy_mode": "in_place",
+        })
+    }
+
+    /// Launch one Manager session as an ordinary task, under the launch
+    /// caller `manager`, in the fixed directory: `prompt` for the Manager's
+    /// agent and model, labelled with its Manager `role`, with `settings` on
+    /// its agent entry. Returns its session id. The directory is checked
+    /// again first: a repository made since the start (the Manager's own
+    /// agent may run `git init` here) would change the prefix from this
+    /// launch on.
+    pub(crate) async fn launch(
+        &self,
+        prompt: String,
+        role: &str,
+        settings: serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<String> {
+        refuse_inside_repository(Path::new(&self.workdir))?;
+        let tenant = Self::tenant()?;
+        // The Manager acts for the organization, as a schedule does: on a
+        // single-user deployment, the only one it is installed on, as its
+        // local owner.
+        let principal = AuthenticatedTenantPrincipal {
+            user_id: None,
+            role: Some("owner".to_string()),
+        };
+        let team = TeamContext::new(tenant.clone(), None);
+        let body = serde_json::to_vec(&self.request(prompt, role, settings))?;
+        let origin = TaskLaunchOrigin {
+            caller: LaunchCaller {
+                kind: LaunchCallerKind::Manager,
+                reference: Some(role.to_string()),
+            },
+            idempotency_key: None,
+            schedule_timeout_secs: None,
+            binding: None,
+        };
+        let (_, response) = crate::handlers::tasks::create_task_from_body(
+            self.state.clone(),
+            tenant,
+            team,
+            principal,
+            &body,
+            origin,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("the Manager's session was not launched: {error}"))?;
+        response.session_ids.into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!("the Manager's task {} has no session", response.task_id)
         })
     }
 
@@ -202,8 +261,9 @@ impl FreshSpawnHost {
     }
 
     /// The Manager sessions an earlier run left running: every session
-    /// labelled as an evaluation that has not ended.
-    async fn leftover_sessions(&self) -> anyhow::Result<Vec<String>> {
+    /// labelled as an evaluation, or as a proxy-fed baseline's start or
+    /// feed, that has not ended.
+    pub(crate) async fn leftover_sessions(&self) -> anyhow::Result<Vec<String>> {
         let all = FilterQuery {
             per_page: Some(0),
             ..FilterQuery::default()
@@ -215,9 +275,10 @@ impl FreshSpawnHost {
             .await?
             .into_iter()
             .filter(|session| {
-                session.task.labels.get(MANAGER_ROLE_LABEL).map(String::as_str)
-                    == Some(EVALUATION_ROLE)
-                    && !session.status.is_terminal()
+                matches!(
+                    session.task.labels.get(MANAGER_ROLE_LABEL).map(String::as_str),
+                    Some(EVALUATION_ROLE | FEED_ROLE)
+                ) && !session.status.is_terminal()
             })
             .map(|session| session.id)
             .collect())
@@ -227,42 +288,7 @@ impl FreshSpawnHost {
 #[async_trait]
 impl ManagerSessionHost for FreshSpawnHost {
     async fn spawn(&self, spawn: &ManagerSpawn) -> anyhow::Result<String> {
-        // Checked again for every spawn: a repository made since the start
-        // (the Manager's own agent may run `git init` here) would change the
-        // prefix from this spawn on.
-        refuse_inside_repository(Path::new(&self.workdir))?;
-        let tenant = Self::tenant()?;
-        // The Manager acts for the organization, as a schedule does: on a
-        // single-user deployment, the only one it is installed on, as its
-        // local owner.
-        let principal = AuthenticatedTenantPrincipal {
-            user_id: None,
-            role: Some("owner".to_string()),
-        };
-        let team = TeamContext::new(tenant.clone(), None);
-        let body = serde_json::to_vec(&self.request(spawn))?;
-        let origin = TaskLaunchOrigin {
-            caller: LaunchCaller {
-                kind: LaunchCallerKind::Manager,
-                reference: Some(EVALUATION_ROLE.to_string()),
-            },
-            idempotency_key: None,
-            schedule_timeout_secs: None,
-            binding: None,
-        };
-        let (_, response) = crate::handlers::tasks::create_task_from_body(
-            self.state.clone(),
-            tenant,
-            team,
-            principal,
-            &body,
-            origin,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("the Manager's session was not launched: {error}"))?;
-        response.session_ids.into_iter().next().ok_or_else(|| {
-            anyhow::anyhow!("the Manager's task {} has no session", response.task_id)
-        })
+        self.launch(spawn.prompt(), EVALUATION_ROLE, serde_json::Map::new()).await
     }
 
     /// Cancel the session's task, retrying a failed cancel: a session left
@@ -309,6 +335,18 @@ impl ManagerSessionHost for FreshSpawnHost {
     fn now_ms(&self) -> u64 {
         let now = self.state.cache_warmth.clock().now();
         u64::try_from(now.timestamp_millis()).unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl crate::manager_proxy_fed::ManagerLauncher for FreshSpawnHost {
+    async fn launch(
+        &self,
+        prompt: String,
+        role: &str,
+        settings: serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<String> {
+        FreshSpawnHost::launch(self, prompt, role, settings).await
     }
 }
 
