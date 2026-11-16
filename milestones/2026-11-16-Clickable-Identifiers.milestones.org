@@ -2,12 +2,12 @@
 
 * Document
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :manager: @clk-mgr
 :last_updated: 2026-11-16
-:current_milestone: CLK1
+:current_milestone: CLK2
 :executive_summary: Every unique Agent Harbor identifier (file paths, milestone and issue IDs, authoritative requirement IDs, git commits in long and short form, session IDs) becomes a visibly marked, clickable link in the terminal SessionViewer (native-TUI view and Agent Activity view) and the WebUI (activity timeline and xterm.js terminal), through one registry with constant-time lookup and one annotation stage in the recorder, with per-kind open commands in the TUI and one shared split routine for every view opened beside the session.
-:next_steps: CLK1 checks the spec's design against measurements and the existing WebUI terminal links, and fixes the spec where they disagree. Nothing else has started.
+:next_steps: CLK1 is completed: the spec's design sections are revised against measurements, the existing WebUI terminal links and the SSZ wire rules, and the CLK-AREQ5 soft budget (1 ms per full screen) is recorded. Next is CLK2: the registry sources, the annotation stage with its miss table, the IdentifierSpans session-event variant beside the unchanged LinkSpans, and the file kind on top of them. Open requirement questions for the developer: the split layout when the viewer's pane does not fill its window (CLK-AREQ8), the miss table's bound (CLK-AREQ1), and the placement of file spans in recordings made before CLK2 (CLK-AREQ6).
 :END:
 
 * Introduction
@@ -67,7 +67,7 @@
 
 ** CLK1: Check the design against measurements and the existing work
 :PROPERTIES:
-:status: planned
+:status: completed
 :complexity: large
 :depends_on:
 :END:
@@ -76,35 +76,35 @@ Serves =CLK-AREQ5=, =CLK-AREQ6=, =CLK-AREQ9=. This milestone changes no product 
 the design the spec states against measurements and against what is already on =agents=, and fixes the spec where they disagree.
 
 *** Deliverables
-- [ ] Read what is on =agents= and not on =dev=: =specs/WebUI-Terminal-Links.md=, =specs/Session-Handles.md=,
+- [X] Read what is on =agents= and not on =dev=: =specs/WebUI-Terminal-Links.md=, =specs/Session-Handles.md=,
   =specs/Session-Viewer-Status-Bar.md=, =specs/Terminal-Multiplexers/tmux.md= and their milestones.
   List the behavior of the existing WebUI terminal links to preserve (TLINK-AREQ3 to TLINK-AREQ9:
   what a click does, hover text, the keyboard link list, read-only viewers, wrapped lines, wide
   characters and the alternate screen, the byte stream left untouched, handles) and how each is
   re-based on the stage's spans; reconcile the tmux backend's split behavior with CLK-AREQ8.
-- [ ] Decide where the one filter sits (open question 1). Measure, on the current recorder, the
+- [X] Decide where the one filter sits (open question 1). Measure, on the current recorder, the
   cost of annotating the changed rows of the vt100 grid after each PTY chunk, and the cost of
   annotating event text, against a registry of realistic size (a workspace file index of
   100 000 paths, 10 000 milestone, issue and requirement identifiers, 1 000 000 commits, 10 000
   sessions). Record numbers in the spec.
-- [ ] Choose the registry's data structures by measurement (hash set of normalized tokens for
+- [X] Choose the registry's data structures by measurement (hash set of normalized tokens for
   exact kinds, a sorted or prefix structure for abbreviated commits) and show lookup cost does not
   grow with registry size across at least four orders of magnitude (the benchmark of CLK-AREQ5).
   Set the soft budget for scanning a full screen from the measurements, and record it in
   CLK-AREQ5 with the measurement (the guide's soft-areq rule: the developer is notified).
-- [ ] Specify the registry's sources and how each keeps it current (workspace file index,
+- [X] Specify the registry's sources and how each keeps it current (workspace file index,
   milestone and issue files, spec headings for requirement identifiers, the repository's
   commits, the session store through the broker), including what happens when a source changes
   while a session is running.
-- [ ] Settle the viewer wrap divergence (xterm.js wrapping differently from the recorder's grid):
+- [X] Settle the viewer wrap divergence (xterm.js wrapping differently from the recorder's grid):
   how marks are keyed so every viewer places them at the right cells.
-- [ ] Settle kind-specific ambiguity (bare milestone IDs repeat across files; short hash
+- [X] Settle kind-specific ambiguity (bare milestone IDs repeat across files; short hash
   prefixes; the minimum length of a short hash that is recognized) and the session identifier
   format and source (open questions 2 and 3).
-- [ ] Decide where the shared style table lives so Rust and TypeScript read one source (open
+- [X] Decide where the shared style table lives so Rust and TypeScript read one source (open
   question 4), and the order in which existing split consumers move to the shared routine (open
   question 5).
-- [ ] Revise the spec's Architecture, Opening and Split routine sections wherever the measurements or
+- [X] Revise the spec's Architecture, Opening and Split routine sections wherever the measurements or
   the reading above show the stated design to be wrong or incomplete, each design element keeping its
   =Serves: CLK-AREQ<n>= line, and report every change with its file and section. Requirements stay
   untouched.
@@ -112,16 +112,16 @@ the design the spec states against measurements and against what is already on =
 *** Verification
 - test_name: bench_registry_lookup_is_independent_of_registry_size
   description: Benchmark that holds the scanned screen fixed and grows the registry from 1 000 to 10 000 000 entries; lookup time per token stays flat within the measured noise.
-  status: pending
+  status: passing
   file: crates/ah-identifiers/benches/registry_lookup.rs
   negative_control: The same benchmark run against a linear scan of the registry shows time growing with size, proving the benchmark can fail.
 - test_name: bench_annotate_full_screen_within_budget
   description: Annotating a full 200x60 screen of realistic agent output against the full-size registry stays within the soft budget recorded in CLK-AREQ5.
-  status: pending
+  status: passing
   file: crates/ah-identifiers/benches/annotate_screen.rs
 - test_name: test_spec_design_sections_serve_requirements
   description: Every design section of Clickable-Identifiers.md carries a Serves line naming existing CLK-AREQ ids, and no CLK-AREQ is left without a design element (spec lint).
-  status: pending
+  status: passing
   file: crates/ah-cli/tests/spec_areq_coverage.rs
 
 *** Key Source Files
