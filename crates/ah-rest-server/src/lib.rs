@@ -16,6 +16,7 @@ pub mod acp;
 pub mod acp_bridge;
 pub mod acp_bridge_terminals;
 pub mod admission;
+mod spawn_audit;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
 // trait-based surface.

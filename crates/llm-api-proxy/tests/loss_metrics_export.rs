@@ -3,7 +3,8 @@
 
 //! The unspent-limits-loss series on the proxy's exporter (milestone LSM2 of
 //! `milestones/2026-11-15-Loss-Metrics.milestones.org`; LOSS-T-6, LOSS-INV3 of
-//! `specs/Loss-Metrics.md`).
+//! `specs/Loss-Metrics.md`) and the at-risk gauges (milestone LSM3; LOSS-T-7,
+//! LOSS-T-8).
 //!
 //! The test drives the **real** exporter code: `LossFeed` computes the totals
 //! with the real detector of `ah_credentials::unspent_loss`, and
@@ -25,7 +26,9 @@
 //!   is made by live `403` traffic, which `remote_org_refusal_recheck.rs`
 //!   already covers end to end. Here it supplies the fault span that makes a
 //!   window `unreachable` while no standing source exists.
-//! - **The clock** is the `now_ms` the feed is given.
+//! - **The clock** is the `now_ms` the feed is given, and the
+//!   `generated_at_ms` of the rendered status: the at-risk test moves both
+//!   through fixed instants around the fixture's reset.
 //!
 //! Every account name and value here is synthetic.
 
@@ -40,7 +43,9 @@ use ah_credentials::unspent_loss::{LimitHistorySource, MAX_SERIES};
 use ah_rest_api_contract::AccountLimitHistory;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use llm_api_proxy::remote::loss_metrics::{LossFeed, LossInputs, LossStatus, REFRESH_INTERVAL_MS};
+use llm_api_proxy::remote::loss_metrics::{
+    AT_RISK_PROMQL_24H, LossFeed, LossInputs, LossStatus, REFRESH_INTERVAL_MS,
+};
 use llm_api_proxy::remote::observability::{
     AccountStatus, CaStatus, RemoteStatus, SessionsStatus, SwitchingStatus, TrafficStatus,
     WindowStatus, render_metrics,
@@ -246,11 +251,16 @@ fn exposition(loss: LossStatus, accounts: Vec<AccountStatus>, now_ms: i64) -> St
     })
 }
 
-/// One sample line of the two families: `(family, labels, value)`.
+/// One sample line of the two ULL families: `(family, labels, value)`.
 fn samples(text: &str) -> Vec<(String, BTreeMap<String, String>, f64)> {
+    samples_of(text, &ULL_FAMILIES)
+}
+
+/// One sample line of `families`: `(family, labels, value)`.
+fn samples_of(text: &str, families: &[&str]) -> Vec<(String, BTreeMap<String, String>, f64)> {
     let mut found = Vec::new();
     for line in text.lines() {
-        let Some(family) = ULL_FAMILIES.iter().find(|family| line.starts_with(*family)) else {
+        let Some(family) = families.iter().find(|family| line.starts_with(*family)) else {
             continue;
         };
         if line.starts_with('#') {
@@ -450,4 +460,250 @@ async fn test_without_a_history_source_the_families_are_described_and_empty() {
         assert!(text.contains(&format!("# TYPE {family} counter")));
     }
     assert!(samples(&text).is_empty());
+}
+
+const UNSPENT: &str = "ah_llm_proxy_account_unspent_ratio";
+const HOURS: &str = "ah_llm_proxy_account_hours_to_reset";
+const HOUR_MS: i64 = 3_600_000;
+
+/// The value of the gauge `family` of `account`'s `window`, if it has a series.
+fn gauge(
+    found: &[(String, BTreeMap<String, String>, f64)],
+    family: &str,
+    account: &str,
+    window: &str,
+) -> Option<f64> {
+    let mut hits = found.iter().filter(|(name, labels, _)| {
+        name == family && labels["account"] == account && labels["window"] == window
+    });
+    let value = hits.next().map(|(_, _, value)| *value);
+    assert!(
+        hits.next().is_none(),
+        "duplicate series of {family} for {account}"
+    );
+    value
+}
+
+/// LOSS-T-7 and LOSS-T-8 (LOSS-AREQ2): the at-risk gauges of the real exporter
+/// over the recorded fixture, on a fake clock moved around the reset.
+///
+/// Fixture (the vacuity guard): `acct-05` (the recorded `acct-loss` history)
+/// has a reading and its window resets at the fixture's reset; `acct-06` has
+/// a reset but no reading; `acct-07` is already past its reset. A scoped
+/// window of `acct-05` and a `per_minute` window of `acct-06` must not export.
+#[tokio::test]
+async fn test_at_risk_gauge_tracks_the_remaining_share() {
+    let fixture: Fixture = serde_json::from_str(FIXTURE).expect("fixture");
+    let reset = fixture.reset_ms;
+    let hub = Arc::new(FixtureHub::new(&fixture));
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub.clone()));
+    let loss_index = (0..33)
+        .find(|index| {
+            hub.templates.keys().nth(index % hub.templates.len()).map(String::as_str)
+                == Some("acct-loss")
+        })
+        .expect("an index that replays the recorded loss history");
+    assert_eq!(
+        loss_index, 5,
+        "the account names below assume the sorted templates"
+    );
+
+    let window = |kind: &str, scope: &str, used: Option<f64>, reset_at: Option<i64>| WindowStatus {
+        window_kind: kind.to_string(),
+        scope: scope.to_string(),
+        status: "ok".to_string(),
+        utilization: used,
+        reset_at_ms: reset_at,
+        observed_at_ms: reset - 10 * HOUR_MS,
+    };
+    let accounts_at = |now_ms: i64| {
+        let mut accounts = fleet(now_ms);
+        accounts[5].windows = vec![
+            window("weekly", "", Some(0.25), Some(reset)),
+            window("weekly", "model-a", Some(0.5), Some(reset)),
+        ];
+        accounts[6].windows = vec![
+            window("weekly", "", None, Some(reset)),
+            window("per_minute", "", Some(0.9), Some(reset)),
+        ];
+        accounts[7].windows = vec![window("weekly", "", Some(0.4), Some(reset - 10 * HOUR_MS))];
+        accounts
+    };
+    // Three scrapes before the reset and two after, each past the feed's
+    // refresh interval so every one recomputes the losses.
+    let scrape = |now_ms: i64| {
+        let feed = &feed;
+        let accounts = accounts_at(now_ms);
+        async move {
+            let loss = feed
+                .collect(&LossInputs {
+                    accounts: &accounts,
+                    health: &[],
+                    now_ms,
+                })
+                .await;
+            exposition(loss, accounts, now_ms)
+        }
+    };
+    let gauges = |text: &str| samples_of(text, &[UNSPENT, HOURS]);
+    let ended_loss = |text: &str, account: &str| -> f64 {
+        samples(text)
+            .iter()
+            .filter(|(family, labels, _)| {
+                family == ULL_FAMILIES[1]
+                    && labels["account"] == account
+                    && labels["window"] == "weekly"
+                    && labels["outcome"] == "loss"
+            })
+            .map(|(_, _, value)| *value)
+            .sum()
+    };
+    let lost = |text: &str, account: &str| -> f64 {
+        samples(text)
+            .iter()
+            .filter(|(family, labels, _)| {
+                family == ULL_FAMILIES[0]
+                    && labels["account"] == account
+                    && labels["window"] == "weekly"
+            })
+            .map(|(_, _, value)| *value)
+            .sum()
+    };
+    let near = |got: Option<f64>, want: f64, what: &str| {
+        let got = got.unwrap_or_else(|| panic!("{what}: no series"));
+        assert!((got - want).abs() < 1e-9, "{what}: {got} != {want}");
+    };
+
+    // Three hours before the reset.
+    let text = scrape(reset - 3 * HOUR_MS).await;
+    for family in [UNSPENT, HOURS] {
+        assert!(
+            text.contains(&format!("# TYPE {family} gauge")),
+            "no TYPE for {family}"
+        );
+        assert!(
+            text.contains(&format!("# HELP {family} ")),
+            "no HELP for {family}"
+        );
+    }
+    let found = gauges(&text);
+    // LOSS-T-7: the gauge is one minus the reading, and has no series without
+    // a reading (LOSS-INV1).
+    near(
+        gauge(&found, UNSPENT, "acct-05", "weekly"),
+        0.75,
+        "unspent of the read window",
+    );
+    assert_eq!(
+        gauge(&found, UNSPENT, "acct-06", "weekly"),
+        None,
+        "a value was invented"
+    );
+    // LOSS-T-8: hours count down from the reset on the fake clock.
+    near(
+        gauge(&found, HOURS, "acct-05", "weekly"),
+        3.0,
+        "hours, 3 h before",
+    );
+    near(
+        gauge(&found, HOURS, "acct-06", "weekly"),
+        3.0,
+        "hours without a reading",
+    );
+    near(
+        gauge(&found, HOURS, "acct-07", "weekly"),
+        0.0,
+        "hours of a window past its reset",
+    );
+    // Vacuity guard and the bounds: the three fixture windows are all there
+    // and nothing but account-wide weekly and 5-hour windows is exported.
+    assert!(gauge(&found, UNSPENT, "acct-07", "weekly").is_some());
+    assert_eq!(gauge(&found, HOURS, "acct-06", "other"), None);
+    for (family, labels, _) in &found {
+        let names: Vec<&str> = labels.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            ["account", "agent", "window"],
+            "labels of {family}: {labels:?}"
+        );
+        assert!(
+            ["weekly", "rolling_5h"].contains(&labels["window"].as_str()),
+            "{labels:?}"
+        );
+    }
+    // 33 accounts of two windows each, minus what has no reading: at most
+    // two series per account-window, inside the 400 of LOSS-INV3 beside the
+    // loss counters (66 account-windows, 132 gauge series).
+    assert!(found.len() <= 2 * 66, "{} gauge series", found.len());
+    assert_eq!(lost(&text, "acct-05"), 0.0, "a loss before the reset");
+    assert_eq!(ended_loss(&text, "acct-05"), 0.0);
+
+    // One hour before: the same reading, two hours less.
+    let text = scrape(reset - HOUR_MS).await;
+    let found = gauges(&text);
+    near(
+        gauge(&found, UNSPENT, "acct-05", "weekly"),
+        0.75,
+        "unspent, 1 h before",
+    );
+    near(
+        gauge(&found, HOURS, "acct-05", "weekly"),
+        1.0,
+        "hours, 1 h before",
+    );
+    assert_eq!(lost(&text, "acct-05"), 0.0, "a loss before the reset");
+
+    // The at-risk expression, evaluated by hand over the scrape (promtool is
+    // not in the dev shell): the windows within 24 h and not yet reset are
+    // acct-05 (reading) and acct-06 (no reading, so nothing to sum).
+    assert!(
+        AT_RISK_PROMQL_24H.contains("hours_to_reset > 0") && AT_RISK_PROMQL_24H.contains("<= 24")
+    );
+    let at_risk: f64 = found
+        .iter()
+        .filter(|(family, labels, _)| {
+            family == UNSPENT
+                && gauge(&found, HOURS, &labels["account"], &labels["window"])
+                    .is_some_and(|hours| hours > 0.0 && hours <= 24.0)
+        })
+        .map(|(_, _, value)| *value)
+        .sum();
+    // acct-05 weekly (0.75); acct-06 has no reading, acct-07 is past its
+    // reset and acct-05/acct-06's scoped and per_minute windows are not
+    // exported; the other 30 accounts reset in 1_000_000 ms (under 24 h) with
+    // two windows each at 0.9 unspent.
+    near(
+        Some(at_risk),
+        0.75 + 30.0 * 2.0 * 0.9,
+        "at-risk share by hand",
+    );
+
+    // After the reset: zero hours, and the loss counter has moved by exactly
+    // the one window (LOSS-T-8).
+    let text = scrape(fixture.now_ms).await;
+    let found = gauges(&text);
+    near(
+        gauge(&found, HOURS, "acct-05", "weekly"),
+        0.0,
+        "hours after the reset",
+    );
+    let loss_once = lost(&text, "acct-05");
+    assert!(
+        loss_once > 0.0,
+        "the window past its reset was not counted as a loss"
+    );
+    assert_eq!(ended_loss(&text, "acct-05"), 1.0, "the window ended once");
+
+    // Later scrapes (a recompute each) count it no second time.
+    for later in [1, 2] {
+        let text = scrape(fixture.now_ms + later * (REFRESH_INTERVAL_MS + 1)).await;
+        near(
+            gauge(&gauges(&text), HOURS, "acct-05", "weekly"),
+            0.0,
+            "hours stay 0",
+        );
+        assert_eq!(lost(&text, "acct-05"), loss_once, "the loss moved again");
+        assert_eq!(ended_loss(&text, "acct-05"), 1.0, "the window ended twice");
+    }
 }

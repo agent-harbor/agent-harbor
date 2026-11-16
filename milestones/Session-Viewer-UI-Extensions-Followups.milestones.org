@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Close the follow-up gaps the landed Session Viewer UI Extensions campaign (M1–M8) surfaced and honestly documented, so the feature set is complete in production: (1) real agent recordings carry fused structured events; (2) the Agent Activity RAN card shows the actual command; (3) WebUI activity-thought text linkifies in production; (4) file paths in the WebUI xterm terminal are clickable.
-  :related_specs: [[file:Session-Viewer-UI-Extensions.milestones.org][Session-Viewer-UI-Extensions.milestones.org]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Click-To-Open-File.md][Click-To-Open-File.md]], [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:Session-Viewer-UI-Extensions.milestones.org][Session-Viewer-UI-Extensions.milestones.org]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]], [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   Each milestone is verifiable end-to-end by automated tests and is executed with
@@ -358,7 +358,7 @@
 * References
   - [[file:Session-Viewer-UI-Extensions.milestones.org][Session-Viewer-UI-Extensions.milestones.org]] — the landed M1–M8 campaign that surfaced these follow-ups
   - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — the recorder event-fusion machinery (FM1)
-  - [[file:../specs/Click-To-Open-File.md][Click-To-Open-File.md]] — resolution + source map + hit-test (FM3, FM4)
+  - [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]] — resolution + source map + hit-test (FM3, FM4)
   - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — testing policy
 
 * Cross-references (other campaigns)

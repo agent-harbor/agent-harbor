@@ -94,6 +94,11 @@ pub mod team_members;
 pub mod team_membership;
 pub mod telemetry_badges;
 pub mod tenant;
+/// The per-test log helper of the integration tests, shared with the unit
+/// tests (`tests/support/test_log.rs`).
+#[cfg(test)]
+#[path = "../tests/support/test_log.rs"]
+mod test_log;
 pub mod vault_storage;
 pub mod vm_lifecycle;
 pub mod webui_sessions;

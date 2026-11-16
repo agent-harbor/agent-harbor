@@ -16,7 +16,7 @@
   # on `claude-code-default-package` (nix/package-sets/tools.nix) refuse a
   # default below it. Not touched by scripts/update-agent-versions.py.
   claude-code-minimum = "2.1.280";
-  claude-code-default = "2.1.312";
+  claude-code-default = "2.1.322";
   claude-code = [
     "2.1.140"
     "2.1.141"
@@ -78,6 +78,7 @@
     "2.1.312"
     "2.1.314"
     "2.1.316"
+    "2.1.322"
   ];
 
   claude-code-sha256 = {
@@ -440,6 +441,12 @@
       "darwin-x64" = "203d22fbafdab9f6b0cda962ec573e32ab970894c63b1dfb0409378f28b9c344";
       "linux-arm64" = "55cdb8e162d190432696ea54010e0fca2e18d06fa7a7127fd563b9ffd4f22624";
       "linux-x64" = "fd13c70000fec3f2116dfbcbb6121210b4a29328bf0e46210a59dd594a67d824";
+    };
+    "2.1.322" = {
+      "darwin-arm64" = "a9d237949db816a0b7afd88a9a8e1df36b3a597a30f5a41d1c0539eb180a3450";
+      "darwin-x64" = "b513d15117cbf1bb05095dab41963fd394ff40de1fa99dcc6d7d1033bf292e9b";
+      "linux-arm64" = "f220ca50ea4f3222043ff83cc224a1262e0196e9897acc0871efa94235b0c1fd";
+      "linux-x64" = "bfb3703ad5380242328459bc62ada4bde8ae7ba57c6e1eeadb9c00e08874c478";
     };
   };
 

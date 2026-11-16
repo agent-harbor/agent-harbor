@@ -1299,3 +1299,28 @@
     - =crates/ah-hang-diag/src/progress/linux/tmpfs_writes.rs= — =TmpfsFileScan= / =OpenTmpfsFile=: the tmpfs and ramfs files a process holds open for writing, by (dev, ino), with size and allocation, under a budget shared across processes (=TmpfsWriteTracker= unchanged)
     - =crates/ah-tui/src/record.rs= — the sampler on both recorder paths; the foreground test
     - =crates/ah-tui/src/record/passthrough_otel_tests.rs= — the passthrough and telemetry-off tests and the shared workload
+
+** M8: Vendor credentials stop at the exporters
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :requires: os.linux
+   :END:
+
+   The vendor presets' credentials reach every process =ah= launches, the agent
+   included, though only the exporting processes need them
+   (=issues/2026-11-12-an-agent-inherits-the-operators-telemetry-vendor-keys.org=). A
+   server-launched session's agent is the case that matters: codetracer-pm
+   Threat-Model.md C-AH-12. Recorded by HS-M4 unit U4 (review round 9); delivered by
+   HS-M4 unit U7 (codetracer-pm milestones/Self-Healing-Pipeline.milestones.org), which
+   settles the nested =ah= question with this spec.
+
+*** Deliverables
+    - [ ] Decide, in specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle", how a nested =ah= the agent starts exports, if it does, without the agent's environment holding the operator's keys.
+    - [ ] Remove from the agent's environment, at each place =ah= starts it (the direct launch, the =raw-tls-mitm-launch= child, the recorder's child when it is the agent), every variable the effective table names (=*_env=, =headers_env=) and the presets' default variables, after the launching process's exporter has read them.
+
+*** Verification
+    - test_name: test_an_agent_inherits_no_telemetry_vendor_credential
+      description: A session launched with each vendor preset configured, through each launch path, exports its spans (the exporters read the keys), and the agent's environment, read from =/proc=, holds none of the table's variables or the presets' defaults.
+      status: pending
+      falsifying_mutation: The removal at one launch path dropped makes it red for that path.

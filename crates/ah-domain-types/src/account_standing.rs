@@ -294,6 +294,52 @@ pub struct AccountStandingsExchange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+
+    /// A per-test log file (Test writing guidelines: each test owns one
+    /// log; its path and size are printed only when the test fails), under
+    /// `target/test-logs/ah-domain-types/` as this crate's other tests keep
+    /// theirs.
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-domain-types/account-standing");
+            std::fs::create_dir_all(&dir).expect("create account-standing test log directory");
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos();
+            let path = dir.join(format!("{name}-{}-{nonce}.log", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create unique account-standing test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl std::fmt::Display) {
+            writeln!(self.file, "{message}").expect("write account-standing test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
 
     fn record(state: StandingState, since_ms: i64) -> AccountStanding {
         AccountStanding {
@@ -329,20 +375,24 @@ mod tests {
 
     #[test]
     fn the_later_since_wins_whatever_the_state() {
+        let mut log = TestLog::new("the-later-since-wins");
         let earlier = record(StandingState::Suspended, 1_000);
         let later = record(StandingState::Active, 2_000);
         assert_eq!(
             merge_standing(Some(&earlier), Some(&later)),
             Some(later.clone())
         );
+        log.record(format_args!("{earlier:?} vs {later:?}"));
         assert_eq!(merge_standing(Some(&later), Some(&earlier)), Some(later));
     }
 
     #[test]
     fn on_an_equal_since_a_non_active_state_wins() {
+        let mut log = TestLog::new("equal-since-non-active-wins");
         let active = record(StandingState::Active, 1_000);
         for state in StandingState::ALL.into_iter().filter(|state| !state.is_active()) {
             let blocked = record(state, 1_000);
+            log.record(format_args!("{state} against active at an equal since"));
             assert_eq!(
                 merge_standing(Some(&active), Some(&blocked)),
                 Some(blocked.clone()),
@@ -358,12 +408,14 @@ mod tests {
 
     #[test]
     fn the_absent_record_is_active_and_never_stored() {
+        let mut log = TestLog::new("absent-record-is-active");
         assert_eq!(merge_standing(None, None), None);
         let default = AccountStanding::default();
         assert!(default.is_active());
         assert_eq!(default.source, None);
         assert_eq!(merge_standing(Some(&default), None), None);
         let set = record(StandingState::Disabled, 1);
+        log.record(format_args!("default {default:?}, set {set:?}"));
         assert_eq!(merge_standing(None, Some(&set)), Some(set.clone()));
         assert_eq!(merge_standing(Some(&set), None), Some(set));
     }
@@ -373,7 +425,9 @@ mod tests {
     /// order copies arrive in.
     #[test]
     fn the_merge_is_commutative_associative_and_idempotent() {
+        let mut log = TestLog::new("merge-is-a-semilattice-join");
         let all = universe();
+        log.record(format_args!("{} records in the universe", all.len()));
         for a in &all {
             assert_eq!(
                 merge_standing(a.as_ref(), a.as_ref()),
@@ -395,13 +449,16 @@ mod tests {
 
     #[test]
     fn spellings_round_trip_through_serde() {
+        let mut log = TestLog::new("spellings-round-trip");
         for state in StandingState::ALL {
             let json = serde_json::to_string(&state).unwrap();
+            log.record(format_args!("{state:?} -> {json}"));
             assert_eq!(json, format!("\"{}\"", state.as_str()));
             assert_eq!(StandingState::parse(state.as_str()), Some(state));
         }
         for source in StandingSource::ALL {
             let json = serde_json::to_string(&source).unwrap();
+            log.record(format_args!("{source:?} -> {json}"));
             assert_eq!(json, format!("\"{}\"", source.as_str()));
             assert_eq!(StandingSource::parse(source.as_str()), Some(source));
         }
