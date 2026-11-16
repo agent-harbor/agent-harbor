@@ -2586,6 +2586,17 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   SQLite and PostgreSQL alike), never the workspace file, which the requesting
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
+- ☐ **Capabilities (proposed, approval pending, 2026-11-16).** A held call
+  needs one capability, which the server selects from the rule in its own
+  Extension store and the trusted option values (a `capability` in the request
+  is ignored). The `Proposal` gains `capability`, `capability_selection` and
+  `routing.chain_key`, and keeps `approval_category` as the capability's
+  bundle. A person who holds the capability decides it. A session's capability
+  grant of a `draft` capability settles it, and the answer is then
+  `proposal_granted` with `grant_id` and `runs_at`, carrying the tool's result
+  when the cancel window is `0`. `GET /api/v1/proposals` gains `?capability=`,
+  and a new read-only `GET /api/v1/capabilities` serves the registry. See
+  [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Send Prompt to Existing Session
 

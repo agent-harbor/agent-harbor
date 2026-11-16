@@ -921,8 +921,30 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
 - Every launch names the same account: `settings.account` from `manager.account` when it
   is set. Otherwise it relies on the conversation record that binds the baseline's
   account when the capture session is issued (Active Proxy, "One account").
-- A rolling restart (the seed's plan names a new baseline) starts a new conversation and
-  feeds it. Forks keep using the old baseline until the new one has every entry.
+- Each spawn first brings the baseline up to the seed it was handed, then forks it.
+  The baseline is kept while what it was fed (the start, then each item) is the start
+  of the new seed's; otherwise (a rolling restart changes the start and drops entries,
+  and a journal rewritten under it changes an item) the spawn starts a new conversation
+  and feeds it the whole seed. Spawns wait for one another meanwhile, so a fork never
+  starts from a baseline that lacks an entry its seed holds.
+- Each conversation's feed-stage `stateDir` is a directory of its own, under the
+  Manager's feed state directory: one value for every launch of that conversation,
+  forks included, and a new one for a new conversation.
+- An entry counts as fed when the feed session's turn has ended and the
+  synthesized-turn ledger in that session's capture directory records a feed turn of
+  S made since the feed was launched (a capture directory shared by every session,
+  `AH_REQUEST_CAPTURE_OUT_DIR`, holds earlier feeds' records). ☐ Not yet shown: that
+  the capture directory is keyed by the session id task creation returns (the live
+  end-to-end run checks it). ☐ In fleet mode the ledger is in the fleet proxy's capture-session directory,
+  which the host does not read yet. A start or feed whose turn has not ended within
+  five minutes is ended and ends the baseline: the proxy answers it without a model
+  call, so it takes about Claude Code's start-up, and every spawn waits behind it.
+- ☐ Open: a fork is launched while spawns wait for one another, but the wait ends once
+  its task exists, not once Claude Code has read S, so the next spawn's feed may append
+  to S while that fork reads it.
+- ☐ Assumed, not yet shown: a fork's session events hold only its own turn, not the
+  baseline's fed turns its conversation was copied from (a fed turn's end would be
+  read as the evaluation's reply). The live end-to-end run checks it.
 
 The host asks for these launches through the agent entry's `managerFeed` setting, which
 only the `manager` launch caller may set:
@@ -954,8 +976,11 @@ answered, so none should go dormant.
 
 ☐ Pending feed-stage's side (agreed through the Manager's upgrade agent,
 2026-11-15). Until this lands, the setting is accepted but feeding does not
-work: a feed turn is forwarded to the provider. Nothing sets the setting before
-the host is built. The parts still to land:
+work: a feed turn is forwarded to the provider, and the host, finding no
+ledger record, ends the baseline. So the host
+(`crates/ah-rest-server/src/manager_proxy_fed.rs`) is built but the server
+does not install it until then, and Claude Code's Manager uses its fresh
+spawn. The parts still to land:
 
 - the launcher handing the capture proxy the feed spec
   (`ah_domain_types::manager_feed::ManagerFeedSpec`, through a hidden

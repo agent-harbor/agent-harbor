@@ -101,14 +101,32 @@ DESCRIPTION: Issue-hunting campaigns, started by hand or listed with the
 OPTIONS (start):
   --workspace <WS>        Workspace to hunt in
   --kind <KIND>           spec-review, conformance-audit, review-sweep, test-gap,
-                          qa-session (default: chosen by yield)
+                          qa-session, confirmation (default: chosen by yield)
   --budget <HOURS>        Session-hours the campaign may spend (default: the hunt
                           budget)
-  --scope <PATH>...       Restrict to these spec sections, modules or PRDs
+  --scope <PATH>...       Restrict to these spec sections, modules or PRDs; for
+                          a confirmation campaign, to these issues
+  --confirm <WHEN>        inline: confirm each finding as soon as it is filed;
+                          deferred: file only, and leave the tests to a
+                          confirmation campaign or to the fix session
+                          (default: fleet.balance.hunt.confirm)
+  --finder <AGENT>[:<MODEL>][@<EFFORT>]
+                          Agent, model and effort that hunt
+  --checker <AGENT>[:<MODEL>][@<EFFORT>]
+                          Agent, model and effort of the independent check
+  --confirmer <AGENT>[:<MODEL>][@<EFFORT>]
+                          Agent, model and effort that write the adversarial
+                          tests
 ```
 
+The three role flags override `fleet.balance.hunt.finder`, `.checker` and
+`.confirmer`
+([Issue-Hunting-Campaigns.md → Who does each step, and when](../Fleet-Balance/Issue-Hunting-Campaigns.md#who-does-each-step-and-when)).
+
 `list` prints each campaign's kind, workspace, budget spent, filed, confirmed
-and rejected findings, yield and precision, and its stop reason once stopped
+and rejected findings, findings awaiting a decision, yield and precision, the
+agent and model of each role with what it spent, and its stop reason once
+stopped
 ([Issue-Hunting-Campaigns.md → Yield and stopping](../Fleet-Balance/Issue-Hunting-Campaigns.md#yield-and-stopping)).
 
 ## `ah fleet economics`

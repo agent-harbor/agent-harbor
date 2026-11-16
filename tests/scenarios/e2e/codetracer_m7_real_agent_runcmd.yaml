@@ -1,0 +1,57 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: CodeTracer M7 real-agent runCmd in the git worktree
+description: >
+  The runCmd steps the CodeTracer M7 GUI scenario relies on, for the
+  `RealAgentDependencies` REST server `codetracer_m7_rest_server` runs. The
+  commands are spelled `command:` as CodeTracer's fixtures spell them, and
+  carry no scripted stdout events: the only way their output reaches the
+  session history, or their edit reaches the worktree, is for the command to
+  run for real in the session's git worktree.
+tags: [e2e, rest, codetracer, git_worktree]
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Make featureValue return 42.'
+        expectedResponse:
+          sessionId: 'codetracer-m7-real-agent-runcmd'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'codetracer-m7-real-agent-runcmd'
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codetracer-m7-real-agent-edit
+      args:
+        command: |
+          set -eu
+          cat > src/feature.nim <<'NIM'
+          proc featureValue*(): int =
+            42
+          NIM
+          # Long enough for mock-agent to poll terminal/output more than three
+          # times, so its request ids pass the bridge's session/prompt id (3).
+          sleep 1
+          printf 'feature value computed %s in %s\n' "$((6 * 7))" "$(basename "$PWD")"
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      result: 'Scripted result text that a real run never prints.'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'featureValue now returns 42.'
+
+expect:
+  stopReason: end_turn
