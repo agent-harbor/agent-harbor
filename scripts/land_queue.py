@@ -1227,11 +1227,33 @@ class Queue:
             if result.status == "lost":
                 lost += 1
                 self.log(f"{self.c.target} moved during the gate; merging again onto the new tip")
-                candidates = [m.candidate for m in merged]
+                candidates = self._retry_candidates([m.candidate for m in merged])
                 continue
             self._on_red(base, merged, result)
             return
         self.log(f"lost the race {retries} times in a row; the candidates wait for the next round")
+
+    def _retry_candidates(self, batch: Sequence[Candidate]) -> list[Candidate]:
+        """The batch to merge again after a lost race: this one, plus what arrived meanwhile.
+
+        A retry collects again (§3.1) on the new tip, so a branch pushed during
+        the gate joins it rather than waiting behind a batch that keeps losing
+        (fm-mgr, 2026-11-16). The batch keeps its candidates first; a branch
+        with a newer tip takes the newer snapshot; new branches follow in
+        arrival order, up to ``batch_max``. Snapshots the new collection
+        bounces are published, and dropped from the batch.
+        """
+
+        fresh, bounces = self.collect(self._fetch_target())
+        self.publish_bounces(bounces)
+        bounced = {b.branch for b in bounces}
+        newest = {c.branch: c for c in fresh}
+        kept = [newest.get(c.branch, c) for c in batch if c.branch not in bounced]
+        joined = [c for c in fresh if c.branch not in {k.branch for k in kept}]
+        retry = (kept + joined)[: max(self.c.batch_max, len(kept))]
+        if joined and len(retry) > len(kept):
+            self.log("the retry also takes " + ", ".join(c.short() for c in retry[len(kept):]))
+        return retry
 
     def _on_red(self, base: str, merged: Sequence[Merged], result: GateResult) -> None:
         if len(merged) == 1:

@@ -588,6 +588,42 @@ class QueueTests(Harness, unittest.TestCase):
         passed = {t for t, v in self.gate_log() if v == "pass"}
         self.assertIn(self.out(self.origin, "rev-parse", "agents^{tree}"), passed)
 
+    def test_a_retry_after_a_lost_race_takes_in_candidates_pushed_during_the_gate(self) -> None:
+        """§3.4: a looping batch never starves a branch pushed while it gates.
+
+        The interloper moves ``agents`` during the first gate. A branch pushed
+        during that gate joins the retry, in arrival order, and ``batch_max``
+        still bounds the batch: of two late branches only one fits.
+        """
+
+        first = self.push(self.session("first"), ("first.rs", "fn first\n"))
+        late = self.session("late")
+        later = self.session("later")
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct push\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        (self.origin / "move-to").write_text(interloper)
+        self.interlopers.add(interloper)
+        q = self.make_queue(batch_max=2)
+        gate_push = q.gate_push
+        pushed: list[str] = []
+
+        def push_during_the_first_gate(base: str, tip: str):
+            if not pushed:
+                pushed.append(self.push(late, ("late.rs", "fn late\n")))
+                time.sleep(1.1)  # a later arrival
+                pushed.append(self.push(later, ("later.rs", "fn later\n")))
+            return gate_push(base, tip)
+
+        q.gate_push = push_during_the_first_gate
+        self.assertTrue(q.step())
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        self.assertEqual(self.landed_snapshots(self.base), [first, pushed[0]], "the retry took in the first late branch")
+        self.assertEqual(self.out(self.origin, "rev-parse", f"{self.agents()}~2"), interloper)
+        self.assertEveryTipGated()
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base)[-1], pushed[1], "the second lands in the next round")
+
     # -- lease (§4) -----------------------------------------------------------
 
     def test_the_lease_keeps_a_second_instance_standing_by_until_it_goes_stale(self) -> None:
