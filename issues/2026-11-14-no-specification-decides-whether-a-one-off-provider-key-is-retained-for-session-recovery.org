@@ -2,13 +2,13 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (the specification states option (a); sealed retention is out of scope until a human approves a credential-retention requirement)
+  :status: decided 2026-11-16 (option (b): the key is held in the vault as an entry associated with its session and deleted with the session; implementation is M4's and M5's)
   :recorded: 2026-11-14
   :observed_in: agent-harbor @ 16b3e8f7dd6 (agents)
   :area: specs/Agent-Session-Supervision.md (§3.1 rule 3, SS-3), crates/ah-session-supervision (=redact_launch_arguments=), crates/ah-local-db/src/session_obligations.rs (capsule validator), crates/ah-credentials/src/references.rs
   :END:
 
-* Observed
+* Observed (the state M1 ships, before the vault entry of M4)
 
   A launch can carry a provider key that no registered account owns: an explicit
   one-off key (=--llm-api-key=, =--api-key=) or a key the launching process
@@ -34,21 +34,16 @@
 
 * Expected
 
-  The specification now states option (a) (updated 2026-11-15, at the operator's
-  decision relayed by the manager). §3.1 rule 3 of
-  =specs/Agent-Session-Supervision.md= says that the launch capsule records only
-  the variable name of a one-off credential, never its value, and that recovery of
-  a session whose one-off key is gone reports the missing-credential cause of SS-3
-  without guessing a value or reusing another key. Sealed retention of a one-off
-  key is out of scope of the specification until a human approves a
-  credential-retention requirement. Options (b) and (c) below stay named only in
-  this issue; the specification does not name them.
-
-  The behaviour in Observed is therefore the specified behaviour, and M1 ships it.
-  The recovery that reports the missing credential does not exist yet; it is the
-  pending M5 entry =test_session_supervision_one_off_key_recovery_reports_missing_credential=.
-  This issue stays open for the credential-retention requirement, which needs a
-  human's approval before options (b) or (c) can be specified.
+  The operator decided on 2026-11-16 (option (b), shaped by the operator): a
+  one-off key is held in the vault as an entry associated with its session and
+  deleted automatically when the session is cleaned up.
+  =specs/Agent-Session-Supervision.md= §3.1 rule 3 states it. The launch capsule
+  records the variable name and a =vault://= reference, never the value; recovery
+  reads the entry through the reference; when the entry is gone recovery reports
+  the missing-credential cause of SS-3 (pending M5 entry
+  =test_session_supervision_one_off_key_recovery_reports_missing_credential=). M1
+  ships the variable-name-only capsule; the vault entry and its deletion are the
+  M4 entry =test_session_supervision_one_off_key_is_held_in_the_vault_with_its_session=.
 
 * Evidence
 
@@ -67,45 +62,30 @@
   and the blocked-recovery type; no recovery pass exists yet to run it (M5, pending
   entry =test_session_supervision_one_off_key_recovery_reports_missing_credential=).
 
-* Suggested direction
+* Decision
 
-  The specification states (a). The options below remain named only here, for the
-  operator to choose from if a credential-retention requirement is approved:
+  Of the three options, the operator chose (b) on 2026-11-16 with these terms: the
+  key lives in the vault, is associated with its session, and is deleted
+  automatically when the session is cleaned up. The other two are not taken: (a)
+  (variable name only; a session started with a one-off key waits in
+  =recovery_blocked= until the owner supplies the key again) and (c) (refuse a
+  one-off key for any launch that needs recovery). The decision does not settle the
+  vault's unlock policy for an unattended launch or the enterprise-permit rule for
+  a key the organisation did not register; both stay open for the operator.
 
-  - (a) Record the variable name only and report a missing credential (stated by
-    the specification; shipped by M1).
-    Nothing sensitive is ever stored; the cost is that a session started with a
-    one-off key cannot recover unattended and waits in =recovery_blocked= until
-    the owner supplies the key again.
-  - (b) Keep the key sealed in a credential store until the obligation closes.
-    Recovery is unattended; the cost is a new store of long-lived secrets whose
-    lifetime is tied to obligation closure (including the deletion and abandonment
-    paths of SS-2), a key-management and unlock story, and an enterprise-permit
-    question for keys the organisation did not register.
-  - (c) Refuse a one-off key for any launch that needs recovery. No stored secret
-    and no silent recovery gap; the cost is that a launch with a one-off key
-    cannot be a supervised session at all, which collides with SS-1 (every AH
-    launch surface is covered) unless unsupervised launches are admitted.
-
-  Whatever is chosen must not persist plaintext in the capsule, create shadow
-  accounts, impose a vault unlock or bypass enterprise permits unless the decision
-  says so explicitly.
-
-* Agent-authored amendments awaiting operator review
+* Agent-authored amendments approved by the operator
 
   These amendments and the migration pair were authored by agents while
-  implementing M1 of =milestones/Agent-Session-Supervision.milestones.org=. They
-  have no named human approver and are not approved. The manager relayed this on
-  2026-11-15: M1 is completed on its code and tests without waiting for an
-  approver. The plan's subsection "Agent-authored amendments awaiting operator
-  review" is the list of record; it says what the specification now says and why.
+  implementing M1 of =milestones/Agent-Session-Supervision.milestones.org=. The
+  operator approved them as written on 2026-11-16. The plan's M1 Outstanding Tasks
+  list is the list of record; it says what the specification now says and why.
 
   - SS-6 (=4e2c2600844=); §3.1 rules 1 to 6 (=c8c607caf6c=, =2248712b71e=).
   - SS-1 workspace-first paragraph, §3.1 rule 4, rule 7 and rule 8, the §3 payload
     sentence, and the =specs/REST-Service/API.md= Stop / Cancel paragraph
     (=1ab2b2ebe3a=).
   - §3.1 rule 7 ledger lookup of the allocator (=53e7bade102=, code =4a5c5402ebb=).
-  - §3.1 rule 3 rewrite to option (a) (2026-11-15).
+  - §3.1 rule 3: replaced by the operator's decision above (2026-11-16).
   - Migration pair =20261114001000_session_obligation_provisional_capsule=, SQLite
     and PostgreSQL (=730e4951737=, plan commit =16b3e8f7dd6=).
 

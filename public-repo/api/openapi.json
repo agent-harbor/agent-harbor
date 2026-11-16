@@ -7161,6 +7161,216 @@
           }
         }
       },
+      "ConnectorAccessModeNode": {
+        "type": "object",
+        "description": "The access-policy mode (`read-only` or `write-gated`) a connector's\n`ah-mcp-connector` server is started with: the value of its `--mode`\nargument.",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mode a launch uses when no option overrides it: the literal\nargument, or the default of the option it references. Absent when it\nreferences an option that declares no default."
+          },
+          "option": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `[[options]]` key the argument references (`access_mode`), when the\nmode is selectable; absent when the manifest fixes it."
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The modes that can be selected: the option's `enum` values, or the one\nfixed mode."
+          }
+        }
+      },
+      "ConnectorCatalogExtension": {
+        "type": "object",
+        "description": "A `saas-connector` or `department-preset` Extension.",
+        "required": [
+          "name",
+          "version",
+          "description",
+          "categories",
+          "source",
+          "dependsOn"
+        ],
+        "properties": {
+          "accessMode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ConnectorAccessModeNode",
+                "description": "The access-policy mode of its connector server; absent when no\n`ah-mcp-connector` server of the manifest takes a `--mode` argument."
+              }
+            ]
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Extension's categories."
+          },
+          "connectorPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ConnectorPolicyNode",
+                "description": "The connector policy; present for a `saas-connector`, absent for a\n`department-preset`."
+              }
+            ]
+          },
+          "dependsOn": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Extensions it depends on, in declaration order (a preset's\nmembers)."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line description."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name (`--with <name>`)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ExtensionCatalogSource",
+            "description": "Built in or installed."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display title."
+          },
+          "version": {
+            "type": "string",
+            "description": "Extension version."
+          }
+        }
+      },
+      "ConnectorCatalogResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions?category=saas-connector|department-preset`.",
+        "required": [
+          "extensions",
+          "problems"
+        ],
+        "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorCatalogExtension"
+            },
+            "description": "The Extensions of the category, sorted by name (an installed Extension\nshadows a built-in of its name)."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line per Extension whose manifest could not be read (reported,\nnever dropped)."
+          }
+        }
+      },
+      "ConnectorPolicyNode": {
+        "type": "object",
+        "description": "The `[connector_policy]` of a `saas-connector` Extension, as written.",
+        "required": [
+          "department",
+          "allowedEgressHosts",
+          "shieldPatterns",
+          "readOnlyTools",
+          "writeGatedTools",
+          "forbiddenTools"
+        ],
+        "properties": {
+          "allowedEgressHosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The exact hosts its credentials may be sent to."
+          },
+          "department": {
+            "type": "string",
+            "description": "The department the connector serves (`finance`, `legal`, …)."
+          },
+          "forbiddenTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tools refused regardless of grants (`*`: every tool not read-only)."
+          },
+          "readOnlyTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tools that run without interruption."
+          },
+          "shieldPatterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The outbound shielding pattern names applied to its data."
+          },
+          "writeGatedTools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorWriteGatedToolNode"
+            },
+            "description": "Tools held as approval proposals."
+          }
+        }
+      },
+      "ConnectorWriteGatedToolNode": {
+        "type": "object",
+        "description": "One `write_gated_tools` rule of a connector's `[connector_policy]`.",
+        "required": [
+          "tool",
+          "approvalCategory",
+          "artifactDir"
+        ],
+        "properties": {
+          "amountField": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The argument path carrying the amount checked against spend envelopes\n(`$.amount_usd`), when the tool has one."
+          },
+          "approvalCategory": {
+            "type": "string",
+            "description": "The request category whose escalation chain approves a proposal of it\n(`spend.approve`, `publication.approve`, `legal.approve`)."
+          },
+          "artifactDir": {
+            "type": "string",
+            "description": "The workspace-relative directory proposal artifacts are written to."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The tool name (`stripe.refunds.create`)."
+          }
+        }
+      },
       "ContextBodyUnavailableReason": {
         "type": "string",
         "description": "Why a holder no longer has the body (`reason` of a `410`).",
@@ -11476,7 +11686,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "The least memory, in GiB.",
+            "description": "The least memory, in GiB, as a machine is sold with it. An operating\nsystem reports a few percent less (what firmware and the kernel\nreserve), so an enrolling executor matches when it reports at least\n94% of it (`ah_rest_server::compute_orders::MEMORY_RESERVE_ALLOWANCE_PERCENT`).",
             "minimum": 0
           },
           "os": {
@@ -11576,6 +11786,19 @@
           "built-in",
           "installed"
         ]
+      },
+      "ExtensionCategoryCatalogResponse": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/WorkspaceTemplateCatalogResponse",
+            "description": "`category=workspace-template`."
+          },
+          {
+            "$ref": "#/components/schemas/ConnectorCatalogResponse",
+            "description": "`category=saas-connector` or `category=department-preset`."
+          }
+        ],
+        "description": "The answer of `GET /api/v1/extensions?category=…`: its shape is the\nrequested category's. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
       },
       "ExtraCredentialInfo": {
         "type": "object",

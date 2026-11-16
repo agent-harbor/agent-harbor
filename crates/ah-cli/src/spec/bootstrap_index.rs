@@ -13,10 +13,11 @@
 //! on its own:
 //!
 //! 1. [`discover_workspace`] walks the workspace (real directories only, never a
-//!    symlink, never a VCS, tool-state or dependency directory) and
-//!    returns an inventory: every repository, the `README*` files at its root
-//!    and the Markdown files under its `specs/` and `ah-lib/specs/`, each with a
-//!    title and first prose paragraph.
+//!    symlink, never a VCS, tool-state or dependency directory, a Git
+//!    bare-layout directory, or anything the repository's Git ignore rules
+//!    exclude) and returns an inventory: every repository, the `README*` files
+//!    at its root and the Markdown files under its `specs/` and
+//!    `ah-lib/specs/`, each with a title and first prose paragraph.
 //! 2. [`render_workspace_index`] turns the inventory into the index bytes. The
 //!    output depends only on the inventory and on where the index is written
 //!    (its links are relative to that directory): no timestamp, absolute host
@@ -27,10 +28,11 @@
 //!    outputs, and only then publishes them: the standing state is created
 //!    exclusively when absent (never rewritten), and the index is renamed into
 //!    place from a same-directory temporary file, so a failure never leaves a
-//!    partial index behind. Publishing the standing state before renaming the
-//!    index is an ordering the spec leaves open (it requires only that both be
-//!    prepared first); a rename failure after the standing state was created
-//!    fails the run, and a rerun retains that standing state.
+//!    partial index behind. The standing state is published before the index
+//!    is renamed (operator decision 2026-11-15, stated in the spec), so a
+//!    standing-state creation failure leaves the previous index in place; a
+//!    rename failure after the standing state was created fails the run, and
+//!    a rerun retains that standing state.
 //!
 //! Every failure is a [`BootstrapIndexError`] naming the path involved; nothing
 //! here prints or exits, so the CLI in `spec.rs` is a thin wrapper.
@@ -39,6 +41,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 /// First line of Part 1 (`specs/Spec-Index-Agent.md` § "Workspace Index").
 pub const PART1_HEADING: &str = "# Part 1 — Workspace & Project Overview";
@@ -54,9 +59,10 @@ pub const WORKSPACE_ROOT_LABEL: &str = "`.`";
 
 /// Directory names discovery never enters, exactly the ones
 /// `specs/Spec-Index-Agent.md` § "Workspace Index" names (VCS metadata and
-/// object stores, workspace-tool state, dependency trees). The spec also skips
-/// "cache/build-output directories" without naming them; which names those are
-/// is an open operator decision, so none is added here.
+/// object stores, workspace-tool state, dependency trees). They are skipped
+/// whatever the ignore rules say; every other cache or build-output directory
+/// is skipped when the repository's Git ignore rules exclude it (operator
+/// decision 2026-11-15), so no further names are listed here.
 pub const SKIPPED_DIRECTORIES: &[&str] = &[
     ".git",
     ".repo",
@@ -71,6 +77,13 @@ pub const SKIPPED_DIRECTORIES: &[&str] = &[
 /// The directories, relative to a repository root, whose Markdown files are
 /// that repository's specifications.
 const SPEC_DIRECTORIES: &[&[&str]] = &[&["specs"], &["ah-lib", "specs"]];
+
+/// The file-name extensions of a Markdown file, compared ASCII
+/// case-insensitively (`.md`, `.MD`, `.markdown`, …).
+pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown"];
+
+/// The prefix of a repository's root README files (case-sensitive).
+const README_PREFIX: &str = "README";
 
 /// A failure of the generator. Each variant names the path it concerns.
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +111,9 @@ pub enum BootstrapIndexError {
     /// The standing-state file cannot be initialised.
     #[error("cannot initialize the standing state {}: {reason}", path.display())]
     StandingState { path: PathBuf, reason: String },
+    /// A Git ignore file's patterns could not be compiled into a matcher.
+    #[error("cannot use the ignore rules of {}: {reason}", path.display())]
+    IgnoreRules { path: PathBuf, reason: String },
 }
 
 type Result<T> = std::result::Result<T, BootstrapIndexError>;
@@ -156,11 +172,35 @@ impl WorkspaceInventory {
     }
 }
 
+/// Discovery inputs beyond the workspace root.
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryOptions {
+    /// Git's global excludes file (`core.excludesFile`), applied to every
+    /// repository below its `$GIT_DIR/info/exclude` and `.gitignore` files.
+    /// `None`, or a path that does not exist, adds no rule. The CLI passes
+    /// [`global_excludes_path`]; a library caller passes it explicitly, so the
+    /// result never depends on whoever happens to run a test.
+    pub global_excludes: Option<PathBuf>,
+    /// Real file paths that are never discovered. [`bootstrap_index`] puts the
+    /// index output here, so an index written under a spec directory is not
+    /// indexed as a specification (or a README) on the next run.
+    pub excluded_files: Vec<PathBuf>,
+}
+
+/// Git's global excludes file for the current user: `core.excludesFile` from
+/// `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, else
+/// `$XDG_CONFIG_HOME/git/ignore` (https://git-scm.com/docs/gitignore#_description,
+/// https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreexcludesFile).
+pub fn global_excludes_path() -> Option<PathBuf> {
+    ignore::gitignore::gitconfig_excludes_path()
+}
+
 /// Walk `root` and inventory its repositories.
 ///
 /// `root` should be canonical, so the paths the walk builds by joining entry
-/// names onto it are the real ones.
-pub fn discover_workspace(root: &Path) -> Result<WorkspaceInventory> {
+/// names onto it are the real ones (and compare equal to
+/// [`DiscoveryOptions::excluded_files`]).
+pub fn discover_workspace(root: &Path, options: &DiscoveryOptions) -> Result<WorkspaceInventory> {
     let metadata = fs::metadata(root).map_err(|source| BootstrapIndexError::InvalidWorkspace {
         path: root.to_path_buf(),
         reason: source.to_string(),
@@ -171,14 +211,23 @@ pub fn discover_workspace(root: &Path) -> Result<WorkspaceInventory> {
             reason: "not a directory".into(),
         });
     }
+    let global_excludes = match &options.global_excludes {
+        Some(path) => read_ignore_file(path)?.map(|text| (path.clone(), text)),
+        None => None,
+    };
     let mut walker = Walker {
         repositories: vec![RepositoryInventory {
             path: WorkspacePath::default(),
             readmes: Vec::new(),
             specs: Vec::new(),
         }],
+        excluded_files: &options.excluded_files,
+        global_excludes,
     };
-    walker.walk(root, &[], 0)?;
+    // The selected root is a repository even without Git metadata, so its
+    // `.gitignore` files apply like any other repository's.
+    let root_rules = walker.repository_rules(root)?;
+    walker.walk(root, &[], 0, &root_rules)?;
     let mut repositories = walker.repositories;
     for repo in &mut repositories {
         repo.readmes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -188,14 +237,56 @@ pub fn discover_workspace(root: &Path) -> Result<WorkspaceInventory> {
     Ok(WorkspaceInventory { repositories })
 }
 
-struct Walker {
+struct Walker<'a> {
     repositories: Vec<RepositoryInventory>,
+    excluded_files: &'a [PathBuf],
+    /// The global excludes file and its text, read once per run.
+    global_excludes: Option<(PathBuf, String)>,
 }
 
-impl Walker {
+/// The Git ignore rules in effect in one directory of one repository, with
+/// Git's precedence (https://git-scm.com/docs/gitignore#_description): the
+/// `.gitignore` files from the repository root down to the directory, a deeper
+/// file overriding a shallower one, then `$GIT_DIR/info/exclude`, then
+/// `core.excludesFile`. Within one matcher the last matching pattern wins,
+/// and a `!` pattern re-includes. A directory that is excluded is never
+/// entered, so (as in Git) nothing below it can be re-included.
+#[derive(Clone)]
+struct IgnoreRules {
+    /// One matcher per `.gitignore`, shallowest first.
+    gitignores: Vec<Rc<Gitignore>>,
+    /// `core.excludesFile` patterns followed by `info/exclude` patterns, so
+    /// the latter take precedence.
+    repository: Rc<Gitignore>,
+}
+
+impl IgnoreRules {
+    /// Whether `path` (absolute, below the repository root) is excluded.
+    fn excludes(&self, path: &Path, is_dir: bool) -> bool {
+        for matcher in self.gitignores.iter().rev() {
+            let matched = matcher.matched(path, is_dir);
+            if matched.is_ignore() {
+                return true;
+            }
+            if matched.is_whitelist() {
+                return false;
+            }
+        }
+        self.repository.matched(path, is_dir).is_ignore()
+    }
+}
+
+impl Walker<'_> {
     /// Visit `dir` (whose workspace-relative components are `rel`), whose
-    /// files belong to `self.repositories[owner]`.
-    fn walk(&mut self, dir: &Path, rel: &[OsString], owner: usize) -> Result<()> {
+    /// files belong to `self.repositories[owner]` and are filtered by
+    /// `inherited` plus `dir`'s own `.gitignore`.
+    fn walk(
+        &mut self,
+        dir: &Path,
+        rel: &[OsString],
+        owner: usize,
+        inherited: &IgnoreRules,
+    ) -> Result<()> {
         let traverse = |source| BootstrapIndexError::Traverse {
             path: dir.to_path_buf(),
             source,
@@ -214,6 +305,23 @@ impl Walker {
         // run; the inventory is sorted again by component afterwards.
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // This directory's own `.gitignore`, read only when it is a regular
+        // file: Git does not follow a symlinked `.gitignore` in the working
+        // tree either (https://git-scm.com/docs/gitignore#_notes).
+        let mut rules = inherited.clone();
+        if entries
+            .iter()
+            .any(|(name, file_type)| name == ".gitignore" && file_type.is_file())
+        {
+            let path = dir.join(".gitignore");
+            if let Some(text) = read_ignore_file(&path)? {
+                rules.gitignores.push(Rc::new(compile_ignore_rules(
+                    dir,
+                    &[(path.as_path(), text.as_str())],
+                )?));
+            }
+        }
+
         for (name, file_type) in entries {
             if file_type.is_symlink() {
                 continue;
@@ -222,21 +330,30 @@ impl Walker {
             let mut child_rel = rel.to_vec();
             child_rel.push(name.clone());
             if file_type.is_dir() {
-                if name.to_str().is_some_and(|name| SKIPPED_DIRECTORIES.contains(&name)) {
+                if name.to_str().is_some_and(|name| SKIPPED_DIRECTORIES.contains(&name))
+                    || rules.excludes(&path, true)
+                    || is_bare_layout(&path)?
+                {
                     continue;
                 }
-                let child_owner = if has_git_marker(&path)? {
+                if has_git_marker(&path)? {
                     self.repositories.push(RepositoryInventory {
                         path: utf8_path(&path, &child_rel, "repository path")?,
                         readmes: Vec::new(),
                         specs: Vec::new(),
                     });
-                    self.repositories.len() - 1
+                    let child_owner = self.repositories.len() - 1;
+                    // A nested repository has its own rules; the enclosing
+                    // repository's rules decided only whether it is entered.
+                    let child_rules = self.repository_rules(&path)?;
+                    self.walk(&path, &child_rel, child_owner, &child_rules)?;
                 } else {
-                    owner
-                };
-                self.walk(&path, &child_rel, child_owner)?;
+                    self.walk(&path, &child_rel, owner, &rules)?;
+                }
             } else if file_type.is_file() {
+                if self.excluded_files.contains(&path) || rules.excludes(&path, false) {
+                    continue;
+                }
                 self.visit_file(&path, &name, &child_rel, owner)?;
             }
         }
@@ -253,7 +370,8 @@ impl Walker {
         let owner_depth = self.repositories[owner].path.0.len();
         // Components between the owning repository's root and the file.
         let within = &rel[owner_depth..rel.len() - 1];
-        let is_readme = within.is_empty() && name.as_encoded_bytes().starts_with(b"README");
+        let is_readme =
+            within.is_empty() && name.as_encoded_bytes().starts_with(README_PREFIX.as_bytes());
         let is_spec = is_markdown(name)
             && SPEC_DIRECTORIES.iter().any(|dir| {
                 within.len() >= dir.len()
@@ -262,7 +380,17 @@ impl Walker {
         if !(is_readme || is_spec) {
             return Ok(());
         }
-        let document = read_document(path, rel)?;
+        let document = if is_readme && !is_summarized_readme(name) {
+            // Linked in Part 1 but never read: it need not be Markdown, UTF-8
+            // or even readable (a `README.pdf`).
+            IndexedDocument {
+                path: utf8_path(path, rel, "file name")?,
+                title: None,
+                summary: None,
+            }
+        } else {
+            read_document(path, rel)?
+        };
         let repo = &mut self.repositories[owner];
         if is_readme {
             repo.readmes.push(document);
@@ -271,14 +399,143 @@ impl Walker {
         }
         Ok(())
     }
+
+    /// The rules a repository rooted at `repo` starts with: its
+    /// `$GIT_DIR/info/exclude` over the global excludes. Its `.gitignore`
+    /// files are added as the walk enters each directory.
+    fn repository_rules(&self, repo: &Path) -> Result<IgnoreRules> {
+        let mut sources: Vec<(&Path, &str)> = Vec::new();
+        if let Some((path, text)) = &self.global_excludes {
+            sources.push((path.as_path(), text.as_str()));
+        }
+        let info_exclude = match info_exclude_path(repo)? {
+            Some(path) => read_ignore_file(&path)?.map(|text| (path, text)),
+            None => None,
+        };
+        if let Some((path, text)) = &info_exclude {
+            sources.push((path.as_path(), text.as_str()));
+        }
+        Ok(IgnoreRules {
+            gitignores: Vec::new(),
+            repository: Rc::new(compile_ignore_rules(repo, &sources)?),
+        })
+    }
 }
 
-/// Whether `dir` is a repository: it holds a `.git` directory, or the `.git`
-/// file of a worktree or submodule. A `.git` symlink is not followed.
+/// Read a Git ignore file; `None` when it does not exist. Git reads these as
+/// bytes; a pattern that is not UTF-8 is decoded lossily, which can only
+/// make it fail to match (and a non-UTF-8 name fails the run anyway). Any
+/// other read failure fails the run naming the file, since silently dropping
+/// its rules would index what the repository excludes.
+///
+/// A file that is neither a regular file nor a directory (a FIFO, or
+/// `/dev/null` as `core.excludesFile`) holds no rules: Git reads only as many
+/// bytes as `fstat` reports, which is none for these (`add_patterns` in Git's
+/// `dir.c`). It is opened without blocking and never read, so a FIFO named by
+/// a `.git` file's `gitdir:` cannot stall the run. A directory still fails the
+/// run as unreadable.
+fn read_ignore_file(path: &Path) -> Result<Option<String>> {
+    let read_error = |source| BootstrapIndexError::Read {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO for reading would otherwise wait for a writer.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(source) => return Err(read_error(source)),
+    };
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut file, &mut bytes).map_err(read_error)?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// Compile ignore-file texts, in increasing precedence, into one matcher
+/// whose patterns are relative to `base`. Like Git, which never rejects an
+/// ignore file, a pattern the matcher cannot compile is skipped.
+fn compile_ignore_rules(base: &Path, sources: &[(&Path, &str)]) -> Result<Gitignore> {
+    let mut builder = GitignoreBuilder::new(base);
+    for (path, text) in sources {
+        for (number, line) in text.lines().enumerate() {
+            // Git skips a leading UTF-8 byte-order mark.
+            let line = if number == 0 {
+                line.trim_start_matches('\u{feff}')
+            } else {
+                line
+            };
+            let _skipped = builder.add_line(Some(path.to_path_buf()), line);
+        }
+    }
+    builder.build().map_err(|error| BootstrapIndexError::IgnoreRules {
+        path: sources
+            .last()
+            .map_or_else(|| base.to_path_buf(), |(path, _)| path.to_path_buf()),
+        reason: error.to_string(),
+    })
+}
+
+/// The `info/exclude` file of the repository at `repo`, if it has Git
+/// metadata (https://git-scm.com/docs/gitrepository-layout): under a `.git`
+/// directory, or the directory a `.git` symlink names (the retired repo
+/// tool's layout); for a `.git` file, under its `gitdir:`, or for a linked
+/// worktree under the common directory its `commondir` names.
+fn info_exclude_path(repo: &Path) -> Result<Option<PathBuf>> {
+    let marker = repo.join(".git");
+    let metadata = match fs::symlink_metadata(&marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(BootstrapIndexError::Traverse {
+                path: repo.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let git_dir = if metadata.is_file() {
+        let text = read_ignore_file(&marker)?.unwrap_or_default();
+        match text.lines().next().and_then(|line| line.strip_prefix("gitdir:")) {
+            Some(dir) => repo.join(dir.trim()),
+            // Not a gitfile Git could use: no repository excludes.
+            None => return Ok(None),
+        }
+    } else {
+        marker
+    };
+    let common_dir = match read_ignore_file(&git_dir.join("commondir"))? {
+        Some(common) => git_dir.join(common.trim()),
+        None => git_dir,
+    };
+    Ok(Some(common_dir.join("info").join("exclude")))
+}
+
+/// Whether `dir` is a repository: it holds a `.git` directory, the `.git`
+/// file of a worktree or submodule, or a `.git` symlink (the retired repo
+/// tool's layout), recognised without following it.
 fn has_git_marker(dir: &Path) -> Result<bool> {
     let marker = dir.join(".git");
     match fs::symlink_metadata(&marker) {
-        Ok(metadata) => Ok(metadata.is_dir() || metadata.is_file()),
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            Ok(file_type.is_dir() || file_type.is_file() || file_type.is_symlink())
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         // The directory itself cannot be searched: name it, not its marker.
         Err(source) => Err(BootstrapIndexError::Traverse {
@@ -288,12 +545,49 @@ fn has_git_marker(dir: &Path) -> Result<bool> {
     }
 }
 
-/// A Markdown file: the `.md` extension of the spec's own index entries
-/// (`specs/Manager-Agent.md` § "The Manager's Three-Part Context":
-/// `<repo>/specs/<file>.md`). Other spellings (`.markdown`, `.MD`) are an open
-/// operator decision and are not indexed.
+/// Whether `dir` has Git's bare repository layout: a `HEAD` entry that is not
+/// a directory, and `objects/` and `refs/` directories
+/// (https://git-scm.com/docs/gitrepository-layout). Such an object store is
+/// never traversed. Nothing is followed.
+fn is_bare_layout(dir: &Path) -> Result<bool> {
+    let probe = |name: &str, want_dir: bool| -> Result<bool> {
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(metadata) => Ok(metadata.is_dir() == want_dir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            // The directory itself cannot be searched: name it.
+            Err(source) => Err(BootstrapIndexError::Traverse {
+                path: dir.to_path_buf(),
+                source,
+            }),
+        }
+    };
+    Ok(probe("HEAD", false)? && probe("objects", true)? && probe("refs", true)?)
+}
+
+/// A Markdown file: an extension in [`MARKDOWN_EXTENSIONS`], compared ASCII
+/// case-insensitively (`.md`, `.MD`, `.markdown`).
 fn is_markdown(name: &OsStr) -> bool {
-    Path::new(name).extension().is_some_and(|ext| ext == "md")
+    Path::new(name).extension().and_then(OsStr::to_str).is_some_and(|extension| {
+        MARKDOWN_EXTENSIONS
+            .iter()
+            .any(|markdown| extension.eq_ignore_ascii_case(markdown))
+    })
+}
+
+/// A root README that is read and summarised by the Markdown rules: exactly
+/// `README`, or `README` with the `.md` extension in any ASCII case
+/// (`README.md`, `README.MD`). The `README` name itself is case-sensitive, as
+/// for every `README*` file. Every other `README*` (`README.org`,
+/// `README.markdown`, `README.pdf`) is linked but not read.
+fn is_summarized_readme(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name == README_PREFIX
+        || name
+            .strip_prefix(README_PREFIX)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
 fn utf8_path(path: &Path, rel: &[OsString], what: &'static str) -> Result<WorkspacePath> {
@@ -779,6 +1073,9 @@ pub struct BootstrapIndexRequest<'a> {
     /// when the standing state has to be created, so an unrelated overlay
     /// fault cannot block a refresh that writes no journal state.
     pub journal_schema: &'a dyn Fn() -> std::result::Result<oq_core::Schema, String>,
+    /// Git's global excludes file (see [`DiscoveryOptions::global_excludes`]);
+    /// the CLI passes [`global_excludes_path`].
+    pub global_excludes: Option<PathBuf>,
 }
 
 /// What happened to the index file.
@@ -867,8 +1164,15 @@ pub fn bootstrap_index(request: &BootstrapIndexRequest<'_>) -> Result<BootstrapO
     })?;
     let coordinate = index_coordinate(&root, &output)?;
 
-    // Stage 1 and 2: discovery and rendering, entirely in memory.
-    let inventory = discover_workspace(&root)?;
+    // Stage 1 and 2: discovery and rendering, entirely in memory. The output
+    // itself is never an input, wherever it lies.
+    let inventory = discover_workspace(
+        &root,
+        &DiscoveryOptions {
+            global_excludes: request.global_excludes.clone(),
+            excluded_files: vec![output.clone()],
+        },
+    )?;
     let rendered = render_workspace_index(&inventory, &root_from_index);
 
     // Prepare the standing state: decide whether it exists, and if not render
@@ -908,7 +1212,9 @@ pub fn bootstrap_index(request: &BootstrapIndexRequest<'_>) -> Result<BootstrapO
     };
     let temporary = prepare_temporary(&output_dir, &rendered, existing_permissions)?;
 
-    // Publish: the standing state first (exclusive), then the index.
+    // Publish: the standing state first (exclusive), then the index. This
+    // order is the contract (operator decision 2026-11-15): a standing-state
+    // creation failure leaves the previous index in place.
     let standing_state = match standing_state_content {
         None => StandingStateWrite::Retained,
         Some(content) => create_exclusively(&journal_dir, &standing_state_path, &content)?,
@@ -1025,6 +1331,13 @@ fn relative_components(from: &Path, to: &Path) -> Option<Vec<String>> {
 /// The `:REFS:` coordinate of the index: its path relative to the workspace
 /// root with `/` separators. For an explicit output outside the workspace the
 /// path climbs out with `..`, the only workspace-relative form such a path has.
+///
+/// A coordinate containing a comma is refused: the Manager Journal splits
+/// `:REFS:` on commas (`ah-lib/specs/manager-journal.schema.toml`), so it
+/// would read as two coordinates. A coordinate containing a line break is
+/// refused too, since it would end the `:REFS:` line. Each refusal comes
+/// before anything is written, and applies whether or not the standing state
+/// already exists.
 fn index_coordinate(root: &Path, output: &Path) -> Result<String> {
     let parent = output.parent().unwrap_or(output);
     let mut parts =
@@ -1041,7 +1354,29 @@ fn index_coordinate(root: &Path, output: &Path) -> Result<String> {
                 what: "index file name",
             })?;
     parts.push(name.to_owned());
-    Ok(parts.join("/"))
+    let coordinate = parts.join("/");
+    if coordinate.contains(',') {
+        return Err(BootstrapIndexError::InvalidOutput {
+            path: output.to_path_buf(),
+            reason: format!(
+                "its workspace-relative :REFS: coordinate `{coordinate}` contains a comma, \
+                 which the Manager Journal reads as a separator between two coordinates"
+            ),
+        });
+    }
+    // A line break would end the `:REFS:` property line of the standing
+    // state's drawer. Refused here, like the comma, so a refresh (which writes
+    // no standing state and so validates none) refuses it too.
+    if coordinate.contains(['\n', '\r']) {
+        return Err(BootstrapIndexError::InvalidOutput {
+            path: output.to_path_buf(),
+            reason: format!(
+                "its workspace-relative :REFS: coordinate {coordinate:?} contains a line break, \
+                 which would end the standing state's :REFS: property line"
+            ),
+        });
+    }
+    Ok(coordinate)
 }
 
 fn validate_standing_state(
@@ -1217,7 +1552,7 @@ mod tests {
         // A skipped dependency tree hiding a repository with specs.
         mkdir(root, "node_modules/pkg/.git");
         write(root, "node_modules/pkg/specs/Dep.md", "# Dep\n");
-        // Not Markdown by the `.md` rule.
+        // Markdown: the extension is compared case-insensitively.
         write(root, "specs/Upper.MD", "# Upper\n");
         #[cfg(unix)]
         {
@@ -1226,7 +1561,9 @@ mod tests {
             std::os::unix::fs::symlink("alpha/.git", root.join("delta-git-target")).unwrap();
             mkdir(root, "delta");
             std::os::unix::fs::symlink("../alpha/.git", root.join("delta/.git")).unwrap();
-            write(root, "delta/README.md", "# Delta is not a repository\n");
+            // A `.git` symlink (the retired repo tool's layout) marks a
+            // repository without being followed.
+            write(root, "delta/README.md", "# Delta is a repository\n");
         }
     }
 
@@ -1236,6 +1573,7 @@ mod tests {
         "alpha/specs/A.md",
         "specs/Alpha-Overview.md",
         "specs/My Spec (draft).md",
+        "specs/Upper.MD",
         "specs/sub/Deep.md",
     ];
 
@@ -1249,6 +1587,7 @@ mod tests {
             output,
             context,
             journal_schema: &shipped_schema,
+            global_excludes: None,
         }
     }
 
@@ -1287,9 +1626,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         fixture(&root);
-        let inventory = discover_workspace(&root).unwrap();
+        let inventory = discover_workspace(&root, &DiscoveryOptions::default()).unwrap();
 
         let repos: Vec<String> = inventory.repositories.iter().map(|r| r.path.joined()).collect();
+        #[cfg(unix)]
+        assert_eq!(
+            repos,
+            ["", "alpha", "alpha/inner", "beta", "delta", "gamma"]
+        );
+        #[cfg(not(unix))]
         assert_eq!(repos, ["", "alpha", "alpha/inner", "beta", "gamma"]);
         let specs: Vec<String> = inventory
             .repositories
@@ -1310,6 +1655,7 @@ mod tests {
                 "ah-lib/specs/Library.md",
                 "specs/Alpha-Overview.md",
                 "specs/My Spec (draft).md",
+                "specs/Upper.MD",
                 "specs/sub/Deep.md"
             ]
         );
@@ -1338,8 +1684,16 @@ mod tests {
         let beta = &inventory.repositories[3];
         assert_eq!(beta.readmes[0].title.as_deref(), Some("Beta"));
         assert_eq!(beta.readmes[0].summary.as_deref(), Some("Beta paragraph."));
-        let gamma = &inventory.repositories[4];
+        let gamma = inventory.repositories.last().unwrap();
+        assert_eq!(gamma.path.joined(), "gamma");
         assert!(gamma.readmes.is_empty() && gamma.specs.is_empty());
+        #[cfg(unix)]
+        {
+            let delta = &inventory.repositories[4];
+            assert_eq!(delta.path.joined(), "delta");
+            assert_eq!(delta.readmes[0].path.joined(), "delta/README.md");
+            assert!(root_repo.readmes.iter().all(|r| !r.path.joined().starts_with("delta")));
+        }
     }
 
     /// The rendered index has both parts, links every spec once with a
@@ -1357,9 +1711,11 @@ mod tests {
             fixture(&root);
             let outcome = bootstrap_index(&request(&root, None, &context)).unwrap();
             assert_eq!(outcome.index_path, root.join(".ah/workspace-index.md"));
+            // `delta` (a `.git` symlink) is a repository where symlinks exist.
+            let repositories = if cfg!(unix) { 6 } else { 5 };
             assert_eq!(
                 (outcome.repositories, outcome.specifications),
-                (5, FIXTURE_SPECS.len())
+                (repositories, FIXTURE_SPECS.len())
             );
             let index = fs::read_to_string(&outcome.index_path).unwrap();
             assert!(
@@ -1403,15 +1759,17 @@ mod tests {
                 part1.contains("## `.`\n\n**Demo Workspace** — The workspace root.\n"),
                 "{index}"
             );
-            assert!(
-                !index.contains("Dep.md")
-                    && !index.contains("Link.md")
-                    && !index.contains("Upper.MD")
-            );
+            assert!(!index.contains("Dep.md") && !index.contains("Link.md"));
             assert!(
                 !index.contains("docs/x.md")
                     && !index.contains("notes.txt")
-                    && !index.contains("delta")
+                    && !index.contains("delta-git-target")
+                    && !index.contains("alpha-link")
+            );
+            #[cfg(unix)]
+            assert!(
+                part1.contains("## `delta`\n\n**Delta is a repository**\n\n- README: [`delta/README.md`](../delta/README.md)\n"),
+                "{index}"
             );
             rendered.push(index);
         }
@@ -1780,5 +2138,619 @@ mod tests {
             (None, None)
         );
         assert_eq!(percent_escape("a b/(c)ä.md"), "a%20b/%28c%29%C3%A4.md");
+    }
+
+    /// Every specification of `inventory`, workspace-relative, in inventory
+    /// order (repositories by path, then specifications by path).
+    fn spec_paths(inventory: &WorkspaceInventory) -> Vec<String> {
+        inventory
+            .repositories
+            .iter()
+            .flat_map(|repo| repo.specs.iter().map(|spec| spec.path.joined()))
+            .collect()
+    }
+
+    fn repository_paths(inventory: &WorkspaceInventory) -> Vec<String> {
+        inventory.repositories.iter().map(|repo| repo.path.joined()).collect()
+    }
+
+    /// Operator decision 1: besides the named skip list, discovery honours
+    /// each repository's Git ignore rules — `.gitignore` files (a deeper one
+    /// and a later `!` pattern override), `$GIT_DIR/info/exclude` (also
+    /// through a `.git` file's `gitdir:` and a linked worktree's `commondir`)
+    /// and the global excludes file. An ignored directory hides its README,
+    /// specs and nested repositories; a nested repository's files follow only
+    /// its own rules; a symlinked `.gitignore` is not read. The negative
+    /// control removes every rule from the same tree and discovers every
+    /// planted file, so each exclusion is the rules' doing.
+    #[test]
+    fn test_bootstrap_index_honours_git_ignore_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let global = elsewhere.path().join("global-ignore");
+        fs::write(&global, "*.global.md\n").unwrap();
+
+        mkdir(&root, ".git/info");
+        write(
+            &root,
+            ".gitignore",
+            "\u{feff}# build output\nbuild/\n*.draft.md\n!specs/Keep.draft.md\nREADME.local.md\nPrivate.md\n[unclosed\n",
+        );
+        write(&root, ".git/info/exclude", "cache-dir/\n");
+        write(&root, "specs/.gitignore", "Local.md\n");
+        write(&root, "README.md", "# Root\n");
+        write(&root, "README.local.md", "# Local readme\n");
+        write(&root, "specs/Kept.md", "# Kept\n");
+        write(&root, "specs/Skip.draft.md", "# Draft\n");
+        write(&root, "specs/Keep.draft.md", "# Re-included draft\n");
+        write(&root, "specs/Local.md", "# Local\n");
+        write(&root, "specs/sub/Local.md", "# Local below\n");
+        write(&root, "specs/Private.md", "# Private\n");
+        write(&root, "specs/Wip.global.md", "# Global\n");
+        write(&root, "specs/cache-dir/Cached.md", "# Cached\n");
+        // An ignored directory hides a repository, its README and its specs.
+        mkdir(&root, "build/generated/.git");
+        write(&root, "build/generated/README.md", "# Generated\n");
+        write(&root, "build/generated/specs/Gen.md", "# Gen\n");
+        // A submodule-style repository: the enclosing rules do not apply
+        // inside it, its gitdir's info/exclude does.
+        write(&root, "nested/.git", "gitdir: ../.git/modules/nested\n");
+        write(&root, ".git/modules/nested/info/exclude", "Excluded.md\n");
+        write(&root, "nested/specs/Private.md", "# Nested private\n");
+        write(&root, "nested/specs/Skip.draft.md", "# Nested draft\n");
+        write(&root, "nested/specs/Excluded.md", "# Excluded\n");
+        // A linked worktree: its excludes live in the common directory.
+        write(&root, "worktree/.git", "gitdir: ../.git/worktrees/wt\n");
+        write(&root, ".git/worktrees/wt/commondir", "../..\n");
+        write(&root, "worktree/specs/Wt.md", "# Worktree\n");
+        write(&root, "worktree/specs/cache-dir/Wt-Cached.md", "# Cached\n");
+        #[cfg(unix)]
+        {
+            // Read, this would exclude every nested spec.
+            fs::write(elsewhere.path().join("everything"), "*.md\n").unwrap();
+            std::os::unix::fs::symlink(
+                elsewhere.path().join("everything"),
+                root.join("nested/.gitignore"),
+            )
+            .unwrap();
+        }
+
+        let options = DiscoveryOptions {
+            global_excludes: Some(global.clone()),
+            excluded_files: Vec::new(),
+        };
+        let inventory = discover_workspace(&root, &options).unwrap();
+        assert_eq!(repository_paths(&inventory), ["", "nested", "worktree"]);
+        assert_eq!(
+            spec_paths(&inventory),
+            [
+                "specs/Keep.draft.md",
+                "specs/Kept.md",
+                "nested/specs/Private.md",
+                "nested/specs/Skip.draft.md",
+                "worktree/specs/Wt.md",
+            ]
+        );
+        let readmes: Vec<String> =
+            inventory.repositories[0].readmes.iter().map(|r| r.path.joined()).collect();
+        assert_eq!(readmes, ["README.md"]);
+
+        // Without the global excludes file only its pattern stops applying.
+        let without_global = discover_workspace(&root, &DiscoveryOptions::default()).unwrap();
+        assert_eq!(
+            spec_paths(&without_global),
+            [
+                "specs/Keep.draft.md",
+                "specs/Kept.md",
+                "specs/Wip.global.md",
+                "nested/specs/Private.md",
+                "nested/specs/Skip.draft.md",
+                "worktree/specs/Wt.md",
+            ]
+        );
+
+        // An unreadable ignore file fails the run naming it, rather than
+        // silently indexing what it excludes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let rules = root.join("specs/.gitignore");
+            fs::set_permissions(&rules, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&rules).is_err() {
+                let error = discover_workspace(&root, &options).unwrap_err();
+                assert!(
+                    matches!(&error, BootstrapIndexError::Read { path, .. } if *path == rules),
+                    "{error}"
+                );
+            }
+            fs::set_permissions(&rules, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Negative control: the same tree without any rule discovers every
+        // planted repository and file.
+        for rules in [
+            ".gitignore",
+            "specs/.gitignore",
+            ".git/info/exclude",
+            ".git/modules/nested/info/exclude",
+            "nested/.gitignore",
+        ] {
+            let _ = fs::remove_file(root.join(rules));
+        }
+        let everything = discover_workspace(&root, &DiscoveryOptions::default()).unwrap();
+        assert_eq!(
+            repository_paths(&everything),
+            ["", "build/generated", "nested", "worktree"]
+        );
+        assert_eq!(
+            spec_paths(&everything),
+            [
+                "specs/Keep.draft.md",
+                "specs/Kept.md",
+                "specs/Local.md",
+                "specs/Private.md",
+                "specs/Skip.draft.md",
+                "specs/Wip.global.md",
+                "specs/cache-dir/Cached.md",
+                "specs/sub/Local.md",
+                "build/generated/specs/Gen.md",
+                "nested/specs/Excluded.md",
+                "nested/specs/Private.md",
+                "nested/specs/Skip.draft.md",
+                "worktree/specs/Wt.md",
+                "worktree/specs/cache-dir/Wt-Cached.md",
+            ]
+        );
+        assert_eq!(everything.repositories[0].readmes.len(), 2);
+    }
+
+    /// Operator decision 2: a directory with Git's bare layout (a `HEAD`
+    /// entry, `objects/` and `refs/` directories) is not traversed, wherever
+    /// it lies. Rejection twins: a directory missing any one of the three, or
+    /// whose `HEAD` is a directory or whose `refs` is a file, is an ordinary
+    /// directory and is traversed.
+    #[test]
+    fn test_bootstrap_index_skips_bare_layout_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let bare = |relative: &str| {
+            write(&root, &format!("{relative}/HEAD"), "ref: refs/heads/main\n");
+            mkdir(&root, &format!("{relative}/objects/pack"));
+            mkdir(&root, &format!("{relative}/refs/heads"));
+        };
+        bare("specs/mirror.git");
+        write(
+            &root,
+            "specs/mirror.git/Inside.md",
+            "# Inside a bare store\n",
+        );
+        // A bare store at the top level hiding a would-be repository.
+        bare("store");
+        mkdir(&root, "store/checkout/.git");
+        write(&root, "store/checkout/specs/Hidden.md", "# Hidden\n");
+
+        write(&root, "specs/no-refs/HEAD", "x\n");
+        mkdir(&root, "specs/no-refs/objects");
+        write(&root, "specs/no-refs/Inside.md", "# No refs\n");
+        mkdir(&root, "specs/no-head/objects");
+        mkdir(&root, "specs/no-head/refs");
+        write(&root, "specs/no-head/Inside.md", "# No head\n");
+        write(&root, "specs/no-objects/HEAD", "x\n");
+        mkdir(&root, "specs/no-objects/refs");
+        write(&root, "specs/no-objects/Inside.md", "# No objects\n");
+        mkdir(&root, "specs/head-dir/HEAD");
+        mkdir(&root, "specs/head-dir/objects");
+        mkdir(&root, "specs/head-dir/refs");
+        write(&root, "specs/head-dir/Inside.md", "# HEAD is a directory\n");
+        write(&root, "specs/refs-file/HEAD", "x\n");
+        mkdir(&root, "specs/refs-file/objects");
+        write(&root, "specs/refs-file/refs", "x\n");
+        write(&root, "specs/refs-file/Inside.md", "# refs is a file\n");
+
+        let inventory = discover_workspace(&root, &DiscoveryOptions::default()).unwrap();
+        assert_eq!(repository_paths(&inventory), [""]);
+        assert_eq!(
+            spec_paths(&inventory),
+            [
+                "specs/head-dir/Inside.md",
+                "specs/no-head/Inside.md",
+                "specs/no-objects/Inside.md",
+                "specs/no-refs/Inside.md",
+                "specs/refs-file/Inside.md",
+            ]
+        );
+    }
+
+    /// Operator decision 3: Markdown is `.md` or `.markdown` in any ASCII
+    /// case. Rejection twins: `.mdx`, `.md.txt`, a bare `md` name and a
+    /// dot-file named `.md` are not Markdown.
+    #[test]
+    fn test_bootstrap_index_markdown_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for name in [
+            "Lower.md",
+            "Upper.MD",
+            "Mixed.Md",
+            "Long.markdown",
+            "Long-Upper.MARKDOWN",
+            "Component.mdx",
+            "Notes.md.txt",
+            "md",
+            ".md",
+            "Plain.txt",
+        ] {
+            write(&root, &format!("specs/{name}"), "# T\n\nProse.\n");
+        }
+        let inventory = discover_workspace(&root, &DiscoveryOptions::default()).unwrap();
+        let mut specs = spec_paths(&inventory);
+        specs.sort();
+        assert_eq!(
+            specs,
+            [
+                "specs/Long-Upper.MARKDOWN",
+                "specs/Long.markdown",
+                "specs/Lower.md",
+                "specs/Mixed.Md",
+                "specs/Upper.MD",
+            ]
+        );
+        for spec in &inventory.repositories[0].specs {
+            assert_eq!(spec.title.as_deref(), Some("T"), "{spec:?}");
+            assert_eq!(spec.summary.as_deref(), Some("Prose."), "{spec:?}");
+        }
+    }
+
+    /// Operator decision 4: an index written under a spec directory is never
+    /// indexed, so a rerun is byte-identical instead of linking the previous
+    /// index. Negative control: the same bytes at another path in that
+    /// directory are a specification.
+    #[test]
+    fn test_bootstrap_index_output_under_a_spec_directory_is_not_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fixture(&root);
+        let context = ManagerContextConfig::default();
+        let output = Some(PathBuf::from("specs/Workspace-Index.md"));
+        let first = bootstrap_index(&request(&root, output.clone(), &context)).unwrap();
+        assert_eq!(first.index_path, root.join("specs/Workspace-Index.md"));
+        assert_eq!(first.specifications, FIXTURE_SPECS.len());
+        let index = fs::read(&first.index_path).unwrap();
+        let second = bootstrap_index(&request(&root, output.clone(), &context)).unwrap();
+        assert_eq!(second.specifications, FIXTURE_SPECS.len());
+        assert_eq!(fs::read(&second.index_path).unwrap(), index);
+        assert!(!String::from_utf8(index.clone()).unwrap().contains("Workspace-Index.md"));
+
+        fs::write(root.join("specs/Copy-Of-Index.md"), &index).unwrap();
+        let third = bootstrap_index(&request(&root, output, &context)).unwrap();
+        assert_eq!(third.specifications, FIXTURE_SPECS.len() + 1);
+        let refreshed = fs::read_to_string(&third.index_path).unwrap();
+        assert!(
+            refreshed.contains("[`specs/Copy-Of-Index.md`](../specs/Copy-Of-Index.md)"),
+            "{refreshed}"
+        );
+        assert!(
+            !refreshed.contains("specs/Workspace-Index.md"),
+            "{refreshed}"
+        );
+    }
+
+    /// Operator decision 5: a `.git` symlink marks a repository and is not
+    /// followed — a dangling one counts too, and the directory it names is
+    /// never entered through it. Rejection twin: a symlink to a repository
+    /// directory is not traversed, so it adds no repository.
+    #[cfg(unix)]
+    #[test]
+    fn test_bootstrap_index_git_symlink_is_a_repository_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        mkdir(&root, "repo-tool");
+        std::os::unix::fs::symlink(
+            "../.repo/projects/repo-tool.git",
+            root.join("repo-tool/.git"),
+        )
+        .unwrap();
+        write(&root, "repo-tool/README.md", "# Repo tool checkout\n");
+        write(&root, "repo-tool/specs/Owned.md", "# Owned\n");
+        mkdir(&root, ".repo/projects/repo-tool.git/specs");
+        write(
+            &root,
+            ".repo/projects/repo-tool.git/specs/Store.md",
+            "# Store\n",
+        );
+        mkdir(&root, "dangling");
+        std::os::unix::fs::symlink(
+            "/nonexistent/agent-harbor/test.git",
+            root.join("dangling/.git"),
+        )
+        .unwrap();
+        write(&root, "dangling/specs/Dangling.md", "# Dangling\n");
+        std::os::unix::fs::symlink("repo-tool", root.join("repo-tool-link")).unwrap();
+
+        let inventory = discover_workspace(&root, &DiscoveryOptions::default()).unwrap();
+        assert_eq!(repository_paths(&inventory), ["", "dangling", "repo-tool"]);
+        assert_eq!(
+            spec_paths(&inventory),
+            ["dangling/specs/Dangling.md", "repo-tool/specs/Owned.md"]
+        );
+        assert_eq!(
+            inventory.repositories[2].readmes[0].title.as_deref(),
+            Some("Repo tool checkout")
+        );
+    }
+
+    /// Operator decision 6: an output whose workspace-relative `:REFS:`
+    /// coordinate would contain a comma is refused naming the path, before
+    /// anything is written — inside the workspace, outside it (the `../`
+    /// form), and from the configured default. Negative control: a comma in
+    /// a directory the workspace and the output share is not part of the
+    /// coordinate, so that output is accepted.
+    #[test]
+    fn test_bootstrap_index_refuses_a_comma_in_the_index_coordinate() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap().join("shared,dir");
+        let root = base.join("ws");
+        mkdir(&root, "");
+        fixture(&root);
+        let context = ManagerContextConfig::default();
+        let before: Vec<_> = fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name()).collect();
+
+        let inside = root.join("specs,v2/index.md");
+        let outside = base.join("a,b/index.md");
+        for (output, context) in [
+            (Some(PathBuf::from("specs,v2/index.md")), context.clone()),
+            (Some(outside.clone()), context.clone()),
+            (
+                None,
+                ManagerContextConfig {
+                    workspace_index_path: "specs,v2/index.md".into(),
+                    ..context.clone()
+                },
+            ),
+        ] {
+            let error = bootstrap_index(&request(&root, output.clone(), &context)).unwrap_err();
+            let expected = if output.as_deref() == Some(outside.as_path()) {
+                &outside
+            } else {
+                &inside
+            };
+            assert!(
+                matches!(&error, BootstrapIndexError::InvalidOutput { path, reason }
+                    if path == expected && reason.contains("contains a comma")),
+                "{output:?}: {error}"
+            );
+            assert!(
+                error.to_string().contains(&*expected.to_string_lossy()),
+                "{error}"
+            );
+        }
+        assert!(!root.join(".ah").exists() && !root.join("specs,v2").exists());
+        let after: Vec<_> = fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(before, after, "nothing may be written beside the workspace");
+
+        let accepted = base.join("out/index.md");
+        let outcome = bootstrap_index(&request(&root, Some(accepted.clone()), &context)).unwrap();
+        assert_eq!(outcome.index_path, accepted);
+        let standing = fs::read_to_string(&outcome.standing_state_path).unwrap();
+        assert!(standing.contains(":REFS: ../out/index.md\n"), "{standing}");
+    }
+
+    /// An ignore file that is a FIFO (here the `info/exclude` a submodule's
+    /// `gitdir:` names) or `/dev/null` (a common `core.excludesFile`) holds no
+    /// rules, as in Git, and never blocks the run on a reader-less FIFO. The
+    /// control arm replaces the FIFO with a regular file and its pattern
+    /// applies.
+    #[cfg(unix)]
+    #[test]
+    fn test_bootstrap_index_non_regular_ignore_files_hold_no_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        write(&root, "nested/.git", "gitdir: ../.git/modules/nested\n");
+        mkdir(&root, ".git/modules/nested/info");
+        let fifo = root.join(".git/modules/nested/info/exclude");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path for the call's duration.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+        write(&root, "nested/specs/Excluded.md", "# Excluded\n");
+        write(&root, "nested/specs/Kept.md", "# Kept\n");
+        let options = DiscoveryOptions {
+            global_excludes: Some(PathBuf::from("/dev/null")),
+            excluded_files: Vec::new(),
+        };
+
+        // Run on a thread so a regression that blocks on the FIFO fails the
+        // test instead of hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (thread_root, thread_options) = (root.clone(), options.clone());
+        std::thread::spawn(move || {
+            let _ = sender
+                .send(discover_workspace(&thread_root, &thread_options).map(|i| spec_paths(&i)));
+        });
+        let specs = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("discovery blocked on the FIFO")
+            .unwrap();
+        assert_eq!(specs, ["nested/specs/Excluded.md", "nested/specs/Kept.md"]);
+
+        fs::remove_file(&fifo).unwrap();
+        fs::write(&fifo, "Excluded.md\n").unwrap();
+        let inventory = discover_workspace(&root, &options).unwrap();
+        assert_eq!(spec_paths(&inventory), ["nested/specs/Kept.md"]);
+    }
+
+    /// A line break in the index coordinate would end the standing state's
+    /// `:REFS:` property line, so an output whose coordinate holds a newline
+    /// or a carriage return is refused like a comma: naming the path, before
+    /// anything is written, whether or not the standing state already exists.
+    /// The control arm shows the same refresh with a plain name succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn test_bootstrap_index_refuses_a_line_break_in_the_index_coordinate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fixture(&root);
+        let context = ManagerContextConfig::default();
+
+        for (exists, name) in [
+            (false, "specs\nv2/index.md"),
+            (false, "index\r.md"),
+            (true, "specs\nv2/index.md"),
+            (true, "index\n.md"),
+        ] {
+            if exists {
+                bootstrap_index(&request(&root, None, &context)).unwrap();
+            }
+            let before = fs::read_dir(&root).unwrap().count();
+            let error =
+                bootstrap_index(&request(&root, Some(PathBuf::from(name)), &context)).unwrap_err();
+            let expected = root.join(name);
+            assert!(
+                matches!(&error, BootstrapIndexError::InvalidOutput { path, reason }
+                    if *path == expected && reason.contains("line break")),
+                "{name:?}: {error}"
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), before, "{name:?}");
+            assert!(!root.join(name).exists() && !root.join("specs\nv2").exists());
+            assert_eq!(root.join(".ah").exists(), exists, "{name:?}");
+        }
+
+        let outcome = bootstrap_index(&request(
+            &root,
+            Some(PathBuf::from("specs/v2/index.md")),
+            &context,
+        ))
+        .unwrap();
+        assert!(outcome.index_path.exists());
+    }
+
+    /// Operator decision 7: the standing state is published before the index
+    /// is renamed into place, so when creating the standing state fails the
+    /// previous index keeps its bytes and no temporary file remains. The
+    /// control arm shows the same refresh replaces the index once the
+    /// standing state can be created.
+    #[cfg(unix)]
+    #[test]
+    fn test_bootstrap_index_publishes_the_standing_state_before_the_index() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fixture(&root);
+        let context = ManagerContextConfig::default();
+        let first = bootstrap_index(&request(&root, None, &context)).unwrap();
+        let index = fs::read(&first.index_path).unwrap();
+        fs::remove_file(&first.standing_state_path).unwrap();
+        write(&root, "gamma/specs/New.md", "# New\n");
+        let journal = root.join(".ah/manager-journal");
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = journal.join("probe");
+        let denied = fs::write(&probe, "x").is_err();
+        let _ = fs::remove_file(&probe);
+        if denied {
+            let error = bootstrap_index(&request(&root, None, &context)).unwrap_err();
+            assert!(
+                matches!(&error, BootstrapIndexError::Write { path, .. } if *path == first.standing_state_path),
+                "{error}"
+            );
+            assert_eq!(fs::read(&first.index_path).unwrap(), index);
+            let leftovers: Vec<_> = fs::read_dir(root.join(".ah"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o755)).unwrap();
+        let control = bootstrap_index(&request(&root, None, &context)).unwrap();
+        assert_eq!(control.standing_state, StandingStateWrite::Created);
+        assert!(fs::read_to_string(&control.index_path).unwrap().contains("gamma/specs/New.md"));
+    }
+
+    /// Operator decision 8: only `README` and `README.md` (the extension in
+    /// any ASCII case) are read and summarised; every other root `README*`
+    /// is linked in Part 1 without being read, so a non-UTF-8 `README.pdf`
+    /// or an unreadable `README.txt` no longer fails the run, and a
+    /// `README.org` contributes no summary. Rejection twins: a non-UTF-8
+    /// `README.md` still fails naming it, and `Readme.md` is not a README.
+    #[test]
+    fn test_bootstrap_index_links_but_does_not_read_other_readmes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        write(&root, "README.md", "# Root\n\nRoot prose.\n");
+        write(&root, "README.org", "#+TITLE: Org title\n\nOrg prose.\n");
+        fs::write(root.join("README.pdf"), b"%PDF-1.7\n\xFF\xFE\x00binary").unwrap();
+        write(&root, "README.markdown", "# Long form\n");
+        write(&root, "Readme.md", "# Not a README\n");
+        mkdir(&root, "org-only/.git");
+        write(
+            &root,
+            "org-only/README.org",
+            "#+TITLE: Only org\n\nOrg prose.\n",
+        );
+        mkdir(&root, "upper/.git");
+        write(&root, "upper/README.MD", "# Upper\n\nUpper prose.\n");
+        mkdir(&root, "plain/.git");
+        write(&root, "plain/README", "Plain prose.\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write(&root, "README.txt", "locked\n");
+            fs::set_permissions(root.join("README.txt"), fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        let context = ManagerContextConfig::default();
+        let outcome = bootstrap_index(&request(&root, None, &context)).unwrap();
+        let index = fs::read_to_string(&outcome.index_path).unwrap();
+        let readme_line = if cfg!(unix) {
+            "- README: [`README.markdown`](../README.markdown), [`README.md`](../README.md), [`README.org`](../README.org), [`README.pdf`](../README.pdf), [`README.txt`](../README.txt)\n"
+        } else {
+            "- README: [`README.markdown`](../README.markdown), [`README.md`](../README.md), [`README.org`](../README.org), [`README.pdf`](../README.pdf)\n"
+        };
+        assert!(
+            index.contains(&format!(
+                "## `.`\n\n**Root** — Root prose.\n\n{readme_line}"
+            )),
+            "{index}"
+        );
+        assert!(
+            index.contains(
+                "## `org-only`\n\n- README: [`org-only/README.org`](../org-only/README.org)\n"
+            ),
+            "{index}"
+        );
+        assert!(
+            index.contains("## `upper`\n\n**Upper** — Upper prose.\n\n- README: [`upper/README.MD`](../upper/README.MD)\n"),
+            "{index}"
+        );
+        assert!(
+            index.contains(
+                "## `plain`\n\nPlain prose.\n\n- README: [`plain/README`](../plain/README)\n"
+            ),
+            "{index}"
+        );
+        assert!(
+            !index.contains("Org title")
+                && !index.contains("Only org")
+                && !index.contains("Org prose"),
+            "{index}"
+        );
+        assert!(
+            !index.contains("Readme.md") && !index.contains("Long form"),
+            "{index}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join("README.txt"), fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+
+        let bad = root.join("upper/README.MD");
+        fs::write(&bad, b"\xFF\xFE not utf-8").unwrap();
+        let error = bootstrap_index(&request(&root, None, &context)).unwrap_err();
+        assert!(
+            matches!(&error, BootstrapIndexError::NotUtf8 { path, .. } if *path == bad),
+            "{error}"
+        );
     }
 }

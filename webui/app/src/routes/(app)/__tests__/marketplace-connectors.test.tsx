@@ -1,0 +1,199 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Department SaaS Connectors M6 — the Marketplace **Department Connectors**
+ * tab: the connector and preset catalog grouped by department, and the
+ * read-only cards of held write-gated tool calls.
+ *
+ * Mock justification: `~/lib/api` is replaced by `vi.fn` stand-ins (the
+ * repo's pattern for route tests, as in `marketplace.install.test.tsx`)
+ * because this file tests the route's rendering of what the REST client
+ * answers. The catalog endpoint is tested over a real server against the real
+ * built-in manifests in `crates/ah-rest-server/tests/connector_catalog.rs`,
+ * the proposal endpoints in `crates/ah-rest-server/tests/connector_proposals.rs`,
+ * and the client's requests in `js-libs/rest-client/tests/connector_catalog.test.ts`.
+ *
+ * Not covered, because operator decisions govern them and nothing renders
+ * them: vault health badges and a remaining envelope (decision R), the
+ * Configure Credentials wizard (H, F) and Approve / Reject actions (Q). The
+ * test asserts that no decision control is rendered.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { MetaProvider } from '@solidjs/meta';
+import {
+  CONNECTORS,
+  EXECUTED_REFUND,
+  PENDING_REFUND,
+  PRESETS,
+} from '~/test/fixtures/department-connectors';
+
+const browseMarketplace = vi.hoisted(() => vi.fn());
+const listExtras = vi.hoisted(() => vi.fn());
+const listSaasConnectors = vi.hoisted(() => vi.fn());
+const listDepartmentPresets = vi.hoisted(() => vi.fn());
+const listConnectorProposals = vi.hoisted(() => vi.fn());
+
+vi.mock('~/lib/api', () => ({
+  apiClient: {
+    browseMarketplace,
+    listExtras,
+    listSaasConnectors,
+    listDepartmentPresets,
+    listConnectorProposals,
+  },
+}));
+
+import Marketplace from '../marketplace';
+
+function renderMarketplace() {
+  return render(() => (
+    <MetaProvider>
+      <Marketplace />
+    </MetaProvider>
+  ));
+}
+
+async function openConnectorsTab() {
+  renderMarketplace();
+  fireEvent.click(screen.getByRole('tab', { name: 'Department Connectors' }));
+  await waitFor(() => expect(screen.getByTestId('department-group-finance')).toBeTruthy());
+}
+
+describe('renders department connectors catalog and write-gated proposal approval cards', () => {
+  beforeEach(() => {
+    browseMarketplace.mockResolvedValue({ registry: '', extras: [] });
+    listExtras.mockResolvedValue({ default: [], installed: [], clamped: [] });
+    listSaasConnectors.mockResolvedValue(CONNECTORS);
+    listDepartmentPresets.mockResolvedValue(PRESETS);
+    listConnectorProposals.mockImplementation(async (query: { status?: string }) => ({
+      proposals: [PENDING_REFUND, EXECUTED_REFUND].filter(
+        p => query.status === undefined || p.status === query.status,
+      ),
+    }));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it('keeps the Extras tab first and loads the connector catalog only when its tab opens', async () => {
+    renderMarketplace();
+    const extras = screen.getByRole('tab', { name: 'Extras' });
+    expect(extras.getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tabpanel').getAttribute('aria-labelledby')).toBe(extras.id);
+    expect(listSaasConnectors).not.toHaveBeenCalled();
+
+    // Arrow keys move between the tabs (WAI-ARIA tabs pattern).
+    fireEvent.keyDown(extras, { key: 'ArrowRight' });
+    const connectors = screen.getByRole('tab', { name: 'Department Connectors' });
+    expect(connectors.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(connectors);
+    await waitFor(() => expect(listSaasConnectors).toHaveBeenCalledTimes(1));
+    expect(listDepartmentPresets).toHaveBeenCalledTimes(1);
+  });
+
+  it('groups Finance, Marketing and Legal connectors with mode, hosts and tiers', async () => {
+    await openConnectorsTab();
+    const headings = screen
+      .getAllByRole('heading', { level: 3 })
+      .map(h => h.textContent?.split(' ')[0]);
+    expect(headings.slice(0, 4)).toEqual(['Finance', 'Marketing', 'Legal', 'Other']);
+
+    const finance = screen.getByTestId('department-group-finance');
+    const stripe = within(finance).getByTestId('connector-card-stripe-finance');
+    expect(within(stripe).getByTestId('access-mode-stripe-finance').textContent).toContain(
+      'write-gated (default)',
+    );
+    expect(within(stripe).getByTestId('egress-stripe-finance').textContent).toContain(
+      'api.stripe.com',
+    );
+    expect(within(stripe).getByTestId('write-tools-stripe-finance').textContent).toContain(
+      'stripe.refunds.create → spend.approve',
+    );
+    expect(within(stripe).getByTestId('forbidden-tools-stripe-finance').textContent).toContain(
+      'stripe.payouts.create',
+    );
+    const mercury = within(finance).getByTestId('connector-card-mercury-brex-treasury');
+    expect(
+      within(mercury).getByTestId('forbidden-tools-mercury-brex-treasury').textContent,
+    ).toContain('every other tool');
+
+    const marketing = screen.getByTestId('department-group-marketing');
+    expect(within(marketing).getByTestId('connector-card-hubspot-crm')).toBeTruthy();
+
+    const legal = screen.getByTestId('department-group-legal');
+    expect(within(legal).getByTestId('connector-card-notion-knowledge')).toBeTruthy();
+    const docusign = within(legal).getByTestId('connector-card-docusign-pandadoc-legal');
+    expect(
+      within(docusign).getByTestId('access-mode-docusign-pandadoc-legal').textContent?.trim(),
+    ).toBe('read-only');
+    const suite = within(legal).getByTestId('preset-members-legal-suite');
+    expect(suite.textContent).toContain('DocuSign & PandaDoc Legal Connector');
+    expect(suite.textContent).toContain('google-workspace-docs (not offered)');
+
+    const other = screen.getByTestId('department-group-other');
+    expect(within(other).getByTestId('connector-card-acme-hris')).toBeTruthy();
+    expect(within(other).getByTestId('access-mode-acme-hris').textContent).toContain(
+      'mode not declared',
+    );
+  });
+
+  it('renders held proposals read-only with parameters, authority, route and receipt', async () => {
+    await openConnectorsTab();
+    await waitFor(() =>
+      expect(screen.getByTestId(`proposal-card-${PENDING_REFUND.id}`)).toBeTruthy(),
+    );
+    expect(listConnectorProposals).toHaveBeenLastCalledWith({ status: 'pending' });
+    const pending = screen.getByTestId(`proposal-card-${PENDING_REFUND.id}`);
+    expect(within(pending).getByTestId('proposal-authority').textContent).toBe('spend.approve');
+    expect(within(pending).getByTestId('proposal-amount').textContent).toBe('$150.00');
+    expect(within(pending).getByTestId('proposal-session').textContent).toBe(
+      PENDING_REFUND.session_id,
+    );
+    const args = within(pending).getByTestId('proposal-arguments');
+    expect(args.textContent).toContain('charge');
+    expect(args.textContent).toContain('"ch_123"');
+    expect(args.textContent).toContain('metadata.reason');
+    expect(within(pending).getByTestId('proposal-route').textContent).toContain('finance_lead');
+    expect(within(pending).getByTestId('proposal-route').textContent).toContain('notified');
+    expect(within(pending).queryByTestId('proposal-receipt')).toBeNull();
+
+    // No decision control and no CLI fallback anywhere on the tab (decision Q).
+    const tab = screen.getByTestId('department-connectors');
+    expect(within(tab).queryByRole('button', { name: /approve|reject/i })).toBeNull();
+    expect(tab.textContent).not.toMatch(/ah proposals (approve|reject)/);
+    expect(within(tab).queryByText(/Configure Credentials|Needs Setup|Token Expired/)).toBeNull();
+
+    // The status filter shows decided proposals with their receipts.
+    fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'approved' } });
+    await waitFor(() =>
+      expect(screen.getByTestId(`proposal-card-${EXECUTED_REFUND.id}`)).toBeTruthy(),
+    );
+    expect(listConnectorProposals).toHaveBeenLastCalledWith({ status: 'approved' });
+    const executed = screen.getByTestId(`proposal-card-${EXECUTED_REFUND.id}`);
+    expect(within(executed).getByTestId('proposal-decision').textContent).toContain('dana');
+    expect(within(executed).getByTestId('proposal-receipt').textContent).toContain(
+      'effect_performed',
+    );
+    expect(within(executed).getByTestId('proposal-receipt').textContent).toContain('re_1');
+  });
+
+  it('says so when the server serves no proposals, and shows catalog failures', async () => {
+    listConnectorProposals.mockRejectedValue(
+      Object.assign(new Error('Not Found'), { status: 404 }),
+    );
+    await openConnectorsTab();
+    await waitFor(() => expect(screen.getByTestId('proposal-queue-unavailable')).toBeTruthy());
+    cleanup();
+
+    listSaasConnectors.mockRejectedValue(new Error('catalog unavailable'));
+    renderMarketplace();
+    fireEvent.click(screen.getByRole('tab', { name: 'Department Connectors' }));
+    await waitFor(() => expect(screen.getByText('catalog unavailable')).toBeTruthy());
+    expect(screen.getByText('catalog unavailable').getAttribute('role')).toBe('alert');
+  });
+});

@@ -2340,13 +2340,27 @@ async fn start_fresh_spawn(
     workdir: &std::path::Path,
     database: Option<Arc<ah_local_db::Database>>,
 ) -> Fixture {
+    start_installed(choice, workspace, workdir, database, None).await
+}
+
+/// [`start_fresh_spawn`] with `manager.account` set to `account`: the server
+/// installs whatever mechanism its Manager agent declares first.
+async fn start_installed(
+    choice: ManagerAgentChoice,
+    workspace: tempfile::TempDir,
+    workdir: &std::path::Path,
+    database: Option<Arc<ah_local_db::Database>>,
+    account: Option<&str>,
+) -> Fixture {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
         api_key: None,
         manager_agent: Some(Ok(choice)),
+        manager_account: account.map(str::to_string),
         manager_spawn: Some(ManagerSpawnConfig {
             seed: context_of(&workspace),
             workdir: workdir.join("manager"),
+            feed_state: workdir.join("manager-feed"),
         }),
         ..ServerConfig::default()
     };
@@ -2381,6 +2395,17 @@ impl Fixture {
         count: usize,
         within: Duration,
     ) -> Vec<ah_rest_api_contract::Session> {
+        self.role_sessions_within(manager_session::EVALUATION_ROLE, count, within).await
+    }
+
+    /// The Manager sessions labelled `role` the server launched, waiting up
+    /// to `within` for `count` of them.
+    async fn role_sessions_within(
+        &self,
+        role: &str,
+        count: usize,
+        within: Duration,
+    ) -> Vec<ah_rest_api_contract::Session> {
         let until = tokio::time::Instant::now() + within;
         loop {
             let sessions: Vec<_> = self
@@ -2392,7 +2417,7 @@ impl Fixture {
                 .into_iter()
                 .filter(|session| {
                     session.task.labels.get(manager_session::MANAGER_ROLE_LABEL).map(String::as_str)
-                        == Some(manager_session::EVALUATION_ROLE)
+                        == Some(role)
                 })
                 .collect();
             if sessions.len() >= count || tokio::time::Instant::now() >= until {
@@ -2568,6 +2593,7 @@ async fn a_manager_directory_inside_a_repository_is_refused() {
         manager_spawn: Some(ManagerSpawnConfig {
             seed: context_of(&workspace),
             workdir: inside,
+            feed_state: workspace.path().join("manager-feed"),
         }),
         ..ServerConfig::default()
     };
@@ -2608,6 +2634,7 @@ async fn an_acp_manager_agent_is_refused() {
         manager_spawn: Some(ManagerSpawnConfig {
             seed: context_of(&workspace),
             workdir: workdir.path().join("manager"),
+            feed_state: workdir.path().join("manager-feed"),
         }),
         ..ServerConfig::default()
     };
@@ -2694,4 +2721,164 @@ async fn a_restart_ends_the_manager_sessions_the_last_run_left() {
         Some(SessionStatus::Cancelled),
         "the next server ends the session the last run left"
     );
+}
+
+/// A Manager on Claude Code runs on the proxy-fed baseline the operator chose
+/// for it (`specs/Manager-Agent.md` § the proxy-fed baseline host,
+/// `FM-AREQ37`), installed by the server itself: an evaluation first starts
+/// the baseline conversation S and feeds it the seed, one feed session at a
+/// time, each naming the configured `manager.account`, and then forks S for
+/// the event. The fork's decision is the one delivered.
+///
+/// The harness's `TestTaskController` runs no agent and no proxy, so the test
+/// speaks each session's turn into its timeline as a recorder would, and
+/// writes the record the proxy's feed stage writes when it answers a feed
+/// (`llm_api_proxy::manager_feed::FeedStage::record_answer`) into the capture
+/// directory `AH_REQUEST_CAPTURE_OUT_DIR` names. `#[serial(env)]`: it sets
+/// that variable.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#fm-areq37-claude-code-acp-and-agy-have-decided-mechanisms
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn e2e_a_claude_code_manager_feeds_its_baseline_and_forks_it() {
+    let mut log = TestLog::new("proxy-fed-install");
+    let capture = tempfile::tempdir().expect("a capture directory");
+    // SAFETY: serialised with every other test that touches the environment.
+    unsafe { std::env::set_var("AH_REQUEST_CAPTURE_OUT_DIR", capture.path()) };
+    let ledger = capture
+        .path()
+        .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
+    let workdir = tempfile::tempdir().expect("a directory outside any repository");
+    let fixture = start_installed(
+        ManagerAgentChoice {
+            agent: AgentSoftware::Claude,
+            model: None,
+        },
+        journal_workspace(),
+        workdir.path(),
+        None,
+        Some("work"),
+    )
+    .await;
+    let (session_id, _item) = fixture.ended_turn().await;
+    fixture.at(ChronoDuration::minutes(54));
+
+    let feed_of = |session: &ah_rest_api_contract::Session| {
+        session.agent.settings.get("managerFeed").cloned().unwrap_or_default()
+    };
+    let mut answered: Vec<String> = Vec::new();
+    let mut conversation: Option<String> = None;
+    let until = tokio::time::Instant::now() + DUE;
+    loop {
+        let forks = fixture
+            .role_sessions_within(manager_session::EVALUATION_ROLE, 0, Duration::ZERO)
+            .await;
+        if !forks.is_empty() {
+            break;
+        }
+        let feeds = fixture
+            .role_sessions_within(manager_session::FEED_ROLE, 0, Duration::ZERO)
+            .await;
+        let new: Vec<_> = feeds.into_iter().filter(|feed| !answered.contains(&feed.id)).collect();
+        for feed in &new {
+            let spec = feed_of(feed);
+            log.record(format!("feed {}: {spec}", feed.id));
+            let launch = if answered.is_empty() {
+                "start"
+            } else {
+                "resume"
+            };
+            assert_eq!(
+                spec["launch"], launch,
+                "the first feed starts S, the rest resume it"
+            );
+            let named = spec["conversation"].as_str().expect("a conversation").to_string();
+            assert_eq!(
+                conversation.get_or_insert_with(|| named.clone()),
+                &named,
+                "every feed joins one conversation"
+            );
+            assert_eq!(
+                feed.agent.settings.get("account").and_then(|a| a.as_str()),
+                Some("work"),
+                "every launch names the Manager's account: {feed:?}"
+            );
+            assert_eq!(feed.agent.agent.software, AgentSoftware::Claude, "{feed:?}");
+            let at_ms = Utc::now().timestamp_millis();
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&ledger)
+                .expect("open the ledger");
+            writeln!(
+                file,
+                r#"{{"kind":"manager_feed_turn","origin":"agent_harbor_synthesized","conversation":"{named}","at_ms":{at_ms}}}"#
+            )
+            .expect("record the answer");
+            let at = millis(fixture.clock.now());
+            fixture
+                .event(
+                    &feed.id,
+                    SessionEvent::log(
+                        ah_rest_api_contract::SessionLogLevel::Info,
+                        "Noted.".to_string(),
+                        None,
+                        at,
+                    ),
+                )
+                .await;
+            fixture.event(&feed.id, SessionEvent::session_awaiting_input("turn", at)).await;
+            answered.push(feed.id.clone());
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "no fork after the feeds {answered:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!answered.is_empty(), "the baseline was fed before the fork");
+    let conversation = conversation.expect("a baseline conversation");
+
+    let forks = fixture.manager_sessions_within(1, DUE).await;
+    assert_eq!(forks.len(), 1, "one fork per evaluation: {forks:?}");
+    let fork = &forks[0];
+    let spec = feed_of(fork);
+    log.record(format!("fork {}: {spec}", fork.id));
+    assert_eq!(spec["launch"], "fork", "{spec}");
+    assert_eq!(spec["conversation"], conversation.as_str(), "{spec}");
+    assert_eq!(
+        fork.agent.settings.get("account").and_then(|a| a.as_str()),
+        Some("work"),
+        "{fork:?}"
+    );
+    let state_dir = std::path::PathBuf::from(spec["stateDir"].as_str().expect("a stateDir"));
+    assert_eq!(
+        state_dir,
+        workdir.path().join("manager-feed").join(&conversation),
+        "the conversation's feed state is under the Manager's feed state directory"
+    );
+
+    let at = millis(fixture.clock.now());
+    fixture
+        .event(
+            &fork.id,
+            SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#),
+                None,
+                at,
+            ),
+        )
+        .await;
+    fixture.event(&fork.id, SessionEvent::session_awaiting_input("turn", at)).await;
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the fork's reply is delivered: {delivered:?}"
+    );
+    assert!(delivered[0].contains(CONTINUE), "{delivered:?}");
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("AH_REQUEST_CAPTURE_OUT_DIR") };
 }

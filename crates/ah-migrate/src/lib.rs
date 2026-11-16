@@ -334,7 +334,10 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   creates, reads, lists and transitions login requests, each operation in
 ///   the owning org's signed tenant transaction. A transition or expiry is an
 ///   UPDATE of `status`/`completed_at`, and nothing deletes a login request,
-///   so the request role gets no DELETE.
+///   so the request role gets no DELETE. The executor gateway's compute-order
+///   definers read it and update its `approval` column as the schema owner
+///   ([`converge_executor_gateway_control_plane`]); no worker or gateway login
+///   holds anything on it.
 /// * `org_executor_policies`: the per-org executor policy
 ///   (Executor-Enrollment.md §2.4.5, §3.4.1). `OrgExecutorPolicyStore` reads
 ///   it in the owning org's signed tenant transaction; the read must be
@@ -639,6 +642,10 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `account_limit_device_rosters`, `account_limit_device_status`: what a hub
 ///   keeps of each device's registry and collector state (migration
 ///   `20261031000100_account_limit_hub_view`, milestone AL39).
+/// * `account_standings`: the hub's copy of each account's standing record
+///   (Account-Onboarding.md § The standing record; migration
+///   `20261115000100_account_standings`, milestone ASC2), served under the
+///   same `/api/v1/account-limits` routes.
 ///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
@@ -727,7 +734,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 35] = [
+const UNSERVED_TENANT_TABLES: [&str; 36] = [
     "agents",
     "runtimes",
     "operations",
@@ -747,6 +754,7 @@ const UNSERVED_TENANT_TABLES: [&str; 35] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_standings",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -1910,6 +1918,17 @@ async fn converge_org_resource_ledger_clear(
 ///   owner-only [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY`],
 ///   which this convergence owns beside the platform's policies there; the
 ///   gateway holds nothing on that relation.
+/// * the compute-order definers
+///   [`ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION`] and
+///   [`ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION`],
+///   executable by the gateway alone, through which it lists an
+///   organization's approved compute orders and records on one of them a
+///   machine that enrolled after the approval (AQ8, FBAL-AREQ9). Their owner
+///   reads `login_requests` through the owner-only
+///   [`ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY`] and writes the
+///   `approval` column alone through
+///   [`ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY`]; the gateway
+///   holds nothing on that relation.
 ///
 /// Every gateway policy is `USING (true)` (and `WITH CHECK (true)` where it
 /// applies to writes), and must stay constant. The gateway is deliberately
@@ -2087,6 +2106,63 @@ async fn converge_executor_gateway_control_plane(
             body: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
             language: "sql",
             volatility: "STABLE",
+        },
+    )
+    .await?;
+
+    // The gateway's compute-order definers (AQ8, FBAL-AREQ9: an order is
+    // verified when a machine it bought enrolls). `login_requests` is a
+    // signed-request tenant relation, converged above with the request role's
+    // privileges only; its owner-only SELECT and UPDATE policies and the
+    // owner's SELECT and UPDATE of `approval` are added here, after that
+    // convergence dropped every policy and revoked the complete ACL. The
+    // gateway gets EXECUTE on the two definers and nothing on the relation.
+    let login_requests = format!("{schema}.\"login_requests\"");
+    sqlx::raw_sql(&format!(
+        "DROP POLICY IF EXISTS {read_policy} ON {login_requests}; \
+         DROP POLICY IF EXISTS {update_policy} ON {login_requests}; \
+         CREATE POLICY {read_policy} ON {login_requests} \
+           FOR SELECT TO {owner} USING (true); \
+         CREATE POLICY {update_policy} ON {login_requests} \
+           FOR UPDATE TO {owner} USING (true) WITH CHECK (true); \
+         GRANT SELECT ON TABLE {login_requests} TO {owner}; \
+         GRANT UPDATE (approval) ON TABLE {login_requests} TO {owner}",
+        read_policy = ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY,
+        update_policy = ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY,
+    ))
+    .execute(&mut *connection)
+    .await?;
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        gateway,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION,
+            parameters: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_RESULT,
+            search_path: ah_local_db::HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_BODY,
+            language: "sql",
+            volatility: "STABLE",
+        },
+    )
+    .await?;
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        gateway,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION,
+            parameters: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_RESULT,
+            search_path: ah_local_db::HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_BODY,
+            language: "plpgsql",
+            volatility: "VOLATILE",
         },
     )
     .await

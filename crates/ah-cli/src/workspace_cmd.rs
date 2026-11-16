@@ -1470,7 +1470,7 @@ pub fn init_with(
         // A bare init: the marker and nothing else.
         let marker = template::plan_marker(&root, args.name.as_deref())?;
         if !args.dry_run {
-            template::write_marker(&root, &marker)?;
+            template::write_marker(&root, &marker, template::Anchor::CreateIfMissing)?;
         }
         let verb = match (&marker, args.dry_run) {
             (template::MarkerPlan::Create { .. }, true) => "Would create",
@@ -1504,7 +1504,13 @@ pub fn init_with(
         credentials: probe,
         pins,
     };
-    let (plan, report) = template::plan_and_apply(&context, &root, &request, args.dry_run)?;
+    let (plan, report) = template::plan_and_apply(
+        &context,
+        &root,
+        &request,
+        args.dry_run,
+        template::Anchor::CreateIfMissing,
+    )?;
     if args.json {
         writeln!(
             out,

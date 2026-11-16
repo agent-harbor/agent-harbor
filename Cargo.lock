@@ -1544,6 +1544,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper-util",
+ "ignore",
  "jsonwebtoken 10.4.0",
  "keyring-core",
  "libc",
@@ -1919,6 +1920,7 @@ dependencies = [
 name = "ah-container-runtime"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "anyhow",
  "async-trait",
@@ -2076,11 +2078,15 @@ dependencies = [
  "ah-domain-types",
  "ah-local-db",
  "ah-process-output",
+ "ah-rest-api-contract",
  "ah-subscriptions",
+ "ah-vault",
  "ah-vault-crypto",
+ "ah-vault-sync-client",
  "anyhow",
  "argon2",
  "async-trait",
+ "axum 0.7.9",
  "base64 0.22.1",
  "cap-fs-ext",
  "cap-std",
@@ -2391,6 +2397,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tracing",
@@ -2524,6 +2531,7 @@ dependencies = [
 name = "ah-foreign-sqlite"
 version = "0.6.17"
 dependencies = [
+ "ah-foreign-sqlite",
  "libc",
  "libsqlite3-sys",
  "rusqlite",
@@ -3518,6 +3526,7 @@ dependencies = [
 name = "ah-proc-contain"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ci-skip-tracker",
  "libc",
  "nix 0.30.1",
@@ -5132,6 +5141,7 @@ dependencies = [
  "anyhow",
  "cap-std",
  "config-core",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -11680,6 +11690,22 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "ignore"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
 ]
 
 [[package]]

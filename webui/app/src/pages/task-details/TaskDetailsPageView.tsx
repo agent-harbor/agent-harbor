@@ -432,6 +432,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     startingPointMaintenanceStatus,
     startingPointSummary,
     statusChips,
+    contextBreakdown,
     statusFilter,
     sudoApprovals,
     suggestions,
@@ -638,6 +639,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               chips={statusChips.chips()}
               costPopup={statusChips.costPopup()}
               contextPopup={statusChips.contextPopup()}
+              contextBreakdown={contextBreakdown.view()}
+              onContextOpen={contextBreakdown.open}
+              onContextRefresh={contextBreakdown.refresh}
+              onContextTick={contextBreakdown.tick}
               onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
               preferenceError={statusChips.state().preferenceError}
             />

@@ -178,6 +178,12 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
     ah_plugin_host::reaper::main_if_requested();
+    // The group watchdog of an ACP access point's adapter (`specs/ACP.md`
+    // § "Adapter Process Lifetime"): like the reaper above, a private re-exec
+    // of this executable that serves with raw system calls and never returns,
+    // so it too precedes threads, arguments, configuration and the runtime.
+    #[cfg(unix)]
+    ah_agents::agent_process_group::watchdog::main_if_requested();
     // This process ends when a daemon it runs returns: its shutdown watchdog
     // covers the runtime teardown too.
     ah_cli::daemon::this_process_exits_after_the_daemon();
@@ -207,6 +213,9 @@ fn main() -> Result<()> {
         report_command_supervisor_exit(&exit);
         std::process::exit(exit.code);
     }
+    // Before anything is started and while this is the only thread: nothing this
+    // process starts may inherit what the server handed it.
+    ah_proc_contain::launch_secrets::take_at_process_start();
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
     // installed. Dispatched before the runtime, Clap, configuration and

@@ -206,6 +206,12 @@ jobs:
       - name: Verify the fork package aarch64-darwin verification workflow
         run: just test-verify-fork-package-darwin-contract
 
+      - name: Verify the arm64 release jobs build one compiler at a time
+        run: just test-arm64-release-parallelism-contract
+
+      - name: Verify the aarch64 portable packages evaluate
+        run: just test-portable-linux-aarch64-eval
+
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
 

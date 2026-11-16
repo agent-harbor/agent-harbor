@@ -1884,6 +1884,13 @@ impl<'a> SessionDeliveryStore<'a> {
 
         for _ in 0..16 {
             let mut tx = self.begin_operation().await?;
+            // Write-lock before reading on SQLite, for the reason `finalize`
+            // gives: this transaction reads, then inserts.
+            if !conn_is_postgres(&mut tx) {
+                let lock_sql =
+                    portable_conn(&mut tx, "UPDATE sessions SET status = status WHERE id = ?");
+                sqlx::query(&lock_sql).bind(session_id).execute(&mut *tx).await?;
+            }
             let existing_sql = portable_conn(
                 &mut tx,
                 "SELECT session_id, seq, kind, payload FROM session_events \
@@ -2002,8 +2009,20 @@ impl<'a> SessionDeliveryStore<'a> {
         operation.completion.validate()?;
 
         let mut tx = self.begin_operation().await?;
-        let now = db_now_conn(tx.as_mut()).await?;
         let is_postgres = conn_is_postgres(&mut tx);
+        // On SQLite a `SELECT` takes no lock: a deferred transaction that reads
+        // first holds a snapshot, and if another connection commits before this
+        // one's first write, that write fails at once with "database is locked"
+        // (`SQLITE_BUSY`), which `busy_timeout` cannot wait out
+        // (<https://www.sqlite.org/isolation.html>). Taking the write lock with
+        // the no-op update first makes a concurrent writer a wait instead.
+        if !is_postgres && !Self::lock_operation(&mut tx, operation_id).await? {
+            let _ = tx.rollback().await;
+            return Err(SessionDeliveryStoreError::NotFound(
+                operation_id.to_string(),
+            ));
+        }
+        let now = db_now_conn(tx.as_mut()).await?;
         let lock_sql = portable_conn(
             &mut tx,
             if is_postgres {
@@ -3880,6 +3899,90 @@ mod tests {
             SessionDeliveryState::Claimed,
             "a renewed claim must receive its full lease after lock contention"
         );
+    }
+
+    /// A finalization that reads the operation while another connection holds
+    /// the write lock, and is still waiting when that writer commits, must
+    /// finalize once the lock is free. On SQLite a deferred transaction that
+    /// reads first holds a snapshot from before the commit, and its first
+    /// write then fails at once with "database is locked" (`SQLITE_BUSY`, which
+    /// `busy_timeout` cannot wait out:
+    /// <https://www.sqlite.org/isolation.html>), so the finalization has to
+    /// take the write lock before it reads. Measured in the Homeostate
+    /// relaunch gate: a resumed session's inbox drain finalized its wake while
+    /// the resumed runtime's own session events were being written, failed
+    /// this way, and stopped the runtime it had just started.
+    #[tokio::test]
+    async fn contended_finalization_waits_for_the_writer_and_finalizes() {
+        let mut log = FailureLog::new("contended-finalization");
+        let dir = tempfile::tempdir().expect("create finalization database directory");
+        let path = dir.path().join("contended-finalization.sqlite");
+        let url = format!("sqlite:{}?mode=rwc", path.display());
+        let db = Database::open(&url, &PoolConfig::default())
+            .await
+            .expect("open file-backed finalization database");
+        let session_id = format!("finalize-lock-session-{}", uuid::Uuid::new_v4());
+        let operation_id = format!("finalize-lock-operation-{}", uuid::Uuid::new_v4());
+        seed_session(db.pool(), &session_id, "running").await;
+        let store = SessionDeliveryStore::new(db.pool());
+        store
+            .enqueue(&direct_delivery(&operation_id, &session_id))
+            .await
+            .expect("enqueue finalization fixture");
+        assert!(matches!(
+            store.claim(&operation_id, "finalize-worker", 30).await,
+            Ok(SessionDeliveryClaim::Send(_))
+        ));
+        store
+            .mark_in_flight(&operation_id, "finalize-worker")
+            .await
+            .expect("mark finalization fixture in flight");
+        store
+            .mark_acknowledged(&operation_id, "finalize-worker")
+            .await
+            .expect("acknowledge finalization fixture");
+
+        // Another writer of the same session, as the resumed runtime's own
+        // session events are, holds the write lock while the finalization starts.
+        let mut blocker = db.pool().acquire().await.expect("acquire blocking connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("begin blocking write transaction");
+        sqlx::query("UPDATE sessions SET status = status WHERE id = ?")
+            .bind(&session_id)
+            .execute(&mut *blocker)
+            .await
+            .expect("hold the session write lock");
+
+        let pool = db.pool().clone();
+        let finalize_operation_id = operation_id.clone();
+        let finalization = tokio::spawn(async move {
+            SessionDeliveryStore::new(&pool).finalize(&finalize_operation_id).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+        sqlx::query("COMMIT")
+            .execute(&mut *blocker)
+            .await
+            .expect("release the session write lock");
+
+        let finalized = finalization.await.expect("contended finalization task");
+        let state = store
+            .get(&operation_id)
+            .await
+            .expect("read finalized operation")
+            .expect("finalized operation exists")
+            .state;
+        log.record(format!(
+            "finalized={:?} state={state:?}",
+            finalized.as_ref().map(|f| f.newly_finalized)
+        ));
+
+        assert!(
+            finalized.is_ok(),
+            "a finalization that waited behind another writer must not fail: {finalized:?}"
+        );
+        assert_eq!(state, SessionDeliveryState::Delivered);
     }
 
     #[tokio::test]

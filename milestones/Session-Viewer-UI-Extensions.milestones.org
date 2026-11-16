@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Extend the session viewer UI from a single fixed view into a switchable, multiplexer-powered surface: (1) flip between the native third-party TUI and the Agent Activity UI at run time, feeding the Activity UI from recorded session events the way the WebUI catches up; (2) compose all additional views (split panes, popups, follower panes) through one consolidated Agent Harbor multiplexer engine rather than duplicated overlay code; (3) click a file path in the native TUI to open it in $EDITOR via the multiplexer, or as an in-viewer split when no multiplexer is present, with the same file-open behavior mirrored in the WebUI diff sidebar; (4) attach to the raw session terminal from the WebUI via an xterm.js panel that switches with the Activity timeline; and (5) add a golden-snapshot test type that captures both UIs at the same scenario moments for parity review.
-  :related_specs: [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Click-To-Open-File.md][Click-To-Open-File.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]], [[file:../specs/ACP.md][ACP.md]], [[file:../specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Session-Events.md][Session-Events.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]], [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../specs/Testing-External-TUI-Programs.md][Testing-External-TUI-Programs.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]], [[file:../specs/ACP.md][ACP.md]], [[file:../specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Session-Events.md][Session-Events.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]], [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../specs/Testing-External-TUI-Programs.md][Testing-External-TUI-Programs.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   Each milestone below is a state whose functionality is verifiable end-to-end by
@@ -199,7 +199,7 @@
 *** Deliverables
     - [x] Behavior specified: single-compositor rule (ah-agent-record §6.0.4),
       popup/floating pane + in-viewer editor split in TUI-Multiplexers-Overview
-      and Click-To-Open-File (§Multiplexer view substrate).
+      and Clickable-Identifiers (§Multiplexer view substrate).
     - [x] Add a **floating-overlay building block to =ah-mux-ah=** (a floating pane
       type + render helper) for the session viewer's own overlays (disambiguation,
       status-bar sub-menu, quick preview), drawn on top within the viewer's own
@@ -370,7 +370,7 @@
     - [x] Behavior specified: eager **executor-side** resolution (the recorder /
       enrolled executor that owns the workspace, not the =ah serve= broker),
       sidecar source-map format and transport, shared client hit-testing, and the
-      on-demand fallback endpoint in Click-To-Open-File.md (Architecture section).
+      on-demand fallback endpoint in Clickable-Identifiers.md (Architecture section).
     - [x] Executor eager filter (in the recorder / executor, co-located with the
       workspace): scan produced content (activity text and, via the recorder's
       terminal line model, terminal lines) for path tokens and resolve each
@@ -476,7 +476,7 @@
 
 *** Deliverables
     - [x] Behavior specified: editor launching + placement, in-viewer split
-      fallback, and disambiguation in Click-To-Open-File.md; config keys in
+      fallback, and disambiguation in Clickable-Identifiers.md; config keys in
       Configuration.md ([editor].open-command/placement, session-viewer.*).
     - [x] Consume the M4 source map to draw the clickable overlay (hover underline)
       and register hit zones in the SessionViewer (=HitTestRegistry= in
@@ -874,7 +874,7 @@
     - webui/e2e-tests/tests/session-viewer-m8-terminal.spec.ts + test-helpers/mock-server.ts - E2E + pushPty / getTerminalInput helpers
 
 * References
-  - [[file:../specs/Click-To-Open-File.md][Click-To-Open-File.md]] — detection, resolution, editor launching, mux views, WebUI sidebar
+  - [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]] — detection, resolution, editor launching, mux views, WebUI sidebar
   - [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] — Agent Activity UI; runtime switch and catch-up
   - [[file:../specs/ah-agent-record.md][ah-agent-record.md]] — SessionViewer UI; runtime switch (§6.0.2) and click-to-open (§6.0.3)
   - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — recorded event stream feeding the Activity UI

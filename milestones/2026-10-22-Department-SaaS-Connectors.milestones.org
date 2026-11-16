@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks. The M4 connector server framework (`crates/ah-mcp-connector`) is implemented; its spec section awaits approval. The decision-independent parts of M4 (finance) and M5 (marketing and CRM: hubspot-crm, salesforce-crm, google-analytics-search-console, cms-social-publisher) are implemented with pending spec amendments; M5 adds the open items of the per-tenant host template (Salesforce, Ghost), Bluesky and providers without idempotency keys to its Outstanding Tasks, and M7e records the write scopes approved writes need. The decision-independent connector part of M6 (google-workspace-docs, notion-knowledge, docusign-pandadoc-legal and the legal-suite preset) is implemented with a pending spec amendment; all eight of its write tools, whose approval category is conditional, two-category or unstated, wait on decision O (in no tier), DocuSign waits on the tenant host template, and the WebUI hub (decisions Q and R) is a later round.
-  :last_updated: 2026-11-15
-  :current_milestone: M7
+  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by K (package the accounting-operations and marketing-operations practices, add them to Enabled-Practices.md, add xero-accounting to finance-suite; M4, M5), S (resolve the built-in ah-mcp-connector only beside ah's executable and ship it in every distribution; M4), Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Still blocked: M7c and M7d wait on decision H (the service a broker placeholder names; F and G are decided), and M7e, decided as a fresh-sandbox executor (I), waits on them for its credential path; M4's approved-call execution waits on M7e. M7b waits on decision J (chat-binding fallback). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. New future milestone M8 (planned): the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7. Every Spec Changes entry other than M7a's stays approval: pending. A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :last_updated: 2026-11-16
+  :current_milestone: M7f
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
   :END:
@@ -12,7 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Deliver 11 pre-built non-engineering SaaS connector Extensions and 3 department preset suites in ah-lib, support --with <connector> across CLI launchers and workspace templates, enforce a structural read-only vs write-gated tool consent boundary integrated with [org.escalation] and [org.spend], broker OAuth2 and API credentials out-of-process with destination-locked egress and PII/financial secret shielding, and wire HMAC webhook and polling trigger adapters.
-  :related_specs: [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Workspace-Templates.md][Workspace-Templates.md]], [[file:../specs/Organizational-Context.md][Organizational-Context.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:../specs/Trigger-Bindings.md][Trigger-Bindings.md]]
+  :related_specs: [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Workspace-Templates.md][Workspace-Templates.md]], [[file:../specs/Organizational-Context.md][Organizational-Context.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:../specs/Trigger-Bindings.md][Trigger-Bindings.md]], [[file:../specs/Graph-Workflows.md][Graph-Workflows.md]], [[file:../specs/Enabled-Practices.md][Enabled-Practices.md]], [[file:2026-10-06-Graph-Workflows-and-Triggers.milestones.org][Graph-Workflows-and-Triggers/GW8 (external prerequisite of the M4-M6 trigger deliverables)]]
   :END:
 
   Implementation tracker for the Pre-Built Department SaaS Connectors and
@@ -921,7 +921,7 @@
 
 ** M7a: Connector Gateway tools/list Filtering
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M3
    :complexity: small
    :END:
@@ -942,12 +942,12 @@
       sections: The interceptor; Key Integration Tests
       summary: tools/list is now filtered instead of relayed unchanged: the connector's answer to each agent tools/list lists only read-only and write-gated tools (every page, nextCursor kept, kept tool objects as written); at most 32 lists pending, a duplicate or non-string/integer id, a batched tools/list and an id-less one are refused or dropped; ids match by numeric value; an answer that cannot be filtered (not JSON, over 16 MiB, no result.tools array, both or neither of result and error, inside a batch) becomes a -32603 error and an unreadable line counts as the oldest pending list's answer, whose late real answer is dropped; the connector's output is read with the 16 MiB bounded reader and an over-limit line with nothing pending becomes a null-id error.
       commits: d1b4345ec
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/CLI/proposals.md
       sections: ah extensions connector-gateway
       summary: "The server's output reaches the agent unchanged" gains the tools/list exception (only callable tools listed, unfilterable answers replaced by an error, at most 32 pending), a batch containing tools/list is refused like one containing tools/call, and a server line over 16 MiB is not relayed.
       commits: d1b4345ec
-      approval: pending
+      approval: approved 2026-11-15 by operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: test_gateway_tools_list_hides_forbidden_and_unclassified_tools
@@ -995,10 +995,10 @@
     further ones are answered with an error) and the relay task consults that
     set. The relay keeps forwarding every other line as written: only a
     `tools/list` answer is re-serialized, which matches the rule that the
-    gateway forwards what it parsed. M7f reuses this response-path parsing if
-    decision E puts shielding in the gateway.
+    gateway forwards what it parsed. Decision E (approved 2026-11-15) put
+    shielding in the session's LLM proxy, so M7f does not reuse this parsing.
 
-    As built (2026-11-14, uncommitted):
+    As built (2026-11-14, commit d1b4345ec):
     - `ToolsListFilter` (in `gateway.rs`), shared through an `Arc` by the
       `Interceptor` (agent side, `on_tools_list` registers the id) and the relay
       task of `run_proxy` (`on_server_line`). A tool is advertised exactly when
@@ -1038,9 +1038,10 @@
       `tests/connector_gateway_cli.rs` now also answers `initialize` and
       `tools/list`. Falsifying mutation (relay every line unchanged): all eight
       M7a tests fail; restored.
-    - Completion is held at `partially_completed` only by the two pending spec
-      approvals (the per-entry approval gate of Milestones-Files.md refuses a
-      completed milestone with a pending entry).
+    - Completion was held at `partially_completed` only by the two pending
+      spec approvals (the per-entry approval gate of Milestones-Files.md
+      refuses a completed milestone with a pending entry); both were
+      approved 2026-11-15 by operator (relayed by fm-mgr), and M7a is completed.
 
 *** Key Source Files
     - crates/ah-cli/src/extras/gateway.rs - `ToolsListFilter`, `request_id_key`, the bounded server-to-agent relay in `run_proxy`, and the M7a tests
@@ -1048,7 +1049,7 @@
     - crates/ah-cli/Cargo.toml - serde_json `raw_value` for byte-exact tool objects
 
 *** Outstanding Tasks
-    - [ ] Operator approval of the two M7a Spec Changes entries (Department-SaaS-Connectors.md § The interceptor, CLI/proposals.md § ah extensions connector-gateway); then set `:status: completed`.
+    - [X] Operator approval of the two M7a Spec Changes entries (Department-SaaS-Connectors.md § The interceptor, CLI/proposals.md § ah extensions connector-gateway): approved 2026-11-15 by operator (relayed by fm-mgr); `:status:` set to `completed`.
 
 ** M7b: Proposal Decisions Resolve Principals Through the Org Identity Chain
    :PROPERTIES:
@@ -1057,11 +1058,13 @@
    :complexity: small
    :END:
 
-   Blocked on decision J: the authenticated branch this changes is not
-   reachable on any server that serves proposals today (see Notes under M7).
+   Still blocked on decision J, which the operator has not decided (the
+   2026-11-15 decisions left it open): the authenticated branch this changes
+   is not reachable on any server that serves proposals today (see Notes
+   under M7).
 
 *** Deliverables
-    - [ ] (Blocked on decision J.) In `crates/ah-rest-server/src/handlers/proposals.rs` `approver_for`, map an authenticated principal to an org person by the identity chain of Organizational-Context.md § Identity-resolution chain: `person_for_account(sub)` first, then the principal's active chat bindings in the caller's tenant (`ChatBindingStore::list_for_user`) through `OrgContext::person_for_bindings`. Use one shared function with `DefaultGranteeResolver` (`crates/ah-rest-server/src/grantee_resolver.rs`) instead of a second copy, so the two resolvers cannot drift.
+    - [ ] (Blocked on decision J, still open.) In `crates/ah-rest-server/src/handlers/proposals.rs` `approver_for`, map an authenticated principal to an org person by the identity chain of Organizational-Context.md § Identity-resolution chain: `person_for_account(sub)` first, then the principal's active chat bindings in the caller's tenant (`ChatBindingStore::list_for_user`) through `OrgContext::person_for_bindings`. Use one shared function with `DefaultGranteeResolver` (`crates/ah-rest-server/src/grantee_resolver.rs`) instead of a second copy, so the two resolvers cannot drift.
     - [ ] Amend `specs/Department-SaaS-Connectors.md` § Approval Proposals "Who may decide" to name the identity chain, with a pending Spec Changes entry.
 
 *** Verification
@@ -1094,16 +1097,20 @@
    The broker half of "Delivered by M2, and what is not" items 1 and 2
    (Department-SaaS-Connectors.md): a running process that terminates TLS for
    a connector's `allowed_egress_hosts` and calls `ConnectorRelay::substitute`.
-   Blocked on decisions F (which process, and how traffic reaches it) and H
-   (the service a placeholder names). The test files below assume the
-   recommended option of F; they move with the decision.
+   Decision F was approved 2026-11-15 by operator (relayed by fm-mgr): the launcher broker (F3). `ah agent start` runs a
+   per-session broker outside the sandbox, under the same uid, reached through
+   `HTTPS_PROXY` and a per-session CA, reusing `llm-api-proxy`'s mitm CA and
+   CONNECT code with `ConnectorRelay::substitute` and its destination lock.
+   The test files below were written for that option and stand. Still
+   blocked on decision H (the service a placeholder names), which is open:
+   the broker cannot load a binding without it.
 
 *** Deliverables
-    - [ ] (Blocked on decision F.) A broker that accepts the connector's HTTPS traffic (HTTP CONNECT from a client given `HTTPS_PROXY`), presents a leaf certificate for the requested host signed by a per-session CA, extracts the `ObservedEgress` (SNI, every `Host`/`:authority`, absolute-form target), and for each request calls `ConnectorRelay::substitute` before opening any upstream connection; a refusal is answered locally (HTTP 403 with the refusal's code, no secret, no issuer body) and nothing is sent upstream (Department-SaaS-Connectors.md § Destination lock, rules 1-3).
+    - [ ] (Decision F: the per-session launcher broker, outside the sandbox, same uid.) A broker that accepts the connector's HTTPS traffic (HTTP CONNECT from a client given `HTTPS_PROXY`), presents a leaf certificate for the requested host signed by a per-session CA, extracts the `ObservedEgress` (SNI, every `Host`/`:authority`, absolute-form target), and for each request calls `ConnectorRelay::substitute` before opening any upstream connection; a refusal is answered locally (HTTP 403 with the refusal's code, no secret, no issuer body) and nothing is sent upstream (Department-SaaS-Connectors.md § Destination lock, rules 1-3).
     - [ ] Forward a released request to the real host over TLS verified against the system roots (never the per-session CA), on port 443 only, and apply the redirect rule (§ Destination lock rule 4) to every `Location` the upstream returns before the client may follow it with the credential.
     - [ ] A CONNECT to a host no bound connector allows is refused, not tunnelled (an unlisted host gets neither a credential nor a route through the broker).
-    - [ ] Load bindings from the unlocked vault with `broker_bridge::load_connector_relay` (sealed hosts intersected with the manifest's), refresh and re-seal through `VaultTokenService` (§ Destination lock rule 5 and "Refresh"), serialising every `substitute` on one owner so a rotated refresh token is used once. Move `broker_bridge` out of `ah-cli` into a library the broker links if decision F places the broker outside the `ah` process.
-    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering (status line and "Delivered by M2, and what is not" item 2) and the Architecture diagram's "Unseals DEK from ah-vault" box to describe the process decision F chose; pending Spec Changes entry.
+    - [ ] (Blocked on decision H, still open: the vault service a placeholder names.) Load bindings from the unlocked vault with `broker_bridge::load_connector_relay` (sealed hosts intersected with the manifest's), refresh and re-seal through `VaultTokenService` (§ Destination lock rule 5 and "Refresh"), serialising every `substitute` on one owner so a rotated refresh token is used once. Move `broker_bridge` out of `ah-cli` into a library the broker links if the launcher broker runs as its own executable rather than inside the `ah agent start` process.
+    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering (status line and "Delivered by M2, and what is not" item 2) and the Architecture diagram's "Unseals DEK from ah-vault" box to describe the launcher broker of decision F; pending Spec Changes entry.
 
 *** Verification
     - test_name: e2e_connector_broker_releases_the_secret_only_to_an_allowlisted_host_over_tls
@@ -1157,16 +1164,17 @@
 
    The launch half of "Delivered by M2, and what is not" item 1. Lands before
    M4: M4's connectors have write-gated tools and credentials, and decision C
-   refuses to launch them until this sub-milestone is complete. Blocked on
-   decisions F (routing), G (which credentials are brokered) and H (service
-   identity).
+   refuses to launch them until this sub-milestone is complete. Decisions F
+   (the launcher broker) and G (every connector credential is brokered;
+   `broker_only` is deleted) were approved 2026-11-15 by operator (relayed by fm-mgr). Still blocked on decision H (service
+   identity), which is open.
 
 *** Deliverables
-    - [ ] (Blocked on G and H.) On both launch paths (`crates/ah-cli/src/agent/extras_launch.rs` `materialize_and_apply_for_session` / `inject_credentials`, and the server's `crates/ah-rest-server/src/extras_consume.rs` handing off to `ah agent start`), materialize each brokered connector credential as `ah_broker_ref:<svc>:<cred>` in its declared `inject_as` target (env, file or session keychain) instead of the sealed secret; neither the access token nor the refresh token enters the agent's environment, the connector server's environment, an injected file or the keychain (§ Vault Sealing & OAuth2 Flows item 3).
-    - [ ] (Blocked on F.) Start the M7c broker for the session before the sandbox is built, bind exactly the session's brokered credentials, and give the connector's MCP server (the gateway's child) `HTTPS_PROXY` and the per-session CA bundle (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`); a launch whose broker cannot start, or whose credential cannot be bound (no vault entry, empty intersection of sealed and manifest hosts), is refused before anything is materialized. Stop the broker when the session ends.
-    - [ ] (Blocked on G.) Honour `broker_only` (or retire it) as decision G specifies, including the `third_party_no_store` rule.
-    - [ ] Lift operator decision C: `gateway_launch::refuse_cleartext_write_gated_credentials` refuses only a write-gated connector credential that would still reach the sandbox in cleartext (under decision G's recommended option, none can); update M3's decision C tests accordingly (`a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`) and their Verification entries.
-    - [ ] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("What the gateway binds today", "Write-gated connectors with credentials are refused until M7"), § `--with` Selection item 4, "Delivered by M2, and what is not" item 1, `specs/CLI/proposals.md` (the decision C sentence) and `specs/Extensions.md` § Credential Integration (connector credentials are brokered, not materialized in cleartext); pending Spec Changes entries.
+    - [ ] (Blocked on decision H, still open; decision G: every saas-connector credential is brokered.) On both launch paths (`crates/ah-cli/src/agent/extras_launch.rs` `materialize_and_apply_for_session` / `inject_credentials`, and the server's `crates/ah-rest-server/src/extras_consume.rs` handing off to `ah agent start`), materialize each brokered connector credential as `ah_broker_ref:<svc>:<cred>` in its declared `inject_as` target (env, file or session keychain) instead of the sealed secret; neither the access token nor the refresh token enters the agent's environment, the connector server's environment, an injected file or the keychain (§ Vault Sealing & OAuth2 Flows item 3).
+    - [ ] (Decision F: the launcher broker; binding a credential waits on decision H, as M7c's binding load does.) Start the M7c broker for the session before the sandbox is built, bind exactly the session's brokered credentials, and give the connector's MCP server (the gateway's child) `HTTPS_PROXY` and the per-session CA bundle (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`); a launch whose broker cannot start, or whose credential cannot be bound (no vault entry, empty intersection of sealed and manifest hosts), is refused before anything is materialized. Stop the broker when the session ends.
+    - [ ] (Decision G: every connector credential is always brokered.) Delete `broker_only` from the manifest schema, its parser and the built-in manifests that declare it (`xero-accounting`, `quickbooks-accounting`, `mercury-brex-treasury`, `cms-social-publisher`, `docusign-pandadoc-legal`). A `third_party_no_store` session with a credentialed connector stays refused (decision F3) until the out-of-uid broker serves connector hosts (M8).
+    - [ ] Lift operator decision C: `gateway_launch::refuse_cleartext_write_gated_credentials` refuses only a write-gated connector credential that would still reach the sandbox in cleartext (under decision G none can, so decision C lifts once the broker ships); update M3's decision C tests accordingly (`a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`) and their Verification entries.
+    - [ ] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("What the gateway binds today", "Write-gated connectors with credentials are refused until M7"), § `--with` Selection item 4, "Delivered by M2, and what is not" item 1, `specs/CLI/proposals.md` (the decision C sentence) and `specs/Extensions.md` § Credential Integration (connector credentials are always brokered, never materialized in cleartext, and `broker_only` is removed); pending Spec Changes entries.
 
 *** Verification
     - test_name: e2e_brokered_connector_session_holds_only_placeholders
@@ -1193,7 +1201,7 @@
       status: pending
     - test_name: a_third_party_no_store_session_follows_the_decided_broker_rule
       file: crates/ah-cli/src/agent/extras_launch.rs
-      description: Under AH_THIRD_PARTY_GRANT the launch applies decision G's third_party_no_store rule (recommended: a credentialed connector is refused until the out-of-uid broker serves connector hosts), and never materializes a cleartext secret
+      description: Under AH_THIRD_PARTY_GRANT a launch with a credentialed connector is refused until the out-of-uid broker serves connector hosts (decision F3; M8), and never materializes a cleartext secret
       status: pending
 
 *** Modules to Study & Entry Points
@@ -1209,7 +1217,7 @@
     credential-shaped value the sandbox sees. Because a placeholder is useless
     off the broker, direct egress from the sandbox to a SaaS host leaks
     nothing; the sandbox's network allowlist is not widened with
-    `allowed_egress_hosts` (feeding it is unspecified; see the M7 Notes).
+    `allowed_egress_hosts` (decision X, approved 2026-11-15 by operator (relayed by fm-mgr): the broker only).
 
 ** M7e: Approved-Call Execution Against Stdio Connectors
    :PROPERTIES:
@@ -1222,13 +1230,14 @@
    to an integration action the operator registered under the tool's name
    (`[operations.integration-actions."<tool>"]`, HTTP only, its bearer token
    from the server's environment), while the agent side can launch only stdio
-   connectors. M4's connectors need one of the two to change. Blocked on
-   decision I.
+   connectors. M4's connectors need one of the two to change. Decision I was
+   approved 2026-11-15 by operator (relayed by fm-mgr): a fresh-sandbox executor. Its brokered credential path needs M7d,
+   which is blocked on decision H (open).
 
 *** Deliverables
-    - [ ] (Blocked on decision I.) Let an approval execute a held call against the connector's declared stdio MCP server: the server starts the command its own Extension store declares for the proposal's connector (never one from the request or the workspace), with brokered credentials only (the M7c broker), performs `initialize` and the one `tools/call` with the proposal id as idempotency key, and records the outcome through the existing claim/outcome state machine.
+    - [ ] (Decision I: a fresh sandbox per approved call; the brokered credentials wait on M7d, hence on decision H.) Let an approval execute a held call against the connector's declared stdio MCP server: the daemon starts the command its own Extension store declares for the proposal's connector (never one from the request or the workspace) in a new sandbox with the session's profile, with credentials only through the broker (the M7c broker), performs `initialize` and the one `tools/call` with the proposal id as idempotency key, and records the outcome through the existing claim/outcome state machine.
     - [ ] Map stdio outcomes onto the specified table (§ Approval Proposals "Execution"): a tool result is `executed` or `execution_failed` as for HTTP; a server that never starts is `dispatch_failed` (retryable); a server that exits, times out or answers nothing after the call was written is a lost answer and, since stdio has no reconcile URL, `ambiguous` unless the connector's registration declares it idempotent.
-    - [ ] Keep the launch refusal of `http`/`sse` connector servers (decision I's recommended option), and keep the registered HTTP integration action as the alternative execution target, chosen per tool by whether an action is registered.
+    - [ ] Keep the launch refusal of `http`/`sse` connector servers (decision I chose the stdio executor, not agent-side `http`/`sse` proxying), and keep the registered HTTP integration action as the alternative execution target, chosen per tool by whether an action is registered.
     - [ ] Amend `specs/Department-SaaS-Connectors.md` § Approval Proposals "Execution" and "Scope", `specs/Graph-Workflows.md` § Shared operation API (a proposal may execute against a stdio connector) and `specs/CLI/proposals.md` § ah proposals approve; pending Spec Changes entries.
 
 *** Verification
@@ -1243,7 +1252,7 @@
       status: pending
     - test_name: the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials
       file: crates/ah-rest-server/tests/connector_proposals.rs
-      description: The command run is the one the server's Extension store declares even when the workspace carries a different manifest; the connector's environment carries placeholders and the mock SaaS API receives the real secret through the broker
+      description: The command run is the one the server's Extension store declares even when the workspace carries a different manifest, and it runs in a new sandbox with the session's profile; the connector's environment carries placeholders and the mock SaaS API receives the real secret through the broker
       status: pending
     - test_name: e2e_proposals_approve_executes_against_a_stdio_connector
       file: crates/ah-cli/tests/connector_gateway_cli.rs
@@ -1253,9 +1262,11 @@
 *** Implementation Details
     The executor is a third `operation_effects` dispatch (beside `send` and
     `lookup`) so the claim lease, the outcome rules and the effect log are
-    the existing ones. Where it runs (and whether inside a sandbox) is part of
-    decision I: an Extension's command run by the daemon outside any sandbox
-    is new third-party code execution with the operator's authority.
+    the existing ones. Where it runs was decision I (approved 2026-11-15 by operator (relayed by fm-mgr)): an Extension's
+    command run by the daemon outside any sandbox would be new third-party
+    code execution with the operator's authority, so the daemon starts it in
+    a new sandbox with the session's profile, and a lost reply is ambiguous
+    unless the connector declares the call idempotent.
 
     Credential scopes for execution (recorded 2026-11-15 with M5): the M4
     and M5 connector manifests request read scopes only, as the spec's
@@ -1278,17 +1289,18 @@
    :complexity: large
    :END:
 
-   "Delivered by M2, and what is not" item 3. Blocked on decision E, the
-   connector-policy-to-proxy-session configuration surface (where
-   tokenization runs, who owns the token map, what restores a token the agent
-   passes back). The deliverables below are written for the recommended
-   option of E (the session's LLM proxy); under the gateway option they move
-   to `gateway.rs`.
+   "Delivered by M2, and what is not" item 3. Unblocked: decision E was
+   approved 2026-11-15 by operator (relayed by fm-mgr): shielding runs in the session's LLM proxy (option b), the option the
+   deliverables below were written for. The launcher passes the union of the
+   connectors' `shield_patterns` to the session's `llm-api-proxy` and its
+   `PlaceholderMap`, a launch without a shielding proxy is refused, and under
+   `third_party_no_store` the gateway refuses tool calls whose arguments carry
+   tokens.
 
 *** Deliverables
-    - [ ] (Blocked on decision E.) Carry the union of the session's effective connectors' `shield_patterns` from the launch to the session's LLM proxy through the configuration surface decision E defines (distinct from the boolean `--shield-patterns` backstop toggle), resolving names with `ah_active_proxy::shield::resolve_patterns` at launch so an unknown name is a launch-time error (Outbound-Secret-Shielding.md § Department pattern registry).
-    - [ ] (Blocked on decision E.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
-    - [ ] (Blocked on decision E.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
+    - [ ] (Decision E: the LLM proxy shields.) Carry the union of the session's effective connectors' `shield_patterns` from the launch to the session's LLM proxy through a proxy configuration surface this sub-milestone specifies (distinct from the boolean `--shield-patterns` backstop toggle), resolving names with `ah_active_proxy::shield::resolve_patterns` at launch so an unknown name is a launch-time error (Outbound-Secret-Shielding.md § Department pattern registry).
+    - [ ] (Decision E: one `PlaceholderMap` in the proxy.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
+    - [ ] (Decision E: the gateway refuses tokenized arguments under `third_party_no_store`.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
     - [ ] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none.
     - [ ] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); pending Spec Changes entries.
 
@@ -1344,11 +1356,11 @@
    passes.
 
 *** Deliverables
-    - [ ] Filter `tools/list` (M7a).
-    - [ ] The chat-binding fallback for proposal decisions (M7b; blocked on decision J).
-    - [ ] The SaaS egress broker (M7c) and brokered launch materialization, lifting operator decision C (M7d); blocked on decisions F, G and H.
-    - [ ] Approved-call execution against stdio connectors, and the fate of `http`/`sse` connector servers (M7e; blocked on decision I).
-    - [ ] Live shielding of connector data (M7f; blocked on decision E).
+    - [x] Filter `tools/list` (M7a, completed 2026-11-15).
+    - [ ] The chat-binding fallback for proposal decisions (M7b; blocked on decision J, still open).
+    - [ ] The SaaS egress broker (M7c) and brokered launch materialization, lifting operator decision C (M7d); decisions F and G taken 2026-11-15, blocked on decision H (still open).
+    - [ ] Approved-call execution against stdio connectors in a fresh sandbox, `http`/`sse` connector servers staying refused (M7e; decision I taken 2026-11-15; its credential path waits on M7d, hence on decision H).
+    - [ ] Live shielding of connector data in the LLM proxy (M7f; decision E taken 2026-11-15; unblocked).
 
 *** Verification
     - test_name: e2e_write_gated_credentialed_connector_session_end_to_end
@@ -1369,6 +1381,9 @@
     change a principal mapping that no proposal-serving server can reach
     today. Also unspecified, recorded for the operator rather than decided:
     feeding `allowed_egress_hosts` into the sandbox egress allowlist.
+    Decided 2026-11-15 by operator (relayed by fm-mgr): E, F, G, I and the
+    allowlist question (X: broker only); see Outstanding Tasks. H and J
+    remain open.
 
 *** Implementation Details
     Each sub-milestone is a residual of M2 or M3; their rationale is in the M2
@@ -1382,37 +1397,46 @@
     - crates/ah-rest-server/src/handlers/proposals.rs - Principal-to-person mapping for decisions (`approver_for`)
 
 *** Outstanding Tasks
-    Open operator decisions. Each was relayed to the operator by fm-mgr on
-    2026-11-14 with the recommendation below; the answer is pending. The
-    blocked deliverables wait for it.
-    - [ ] Decision E (blocks M7f): where connector `shield_patterns` are applied and what restores a token the agent passes back. (a) Tokenize in the Connector Tool Gateway. (b) Tokenize in the session's LLM proxy: the launcher passes the union of the effective connectors' patterns, `llm-api-proxy` links the `ah-active-proxy` department detectors into its one `PlaceholderMap`, a launch whose connectors declare `shield_patterns` is refused without a shielding proxy, and in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry a token. (c) Both. Recommended: (b).
-    - [ ] Decision F (blocks M7c, M7d): which process terminates TLS for SaaS hosts and runs `ConnectorRelay`. F1: the out-of-uid TPWI credential broker (needs a platform spec change). F2: the per-session LLM MITM proxy. F3: a per-session connector broker run by the `ah` launcher outside the sandbox, holding the vault the launcher unlocks; the connector gets `HTTPS_PROXY` and the session CA; the CA/CONNECT code is factored out of `llm-api-proxy`; `third_party_no_store` sessions with credentialed connectors stay refused. F4: the local daemon. Recommended: F3.
-    - [ ] Decision G (blocks M7d): which connector credentials are brokered. (a) Every saas-connector credential; `broker_only` is deleted. (b) Brokering is mandatory for write-gated connectors and in `third_party_no_store` sessions, and `broker_only` stays optional for read-only connectors. (c) A per-credential flag. Recommended: (a).
-    - [ ] Decision H (blocks M7c, M7d): the service a placeholder `ah_broker_ref:<svc>:<cred>` names. (a) An optional `service` on `[[credentials]]`, required for a saas-connector, and the `--service {extension}` hint in `ah-workspace-template` fixed to print it (`issues/2026-11-14-workspace-template-credential-hints-name-the-extension-as-the-vault-service.org`). (b) The service of the single vault entry whose credential name matches. (c) The Extension name. Recommended: (a).
-    - [ ] Decision I (blocks M7e): transports for approved calls. (a) A server-side stdio executor: the daemon runs the command its own Extension store declares, with brokered credentials; a lost answer is ambiguous unless the connector is declared idempotent; this runs third-party code in the daemon and needs explicit approval, and where it runs and whether it is sandboxed are part of the decision. (b) HTTP only: the M4-M6 connectors also ship a streamable HTTP endpoint. (c) Also proxy `http`/`sse` connector servers on the agent side. Recommended: (a).
-    - [ ] Decision J (blocks M7b): whether to implement the chat-binding fallback for proposal decisions now, although no proposal-serving server reaches it (proposals answer 404 on multi-tenant servers, and single-user mode has no JWT claims). (a) Implement it through one function shared with `DefaultGranteeResolver`, stated as not reachable today. (b) Defer it. (c) Map single-user per-user API key user ids to people (widens the scope). Recommended: (a).
+    Operator decisions. Each was relayed to the operator by fm-mgr on
+    2026-11-14 with the recommendation below. E, F, G and I were decided
+    2026-11-15 (marked `[X]` with the decision); H and J are still open, and
+    the deliverables they block wait for them.
+    - [X] Decision E, approved 2026-11-15 by operator (relayed by fm-mgr): shielding in the LLM proxy, option (b). Pass the union of the connectors' `shield_patterns` to the session's `llm-api-proxy` and its `PlaceholderMap`; refuse launch without a shielding proxy; under `third_party_no_store` the gateway refuses tool calls whose arguments carry tokens. Unblocks M7f. The question as relayed: Decision E (blocks M7f): where connector `shield_patterns` are applied and what restores a token the agent passes back. (a) Tokenize in the Connector Tool Gateway. (b) Tokenize in the session's LLM proxy: the launcher passes the union of the effective connectors' patterns, `llm-api-proxy` links the `ah-active-proxy` department detectors into its one `PlaceholderMap`, a launch whose connectors declare `shield_patterns` is refused without a shielding proxy, and in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry a token. (c) Both. Recommended: (b).
+    - [X] Decision F, approved 2026-11-15 by operator (relayed by fm-mgr): the launcher broker, option F3. `ah agent start` runs a per-session broker outside the sandbox (same uid), reached via `HTTPS_PROXY` and a per-session CA, reusing `llm-api-proxy`'s mitm CA/CONNECT code with `ConnectorRelay::substitute` and its destination lock. The platform keeps refusing credentialed write-gated connectors until the out-of-uid TPWI broker is extended to connector hosts with a tenant-vault handoff, a platform spec change recorded as its own future milestone (M8), not part of M7. M7c and M7d still wait on decision H. The question as relayed: Decision F (blocks M7c, M7d): which process terminates TLS for SaaS hosts and runs `ConnectorRelay`. F1: the out-of-uid TPWI credential broker (needs a platform spec change). F2: the per-session LLM MITM proxy. F3: a per-session connector broker run by the `ah` launcher outside the sandbox, holding the vault the launcher unlocks; the connector gets `HTTPS_PROXY` and the session CA; the CA/CONNECT code is factored out of `llm-api-proxy`; `third_party_no_store` sessions with credentialed connectors stay refused. F4: the local daemon. Recommended: F3.
+    - [X] Decision G, approved 2026-11-15 by operator (relayed by fm-mgr): option (a). All connector credentials are always brokered and `broker_only` is deleted; decision C lifts once the broker ships. M7d still waits on decision H. The question as relayed: Decision G (blocks M7d): which connector credentials are brokered. (a) Every saas-connector credential; `broker_only` is deleted. (b) Brokering is mandatory for write-gated connectors and in `third_party_no_store` sessions, and `broker_only` stays optional for read-only connectors. (c) A per-credential flag. Recommended: (a).
+    - [ ] Decision H (still open after the 2026-11-15 decisions; blocks M7c, M7d, hence M7e's credential path): the service a placeholder `ah_broker_ref:<svc>:<cred>` names. (a) An optional `service` on `[[credentials]]`, required for a saas-connector, and the `--service {extension}` hint in `ah-workspace-template` fixed to print it (`issues/2026-11-14-workspace-template-credential-hints-name-the-extension-as-the-vault-service.org`). (b) The service of the single vault entry whose credential name matches. (c) The Extension name. Recommended: (a).
+    - [X] Decision I, approved 2026-11-15 by operator (relayed by fm-mgr): a fresh-sandbox executor. The daemon runs each approved write-gated call by starting the connector's declared command in a new sandbox (the session's profile, credentials only via the broker); a lost reply is ambiguous unless the connector declares the call idempotent. M7e's credential path waits on M7d, hence on decision H. The question as relayed: Decision I (blocks M7e): transports for approved calls. (a) A server-side stdio executor: the daemon runs the command its own Extension store declares, with brokered credentials; a lost answer is ambiguous unless the connector is declared idempotent; this runs third-party code in the daemon and needs explicit approval, and where it runs and whether it is sandboxed are part of the decision. (b) HTTP only: the M4-M6 connectors also ship a streamable HTTP endpoint. (c) Also proxy `http`/`sse` connector servers on the agent side. Recommended: (a).
+    - [ ] Decision J (still open after the 2026-11-15 decisions; blocks M7b): whether to implement the chat-binding fallback for proposal decisions now, although no proposal-serving server reaches it (proposals answer 404 on multi-tenant servers, and single-user mode has no JWT claims). (a) Implement it through one function shared with `DefaultGranteeResolver`, stated as not reachable today. (b) Defer it. (c) Map single-user per-user API key user ids to people (widens the scope). Recommended: (a).
     Scope items that need a human's approval before the work they gate:
-    - [ ] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text.
-    - [ ] F1 needs a change to the private platform spec (Third-Party-Web-Integration.md, the out-of-uid broker serving connector hosts); only a human can approve it.
-    - [ ] I-(a) runs third-party Extension code in the daemon with the operator's authority: explicit approval, including where it runs and whether it is sandboxed.
-    - [ ] Feeding `allowed_egress_hosts` into the sandbox egress allowlist is not planned: it would widen the sandbox's egress. It stays unspecified until a human decides otherwise.
+    - [ ] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text. M7a's two entries were approved 2026-11-15 by operator (relayed by fm-mgr); every other entry stays pending.
+    - [X] F1 (the out-of-uid broker serving connector hosts) is not part of M7: decision F chose the launcher broker (F3), and the platform extension of the out-of-uid TPWI broker to connector hosts with a tenant-vault handoff is its own future milestone, M8 (a platform spec change that only a human can approve); approved 2026-11-15 by operator (relayed by fm-mgr).
+    - [X] I-(a) runs third-party Extension code with the operator's authority: approved with the sandbox decided, a new sandbox per approved call with the session's profile and credentials only via the broker; approved 2026-11-15 by operator (relayed by fm-mgr).
+    - [X] Decision X, approved 2026-11-15 by operator (relayed by fm-mgr): broker only. `allowed_egress_hosts` is not fed into the sandbox network allowlist; a placeholder is useless off the broker, so direct egress leaks nothing.
 
 ** M4: Built-In Finance & Billing Connectors (Stripe, QuickBooks, Xero, Mercury/Brex)
    :PROPERTIES:
    :status: planned
    :depends_on: M2, M3, M7d, M7e
+   :external_prereqs: Graph-Workflows-and-Triggers/GW8
    :complexity: medium
    :END:
 
+   External prerequisite (decisions L and N, 2026-11-15): only the trigger
+   deliverable (HMAC webhook adapters and scheduled statement polling) needs
+   GW8 of `milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org`,
+   for its authenticated webhook intake and durable polling cursors. The other
+   deliverables do not wait on it.
+
 *** Deliverables
     - [x] Package `stripe-finance`, `quickbooks-accounting`, `xero-accounting` and `mercury-brex-treasury` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions.
-    - [ ] (Blocked on decision K.) Package the `finance-suite` preset under `ah-lib/extensions/`.
+    - [ ] (Decision K: package the practice and add Xero.) Package the `accounting-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Accounting-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `finance-suite` preset under `ah-lib/extensions/`, depending on that practice and on `xero-accounting` as well as the other three finance connectors. Amend Department-SaaS-Connectors.md § Department Preset Bundles and § `--with` Selection item 1 (Xero in `finance-suite`) and Enabled-Practices.md; pending Spec Changes entries.
     - [x] The connector server framework the handlers below are served by (the `ah-mcp-connector` command every connector manifest declares): crate `crates/ah-mcp-connector` with a stdio JSON-RPC MCP server (`initialize`, `ping`, `tools/list` with input schemas, `tools/call`; malformed input answered with JSON-RPC errors), a transport-independent `ConnectorHandler` trait, the fixed `<connector> --mode <mode>` command line, an HTTP client that honours `HTTPS_PROXY` and an extra CA bundle (`SSL_CERT_FILE`), follows no redirect and addresses only the connector's compile-time API base, and, under the test-only `test-hooks` feature, a fixture-replay HTTP mock server, a TLS-intercepting proxy fixture and the base-URL override. The spec text is pending approval (Spec Changes below).
-    - [ ] (How the gateway finds the binary is blocked on decision S.) Ship the `ah-mcp-connector` binary beside `ah` in every distribution, so the `command = "ah-mcp-connector"` a connector manifest declares can be launched outside a cargo test build. Nothing packages it yet: add `--package ah-mcp-connector --bin ah-mcp-connector` to the `ah` derivations in `nix/packages.nix` (as `ah-command-relay` and `llm-api-proxy` are), to the macOS app bundle's binary list (`nix/macos-app.nix`), to the staged Linux and Darwin CLI binaries (`scripts/stage-linux-cli-binaries.sh`, `scripts/stage-darwin-cli-binaries.sh`, the nfpm and Homebrew manifests under `packaging/`) and the Windows installer, and to `scripts/verify-package-completeness.sh`. Every packaged build is built without the `test-hooks` feature (a cargo build that also builds this crate's tests unifies it in), so a test asserts that the packaged binary refuses the `fixture` connector and lists no test connector.
+    - [ ] (Decision S: shipped in every distribution, found only beside `ah`.) Ship the `ah-mcp-connector` binary beside `ah` in every distribution, so the `command = "ah-mcp-connector"` a connector manifest declares can be launched outside a cargo test build. Nothing packages it yet: add `--package ah-mcp-connector --bin ah-mcp-connector` to the `ah` derivations in `nix/packages.nix` (as `ah-command-relay` and `llm-api-proxy` are), to the macOS app bundle's binary list (`nix/macos-app.nix`), to the staged Linux and Darwin CLI binaries (`scripts/stage-linux-cli-binaries.sh`, `scripts/stage-darwin-cli-binaries.sh`, the nfpm and Homebrew manifests under `packaging/`) and the Windows installer, and to `scripts/verify-package-completeness.sh`. Every packaged build is built without the `test-hooks` feature (a cargo build that also builds this crate's tests unifies it in), so a test asserts that the packaged binary refuses the `fixture` connector and lists no test connector.
+    - [ ] (Decision S.) Have the Connector Tool Gateway resolve a built-in connector's bare `ah-mcp-connector` command only beside `ah`'s own executable, never on `PATH` (as the recorder finds `ah-command-relay`); a third-party Extension's command keeps the ordinary resolution. Amend § The connector server (`ah-mcp-connector`) and § The interceptor; pending Spec Changes entry.
     - [x] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`): read tools normalizing balance sheets, general ledger entries, invoices, bank transactions, and SaaS subscription metrics into finance records returned as MCP content, and the write tools as transport-independent functions (refunds, credit notes, dispute evidence, journal entries, bill categorization, invoices, draft bills, draft credit notes). The skills direct the agent to file the records under `departments/finance/inbox/` and `departments/finance/ledgers/`.
     - [ ] (Unspecified; Outstanding Tasks.) The connector server itself writing normalized records into `departments/finance/inbox/` and `departments/finance/ledgers/`.
-    - [ ] (Blocked on decision I, M7e.) Execute an approved write-gated call through the write functions.
-    - [ ] (Blocked on decisions L and N.) Wire HMAC webhook verification adapters (`Stripe-Signature`, Intuit HMAC, `x-xero-signature`) and scheduled statement polling triggers for `[triggers]`.
+    - [ ] (Waits on M7e, the fresh-sandbox executor of decision I, whose credential path waits on decision H through M7d.) Execute an approved write-gated call through the write functions.
+    - [ ] (Decisions L and N: webhooks through GW8's intake with a server-only `credential` on `[[trigger_adapters]]`, and `source = "polling"` adapters; waits on GW8.) Wire HMAC webhook verification adapters (`Stripe-Signature`, Intuit HMAC, `x-xero-signature`) and scheduled statement polling triggers for `[triggers]`.
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
@@ -1546,7 +1570,7 @@
 
     - test_name: test_stripe_and_xero_webhook_adapters_verify_hmac_and_reject_tampered_payloads
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that valid Stripe-Signature and x-xero-signature webhook deliveries persist accepted trigger events while invalid or replayed signatures are rejected with 401 (where the delivery is received and which process verifies it are decision L)
+      description: Verifies that valid Stripe-Signature and x-xero-signature webhook deliveries persist accepted trigger events while invalid or replayed signatures are rejected with 401 (decision L: received by GW8's authenticated intake and verified by the server process with the adapter's `credential`)
       status: pending
 
 *** Implementation Details
@@ -1563,8 +1587,8 @@
       a fixed `--mode read-only`. Each Stripe/QuickBooks/Xero package has the
       `access_mode` option of the spec example, and each package an
       `artifact_inbox_dir` option the skill interpolates. Deliberately not
-      declared: `broker_only` (decision G may delete it), `[[trigger_adapters]]`
-      (decision L may add a credential field; N specifies polling), and a
+      declared: `broker_only` (decision G, 2026-11-15, deletes it), `[[trigger_adapters]]`
+      (decision L adds a `credential` field; N specifies polling), and a
       `service` key on `[[credentials]]`. When decision H lands, each
       `[[credentials]]` entry is re-pointed to its service (`stripe`,
       `quickbooks`, `xero`, `mercury`, `brex`, the `--service` names the
@@ -1579,7 +1603,7 @@
       listed in write-gated mode and refused over stdio; the write functions
       (`stripe::create_refund` …, `xero::create_draft_credit_note`) are public,
       take an idempotency key, and are not called by anything on approval:
-      that wiring is M7e, blocked on decision I.
+      that wiring is M7e (decision I taken 2026-11-15; M7e waits on M7d).
     - Tests: fixtures in `crates/ah-mcp-connector/tests/fixtures/finance/` are
       hand-authored from the providers' public API references, each entry
       citing its page and marked `hand_authored` (the loader refuses one that
@@ -1611,7 +1635,7 @@
     - ah-lib/extensions/quickbooks-accounting/extension.toml - QuickBooks Online connector manifest and skill
     - ah-lib/extensions/xero-accounting/extension.toml - Xero Accounting connector manifest and skill
     - ah-lib/extensions/mercury-brex-treasury/extension.toml - Mercury & Brex read-only treasury manifest
-    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle (not yet: decision K)
+    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle (not yet built; decision K taken 2026-11-15)
     - ah-lib/skills/Accounting-Operations.md - Accounting operating loop skill
     - crates/ah-mcp-connector/src/server.rs - The stdio MCP server (`McpServer`: framing, lifecycle, dispatch, JSON-RPC error mapping, bounded line reader)
     - crates/ah-mcp-connector/src/handler.rs - `ConnectorHandler`, `ToolDefinition`, `ToolCall`, `ToolOutput`, `ToolError`, `AccessMode`
@@ -1640,15 +1664,16 @@
     - ah-lib/extensions/mercury-brex-treasury/skills/treasury-telemetry.md - Treasury skill
 
 *** Outstanding Tasks
-    Open operator decisions found by a read-only analysis of M4-M6 against the
-    specs and relayed to the operator by fm-mgr on 2026-11-14; the answers are
-    pending and the deliverables marked "Blocked" wait for them. They continue
+    Operator decisions found by a read-only analysis of M4-M6 against the
+    specs and relayed to the operator by fm-mgr on 2026-11-14. K, L, N, S
+    (here) and Q, R (M6) were decided 2026-11-15 and are marked `[X]` with
+    the decision; O and P are pending the capability-model proposal. They continue
     M7's lettering (E-J); the letter M is skipped so that no decision reads as
     a milestone id.
-    - [ ] Decision K (blocks the `finance-suite` preset here and the `marketing-suite` preset in M5): the presets' practice dependencies do not exist. Department-SaaS-Connectors.md § Department Preset Bundles has `finance-suite` enable "the `accounting-operations` practice" and `marketing-suite` "the `marketing-operations` practice" through `depends_on`, but no Extension of either name exists: `ah-lib/` has only the skills `ah-lib/skills/Accounting-Operations.md` and `Marketing-Operations.md`, and Enabled-Practices.md § The Standard Practice Set defines neither. The workspace templates tolerate this (Workspace-Templates.md: "Unresolved practices are setup hints, not failures"), but `--with` does not: § `--with` Selection item 2 refuses a `depends_on` Extension no store resolves, so `--with finance-suite` would always be refused. Also, the preset omits `xero-accounting`, which this milestone packages and the `finance-and-legal` template recommends. Options: (a) package `accounting-operations` and `marketing-operations` as `categories = ["practice"]` Extensions in `ah-lib/extensions/` that wrap the existing skills (one `[[skills]]` each), and add them to Enabled-Practices.md's practice set; (b) drop the practice from each preset's `depends_on` and amend § Department Preset Bundles and § `--with` Selection item 1; (c) let a preset's `depends_on` name an unresolved practice as a hint (widens the fail-closed rule; not recommended). For Xero: (x) add `xero-accounting` to `finance-suite` in § Department Preset Bundles and § `--with` Selection item 1; (y) keep it out of the preset and say why. Recommended: (a), because both names are already the templates' bundled practices (Workspace-Templates.md, `solo-full-company`, `finance-and-legal`, `marketing-and-docs`), so packaging them once also resolves those setup hints; and (x), since the M4 deliverable and the template both treat Xero as part of the finance stack. Either way a spec amendment with a pending Spec Changes entry.
-    - [ ] Decision L (blocks the webhook half of the trigger deliverable here, the `X-HubSpot-Signature-v3` webhook in M5, and any DocuSign/PandaDoc webhook in M6): where connector webhooks are received and which process holds and verifies the signing secret. `[[trigger_adapters]]` (§ Manifest Validation Rules) declares `signature_header` and `signature_scheme` but no secret credential, and no section says where a delivery is mounted. Trigger Bindings has the pieces but not the wiring: `[triggers.<id>]` carries a source `credential` that "is never released to a run", and authenticated webhook intake is GW8 (Graph Workflows, planned, depends on GW2 and GW7). Platform-Webhooks-and-Automation owns commercial managed ingress. Options: (a) receive deliveries in GW8's authenticated webhook intake on the Agent Harbor server, and add a `credential` field to `[[trigger_adapters]]` naming one of the connector's `[[credentials]]` entries that is used only by the verifying server process and is never materialized into a session (the Trigger Bindings rule); (b) receive them through the platform's managed ingress, which verifies and relays to the server; (c) defer webhook adapters past M4-M6 and deliver polling triggers only. Recommended: (a), which follows Trigger-Bindings.md's existing credential rule; it makes the webhook deliverables depend on GW8, so M4's and M5's `:depends_on:` would gain GW8's milestone file.
-    - [ ] Decision N (blocks the polling half of the trigger deliverable here: the scheduled QuickBooks uncategorized-transaction poll, the Mercury/Brex `0 5 * * *` statement export and its large-debit alert; and in M5 the Salesforce CDC poll and the Search Console CTR anomaly poll): the polling adapter schema. § Manifest Validation Rules says "Polling adapters, their schedules and cursors are specified with the milestone that implements them (Finance connectors, M4); this schema carries no polling field yet", so M4 must specify it before implementing it. Options: (a) `[[trigger_adapters]]` with `source = "polling"`, a `schedule` in the Scheduled Tasks recurrence form (Trigger-Bindings.md § Source adapters: "Schedule: Reuse Scheduled Tasks recurrence"), a `tool` that must be one of the connector's `read_only_tools`, a `cursor` field path in the restricted `$.<key>` form `amount_field` uses, and an optional level predicate for alerts (the large debit) per Trigger-Bindings' custom level predicate; the cursor advances durably after acceptance (GW8 intake); (b) no adapter schema: workspace `[schedules]` launch an agent session that calls the read tools (no cursor, no event); (c) a per-connector built-in poller in `ah-mcp-connector` with no manifest surface. Recommended: (a), the shape Trigger-Bindings.md § Source adapters already specifies for "Polling"; it also depends on GW8 for the durable cursor.
-    - [ ] Decision S (blocks how the packaging deliverable above makes the binary reachable): where the Connector Tool Gateway finds `ah-mcp-connector`. Every built-in connector manifest declares the bare `command = "ah-mcp-connector"` (§ Extension Manifest Schema), and the gateway starts the server it wraps with that program name as given (`run_proxy` in `crates/ah-cli/src/extras/gateway.rs`), so the session's `PATH` picks the executable. The server receives the connector's credential environment, so whatever an earlier `PATH` entry calls `ah-mcp-connector` receives the credential too. Options: (a) ship it beside `ah` and keep resolving the bare name on `PATH` (no spec change; the install must put `ah`'s `bin/` on every session's `PATH`, and a workspace-controlled `PATH` entry can shadow it); (b) ship it beside `ah` and have the gateway resolve the bare name `ah-mcp-connector` of a built-in connector only beside its own executable, never on `PATH`, the way the recorder finds `ah-command-relay` beside its own executable; a third-party Extension's command keeps the ordinary resolution. Recommended: (b), because a built-in connector's server should be the binary that shipped with `ah`. It amends § The connector server (`ah-mcp-connector`) and § The interceptor, with a pending Spec Changes entry.
+    - [X] Decision K, approved 2026-11-15 by operator (relayed by fm-mgr): options (a) and (x). Package the `accounting-operations` and `marketing-operations` practices as practice Extensions wrapping the existing skills, add them to Enabled-Practices.md, and add `xero-accounting` to `finance-suite`. The question as relayed: Decision K (blocks the `finance-suite` preset here and the `marketing-suite` preset in M5): the presets' practice dependencies do not exist. Department-SaaS-Connectors.md § Department Preset Bundles has `finance-suite` enable "the `accounting-operations` practice" and `marketing-suite` "the `marketing-operations` practice" through `depends_on`, but no Extension of either name exists: `ah-lib/` has only the skills `ah-lib/skills/Accounting-Operations.md` and `Marketing-Operations.md`, and Enabled-Practices.md § The Standard Practice Set defines neither. The workspace templates tolerate this (Workspace-Templates.md: "Unresolved practices are setup hints, not failures"), but `--with` does not: § `--with` Selection item 2 refuses a `depends_on` Extension no store resolves, so `--with finance-suite` would always be refused. Also, the preset omits `xero-accounting`, which this milestone packages and the `finance-and-legal` template recommends. Options: (a) package `accounting-operations` and `marketing-operations` as `categories = ["practice"]` Extensions in `ah-lib/extensions/` that wrap the existing skills (one `[[skills]]` each), and add them to Enabled-Practices.md's practice set; (b) drop the practice from each preset's `depends_on` and amend § Department Preset Bundles and § `--with` Selection item 1; (c) let a preset's `depends_on` name an unresolved practice as a hint (widens the fail-closed rule; not recommended). For Xero: (x) add `xero-accounting` to `finance-suite` in § Department Preset Bundles and § `--with` Selection item 1; (y) keep it out of the preset and say why. Recommended: (a), because both names are already the templates' bundled practices (Workspace-Templates.md, `solo-full-company`, `finance-and-legal`, `marketing-and-docs`), so packaging them once also resolves those setup hints; and (x), since the M4 deliverable and the template both treat Xero as part of the finance stack. Either way a spec amendment with a pending Spec Changes entry.
+    - [X] Decision L, approved 2026-11-15 by operator (relayed by fm-mgr): option (a). Webhooks are received by GW8's intake; `[[trigger_adapters]]` gains `credential`, used only by the verifying server process. The M4 and M5 webhook parts depend on GW8, recorded as `:external_prereqs:` (Milestones-Files.md allows `:depends_on:` only for milestones of the same file). The question as relayed: Decision L (blocks the webhook half of the trigger deliverable here, the `X-HubSpot-Signature-v3` webhook in M5, and any DocuSign/PandaDoc webhook in M6): where connector webhooks are received and which process holds and verifies the signing secret. `[[trigger_adapters]]` (§ Manifest Validation Rules) declares `signature_header` and `signature_scheme` but no secret credential, and no section says where a delivery is mounted. Trigger Bindings has the pieces but not the wiring: `[triggers.<id>]` carries a source `credential` that "is never released to a run", and authenticated webhook intake is GW8 (Graph Workflows, planned, depends on GW2 and GW7). Platform-Webhooks-and-Automation owns commercial managed ingress. Options: (a) receive deliveries in GW8's authenticated webhook intake on the Agent Harbor server, and add a `credential` field to `[[trigger_adapters]]` naming one of the connector's `[[credentials]]` entries that is used only by the verifying server process and is never materialized into a session (the Trigger Bindings rule); (b) receive them through the platform's managed ingress, which verifies and relays to the server; (c) defer webhook adapters past M4-M6 and deliver polling triggers only. Recommended: (a), which follows Trigger-Bindings.md's existing credential rule; it makes the webhook deliverables depend on GW8, so M4's and M5's `:depends_on:` would gain GW8's milestone file.
+    - [X] Decision N, approved 2026-11-15 by operator (relayed by fm-mgr): option (a), the polling adapter. `source = "polling"`, a Scheduled Tasks recurrence, a `tool` that must be read-only, a `cursor` field path and an optional level predicate; the durable cursor is GW8's. The question as relayed: Decision N (blocks the polling half of the trigger deliverable here: the scheduled QuickBooks uncategorized-transaction poll, the Mercury/Brex `0 5 * * *` statement export and its large-debit alert; and in M5 the Salesforce CDC poll and the Search Console CTR anomaly poll): the polling adapter schema. § Manifest Validation Rules says "Polling adapters, their schedules and cursors are specified with the milestone that implements them (Finance connectors, M4); this schema carries no polling field yet", so M4 must specify it before implementing it. Options: (a) `[[trigger_adapters]]` with `source = "polling"`, a `schedule` in the Scheduled Tasks recurrence form (Trigger-Bindings.md § Source adapters: "Schedule: Reuse Scheduled Tasks recurrence"), a `tool` that must be one of the connector's `read_only_tools`, a `cursor` field path in the restricted `$.<key>` form `amount_field` uses, and an optional level predicate for alerts (the large debit) per Trigger-Bindings' custom level predicate; the cursor advances durably after acceptance (GW8 intake); (b) no adapter schema: workspace `[schedules]` launch an agent session that calls the read tools (no cursor, no event); (c) a per-connector built-in poller in `ah-mcp-connector` with no manifest surface. Recommended: (a), the shape Trigger-Bindings.md § Source adapters already specifies for "Polling"; it also depends on GW8 for the durable cursor.
+    - [X] Decision S, approved 2026-11-15 by operator (relayed by fm-mgr): option (b). The built-in `ah-mcp-connector` is resolved only beside `ah`'s own executable, never on `PATH`, and the binary ships in every `ah` distribution. The question as relayed: Decision S (blocks how the packaging deliverable above makes the binary reachable): where the Connector Tool Gateway finds `ah-mcp-connector`. Every built-in connector manifest declares the bare `command = "ah-mcp-connector"` (§ Extension Manifest Schema), and the gateway starts the server it wraps with that program name as given (`run_proxy` in `crates/ah-cli/src/extras/gateway.rs`), so the session's `PATH` picks the executable. The server receives the connector's credential environment, so whatever an earlier `PATH` entry calls `ah-mcp-connector` receives the credential too. Options: (a) ship it beside `ah` and keep resolving the bare name on `PATH` (no spec change; the install must put `ah`'s `bin/` on every session's `PATH`, and a workspace-controlled `PATH` entry can shadow it); (b) ship it beside `ah` and have the gateway resolve the bare name `ah-mcp-connector` of a built-in connector only beside its own executable, never on `PATH`, the way the recorder finds `ah-command-relay` beside its own executable; a third-party Extension's command keeps the ordinary resolution. Recommended: (b), because a built-in connector's server should be the binary that shipped with `ah`. It amends § The connector server (`ah-mcp-connector`) and § The interceptor, with a pending Spec Changes entry.
     Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:
     - [ ] Unspecified: the server writing normalized records into `departments/finance/inbox/` and `ledgers/` (the deliverable's wording). The server is told neither the workspace root nor the `artifact_inbox_dir` option (the command line is the closed `<connector> --mode` grammar, § The connector server). Options: (a) keep MCP content and let the agent file it (what the skills now say); (b) pass the inbox directory as an argument or environment variable, which widens the closed grammar. Recommended: (a), amending the deliverable.
     - [ ] Unspecified: how a QuickBooks session learns the company id. The sealed OAuth bundle holds `realm_id`, but only the access token is injected, so every QuickBooks tool takes `realm_id` as an argument. Options: inject `realm_id` as a second environment variable from the bundle; or keep the argument.
@@ -1661,24 +1686,61 @@
    :PROPERTIES:
    :status: planned
    :depends_on: M2, M3
+   :external_prereqs: Graph-Workflows-and-Triggers/GW8
    :complexity: medium
    :END:
 
+   External prerequisite (decisions L and N, 2026-11-15): only the trigger
+   deliverable (the `X-HubSpot-Signature-v3` webhook, the Salesforce CDC poll
+   and the Search Console CTR poll) needs GW8 of
+   `milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org`. The
+   other deliverables do not wait on it.
+
 *** Deliverables
     - [x] Package `hubspot-crm`, `salesforce-crm`, `google-analytics-search-console` and `cms-social-publisher` under `ah-lib/extensions/` (manifest, skill, README each), as built-in Extensions, without the staging-draft tools (next item).
-    - [ ] (Blocked on decision P.) The staging-draft tools `wordpress.posts.create_draft`, `webflow.items.create_draft` (`cms-social-publisher`) and `hubspot.marketing_emails.create_draft` (`hubspot-crm`): their tier, and therefore whether they are listed, executed directly or held, and how their request is sent. Until P is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`), and no function sends a draft. `cms.preview.render`, which sends nothing, is the local preview.
-    - [ ] (Blocked on decision K.) Package the `marketing-suite` preset under `ah-lib/extensions/`.
+    - [ ] (Blocked on decision P, pending the capability-model proposal: separate capabilities for creating drafts and for publishing public content.) The staging-draft tools `wordpress.posts.create_draft`, `webflow.items.create_draft` (`cms-social-publisher`) and `hubspot.marketing_emails.create_draft` (`hubspot-crm`): their tier, and therefore whether they are listed, executed directly or held, and how their request is sent. Until P is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`), and no function sends a draft. `cms.preview.render`, which sends nothing, is the local preview.
+    - [ ] (Decision K: package the practice.) Package the `marketing-operations` practice as a `categories = ["practice"]` Extension under `ah-lib/extensions/` wrapping `ah-lib/skills/Marketing-Operations.md` (one `[[skills]]`), and add it to Enabled-Practices.md § The Standard Practice Set; package the `marketing-suite` preset under `ah-lib/extensions/`, depending on that practice. Pending Spec Changes entries.
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) The `salesforce-crm` tenant egress host (`${options.<key>}` with a `.my.salesforce.com` suffix) and a Salesforce API base the `salesforce` handler can reach; until then it declares only `login.salesforce.com` and sends nothing. The same template would serve Ghost and self-hosted WordPress in `cms-social-publisher`.
     - [x] Implement the Marketing & CRM MCP connector handlers (`hubspot`, `salesforce`, `google-analytics`, `cms-social`): HubSpot contacts, companies, deals, pipelines, deal search and a pipeline summary (stage funnel, amounts, win cycle); bounded structured SOQL with a 2000-row hard cap and a pipeline hygiene audit (Salesforce, in process only, above); GA4 reports and landing pages, Search Console sites, search analytics, URL inspection and CTR regression detection as a pure function; WordPress.com, Webflow, X and LinkedIn reads and a local preview renderer; and the write tools as transport-independent functions with the proposal id as idempotency key (deal stage, notes, tasks, sequence enrolment, opportunity stage, call-prep notes, live publication; staging drafts are decision P, above). The skills direct the agent to file records under `departments/marketing/inbox/` and findings into `specs/Marketing/`.
     - [ ] (Unspecified; Outstanding Tasks.) Ghost and Bluesky publishing, sitemap inventory and broken-link verification, renewal risk summaries.
-    - [ ] (Blocked on decision I, M7e.) Execute an approved write-gated call through the write functions.
-    - [ ] (Blocked on decisions L and N.) Wire `X-HubSpot-Signature-v3` webhook verification, Salesforce CDC polling, and Search Console CTR regression triggers.
+    - [ ] (Waits on M7e, the fresh-sandbox executor of decision I, whose credential path waits on decision H through M7d.) Execute an approved write-gated call through the write functions.
+    - [ ] (Decisions L and N: GW8 intake with a server-only adapter `credential`, and `source = "polling"` adapters; waits on GW8.) Wire `X-HubSpot-Signature-v3` webhook verification, Salesforce CDC polling, and Search Console CTR regression triggers.
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
       sections: Marketing and CRM connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying the four marketing and CRM handlers. Modes, arguments and provider errors as for finance; each credential is a bearer value sent only to its own compile-time base, with one independent credential per CMS/social provider. `cms-social` serves WordPress.com, Webflow, X and LinkedIn only (Ghost and self-hosted WordPress wait for the tenant host template; Bluesky's credentials are not bearer values). The `salesforce` handler has no API base until the tenant host template lands, so it checks arguments and sends nothing. SOQL is built from a structured query (four objects, field-name grammar, AND-ed typed filters, escaped literals) with a `LIMIT` always present and at most 2000; GA4 reports are capped at 10000 rows, Search Console at 25000, HubSpot pipeline summaries at 1000 deals. It specifies the normalized record kinds, the pipeline summary funnel, the CTR regression rule, the local preview, that the staging-draft tools are in no tier, listed by no handler and sent by no function until decision P, and that every write routes to `publication.approve` as a function taking the proposal id, which no provider deduplicates, so results carry `provider_deduplicates: false` and only naturally idempotent writes are listed as such (how an executor learns that is part of decision I).
       commits: 8ad7ebfd2a
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed); Manifest Validation Rules (`approval_category` pointer); Approval Proposals ("Who may decide" pointer); Catalog of Built-In Department SaaS Connectors (pointer)
+      summary: Proposal for decisions P and O (operator direction 2026-11-15, relayed by fm-mgr). A write-gated rule names one registered capability (closed registry, each with a built-in bundle, a class draft/record/outward/spend/binding, and an optional `refines`) in place of `approval_category`, with optional `escalate` conditions that can only select a stricter refinement, evaluated by the server alone from its Extension store and trusted option values, failing toward the stricter capability, re-selected at decision time. A `draft` capability can be settled by the session's APR-AREQ4 capability grant (announced, cancel window, audited); every other class always needs a person holding the capability. Staging drafts get `cms.draft.create` and `email.draft.create`, separate from `cms.publish.public`. Lists the capability of every built-in write tool, the REST/CLI/record changes, the M5/M6 work once approved, and eight open questions.
+      commits: 57323a2887
+      approval: pending
+    - spec: specs/Organizational-Context.md
+      sections: Capabilities and grant bundles (proposed, new); Escalation and spend-envelope consumption (pointer)
+      summary: Proposed: `[[org.roles]].grants` may also name a capability or an organization bundle (`[[org.bundles]]`: a flat, dot-free id with registered capabilities); the three approval categories also name the built-in bundles; `OrgContext::holds_capability` is the single check for deciding proposals, granting session capabilities and deciding approval requests; `[org.escalation]` may be keyed by capability (capability, then its bundle category, then `default`); spend envelopes stay per role. The request-category vocabulary does not change.
+      commits: 57323a2887
+      approval: pending
+    - spec: specs/Interactive-Login-Requests.md
+      sections: APR-AREQ4 (proposed note)
+      summary: Proposed: the session-capability list also holds the connector capabilities; only `draft`-class connector capabilities may be granted to a session; a grant that covers a held connector call settles it (announced, cancel window, audited); granting and approving require holding the capability, not only its category.
+      commits: 57323a2887
+      approval: pending
+    - spec: specs/Extensions.md
+      sections: Capability-bearing parts and grants (proposed note)
+      summary: Proposed: states that a connector capability (the effect of one tool call and who decides it, from a closed registry) is not a part capability (what a part may reach), and that the two are granted separately.
+      commits: 57323a2887
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Proposals (write-gated connector tool calls) (proposed capabilities bullet)
+      summary: Proposed: the server selects one capability per held call (a request's `capability` is ignored); `Proposal` gains `capability`, `capability_selection` and `routing.chain_key` and keeps `approval_category` as the bundle; `proposal_granted` answers when a session grant settles a draft; `?capability=` filter and a read-only `GET /api/v1/capabilities`.
+      commits: 57323a2887
+      approval: pending
+    - spec: specs/CLI/proposals.md
+      sections: Status (proposed note)
+      summary: Proposed: `ah proposals list` shows the capability and filters by `--capability`; `show` prints the capability, its bundle and the condition that selected it.
+      commits: 57323a2887
       approval: pending
 
 *** Verification
@@ -1759,7 +1821,7 @@
       status: passing 2026-11-15
     - test_name: test_marketing_connectors_allow_staging_drafts_and_gate_live_publication
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that cms-social-publisher and hubspot-crm allow reading pipelines and creating local/staging previews while intercepting live publish and sequence-enrollment calls into publication.approve proposals (blocked on decision P: whether a staging draft on the external system is allowed or held; until then the two tests below assert that the drafts are in no tier and never run)
+      description: Verifies that cms-social-publisher and hubspot-crm allow reading pipelines and creating local/staging previews while intercepting live publish and sequence-enrollment calls into publication.approve proposals (blocked on decision P, pending the capability-model proposal: whether a staging draft on the external system needs a draft capability distinct from publishing; until then the two tests below assert that the drafts are in no tier and never run)
       status: pending
     - test_name: staging_draft_tools_are_in_no_tier_and_never_run
       file: crates/ah-mcp-connector/tests/marketing_connectors.rs
@@ -1772,7 +1834,7 @@
 
     - test_name: test_search_console_anomaly_poll_and_hubspot_webhook_trigger_workflows
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that X-HubSpot-Signature-v3 webhooks and GA4/GSC CTR anomaly polls emit typed trigger events for the marketing-ops-cycle workflow (blocked on decisions L and N)
+      description: Verifies that X-HubSpot-Signature-v3 webhooks and GA4/GSC CTR anomaly polls emit typed trigger events for the marketing-ops-cycle workflow (decisions L and N taken 2026-11-15; waits on GW8)
       status: pending
 
 *** Implementation Details
@@ -1832,7 +1894,7 @@
       idempotency key. Each module lists `IDEMPOTENT_WRITE_TOOLS` (HubSpot and
       Salesforce stage updates, Webflow item publication) as information
       about the providers; nothing consumes the lists, and how an executor
-      learns that a write is idempotent is part of decision I (M7e).
+      learns that a write is idempotent is M7e's (decision I: a lost reply is ambiguous unless the connector declares the call idempotent).
     - Test support: a fixture may name the `request_body` it answers (two
       calls of one endpoint that differ only in their body, such as a search
       or two report periods), a `204` is written without a body, and the
@@ -1856,7 +1918,7 @@
     - ah-lib/extensions/salesforce-crm/extension.toml - Salesforce CRM connector manifest and skill
     - ah-lib/extensions/google-analytics-search-console/extension.toml - GA4 & GSC telemetry connector
     - ah-lib/extensions/cms-social-publisher/extension.toml - CMS & social publishing connector
-    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle (not yet: decision K)
+    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle (not yet built; decision K taken 2026-11-15)
     - ah-lib/skills/Marketing-Operations.md - Marketing operating loop skill
     - crates/ah-mcp-connector/src/connectors/hubspot.rs - `hubspot` handler, `summarize_pipeline`, write functions
     - crates/ah-mcp-connector/src/connectors/salesforce.rs - `salesforce` handler, `build_soql`, `hygiene_findings`, write functions
@@ -1872,12 +1934,13 @@
     - crates/ah-extensions/src/builtin.rs - `marketing_connector_tests`
 
 *** Outstanding Tasks
-    Open operator decisions, relayed to the operator by fm-mgr on 2026-11-14
-    with the recommendations given; the answers are pending.
-    - [ ] Decision K (blocks the `marketing-suite` preset): the preset `depends_on` the `marketing-operations` practice, which no Extension provides, so `--with marketing-suite` is refused by § `--with` Selection item 2. Options and recommendation under M4's Outstanding Tasks (recommended: package the practice as an Extension wrapping `ah-lib/skills/Marketing-Operations.md`).
-    - [ ] Decision L (blocks the `X-HubSpot-Signature-v3` webhook): where webhook deliveries are received and which process holds the signing secret; `[[trigger_adapters]]` names no secret credential. Options and recommendation under M4's Outstanding Tasks (recommended: GW8's webhook intake with a server-only `credential` reference).
-    - [ ] Decision N (blocks the Salesforce CDC poll on `OpportunityChangeEvent` and the Search Console `0 7 * * *` CTR anomaly poll): the polling adapter schema (schedule, cursor, the read tool it calls), which § Manifest Validation Rules leaves to M4. Options and recommendation under M4's Outstanding Tasks. The poll would call `gsc.ctr_anomalies.detect`, which exists.
-    - [ ] Decision P (blocks the staging-draft tools of `cms-social-publisher` and HubSpot's marketing email draft creation, and the first Verification entry): is a staging draft read-only or write-gated? § Read-Only Default vs. Write-Gated Tool Policies defines `read_only_tools` as tools "that only query or export state" and `write_gated_tools` as tools "that mutate external state or send outward communications"; a draft uploaded to Ghost, WordPress, Webflow or HubSpot mutates the external system (it creates a record there, outside the workspace and outside any later approval). Yet the catalog lists "Staging draft upload (unrestricted preview)" in the write-gated column, and this milestone's first Verification entry has the connectors "allow ... creating local/staging previews". Options: (a) write-gated: drafts on the external system go through `publication.approve` like live publishing (the test changes: only a local preview rendered into the workspace runs without approval, and it needs no SaaS tool); (b) read-only: amend the tier definition to admit tools that create unpublished drafts on a staging or preview target, and require the connector to refuse a draft call aimed at a production target; (c) a fourth tier for reversible external writes, with its own audit but no approval. Recommended: (a), which follows the tier definition as written and needs no schema change; (b) or (c) would widen what runs without consent and needs a spec change. Not built (2026-11-15): the three draft tools are in no tier, listed by no handler and sent by no function (Implementation Details); `cms.preview.render` is the local preview, a read tool that sends nothing. Once P is decided the tools are added to the chosen tier, the handlers' lists and, with the request shape that option implies, a send function.
+    Operator decisions, relayed to the operator by fm-mgr on 2026-11-14
+    with the recommendations given. K, L and N were decided 2026-11-15; P is
+    pending the capability-model proposal.
+    - [X] Decision K, approved 2026-11-15 by operator (relayed by fm-mgr): package the `marketing-operations` practice as a practice Extension wrapping the existing skill and add it to Enabled-Practices.md (M4's item). The question as relayed: Decision K (blocks the `marketing-suite` preset): the preset `depends_on` the `marketing-operations` practice, which no Extension provides, so `--with marketing-suite` is refused by § `--with` Selection item 2. Options and recommendation under M4's Outstanding Tasks (recommended: package the practice as an Extension wrapping `ah-lib/skills/Marketing-Operations.md`).
+    - [X] Decision L, approved 2026-11-15 by operator (relayed by fm-mgr): GW8 intake, with a server-only `credential` on `[[trigger_adapters]]` (M4's item); the webhook waits on GW8 (`:external_prereqs:`). The question as relayed: Decision L (blocks the `X-HubSpot-Signature-v3` webhook): where webhook deliveries are received and which process holds the signing secret; `[[trigger_adapters]]` names no secret credential. Options and recommendation under M4's Outstanding Tasks (recommended: GW8's webhook intake with a server-only `credential` reference).
+    - [X] Decision N, approved 2026-11-15 by operator (relayed by fm-mgr): the polling adapter of M4's item (`source = "polling"`, a recurrence, a read-only `tool`, a `cursor` path, an optional level predicate, the cursor durable through GW8). The question as relayed: Decision N (blocks the Salesforce CDC poll on `OpportunityChangeEvent` and the Search Console `0 7 * * *` CTR anomaly poll): the polling adapter schema (schedule, cursor, the read tool it calls), which § Manifest Validation Rules leaves to M4. Options and recommendation under M4's Outstanding Tasks. The poll would call `gsc.ctr_anomalies.detect`, which exists.
+    - [ ] Decision P, pending the capability-model proposal (proposal written 2026-11-16: `specs/Department-SaaS-Connectors.md` § Capabilities and Grant Bundles for Connector Tool Calls, approval pending; its Spec Changes entries are this milestone's). On 2026-11-15 the operator chose none of the options below but a new direction (relayed by fm-mgr; not to be implemented yet): a granular capability model with role-like grants that bundle several capabilities, with separate capabilities for creating drafts and for publishing public content. A spec proposal (Department-SaaS-Connectors.md and the related specs, `approval: pending`) is being written; until it is approved everything that depends on P stays blocked. The question as relayed: Decision P (blocks the staging-draft tools of `cms-social-publisher` and HubSpot's marketing email draft creation, and the first Verification entry): is a staging draft read-only or write-gated? § Read-Only Default vs. Write-Gated Tool Policies defines `read_only_tools` as tools "that only query or export state" and `write_gated_tools` as tools "that mutate external state or send outward communications"; a draft uploaded to Ghost, WordPress, Webflow or HubSpot mutates the external system (it creates a record there, outside the workspace and outside any later approval). Yet the catalog lists "Staging draft upload (unrestricted preview)" in the write-gated column, and this milestone's first Verification entry has the connectors "allow ... creating local/staging previews". Options: (a) write-gated: drafts on the external system go through `publication.approve` like live publishing (the test changes: only a local preview rendered into the workspace runs without approval, and it needs no SaaS tool); (b) read-only: amend the tier definition to admit tools that create unpublished drafts on a staging or preview target, and require the connector to refuse a draft call aimed at a production target; (c) a fourth tier for reversible external writes, with its own audit but no approval. Recommended: (a), which follows the tier definition as written and needs no schema change; (b) or (c) would widen what runs without consent and needs a spec change. Not built (2026-11-15): the three draft tools are in no tier, listed by no handler and sent by no function (Implementation Details); `cms.preview.render` is the local preview, a read tool that sends nothing. Once P is decided the tools are added to the chosen tier, the handlers' lists and, with the request shape that option implies, a send function.
     Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:
     - [ ] Approve and implement the per-tenant egress host template (§ Manifest Validation Rules, agent-proposed): until then `salesforce-crm` declares only `login.salesforce.com` and its handler sends nothing. Implementing it also needs a spec rule for the handler side, which § The connector server does not have: how a connector's API base may be the resolved tenant host (today a base is a compile-time constant that nothing at run time changes). Options: (a) the gateway passes the resolved, suffix-checked host to the connector as part of its fixed command line (widening the closed `<connector> --mode` grammar by one validated argument); (b) the connector sends to a fixed placeholder origin and the broker (M7c) maps it to the tenant host it resolved; (c) per-tenant connectors are not built in. The same answer covers Ghost and self-hosted WordPress in `cms-social-publisher`.
     - [ ] Unspecified: Bluesky. Its app-password sessions are access JWTs that expire within hours and are refreshed at the user's PDS (`com.atproto.server.refreshSession`), and its OAuth tokens are DPoP-bound; neither is a long-lived bearer value the broker substitutes in a header. Options: a broker-side session refresher for atproto, or leaving Bluesky out of the catalog's deliverable.
@@ -1891,24 +1954,49 @@
    :PROPERTIES:
    :status: planned
    :depends_on: M2, M3
+   :external_prereqs: Graph-Workflows-and-Triggers/GW8
    :complexity: medium
    :END:
 
+   External prerequisite (decisions L and N, 2026-11-15): only the trigger
+   deliverable (the DocuSign/PandaDoc webhooks and the Drive and Notion cursor
+   polls) needs GW8 of
+   `milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org`.
+
 *** Deliverables
     - [x] Package `google-workspace-docs`, `notion-knowledge`, `docusign-pandadoc-legal` and the `legal-suite` preset under `ah-lib/extensions/` (manifest, skill and README each; the preset a manifest and README), as built-in Extensions, without the tools that wait on decision O (next item). `legal-suite` depends on exactly the three connectors; it names no practice, so decision K does not govern it.
-    - [ ] (Blocked on decision O.) Every write tool, each of whose approval category is conditional, two-category or unstated: `gdocs.comments.reply` and `gdocs.suggestions.create` ("`legal.approve` for legal folders"); `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`, `pandadoc.documents.send` and `docusign.envelopes.send` (the row's column "`legal.approve` / `publication.approve`" covers the drafts as well as the sends); and `notion.pages.update` and `notion.databases.create_row` (the column offers both categories and the row states none). Until O is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`) and no function sends one.
+    - [ ] (Blocked on decision O, pending the capability-model proposal: capabilities replace the single `approval_category` per tool.) Every write tool, each of whose approval category is conditional, two-category or unstated: `gdocs.comments.reply` and `gdocs.suggestions.create` ("`legal.approve` for legal folders"); `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`, `pandadoc.documents.send` and `docusign.envelopes.send` (the row's column "`legal.approve` / `publication.approve`" covers the drafts as well as the sends); and `notion.pages.update` and `notion.databases.create_row` (the column offers both categories and the row states none). Until O is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`) and no function sends one.
     - [x] Implement the Legal & Knowledge MCP connector handlers (`google-workspace`, `notion`, `docusign-pandadoc`): Drive folder listings, Google Docs as Markdown with suggested edits inline and comment threads, Sheets ranges; Notion search, page properties, database rows with an edited-after filter and a one-way Markdown mirror (bidirectional mirroring's write half is decision O, above); the PandaDoc intake queue and document details; the clause diff against `ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` as pure functions (`split_clauses`, `clause_diff`, `line_diff`). The skills direct the agent to file contracts under `departments/legal/msas/` and Notion mirrors under `departments/ops/inbox/notion/`; the server writes no file (as M4 and M5 resolved).
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) DocuSign's per-account base URI host as an egress host and an API base the handler can reach; until then `docusign-pandadoc-legal` declares only `account.docusign.com` and the DocuSign tools send nothing. Its listing function is tested in process.
     - [ ] (Unspecified; Outstanding Tasks.) Downloading counterparty PDFs into `departments/legal/msas/`.
-    - [ ] (Blocked on decision O, then decision I, M7e.) Write functions for the legal writes and executing an approved one.
-    - [ ] (Blocked on decisions L and N.) The `X-DocuSign-Signature-1` / PandaDoc webhooks and the Drive and Notion cursor polls.
-    - [ ] (Blocked on decisions Q and R; a later round.) Add the **Department Connectors** view and **Proposal Diff & Approval** cards to the WebUI (`webui/app/src/routes/(app)/marketplace.tsx` and `webui/app/src/components/portal/CredentialsManager.tsx`).
+    - [ ] (Blocked on decision O, pending the capability-model proposal; then M7e.) Write functions for the legal writes and executing an approved one.
+    - [ ] (Decisions L and N: GW8 intake with a server-only adapter `credential`, and `source = "polling"` adapters; waits on GW8.) The `X-DocuSign-Signature-1` / PandaDoc webhooks and the Drive and Notion cursor polls.
+    - [x] The Department Connector catalog API: `GET /api/v1/extensions?category=saas-connector` and `?category=department-preset` (contract types in `ah-rest-api-contract`, `list_saas_connectors` / `list_department_presets` in `ah-rest-client`, `listSaasConnectors` / `listDepartmentPresets` in the TypeScript client, `public-repo/api/openapi.json` regenerated), the read-only projection of each manifest's department, tool tiers, egress hosts and access mode.
+    - [x] The read-only **Department Connectors** tab of the WebUI Marketplace (`webui/app/src/routes/(app)/marketplace.tsx`), grouped by department, and read-only proposal cards over `GET /api/v1/proposals` (arguments, authority badge, session, route levels, decision, receipt).
+    - [ ] (Decision R: a read-only credential status API plus the role's per-request envelope.) A read-only `GET` per Extension reporting each declared credential's state (sealed or not, OAuth expiry, intersected hosts, never a secret or token); the cards' vault credential health badges (`Connected` / `Token Expired` / `Needs Setup`) computed from it; and the proposal cards' role spend envelope (the per-request envelope the `Proposal` contract carries). Amend REST-Service/API.md and § WebUI Surface ("remaining role spend envelope" becomes "role spend envelope"); pending Spec Changes entries.
+    - [ ] (Blocked on decision H, still open; F was decided 2026-11-15.) The **Configure Credentials** wizard (`webui/app/src/components/portal/CredentialsManager.tsx`).
+    - [ ] (Decision Q: the WebUI's own credentials decide on a single-user server; the next M6 work, now unblocked. The read-only proposal cards of 95d8c0ac96 are only a first step and do not satisfy this item.) **Approve & Execute** / **Reject with Feedback** on the proposal cards: on a single-user server a decision is also accepted with the GUI token (`AhUiToken`) or the `ah_ui_session` cookie, CSRF-protected on the `POST`; an unauthenticated caller without the approver credential is still refused. Keep a test proving neither credential is reachable from a sandbox. Amend § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals; pending Spec Changes entries.
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
       sections: Legal and knowledge connector handlers (new); The connector server (status); Department Preset Bundles (legal-suite status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying the three legal and knowledge handlers. Modes, arguments, provider errors and the server writing no file as for finance; none of the three connectors has a write tier, so each has a fixed read-only mode (and none is refused at launch by decision C), without the `"*"` catch-all (which would classify the decision-O tools as forbidden). Credentials and hosts (one Google token for Drive, Docs and Sheets; Notion with a pinned `Notion-Version`; PandaDoc as an OAuth bearer token); DocuSign has no API base until the tenant host template, so its tools check arguments and send nothing. It specifies the Google Docs to Markdown rendering (heading levels, lists, CriticMarkup suggestions, comment threads, page caps), the Notion mirror (block depth and size caps, property flattening, the edited-after cursor), PandaDoc contract records, the clause diff (heading segmentation, title rule, significant heading words, greedy pairing at score 0.5, CriticMarkup line redlines, 1500-line cap), and that the eight decision-O tools (including the PandaDoc and DocuSign drafts from a template) are in no tier, listed by no handler and sent by no function. The `google-workspace` OAuth profile's defaults gain the Sheets read scope and host.
       commits: 8276648f32
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Extensions (`GET /api/v1/extensions?category=saas-connector` and `?category=department-preset`, new; the template listing's 400 sentence)
+      summary: The listing that the WebUI Surface's Department Connectors tab filters by `categories = ["saas-connector", "department-preset"]` had no REST contract: the endpoint served only `workspace-template` and answered 400 for any other category. It now serves both categories as `ConnectorCatalogResponse`: name, title, version, description, categories, source, `dependsOn`, the `[connector_policy]` as written (`connectorPolicy`, connectors only) and `accessMode`, the `--mode` argument of the manifest's first `ah-mcp-connector` server (fixed when literal; selectable with its option key, default and enum values when it is exactly `${options.<key>}`; absent otherwise, and never the effective value at a scope). It reports nothing about credentials (decision R).
+      commits: 95d8c0ac96
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: WebUI Surface (status paragraph, new); Implementation; Key Integration Tests
+      summary: Records what the read-only part of the WebUI Surface is and fixes three things the section left open. Grouping: `finance`, `marketing`, and `legal` with `ops` (the catalog's "Legal, Ops & Knowledge"; Notion is `ops`) form the three named groups, and a connector of any other department goes to a fourth group, Other Departments, so no installed connector is hidden; a preset goes to the group its listed members share, else Other Departments. The card's "active access policy" is the catalog's `accessMode` default (the effective value at a scope is configuration state no endpoint serves). The proposal cards show the recorded arguments, session, category badge, amount, route levels, escalations, decision and receipt, and a 404 is reported as a server that serves no proposals. It states that the badges and the remaining envelope (R), the wizard (H, F) and every WebUI decision path (Q) are not built.
+      commits: 95d8c0ac96
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed: argument-conditioned selection, the legal and knowledge capabilities)
+      summary: Proposal for decision O, part of the capability model whose full entry is in M5 (P needs it first). `escalate = [{ field, in_option, capability }]` selects a refinement when a target field is in a `json` string-list option read only from user or organization scope; a missing field or untrusted list selects the stricter capability. The Google Docs suggestion and reply tools take `folder_id` and the connector refuses unless it is the document's Drive parent (`docs.suggest`, escalated to `docs.suggest.legal` on `legal_folder_ids`); PandaDoc/DocuSign drafts get `contracts.draft`, sends `contracts.send`, the Notion writes `knowledge.write`.
+      commits: 57323a2887
       approval: pending
 
 *** Verification
@@ -1983,12 +2071,49 @@
       status: passing 2026-11-15
     - test_name: test_legal_connectors_ingest_msas_and_gate_docusign_envelopes_on_legal_approve
       file: crates/ah-extensions/src/builtin.rs
-      description: Verifies that docusign-pandadoc-legal and google-workspace-docs ingest counterparty MSAs into departments/legal/msas/, generate clause redline diffs against playbook templates, and gate envelope sending on legal.approve (every envelope and document write, drafts included, is blocked on decision O; the ingestion and the clause diff are covered by the tests above, and the server files nothing itself)
+      description: Verifies that docusign-pandadoc-legal and google-workspace-docs ingest counterparty MSAs into departments/legal/msas/, generate clause redline diffs against playbook templates, and gate envelope sending on legal.approve (every envelope and document write, drafts included, is blocked on decision O, pending the capability-model proposal; the ingestion and the clause diff are covered by the tests above, and the server files nothing itself)
       status: pending
 
     - test_name: renders department connectors catalog and write-gated proposal approval cards
       file: webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
-      description: Verifies that the WebUI Marketplace filters Finance, Marketing, and Legal connectors with vault health badges and renders Approve/Reject diff cards for held write-gated tool proposals (the badges' data source is decision R, how the cards' decisions authenticate decision Q)
+      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; held proposals render read-only with their parameters, authority badge, amount, session, route, decision and receipt, filtered by status; no Approve/Reject control, CLI fallback or credential badge is rendered; a 404 is shown as no proposals served and a catalog failure as an alert. The vault health badges (decision R) and Approve/Reject (decision Q) remain unbuilt.
+      status: passing 2026-11-15 (the read-only part; the badges and decisions, decided 2026-11-15 as R and Q, are not built yet)
+      allowed_mocks: `~/lib/api` is replaced by vi.fn stand-ins answering fixtures, as in marketplace.install.test.tsx; the endpoints are tested over a real server in connector_catalog.rs and connector_proposals.rs
+    - test_name: department-connectors-vm and connector-proposal-card-vm
+      file: webui/app/src/viewmodel/__tests__/department-connectors-vm.test.ts, webui/app/src/viewmodel/__tests__/connector-proposal-card-vm.test.ts
+      description: The department grouping (ops with legal, unknown departments in Other, presets by shared member group), access-mode summaries (selectable, fixed, undeclared), the forbid-all entry, argument flattening (paths, JSON values, amount row, scalar and empty roots, the 200-row cap), execution tones, and the queue's status query and 404/error states
+      status: passing 2026-11-15
+    - test_name: connector_catalog_client
+      file: js-libs/rest-client/tests/connector_catalog.test.ts
+      description: The TypeScript client's catalog and proposal reads send GETs to the documented paths, with the query filters and an escaped proposal id
+      status: passing 2026-11-15
+      allowed_mocks: fetch is a recording fake (client request construction only), as in workspace_template_apply.test.ts
+    - test_name: test_list_extensions_by_saas_connector_category_serves_the_builtin_connectors
+      file: crates/ah-rest-server/tests/connector_catalog.rs
+      description: Over a real server and the real ah-rest-client, every built-in connector is listed, sorted, with its built-in manifest's department, egress hosts, tiers, shield patterns and write-gated categories; stripe-finance's mode is selectable (access_mode, default write-gated) and docusign-pandadoc-legal's fixed read-only; no template or preset is listed
+      status: passing 2026-11-15
+    - test_name: test_list_extensions_by_department_preset_category_serves_the_legal_suite
+      file: crates/ah-rest-server/tests/connector_catalog.rs
+      description: legal-suite is listed with its three members in order, and no preset carries a policy or access mode
+      status: passing 2026-11-15
+    - test_name: test_list_extensions_keeps_the_template_shape_and_refuses_other_categories
+      file: crates/ah-rest-server/tests/connector_catalog.rs
+      description: category=workspace-template still answers the template document; practice and a mis-cased category are 400
+      status: passing 2026-11-15
+    - test_name: the_mode_argument_is_read_only_from_the_connector_server, access_mode_is_fixed_or_selectable
+      file: crates/ah-rest-server/src/handlers/connector_catalog.rs
+      description: Both --mode spellings are read, only from an ah-mcp-connector server; a literal is fixed, an option reference selectable with the option's default and enum, a dangling reference has neither
+      status: passing 2026-11-15
+    - test_name: connector_catalog_wire_shape_round_trips, connector_catalog_types_are_in_the_generated_openapi_schema
+      file: crates/ah-rest-api-contract/src/connector_catalog.rs
+      description: The catalog's camelCase wire shape round-trips, the category response serializes untagged, and the types are in the OpenAPI schema
+      status: passing 2026-11-15
+    - test_name: e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox
+      description: Decision Q's condition, kept as a test: inside a real agent sandbox, neither the GUI token (AhUiToken) nor the ah_ui_session cookie store is readable, so a sandboxed process cannot decide a proposal with the WebUI credentials that a single-user server now accepts
+      status: pending
+      falsifying_mutation: Leaving the GUI token's file outside the hidden Agent Harbor state lets the sandboxed process read it and fails the test
+    - test_name: the_webui_credentials_decide_a_proposal_on_a_single_user_server_with_csrf
+      description: On a single-user server a proposal is approved or rejected with the GUI token or the ah_ui_session cookie (the POST refused without the CSRF token), and an unauthenticated caller without the approver credential is still refused
       status: pending
 
 *** Implementation Details
@@ -2043,6 +2168,42 @@
       `stdio_server` usage test names `netsuite` as the unserved connector.
     - Verified 2026-11-15 (uncommitted tree): `just test-rust-package-focused` ah-mcp-connector 84/84, ah-extensions 253/253, and the ah-cli selection (`connector_gateway_cli`, `extras::gateway`, `workspace_cmd::tests`, `with_expansion`, and the Google device-code test that checks the profile hosts) 44/44; clippy, fmt and the pre-commit hooks as reported with the change.
 
+    Built (2026-11-15, the decision-independent WebUI and catalog part):
+    - The catalog contract had to be specified first: REST-Service/API.md
+      defined `GET /api/v1/extensions` only for `workspace-template` (any
+      other category `400`), while § WebUI Surface pins the tab's content
+      (the two categories, the department groups, the access policy, the
+      egress hosts). The amendment (Spec Changes above, pending) specifies
+      `ConnectorCatalogResponse`. The handler `list_extensions`
+      (`workspace_templates.rs`) now dispatches on the category and answers
+      `ExtensionCategoryCatalogResponse`, an untagged enum, so each
+      category's document is unchanged; the projection is
+      `handlers/connector_catalog.rs` (`connector_catalog`,
+      `connector_extension`, `access_mode`). `accessMode` reads `--mode`
+      only from an `ah-mcp-connector` server, whose grammar it is.
+    - Clients: `RestClient::list_saas_connectors` and
+      `list_department_presets` (Rust); `listSaasConnectors`,
+      `listDepartmentPresets`, `listConnectorProposals` and
+      `getConnectorProposal` with the `Connector*` types (TypeScript; the
+      TypeScript client had no connector proposal types before).
+    - WebUI: the Marketplace route has an `Extras` / `Department Connectors`
+      tablist (WAI-ARIA tabs, arrow keys); `DepartmentConnectors.tsx` (with
+      a `services` prop for stories), `ConnectorProposalCard.tsx`, the pure
+      view-models `department-connectors-vm.ts` and
+      `connector-proposal-card-vm.ts`, Storybook stories
+      (`DepartmentConnectors.stories.tsx`) and fixtures
+      (`src/test/fixtures/department-connectors.ts`). No Playwright test:
+      the WebUI feature guide reserves E2E tests for browser layout and
+      navigation, and the tab adds no route (the a11y suite is not required
+      for new views; the tab's roles and keyboard behaviour are asserted in
+      the component test).
+    - Deliberately not built: anything decisions Q, R, H or F govern (the
+      deliverables above; Q, R and F were decided 2026-11-15, H is open). The proposal cards print no `ah proposals
+      approve` command, as decision Q's option (b) would.
+    - The amount row of a proposal card is marked only for a root
+      `amount_usd` argument: the proposal does not carry the policy's
+      `amount_field`, so another amount path is shown but not highlighted.
+
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
@@ -2058,19 +2219,29 @@
     - crates/ah-mcp-connector/tests/legal_gateway_policy.rs - The packaged docusign-pandadoc-legal policy through the production gateway
     - crates/ah-mcp-connector/tests/fixtures/legal/ - Hand-authored provider fixtures
     - crates/ah-extensions/src/builtin.rs - `legal_connector_tests`
-    - webui/app/src/routes/(app)/marketplace.tsx - WebUI Department Connectors catalog tab (later round)
-    - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (later round)
+    - crates/ah-rest-api-contract/src/connector_catalog.rs - `ConnectorCatalogResponse` and the untagged `ExtensionCategoryCatalogResponse`
+    - crates/ah-rest-server/src/handlers/connector_catalog.rs - The catalog projection and `access_mode`
+    - crates/ah-rest-server/src/handlers/workspace_templates.rs - `list_extensions`, dispatching on the category
+    - crates/ah-rest-server/tests/connector_catalog.rs - The catalog over a real server and ah-rest-client
+    - js-libs/rest-client/src/types.ts, js-libs/rest-client/src/client.ts - `Connector*` types and the catalog and proposal reads
+    - webui/app/src/routes/(app)/marketplace.tsx - The Extras / Department Connectors tabs
+    - webui/app/src/components/marketplace/DepartmentConnectors.tsx - The tab: department groups, connector and preset cards, the proposal queue
+    - webui/app/src/components/marketplace/ConnectorProposalCard.tsx - The read-only proposal card
+    - webui/app/src/viewmodel/department-connectors-vm.ts, webui/app/src/viewmodel/connector-proposal-card-vm.ts - The view-models
+    - webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx - The route test
+    - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (blocked on decision H)
 
 *** Outstanding Tasks
-    Open operator decisions, relayed to the operator by fm-mgr on 2026-11-14
-    with the recommendations given; the answers are pending.
-    - [ ] Decision O (blocks the `approval_category` of the Google Docs suggestion tools and the DocuSign/PandaDoc send tools): a write-gated tool whose approval category depends on its arguments. The catalog (§ Catalog, 3. Legal, Ops & Knowledge) has `google-workspace-docs` propose tracked changes "(`legal.approve` for legal folders)", and gives `docusign-pandadoc-legal` the column "`legal.approve` / `publication.approve`"; but a `write_gated_tools` rule is `{ tool, approval_category, amount_field?, artifact_dir }` with exactly one category per tool (§ Manifest Validation Rules), and the gateway and the server route on that one category. Options: (a) split by tool name: one tool per category (`gdocs.suggestions.create` and `gdocs.legal_suggestions.create`), with the connector refusing a legal-folder target through the non-legal tool, so the category the agent picks cannot be the weaker one for a legal document; (b) extend the schema with argument-conditioned categories (a rule list matching a restricted field path against an option such as `legal_folder_ids`), evaluated identically by the gateway and by the server from its own Extension store; (c) one category per tool, the stricter one: every Google Docs suggestion and every DocuSign/PandaDoc send routes to `legal.approve`, and the catalog's conditional wording is amended. Recommended: (c) for M6, because it needs no schema change and cannot route a legal document to the weaker approver; (a) or (b) can follow if routing every suggestion to legal is too broad. Any option amends § Catalog with a pending Spec Changes entry.
-    - [ ] Decision Q (blocks the WebUI **Approve & Execute** / **Reject with Feedback** actions): no WebUI can decide a proposal today. Proposals are served only by a single-user server (§ Approval Proposals "Scope": "a multi-tenant server answers `404`"), and there an unauthenticated caller decides only by sending the local approver credential in the `X-AH-Proposal-Approver` header (§ Approval Proposals "Who may decide"; REST-Service/API.md § Proposals), the `approver.token` file that every sandbox hides and that a browser does not hold; single-user mode has no signed-in principal for the WebUI to be (decision J). Options: (a) on a single-user server also accept the WebUI's own human credentials for a decision, as the SDS5 data endpoints already do (the GUI token `AhUiToken` and the `ah_ui_session` cookie, REST-Service/API.md), with CSRF protection on the `POST`, and keep refusing an unauthenticated caller without the approver credential; (b) cards show the proposal read-only with the `ah proposals approve <id>` / `reject` command to run, and the WebUI decides nothing; (c) wait until multi-tenant servers serve proposals with signed-in principals (a larger change of § Approval Proposals "Scope"). Recommended: (a) if the operator confirms that neither the GUI token nor the session cookie is reachable from a sandbox (the property the approver credential has today); otherwise (b). (a) amends § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals.
-    - [ ] Decision R (blocks the connector cards' vault health badges and the cards' "remaining role spend envelope"): the WebUI has no data for two things § WebUI Surface asks it to show. (1) No REST endpoint reports service-credential status: REST-Service/API.md has `GET /api/v1/extensions` and `.../extensions/{name}` but nothing returns whether a connector's `[[credentials]]` are sealed, expired or missing, so `Connected` / `Token Expired` / `Needs Setup` cannot be computed by the WebUI; the Implementation Details above already assume a "service-credential status API". (2) The `Proposal` contract (REST-Service/API.md § Proposals) carries `routing.levels[].covering` and `role_covers` but no remaining balance, and Organizational-Context.md states that the envelope "remains the per-request ceiling" and that "no cumulative ledger is added" (cumulative monthly spend tracking is listed as follow-up work), so a remaining envelope does not exist anywhere. Options for (1): (a) a read-only `GET` per Extension that reports each declared credential's state (sealed or not, OAuth expiry, intersected hosts) and never a secret or token; (b) show no badge until such an endpoint exists. Options for (2): (x) show the role's per-request envelope (what the contract already carries) and amend § WebUI Surface to say "the role spend envelope"; (y) implement the cumulative spend ledger first (a new Organizational-Context feature). Recommended: (a) and (x): (a) is a new read endpoint that releases no secret, and (x) matches the envelope model Organizational-Context.md specifies.
-    - [ ] Decision L (affects M6 if it wires triggers): the catalog gives `docusign-pandadoc-legal` an `X-DocuSign-Signature-1` / PandaDoc HMAC webhook (and `google-workspace-docs` and `notion-knowledge` cursor polls), although this milestone's deliverables list no trigger adapter. Whether M6 wires them waits on decisions L and N (M4's Outstanding Tasks).
+    Operator decisions, relayed to the operator by fm-mgr on 2026-11-14
+    with the recommendations given. Q, R and L were decided 2026-11-15; O is
+    pending the capability-model proposal.
+    - [ ] Decision O, pending the capability-model proposal (proposal written 2026-11-16: `specs/Department-SaaS-Connectors.md` § Capabilities and Grant Bundles for Connector Tool Calls, approval pending; the shared model's Spec Changes entries are M5's, the decision-O part is this milestone's entry). On 2026-11-15 the operator chose none of the options below but a new direction (relayed by fm-mgr; not to be implemented yet): a granular capability model with role-like grants that bundle several capabilities, capabilities replacing the single `approval_category` per tool. A spec proposal (`approval: pending`) is being written; until it is approved everything that depends on O stays blocked. The question as relayed: Decision O (blocks the `approval_category` of the Google Docs suggestion tools and the DocuSign/PandaDoc send tools): a write-gated tool whose approval category depends on its arguments. The catalog (§ Catalog, 3. Legal, Ops & Knowledge) has `google-workspace-docs` propose tracked changes "(`legal.approve` for legal folders)", and gives `docusign-pandadoc-legal` the column "`legal.approve` / `publication.approve`"; but a `write_gated_tools` rule is `{ tool, approval_category, amount_field?, artifact_dir }` with exactly one category per tool (§ Manifest Validation Rules), and the gateway and the server route on that one category. Options: (a) split by tool name: one tool per category (`gdocs.suggestions.create` and `gdocs.legal_suggestions.create`), with the connector refusing a legal-folder target through the non-legal tool, so the category the agent picks cannot be the weaker one for a legal document; (b) extend the schema with argument-conditioned categories (a rule list matching a restricted field path against an option such as `legal_folder_ids`), evaluated identically by the gateway and by the server from its own Extension store; (c) one category per tool, the stricter one: every Google Docs suggestion and every DocuSign/PandaDoc send routes to `legal.approve`, and the catalog's conditional wording is amended. Recommended: (c) for M6, because it needs no schema change and cannot route a legal document to the weaker approver; (a) or (b) can follow if routing every suggestion to legal is too broad. Any option amends § Catalog with a pending Spec Changes entry.
+    - [X] Decision Q, approved 2026-11-15 by operator (relayed by fm-mgr): option (a). On single-user servers the WebUI credentials (GUI token, `ah_ui_session` cookie, CSRF-protected) are accepted for proposal decisions; the operator confirms neither credential is reachable from a sandbox, and a test must keep proving it. Read-only cards are not the outcome: the read-only proposal cards of 95d8c0ac96 are a first step, and the decision actions (Approve & Execute, Reject with Feedback) and the test that no sandbox can reach either credential (`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`) are the next M6 work, unblocked by Q; the M6 decision deliverable stays open until they are built. The question as relayed: Decision Q (blocks the WebUI **Approve & Execute** / **Reject with Feedback** actions): no WebUI can decide a proposal today. Proposals are served only by a single-user server (§ Approval Proposals "Scope": "a multi-tenant server answers `404`"), and there an unauthenticated caller decides only by sending the local approver credential in the `X-AH-Proposal-Approver` header (§ Approval Proposals "Who may decide"; REST-Service/API.md § Proposals), the `approver.token` file that every sandbox hides and that a browser does not hold; single-user mode has no signed-in principal for the WebUI to be (decision J). Options: (a) on a single-user server also accept the WebUI's own human credentials for a decision, as the SDS5 data endpoints already do (the GUI token `AhUiToken` and the `ah_ui_session` cookie, REST-Service/API.md), with CSRF protection on the `POST`, and keep refusing an unauthenticated caller without the approver credential; (b) cards show the proposal read-only with the `ah proposals approve <id>` / `reject` command to run, and the WebUI decides nothing; (c) wait until multi-tenant servers serve proposals with signed-in principals (a larger change of § Approval Proposals "Scope"). Recommended: (a) if the operator confirms that neither the GUI token nor the session cookie is reachable from a sandbox (the property the approver credential has today); otherwise (b). (a) amends § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals.
+    - [X] Decision R, approved 2026-11-15 by operator (relayed by fm-mgr): options (a) and (x). A read-only credential status `GET` per Extension (sealed, OAuth expiry, hosts, never a secret) plus the role's per-request envelope; the spec is reworded to "role spend envelope". The question as relayed: Decision R (blocks the connector cards' vault health badges and the cards' "remaining role spend envelope"): the WebUI has no data for two things § WebUI Surface asks it to show. (1) No REST endpoint reports service-credential status: REST-Service/API.md has `GET /api/v1/extensions` and `.../extensions/{name}` but nothing returns whether a connector's `[[credentials]]` are sealed, expired or missing, so `Connected` / `Token Expired` / `Needs Setup` cannot be computed by the WebUI; the Implementation Details above already assume a "service-credential status API". (2) The `Proposal` contract (REST-Service/API.md § Proposals) carries `routing.levels[].covering` and `role_covers` but no remaining balance, and Organizational-Context.md states that the envelope "remains the per-request ceiling" and that "no cumulative ledger is added" (cumulative monthly spend tracking is listed as follow-up work), so a remaining envelope does not exist anywhere. Options for (1): (a) a read-only `GET` per Extension that reports each declared credential's state (sealed or not, OAuth expiry, intersected hosts) and never a secret or token; (b) show no badge until such an endpoint exists. Options for (2): (x) show the role's per-request envelope (what the contract already carries) and amend § WebUI Surface to say "the role spend envelope"; (y) implement the cumulative spend ledger first (a new Organizational-Context feature). Recommended: (a) and (x): (a) is a new read endpoint that releases no secret, and (x) matches the envelope model Organizational-Context.md specifies.
+    - [X] Decision L (with N), approved 2026-11-15 by operator (relayed by fm-mgr): GW8 intake and the polling adapter, so M6's webhooks and polls wait on GW8 (`:external_prereqs:`). The question as relayed: Decision L (affects M6 if it wires triggers): the catalog gives `docusign-pandadoc-legal` an `X-DocuSign-Signature-1` / PandaDoc HMAC webhook (and `google-workspace-docs` and `notion-knowledge` cursor polls), although this milestone's deliverables list no trigger adapter. Whether M6 wires them waits on decisions L and N (M4's Outstanding Tasks).
     Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:
-    - [ ] Decision O also covers the Notion writes: the catalog row "Propose page updates or database row mutations synchronized from committed workspace specs" states no category, and the column header offers `legal.approve` / `publication.approve` for the whole group. `notion.pages.update` and `notion.databases.create_row` are therefore in no tier, like the Google Docs and send tools. O's options apply as written; option (c) would need a stricter category named for Notion too.
-    - [ ] Decision O also covers the DocuSign and PandaDoc drafts from an approved template (`pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`): they are in the same catalog row and column, "`legal.approve` / `publication.approve`", as the sends, and no spec text gives them one category. They are in no tier, listed by no handler and have no function until O is decided; option (c) would route them to `legal.approve`. Executing an approved draft would then also need PandaDoc's `read+write` scope (DocuSign's `signature` covers drafts), which M7e would record.
+    - [ ] Decision O (pending the capability-model proposal) also covers the Notion writes: the catalog row "Propose page updates or database row mutations synchronized from committed workspace specs" states no category, and the column header offers `legal.approve` / `publication.approve` for the whole group. `notion.pages.update` and `notion.databases.create_row` are therefore in no tier, like the Google Docs and send tools. O's options apply as written; option (c) would need a stricter category named for Notion too.
+    - [ ] Decision O (pending the capability-model proposal) also covers the DocuSign and PandaDoc drafts from an approved template (`pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`): they are in the same catalog row and column, "`legal.approve` / `publication.approve`", as the sends, and no spec text gives them one category. They are in no tier, listed by no handler and have no function until O is decided; option (c) would route them to `legal.approve`. Executing an approved draft would then also need PandaDoc's `read+write` scope (DocuSign's `signature` covers drafts), which M7e would record.
     - [ ] Whatever O decides, `gdocs.suggestions.create` has no request to send: the Google Docs API reads suggestions (`suggestionsViewMode`, https://developers.google.com/docs/api/how-tos/suggestions) but documents no request that creates one; `documents.batchUpdate` edits the document directly. Options: a Drive comment carrying the proposed text (a reply on the anchored thread), a direct edit (a stronger write than a suggestion), or dropping suggestion creation from the catalog row.
     - [ ] Approve and implement the per-tenant egress host template (§ Manifest Validation Rules, the M5 item): it also gives `docusign-pandadoc-legal` its account's base URI host (`na3.docusign.net`, …). Until then the DocuSign tools send nothing.
     - [ ] Unspecified: downloading counterparty PDFs "into `departments/legal/msas/`" (catalog). PandaDoc and DocuSign return a document as PDF bytes, the server writes no file (M4's resolution) and returns JSON content, and the clause diff compares Markdown. Options: (a) return the PDF as a base64 MCP embedded resource and let the agent file it; (b) an agent-side fetch tool outside the connector; plus, for the diff, a text extraction step that the spec does not name. The intake now covers Google Docs (as Markdown) and PandaDoc metadata.
@@ -2079,3 +2250,41 @@
     - [ ] The Notion API version is pinned at `2022-06-28` (databases queried by id). Notion's `2025-09-03` version splits databases into data sources, and a database with several data sources may not be queryable under the older version; a live check needs a Notion workspace (the human step M7 records for OAuth providers).
     - [ ] The clause diff pairs clauses by heading words (score at least 0.5) and diffs bodies line by line, which is a pending spec rule of § Legal and knowledge connector handlers, not a reviewed legal method: synonyms ("Fees" against "Pricing") are not paired, and the shipped template is guidance prose, so a contract clause paired with it shows as all removed and added lines. A playbook of standard clause text (`playbook_markdown`) gives meaningful redlines; whether Agent Harbor should ship such a playbook is open.
     - [ ] The forbidden tiers (Drive delete, trash and sharing; Notion archival and block deletion; PandaDoc and DocuSign deletion) were chosen here; the catalog names no forbidden tool for this group. Any other tool stays refused as unclassified.
+    Found while building the WebUI part (2026-11-15):
+    - [ ] Decision H (still open; F was decided 2026-11-15) blocks the **Configure Credentials** wizard of § WebUI Surface (`CredentialsManager.tsx`): the tab has no credential action at all until it is decided, and until decision R's status API is built none of its cards says whether a connector's credentials are set up.
+    - [ ] Unspecified: § WebUI Surface calls the proposal cards "domain-specific diff cards", but a proposal records only the call to run, not the provider state it would change, so there is nothing to diff against; the cards show the exact arguments, one row per leaf. A real diff (a refund against its charge, a journal entry against the ledger, a redline against the current document) needs a per-tool read of the current state that no spec names. Either the spec says "parameter cards" or it specifies those reads.
+    - [ ] Unspecified: the card's "active access policy" is shown as the manifest's mode default. The effective mode at a scope (an `access_mode` option value set in an `extensions` fragment) would come from the enablement listing of `GET /api/v1/extensions`, which is not implemented (REST-Service/API.md, "Implementation status").
+
+** M8: Out-of-UID TPWI Broker for Connector Hosts with Tenant-Vault Handoff
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7d
+   :complexity: large
+   :END:
+
+   Recorded 2026-11-15 by operator decision (relayed by fm-mgr; decisions F,
+   P1/P2: "local first, TPWI later"). M7 delivers the local launcher broker
+   only; this future milestone extends the out-of-uid TPWI credential broker
+   to connector hosts, so that the platform and `third_party_no_store`
+   sessions can run credentialed write-gated connectors. Until it is
+   complete the platform keeps refusing credentialed write-gated connectors,
+   and a `third_party_no_store` session with a credentialed connector stays
+   refused (M7d). It is not part of M7.
+
+   It is planned here, not in the platform repository's plan, because the
+   broker it extends is this repository's code
+   (`crates/llm-api-proxy/src/credential_broker.rs`) and what it unblocks is
+   this plan's connectors; the governing spec change is the platform's
+   (private) Third-Party-Web-Integration.md, which only a human can approve
+   and which lands through the platform repository's own process.
+
+*** Deliverables
+    - [ ] Propose the platform spec change (Third-Party-Web-Integration.md: the out-of-uid broker serves the hosts of a session's connector bindings, and how the tenant vault hands their credentials to it) and the matching amendments of `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering and § `--with` Selection; get a human's approval before any implementation (Spec Changes entries, `approval: pending`).
+    - [ ] Extend the out-of-uid broker beyond its four LLM hosts: bind connector credentials handed over from the tenant vault (not a `--secret-file`), apply `ConnectorRelay::substitute` and the destination lock to connector hosts exactly as the M7c launcher broker does, and keep the secrets outside the session's uid.
+    - [ ] Lift the refusals this milestone gates: the platform's refusal of credentialed write-gated connectors and the `third_party_no_store` refusal of credentialed connectors (M7d), once the out-of-uid broker serves the connector's hosts.
+
+*** Verification
+    - test_name: e2e_out_of_uid_broker_serves_a_connector_host_from_the_tenant_vault
+      description: A third_party_no_store session with a credentialed connector: the out-of-uid broker, given the credential by the tenant-vault handoff, releases it only to the connector's allowlisted host; nothing under the session's uid holds the secret
+      status: pending
+      negative_control: M7d's a_third_party_no_store_session_follows_the_decided_broker_rule keeps the refusal while the broker does not serve the connector's hosts

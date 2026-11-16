@@ -40,6 +40,16 @@ use crate::types::{
 };
 use chrono::{DateTime, Duration, Utc};
 
+use crate::admission::{
+    AccountGateInput, AdmissionConfig, AdmissionDecision, AdmissionOutcome, ConcurrencyBounds,
+    FIVE_HOUR_WINDOW_MS, GateStateRow, SessionForecast, admission_eta, admit, concurrency_bound,
+    join_live_set,
+};
+pub use crate::selection_admission::{
+    ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
+    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, gate_input_from_limits,
+};
+
 /// Per-account runtime input to the policy. Pairs registry state with
 /// live daemon load and the account's usage windows. Health telemetry
 /// (back-off, expiry, failures) lives on [`Account`] (via
@@ -196,7 +206,8 @@ impl Default for PolicyWeights {
             w_backoff: 4.0,
             w_rotation: 0.01,
             fresh_window_seconds: 3600.0,
-            max_concurrent_per_account: 2,
+            max_concurrent_per_account:
+                crate::selection_admission::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT,
             w_overdue: 2_500.0,
             overdue_target_seconds: 2.0 * 86_400.0,
             overdue_tau_seconds: 86_400.0,
@@ -265,15 +276,30 @@ pub fn score_account(
     preferred_index: Option<usize>,
     candidate_index: usize,
 ) -> Option<f64> {
+    if candidate.concurrent_sessions >= weights.max_concurrent_per_account {
+        return None;
+    }
+    score_without_cap(candidate, weights, now, preferred_index, candidate_index)
+}
+
+/// [`score_account`] without its concurrency-cap exclusion: the other hard
+/// exclusions, then the score. The admission-aware selection
+/// ([`select_assignments_admitted`]) applies the cap itself, because which
+/// cap applies depends on the gate's availability for the account
+/// (`OD-10`, [`crate::admission::concurrency_bound`]).
+fn score_without_cap(
+    candidate: &AccountCandidate,
+    weights: &PolicyWeights,
+    now: DateTime<Utc>,
+    preferred_index: Option<usize>,
+    candidate_index: usize,
+) -> Option<f64> {
     // -------- Hard exclusions --------
     // Note: we DON'T call `HealthTelemetry::should_skip_verification` /
     // `is_known_expired` here because those consult the wall clock and
     // would make this function non-deterministic in tests. Use the
     // explicit `now` parameter throughout instead.
     if candidate.account.status != AccountStatus::Active {
-        return None;
-    }
-    if candidate.concurrent_sessions >= weights.max_concurrent_per_account {
         return None;
     }
     if let Some(next_after) = candidate.account.telemetry.next_verify_after {
@@ -765,34 +791,166 @@ fn select_assignments_biased(
     now: DateTime<Utc>,
     bias: SelectionBias<'_>,
 ) -> Vec<AccountAssignment> {
+    run_selection(
+        candidates,
+        slots_needed,
+        weights,
+        rotation,
+        agent,
+        now,
+        bias,
+        None,
+    )
+    .assignments
+}
+
+/// The stage-2 state of one candidate during one selection call: its gate
+/// inputs (the live set grows as slots are placed on it), the candidate
+/// session's forecast on it and its closed-state row.
+struct CandidateGate {
+    input: AccountGateInput,
+    forecast: SessionForecast,
+    state: Option<GateStateRow>,
+    /// The row the caller supplied, to report only what changed or decided.
+    initial_state: Option<GateStateRow>,
+    /// Whether the gate decided (admitted or denied) on this account.
+    decided: bool,
+}
+
+impl CandidateGate {
+    fn new(candidate: &AccountCandidate, admission: &AdmissionInputs, n_cap: u32) -> Self {
+        let name = candidate.account.name.as_str();
+        let (input, default) = gate_input_from_limits(
+            &candidate.limits,
+            candidate.concurrent_sessions,
+            admission.calibrated_capacity.get(name).copied(),
+            n_cap,
+            admission.config.margin,
+        );
+        // The caller's forecast (a device's burn hint), else rung 4 of this
+        // account, else "no estimate" (the gate is then unavailable; without
+        // a capacity it already is, for `NoCapacity`).
+        let forecast = admission.candidate.or(default).unwrap_or(SessionForecast {
+            burn_p50: 0.0,
+            burn_p90: 0.0,
+            total_p50: None,
+            total_p90: None,
+            level: None,
+        });
+        let state = admission.gate_states.get(name).copied();
+        Self {
+            input,
+            forecast,
+            state,
+            initial_state: state,
+            decided: false,
+        }
+    }
+
+    fn decide(&self, now_ms: i64, cfg: &AdmissionConfig) -> AdmissionDecision {
+        admit(
+            &self.input,
+            &self.forecast,
+            self.state.as_ref(),
+            now_ms,
+            cfg,
+        )
+    }
+
+    /// Store a decision's closed-state row.
+    fn record(&mut self, decision: &AdmissionDecision) {
+        self.state = decision.next_state;
+        self.decided |= !matches!(decision.outcome, AdmissionOutcome::Unavailable { .. });
+    }
+}
+
+/// The selection pipeline of `MAS-INV1`, shared by every entry point:
+///
+/// 1. eligibility: the hard exclusions of [`score_account`] (status,
+///    back-off, expiry and the concurrency bound) and the held-limit rule
+///    (FC10);
+/// 2. five-hour admission, when `admission` is given: each slot is tested on
+///    every eligible account by [`admit`] before any score is read, and an
+///    account the gate denies is not a candidate for that slot. The
+///    concurrency bound is [`AdmissionInputs::no_telemetry_cap`] (the
+///    configured cap unless the caller lowers it) while the account's gate is
+///    unavailable, and the configured cap, as a fail-safe, while it decides
+///    ([`concurrency_bound`], `OD-10`);
+/// 3. and 4. the ranking of what is left: the fewest slots of this call, then
+///    the preference tier, then the score with the overdue boost.
+///
+/// A later stage only reorders what an earlier one left (`MAS-INV2`,
+/// `MAS-INV28`). Slots are placed one at a time and each placed slot joins
+/// its account's live set before the next is tested (`#mas-admission`
+/// § Several slots). When nothing passes and at least one account was denied
+/// (not merely at the cap), an interactive launch is placed on the account
+/// with the lowest load (`five_hour_override`), and any other launch waits
+/// ([`AdmittedSelection::deferred`]). Without `admission` the pipeline is the
+/// shipped one exactly: no gate, and the configured cap.
+#[allow(clippy::too_many_arguments)]
+fn run_selection(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    bias: SelectionBias<'_>,
+    admission: Option<&AdmissionInputs>,
+) -> AdmittedSelection {
     let SelectionBias {
         concentrate_target,
         preference_tiers,
     } = bias;
+    let mut out = AdmittedSelection::default();
     if slots_needed == 0 || candidates.is_empty() {
-        return Vec::new();
+        return out;
     }
+    let now_ms = now.timestamp_millis();
+    let n_cap = weights.max_concurrent_per_account;
+    let cfg = admission.map(|a| a.config).unwrap_or_default();
+    let bounds = admission.map(|a| ConcurrencyBounds {
+        no_telemetry_cap: a.no_telemetry_cap.map_or(n_cap, |cap| cap.min(n_cap)),
+        fail_safe_cap: n_cap,
+    });
+    // Stage 2's inputs, one per candidate, built from the telemetry before
+    // any score is read.
+    let mut gates: Vec<Option<CandidateGate>> = candidates
+        .iter()
+        .map(|candidate| admission.map(|a| CandidateGate::new(candidate, a, n_cap)))
+        .collect();
+    // The concurrency bound of a candidate under a gate decision.
+    let bound_of = |decision: Option<&AdmissionDecision>| -> u32 {
+        match (decision, bounds.as_ref()) {
+            (Some(decision), Some(bounds)) => concurrency_bound(&decision.outcome, bounds),
+            _ => n_cap,
+        }
+    };
 
-    // Compute scores in candidate order so `candidate_index` is stable.
+    // Stage 1. Scores are computed in candidate order so `candidate_index`
+    // is stable.
     let preferred_index = Some(rotation.peek_next_index(agent, candidates.len()));
     let mut scored: Vec<(usize, f64)> = candidates
         .iter()
         .enumerate()
         .filter_map(|(idx, candidate)| {
-            score_account(candidate, weights, now, preferred_index, idx).map(|score| {
-                // Concentrate-to-unlock: override the normal spread/preserve
-                // bias by dominating the score, so the target is routed to
-                // even though its near-limit headroom would otherwise sink it.
-                let bonus = match concentrate_target {
-                    Some(name) if name == candidate.account.name => CONCENTRATE_BONUS,
-                    _ => 0.0,
-                };
-                (idx, score + bonus)
-            })
+            let score = score_without_cap(candidate, weights, now, preferred_index, idx)?;
+            let decision = gates[idx].as_ref().map(|gate| gate.decide(now_ms, &cfg));
+            if candidate.concurrent_sessions >= bound_of(decision.as_ref()) {
+                return None;
+            }
+            // Concentrate-to-unlock: override the normal spread/preserve
+            // bias by dominating the score, so the target is routed to
+            // even though its near-limit headroom would otherwise sink it.
+            let bonus = match concentrate_target {
+                Some(name) if name == candidate.account.name => CONCENTRATE_BONUS,
+                _ => 0.0,
+            };
+            Some((idx, score + bonus))
         })
         .collect();
     if scored.is_empty() {
-        return Vec::new();
+        return out;
     }
     // Accounts known to be at a limit (FC10): while any eligible candidate is
     // not, they are no candidates at all, whatever their score, tier or
@@ -816,10 +974,10 @@ fn select_assignments_biased(
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     // Build assignments, allowing doubling-up only as a last resort and
-    // never past the per-account cap. The cap is enforced live across
+    // never past the per-account bound. The bound is enforced live across
     // already-issued assignments, so doubling-up never trips the same
     // account twice past its limit.
-    let mut assignments: Vec<AccountAssignment> = Vec::with_capacity(slots_needed);
+    let tier_of = |idx: usize| preference_tiers.and_then(|t| t.get(idx).copied()).unwrap_or(0);
     let mut assigned_now: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for slot in 0..slots_needed {
         // Prefer the eligible account with the LOWEST current assignment
@@ -833,44 +991,290 @@ fn select_assignments_biased(
         // scored strategy only ranks accounts *within* the best preferred tier
         // that still has room (`Credentials-Management.md` §"Declarative
         // routing rules").
-        let tier_of = |idx: usize| preference_tiers.and_then(|t| t.get(idx).copied()).unwrap_or(0);
-        let mut best_idx: Option<usize> = None;
+        let mut best: Option<(usize, Option<SlotAdmission>)> = None;
         let mut best_assigned: u32 = u32::MAX;
         let mut best_tier: usize = usize::MAX;
         let mut best_score: f64 = f64::NEG_INFINITY;
+        // The accounts stage 2 denies for this slot: (index, load, live, score).
+        let mut denied: Vec<(usize, f64, u32, f64)> = Vec::new();
         for (idx, score) in &scored {
             let cand = &candidates[*idx];
             let name = cand.account.name.as_str();
             let already = assigned_now.get(name).copied().unwrap_or(0);
             let live = cand.concurrent_sessions + already;
-            if live >= weights.max_concurrent_per_account {
+            // Stage 2: the gate decides on this slot before the account is
+            // ranked; what it denies is never ranked (`MAS-INV2`).
+            let decision = match gates[*idx].as_mut() {
+                Some(gate) => {
+                    let decision = gate.decide(now_ms, &cfg);
+                    gate.record(&decision);
+                    Some(decision)
+                }
+                None => None,
+            };
+            if live >= bound_of(decision.as_ref()) {
                 continue;
             }
+            let admitted_as = match decision.as_ref().map(|d| d.outcome) {
+                Some(AdmissionOutcome::Denied { load }) => {
+                    denied.push((*idx, load, live, *score));
+                    continue;
+                }
+                Some(AdmissionOutcome::Admitted { load }) => Some(SlotAdmission::Admitted { load }),
+                Some(AdmissionOutcome::Unavailable { why }) => {
+                    Some(SlotAdmission::Unavailable { why })
+                }
+                None => None,
+            };
+            // Stages 3 and 4: rank only what stage 2 left.
             let tier = tier_of(*idx);
             let better = already < best_assigned
                 || (already == best_assigned
                     && (tier < best_tier || (tier == best_tier && *score > best_score)));
-            if best_idx.is_none() || better {
-                best_idx = Some(*idx);
+            if best.is_none() || better {
+                best = Some((*idx, admitted_as));
                 best_assigned = already;
                 best_tier = tier;
                 best_score = *score;
             }
         }
-        let Some(picked_idx) = best_idx else {
-            // No remaining account can take another slot without
-            // exceeding the cap; stop early.
-            break;
+        if slot == 0 {
+            out.denied = denied
+                .iter()
+                .map(|(idx, load, _, _)| (candidates[*idx].account.name.clone(), *load))
+                .collect();
+        }
+        let (picked_idx, admitted_as) = match (best, admission) {
+            (Some(picked), _) => picked,
+            // No account passed, and the gate denied at least one: the
+            // no-pass rule of the launch class (`#mas-admission` § When no
+            // account passes).
+            (None, Some(admission)) if !denied.is_empty() => {
+                if admission.launch_class.is_interactive() {
+                    let &(idx, load, live, _) = denied
+                        .iter()
+                        .min_by(|a, b| {
+                            a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)).then(b.3.total_cmp(&a.3))
+                        })
+                        .expect("denied is not empty");
+                    let eta_ms = gates[idx].as_ref().and_then(|gate| {
+                        admission_eta(
+                            &gate.input,
+                            &gate.forecast,
+                            gate.state.as_ref(),
+                            now_ms,
+                            &cfg,
+                        )
+                        .map(|eta| eta.eta_ms)
+                    });
+                    (
+                        idx,
+                        Some(SlotAdmission::Overridden {
+                            load,
+                            overshoot: load - 1.0,
+                            live_sessions: live,
+                            eta_ms,
+                        }),
+                    )
+                } else {
+                    out.deferred = earliest_admission(&denied, &gates, candidates, now_ms, &cfg);
+                    break;
+                }
+            }
+            // Every account is at its bound (or none is eligible): the
+            // shipped behaviour, the caller's fallback decides.
+            (None, _) => break,
         };
         let cand = &candidates[picked_idx];
-        let entry = assigned_now.entry(cand.account.name.clone()).or_insert(0);
-        *entry += 1;
-        assignments.push(AccountAssignment {
+        *assigned_now.entry(cand.account.name.clone()).or_insert(0) += 1;
+        // The placed slot joins the live set before the next slot is tested,
+        // whatever passed it (`join_live_set`).
+        if let Some(gate) = gates[picked_idx].as_mut() {
+            join_live_set(&mut gate.input, &gate.forecast);
+        }
+        out.assignments.push(AccountAssignment {
             slot,
             account_name: cand.account.name.clone(),
         });
+        if let Some(admitted_as) = admitted_as {
+            out.admissions.push(admitted_as);
+        }
     }
-    assignments
+    out.gate_states = gates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, gate)| {
+            let gate = gate.as_ref()?;
+            (gate.decided || gate.state != gate.initial_state)
+                .then(|| (candidates[idx].account.name.clone(), gate.state))
+        })
+        .collect();
+    out
+}
+
+/// The wait of a launch nothing admits: the earliest eta among the accounts
+/// the gate denied (`#mas-admission` § When no account passes: "the earliest
+/// instant any permitted account would pass"), never below 1 ms. A denied
+/// account with no eta (the gate became unavailable on it) waits its binding
+/// window, or one 5-hour window.
+fn earliest_admission(
+    denied: &[(usize, f64, u32, f64)],
+    gates: &[Option<CandidateGate>],
+    candidates: &[AccountCandidate],
+    now_ms: i64,
+    cfg: &AdmissionConfig,
+) -> Option<AdmissionWait> {
+    denied
+        .iter()
+        .filter_map(|(idx, _, _, _)| {
+            let gate = gates[*idx].as_ref()?;
+            let eta_ms = admission_eta(
+                &gate.input,
+                &gate.forecast,
+                gate.state.as_ref(),
+                now_ms,
+                cfg,
+            )
+            .map(|eta| eta.eta_ms)
+            .unwrap_or_else(|| {
+                gate.decide(now_ms, cfg)
+                    .binding
+                    .map_or(FIVE_HOUR_WINDOW_MS, |binding| binding.time_left_ms)
+            });
+            Some((eta_ms.max(1), *idx))
+        })
+        .min_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(candidates[a.1].account.name.cmp(&candidates[b.1].account.name))
+        })
+        .map(|(retry_after_ms, idx)| AdmissionWait {
+            retry_after_ms,
+            account_name: candidates[idx].account.name.clone(),
+            cause: ADMISSION_DEFERRED_CAUSE,
+        })
+}
+
+/// [`select_assignments_with_tiers`] with the five-hour admission stage of
+/// `MAS-INV1` (stage 2): the entry point both selection sites call
+/// (`MAS-INV7`, `MAS-CON1`). `tiers` are index-aligned with `candidates` as
+/// there; `admission` carries the launch class, the calibrated capacities,
+/// the closed-state rows and the candidate's forecast; the clock is `now`.
+///
+/// The gate tests each slot on every eligible account before the scores and
+/// the overdue boost rank them, so an account it denies is never chosen by a
+/// score, a tier or a boost (`MAS-INV2`, `MAS-INV28`); the only way onto a
+/// denied account is the reasoned override of an interactive launch
+/// ([`SlotAdmission::Overridden`]). See [`run_selection`] for the stages.
+#[allow(clippy::too_many_arguments)]
+pub fn select_assignments_admitted(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    tiers: &[usize],
+    admission: &AdmissionInputs,
+) -> AdmittedSelection {
+    run_selection(
+        candidates,
+        slots_needed,
+        weights,
+        rotation,
+        agent,
+        now,
+        SelectionBias {
+            concentrate_target: None,
+            preference_tiers: Some(tiers),
+        },
+        Some(admission),
+    )
+}
+
+/// [`select_assignments_admitted`] for the local launcher: `policy` (when
+/// given) filters the candidates and supplies the `preferred-accounts` tiers
+/// exactly as [`select_assignments_with_repo_policy`] does, and refuses with
+/// [`NoPermittedAccountError`] when it permits none.
+#[allow(clippy::too_many_arguments)]
+pub fn select_assignments_admitted_with_repo_policy(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    policy: Option<&crate::config::EffectiveRepoLlmPolicy>,
+    admission: &AdmissionInputs,
+) -> Result<AdmittedSelection, NoPermittedAccountError> {
+    match policy {
+        Some(policy) => {
+            let filtered = filter_candidates_by_repo_policy(candidates, policy, agent)?;
+            Ok(select_assignments_admitted(
+                &filtered.candidates,
+                slots_needed,
+                weights,
+                rotation,
+                agent,
+                now,
+                &filtered.tiers,
+                admission,
+            ))
+        }
+        None => Ok(select_assignments_admitted(
+            candidates,
+            slots_needed,
+            weights,
+            rotation,
+            agent,
+            now,
+            &[],
+            admission,
+        )),
+    }
+}
+
+/// [`reset_ordering_decided_with_tiers`] for the admission-aware selection:
+/// whether the overdue boost changed which account
+/// [`select_assignments_admitted`] chose, both runs passing the same
+/// admission stage, so the comparison is among what the gate admits.
+#[allow(clippy::too_many_arguments)]
+pub fn reset_ordering_decided_admitted(
+    candidates: &[AccountCandidate],
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    tiers: &[usize],
+    admission: &AdmissionInputs,
+    picked: &str,
+) -> bool {
+    let without_boost = PolicyWeights {
+        overdue_target_seconds: f64::INFINITY,
+        ..*weights
+    };
+    // As in `reset_ordering_decided_with_tiers`: an account's own target
+    // would keep its boost alive, so the neutral selection drops those too.
+    let neutral: Vec<AccountCandidate> = candidates
+        .iter()
+        .cloned()
+        .map(|candidate| AccountCandidate {
+            overdue_target_seconds: None,
+            ..candidate
+        })
+        .collect();
+    select_assignments_admitted(
+        &neutral,
+        1,
+        &without_boost,
+        rotation,
+        agent,
+        now,
+        tiers,
+        admission,
+    )
+    .assignments
+    .first()
+    .is_some_and(|assignment| assignment.account_name != picked)
 }
 
 // ============================================================================
