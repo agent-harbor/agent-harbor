@@ -902,6 +902,12 @@ check-cache-substitution report publisher="unknown" summary="" outputs="":
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
 
+# The Manager fork measurement script's tests: what its production-stage
+# mechanism (`proxy-fed-baseline-prod`) hands the proxy and reads back
+# (specs/Manager-Agent.md FM-AREQ36).
+test-measure-manager-fork-live:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_measure_manager_fork_live
+
 # The app-icon master's tests: rendering, the WCAG contrast measurement and
 # the Dock-size legibility of the icon (specs/Brand-Style-Guide.md).
 test-app-icon:

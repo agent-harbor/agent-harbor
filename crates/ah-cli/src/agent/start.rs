@@ -5747,12 +5747,17 @@ impl AgentStartArgs {
         let holds_host_home_projection =
             !host_home_projection::homes_held_by_this_process().is_empty();
         // Nor does a launch in a Git worktree it prepared: it removes the
-        // worktree once the agent has exited.
+        // worktree once the agent has exited. Nor a Manager-feed launch
+        // (FM-AREQ36): the capture check that refuses one without its feed
+        // stage is in `prepare_agent_command_with_optional_request_capture`,
+        // and a baseline exec'd past it would send its feed turns to the
+        // model.
         if !self.request_capture_should_wrap_agent(agent_software)
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
             && git_worktree.is_none()
+            && self.manager_feed.is_none()
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -11375,6 +11380,14 @@ impl AgentStartArgs {
 
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             {
+                // FM-AREQ36: this `exec` reaches no capture wrapper, so a
+                // Manager-feed baseline would send its feed turns to the model.
+                if self.manager_feed.is_some() {
+                    anyhow::bail!(
+                        "--manager-feed needs the capture proxy that runs the Manager's feed \
+                         stage, which this platform's launch does not have"
+                    );
+                }
                 tracing::warn!(
                     "Sandboxing is not supported on this platform. Running without sandbox."
                 );
