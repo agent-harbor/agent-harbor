@@ -455,7 +455,7 @@
 
 ** M1: Durable Obligation Ledger, Claims, and Launch Capsule
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :requires: os.linux
    :complexity: large
@@ -481,172 +481,172 @@
     - test_name: test_assignment_admission_serializes_terminal
       file: crates/ah-local-db/tests/support/assignment_admission.rs
       description: Agent Session Supervision §3 and §7.7; pause after validated source and before INSERT, prove exact owned PostgreSQL blocking and independent file-backed WAL SQLite writer exclusion, then verify terminal-first rejects stale admission without insertion.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_assignment_admission_serializes_claim
       file: crates/ah-local-db/tests/support/assignment_admission.rs
       description: Agent Session Supervision §3 and §7.7; the same real-database post-validation schedule serializes claim advancement with assignment publication, while claim-first rejects the stale epoch and inserts nothing.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_assignment_admission_binding_and_replay
       file: crates/ah-local-db/tests/support/assignment_admission.rs
       description: Agent Session Supervision §3 and §7.7; real PostgreSQL and independent WAL SQLite pools preserve exact replay and reject missing/foreign source, wrong executor/profile/epoch and conflicting resource bindings. This is tenant-predicate primitive evidence, not hosted signed-RLS proof.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_checked_lifecycle_missing_lock_cannot_adopt_inserted_source
       file: crates/ah-local-db/tests/support/assignment_admission.rs
       description: Agent Session Supervision §3; actual PostgreSQL insertion after a no-row lock lookup cannot authorize assignment, pin or start. Checked rejection preserves the inserted source and exact pins and invokes no allocator; terminal conditional-update and continuation replay semantics remain unchanged.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_activation_read_paths_and_relative_store_fail_closed
       file: crates/ah-activation-store/tests/support/fs_lifetime.rs
       description: Agent Session Supervision §3; real relative stores round-trip absolute manifests, malformed runtime/GC paths and absolute mismatched-version roots fail closed, valid nested and missing mount roots remain reclaimable, and foreign GC files survive.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_read_paths_and_relative_store_fail_closed)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_read_paths_and_relative_store_fail_closed)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_explicit_store_alias_shares_canonical_gate
       file: crates/ah-activation-store/tests/support/fs_lifetime.rs
       description: Agent Session Supervision §3 and §12; an explicit directory redirect to the store root (a Unix symlink, or a Windows junction on Windows) shares canonical store identity and the same kernel gate.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_explicit_store_alias_shares_canonical_gate)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_explicit_store_alias_shares_canonical_gate)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_temporary_publication_preserves_foreign_file
       file: crates/ah-activation-store/tests/support/fs_lifetime.rs
       description: Agent Session Supervision §3 and §12; a real exclusive current-manifest temporary-path collision preserves the owned foreign sentinel and a subsequent retry publishes normally.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_temporary_publication_preserves_foreign_file)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_temporary_publication_preserves_foreign_file)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_cross_process_gate_lifetime
       file: crates/ah-activation-store/tests/support/fs_lifetime.rs
       description: Agent Session Supervision §3 and §12; actual generic reference publication blocks a competing cleanup process, real owned holder death releases the permanent kernel lock, and a live spawned child does not inherit it.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_cross_process_gate_lifetime)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_cross_process_gate_lifetime)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_terminal_fence_binds_capability_and_complete_payload_set
       file: crates/ah-activation-store/tests/support/obligation_lifetime.rs
       description: Agent Session Supervision §3 and §12; release-before-first-pin survives reopen, wrong capabilities cannot poison real authority, full-request/peer conflicts cause no partial deletion or marker, order permutations match and changed immutable bindings reject.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_terminal_fence_binds_capability_and_complete_payload_set)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_terminal_fence_binds_capability_and_complete_payload_set)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_private_lifetime_paths_reject_redirection
       file: crates/ah-activation-store/tests/support/obligation_lifetime.rs
       description: Agent Session Supervision §3 and §12; real owned directory redirects (Unix symlinks, or Windows junctions on Windows) of versions, live references, terminal markers and the lock cannot redirect private pin/release; peers and sentinels remain exact.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_private_lifetime_paths_reject_redirection)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_private_lifetime_paths_reject_redirection)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_typed_payload_requires_existing_exact_version_root
       file: crates/ah-activation-store/tests/support/obligation_lifetime.rs
       description: Agent Session Supervision §3; missing, unrelated and merely nested typed payload roots reject before publication; generic nested mount compatibility is separately preserved.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_typed_payload_requires_existing_exact_version_root)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_typed_payload_requires_existing_exact_version_root)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_typed_pin_cleanup_gate_lifetime
       file: crates/ah-activation-store/tests/support/obligation_lifetime.rs
       description: Agent Session Supervision §3 and §12; the actual typed pin shares the cross-process gate/cleanup, holder-death and child-noninheritance schedule in addition to the generic reference schedule.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_typed_pin_cleanup_gate_lifetime)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_typed_pin_cleanup_gate_lifetime)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_immutable_publication_preserves_exact_temporary_collision
       file: crates/ah-activation-store/tests/support/obligation_lifetime.rs
       description: Agent Session Supervision §3 and §12; real exact temporary-file collisions in typed pin and terminal publication preserve foreign bytes, failed release does not poison live authority, and retries succeed.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_immutable_publication_preserves_exact_temporary_collision)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_immutable_publication_preserves_exact_temporary_collision)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_typed_receipt_binding_and_generic_api_boundary
       file: crates/ah-activation-store/tests/support/obligation_lifetime.rs
       description: Agent Session Supervision §3 and §12; a real typed pin issues the opaque receipt, every altered persisted identity/epoch/capsule/payload/capability is rejected, generic create/overwrite/relabel/remove cannot bypass checked ownership, exact pin and peer bytes survive, and ordinary generic lifecycle plus authorized terminal release still work.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_typed_receipt_binding_and_generic_api_boundary)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_typed_receipt_binding_and_generic_api_boundary)' (1 selected test passed, exit 0)
 
     - test_name: test_payload_identity_stable_framed_vectors
       file: crates/ah-domain-types/tests/activation_payload_primitives.rs
       description: Agent Session Supervision §3 and §12; fixed independently computed UTF-8/length-framed SHA vectors prove stable payload-reference and private release-capability derivation without normalizing significant whitespace.
-      status: passing 2026-11-14; just test-rust-package-focused ah-domain-types -E 'test(test_payload_identity_stable_framed_vectors)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-domain-types -E 'test(test_payload_identity_stable_framed_vectors)' (1 selected test passed, exit 0)
 
     - test_name: test_payload_identity_framing_distinguishes_ambiguous_inputs
       file: crates/ah-domain-types/tests/activation_payload_primitives.rs
       description: Agent Session Supervision §3 and §12; actual public derivation distinguishes ambiguous concatenation, embedded NUL field boundaries, field order, whitespace and Unicode while emitting the portable fixed digest shape.
-      status: passing 2026-11-14; just test-rust-package-focused ah-domain-types -E 'test(test_payload_identity_framing_distinguishes_ambiguous_inputs)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-domain-types -E 'test(test_payload_identity_framing_distinguishes_ambiguous_inputs)' (1 selected test passed, exit 0)
 
     - test_name: test_payload_identity_empty_inputs_fail_closed
       file: crates/ah-domain-types/tests/activation_payload_primitives.rs
       description: Agent Session Supervision §3 and §12; empty, ASCII whitespace and Unicode whitespace session/component/capability inputs return the precise public EmptyField errors.
-      status: passing 2026-11-14; just test-rust-package-focused ah-domain-types -E 'test(test_payload_identity_empty_inputs_fail_closed)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-domain-types -E 'test(test_payload_identity_empty_inputs_fail_closed)' (1 selected test passed, exit 0)
 
     - test_name: test_payload_identity_source_wire_compatibility
       file: crates/ah-domain-types/tests/activation_payload_primitives.rs
       description: Agent Session Supervision §3; omitted JSON source retains legacy activation-store semantics, explicit store/package roots round-trip through actual JSON and postcard APIs, and null/unknown/malformed source tags fail closed.
-      status: passing 2026-11-14; just test-rust-package-focused ah-domain-types -E 'test(test_payload_identity_source_wire_compatibility)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-domain-types -E 'test(test_payload_identity_source_wire_compatibility)' (1 selected test passed, exit 0)
 
     - test_name: test_sqlite_replacement_and_reopen_preserve_durable_policy
       file: crates/ah-local-db/src/connection.rs
       description: Agent Session Supervision §3 and §12.1; close a real physical SQLite connection while holding its distinct peer, prove the replacement lacks its TEMP marker, and verify FULL/fullfsync policy plus committed data on replacement and reopened connections. Configuration/persistence evidence, not power-cut proof.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_sqlite_migration_connections_apply_durable_policy
       file: crates/ah-local-db/src/connection.rs
       description: Agent Session Supervision §3 and §12.1; actual file/memory migration connections use the production options builder, retain busy-handler ordering and expected WAL/MEMORY modes, and expose FULL/fullfsync before and after real committed migrations. Windows fullfsync readback is not macOS hardware proof.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_target_profile_payload_validation
       file: crates/ah-domain-types/src/session_supervision.rs
       description: Agent Session Supervision §3; actual checked profiles and continuation deserialization require nonempty payload sets, reject missing/empty/whitespace fields and duplicate components, and retain valid managed/immutable payloads and optional GC roots. No compatibility default substitutes for required identities.
-      status: passing 2026-11-14; just test-rust-package-focused ah-domain-types -E 'test(test_session_supervision_target_profile_payload_validation)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-domain-types -E 'test(test_session_supervision_target_profile_payload_validation)' (1 selected test passed, exit 0)
 
     - test_name: test_session_supervision_sqlite_start_reopens_with_durable_policy
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3 and §12.1; actual file-backed start admission, immutable capsule and payload pins survive pool closure/reopen with exact obligation equality; replay preserves identity and real terminal release removes owned pins. Both physical runtime connections expose WAL/FULL/fullfsync. No agent launch or power loss is simulated.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_activation_shared_gc_entry_and_distinct_hardlinked_entries
       file: crates/ah-activation-store/tests/support/fs_lifetime.rs
       description: Agent Session Supervision §3 and Daemon Hot Upgrades GC handoff; real Unix precreated/shared GC links retain peers while distinct directory entries, including hard-linked symlinks with the same inode/target, release independently. This is not Nix collector proof.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_shared_gc_entry_and_distinct_hardlinked_entries)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_shared_gc_entry_and_distinct_hardlinked_entries)' (1 selected test passed, exit 0)
 
     - test_name: test_session_supervision_prepublication_backend_loss_cannot_repin_terminal
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3 and §12; after final plan/database-time validation, terminate only the positively identified owned real PostgreSQL backend, commit independent terminal release, then resume the stale pinner; terminal fencing prevents repin/orphans and preserves the peer.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_released_retry_reconciles_filesystem
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3 and §12; real SQLite/PostgreSQL Released rows reconcile reintroduced exact owned filesystem references without changing the terminal row revision.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_activation_ids_reject_portable_path_aliases_on_every_input_boundary
       file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
       description: Agent Session Supervision §3 payload retention; Portable VersionId/reference construction and serde reject escaped, drive-relative, device, ADS and control-character names; valid names round-trip through real public manifest I/O while peer/sentinel bytes survive.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_ids_reject_portable_path_aliases_on_every_input_boundary)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_ids_reject_portable_path_aliases_on_every_input_boundary)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_manifest_corruption_refuses_cleanup_without_removing_payloads
       file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
       description: Agent Session Supervision §3 payload retention; Invalid VersionId fields in modern/legacy current and live-reference manifests, and invalid reference_id fields in live-reference manifests, fail closed before managed payload cleanup. This does not prove arbitrary-manifest or runtime-root/GC-root read integrity.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_manifest_corruption_refuses_cleanup_without_removing_payloads)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_manifest_corruption_refuses_cleanup_without_removing_payloads)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_cleanup_rejects_redirected_managed_directories
       file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
       description: Agent Session Supervision §3 payload retention; Real directory redirects (Unix symlinks, or Windows junctions on Windows) cannot redirect version cleanup or generic live-reference I/O outside managed directories; owned external sentinels and current/peer payloads survive.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_cleanup_rejects_redirected_managed_directories)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_cleanup_rejects_redirected_managed_directories)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_empty_reference_redirect_cannot_hide_live_payload_blocker
       file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
       description: Agent Session Supervision §3 payload retention; A real parked live-reference manifest cannot be hidden by an empty redirected references directory; enumeration and cleanup refuse, and the restored blocker remains exact.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_empty_reference_redirect_cannot_hide_live_payload_blocker)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_empty_reference_redirect_cannot_hide_live_payload_blocker)' (1 selected test passed, exit 0)
 
     - test_name: test_activation_staging_redirect_preserves_foreign_commit_and_drop_targets
       file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
       description: Agent Session Supervision §3 payload retention; Staging commit and Drop both preserve a matching redirected child sentinel inside the owned temporary fixture and never publish it as a version.
-      status: passing 2026-11-14; just test-rust-package-focused ah-activation-store -E 'test(test_activation_staging_redirect_preserves_foreign_commit_and_drop_targets)' (1 selected test passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-activation-store -E 'test(test_activation_staging_redirect_preserves_foreign_commit_and_drop_targets)' (1 selected test passed, exit 0)
 
     - test_name: test_session_supervision_effect_namespaces_isolate_tenants_and_sessions
       file: crates/ah-local-db/tests/support/effect_namespaces.rs
       description: Agent Session Supervision §3, §7.8, §11 and §12; real SQLite/PostgreSQL tenants sharing caller roots receive disjoint start, continuation, fork, assignment, resource and recovery-provider identities; same-tenant distinct sessions may share a start root, own replay is stable, changed bindings reject and cross-tenant reads deny. Provider callbacks inspect ledger-issued keys without claiming real third-party process delivery.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_effect_namespace_validates_tenant_identity
       file: crates/ah-local-db/tests/support/effect_namespaces.rs
       description: Agent Session Supervision §11 and §12; malformed tenant UUIDs refuse before effects, equivalent UUID spellings yield canonical tenant domains, SQLite separator-adversarial start tuples remain distinct and PostgreSQL rejects its unsupported NUL values.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_effect_namespace_concurrent_sqlite_wal_replay
       file: crates/ah-local-db/tests/support/effect_namespaces.rs
       description: Agent Session Supervision §3 and §12; three actual file-backed WAL connections and a held writer prove continuation version lookup serializes without a DEFERRED snapshot upgrade failure; competing same-root admissions yield exactly one insert and one stable replay.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_effect_namespace_reopens_sqlite_legacy_tenant_aliases
       file: crates/ah-local-db/tests/support/effect_namespace_upgrade.rs
       description: Agent Session Supervision §3 and §11; uppercase, simple, braced and URN legacy UUID spellings survive first admission, resource FK writes and close/reopen replay; conflicting equivalent bindings fail closed. The fixture guarantees a distinct alphabetic uppercase spelling instead of relying on random UUID contents.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_effect_namespaces_signed_request_role_pg
       file: crates/ah-rest-server/tests/support/session_effect_namespaces.rs
@@ -666,32 +666,32 @@
     - test_name: test_session_supervision_pin_lost_commit_ack_retains_durable_references
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3, §12.2 and §14.11; a test-owned transparent loopback proxy observes actual PostgreSQL CommandComplete(COMMIT), withholds acknowledgement until an independent connection proves Pinned, then drops transport. Both reconnect-permitted and reconnect-rejected cases preserve two payload components without connection-dependent reconciliation; reopened stores and idempotent retries retain one set, and authorized terminal release preserves peer pins.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_pin_failure_retains_concurrent_adoption
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3 and §14.11; real deferred rejection on file-backed WAL SQLite and mandatory PostgreSQL, with successful adoption before or after the stale pinner returns its original failure. Published references remain retained in both schedules, followed by idempotent retries and exact authorized terminal cleanup; no reconciliation transaction or compensation is required.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_pin_failure_retains_open_references
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3, §12.2 and §14.11; definite SQL rejection retains published runtime and agent references for an open Unpinned obligation. Real cleanup_version is blocked by LiveReferences. Reopen both durable databases and the store, authorize terminal cleanup directly from Unpinned without successful repinning, preserve peer references, then release the peer and reclaim both payload versions.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_pin_backend_loss_preserves_adoption
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3 and §14.11; pause the original PostgreSQL pinner after filesystem publication and before SQL publication, prove its exact backend holds the lifecycle lock, terminate only that task-owned backend, let an independent pinner commit both references, then resume the stale actor. Its transport and rollback errors must never delete the adopted resources.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_pin_partial_publication_retains_open_references
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3 and §14.11; publish a valid staged first payload, then fail a second immutable payload at its absolute regular-file GC-root sentinel. Retain the first reference, block real activation cleanup, preserve the sentinel and peer, reopen durable Unpinned state, and release the first reference only after exact terminal authorization without successful repinning.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_pin_gc_root_publication_and_foreign_release
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision §3 and §14.11; Unix-only real filesystem regression squats a dangling symlink on the live-reference path so reference publication is refused, and proves no GC root was created and terminal release refuses until the alias is removed. It then pins successfully, substitutes a foreign symlink target, verifies terminal release preserves the entire reference batch, restores the owned link and releases exactly the owned resources.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_daemon_spawn_args_launch_unified_daemon_child
       file: crates/ah-tui/src/record.rs
@@ -711,32 +711,32 @@
     - test_name: test_sqlite_native_relative_special_names_remain_filenames
       file: crates/ah-local-db/src/connection.rs
       description: Pure filename/options/memory/lock identity regression qualifies native SQLite-special basenames rather than interpreting them as memory or file URIs. Windows parsing evidence is not Unix literal-file persistence evidence.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_sqlite_uri_memory_queries_and_encoded_names_agree
       file: crates/ah-local-db/src/connection.rs
       description: Keeps memory/query, relative native URI and ordinary/nested encoded Windows drive filenames coherent without filesystem mutation; rejects ambiguous drive-relative URI forms.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_sqlite_native_filename_persists_at_exact_path_across_reopen
       file: crates/ah-local-db/src/connection.rs
       description: Actual migrations and AnyPool writes create the exact intended native file and adjacent lock; typed non-verbatim, nested native URI and encoded ordinary drive URL reopen the same value without creating another filesystem namespace.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_obligation_store_round_trip
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Round-trips every desired/liveness/recovery/terminal state and the redacted launch capsule through SQLite and PostgreSQL with equivalent semantics.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_start_intent_precedes_spawn
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Fault injection at every allocation and launch boundary proves a durable obligation or recovery attempt exists before an external resource/process can exist.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_claim_compare_and_swap
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Concurrent supervisors, stale epochs, cancellation, and completion races yield at most one valid recovery owner and never overwrite a newer terminal proof.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_runtime_payload_pinned_while_dormant
       file: crates/ah-session-supervision/tests/session_supervision_m1.rs
@@ -746,57 +746,57 @@
     - test_name: test_session_supervision_legacy_migration_fail_closed
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Migration classifies legacy terminal and non-terminal sessions without launching a replacement for a record that lacks durable identity or recovery capability.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_lost_execution_legacy_classification_never_closes
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision SS-6 and §2.1 (NI-OD5); on real SQLite and PostgreSQL the legacy classifier labels a =stopped= or =interrupted= session =legacy_unmanaged= with no terminal evidence, unclaimable and never an automatic recovery candidate, while =completed=, =failed=, =cancelled=, =finished= and =reclaimed= stay =legacy_terminal=. RED before the fix: the classifier closed both dormant statuses.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_lost_execution_never_closes_obligation
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision SS-2, SS-6 and §2.1 (NI-OD5); on real SQLite and PostgreSQL with a real activation store, each lost cause (signal crash, non-zero exit no stop explains, vanished recorder, launch that lost its terminal, reboot or logout SIGTERM, daemon restart and host reboot that left the row running) leaves the session =interrupted= and a deliberate stop (including a non-zero exit with a =stopping= stop record) leaves it =stopped=, and in every case the obligation row is unchanged, open, still pinned, unreleasable, and for a lost execution still listed and claimable.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_lost_execution_racing_completion_proof
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision SS-2, SS-6 and §8; after a lost execution a late proof for the superseded epoch is refused, evidence missing any §8 fact cannot be formed, only the current-epoch proof closes the obligation and then releases the pins, and a concurrent claim and proof resolve to exactly one winner with the obligation closed exactly when the proof won.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_ss6_a_stopped_or_interrupted_session_still_pins_its_starting_point
       file: crates/ah-local-db/src/models.rs
       description: Agent Session Supervision SS-6 and §2.1; the in-use predicates for a starting point and an image artifact count a =stopped= or =interrupted= session as holding them and still do not count =completed=, =failed=, =cancelled= or =reclaimed=. RED before the fix: both dormant statuses were missing from the lists.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_ss6_a_stopped_or_interrupted_session_refuses_the_tombstone_claims
       file: crates/ah-local-db/src/models.rs
       description: Agent Session Supervision SS-6 and §2.1; the garbage-collection tombstone claim and the ZFS closure deletion claim refuse a starting point a =stopped= or =interrupted= session holds, leave it active, and take it once the session ends with an outcome. RED before the fix; the ZFS leg falsified separately by reverting only its status list.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_continuation_store_round_trip
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: SQLite and PostgreSQL round-trip initiator/approval, operation state, target profile, checkpoint, parent/child provenance, and source/target assignments without storing credentials or capability tokens.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_continuation_obligation_matrix
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Same/different-executor transition and fork transactions preserve or create exactly the obligations required by §7, and retrying one root id returns the same child/assignments.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_native_default_model_selection_round_trip
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: SQLite and PostgreSQL preserve an explicit distinction between an omitted native-default model and an exact selected model, while rejecting empty explicit selections rather than silently choosing a fallback (§3).
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_legacy_explicit_model_remains_readable
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Actual old-format SQLite and PostgreSQL rows restore nonempty model strings as explicit selections, new writes are tagged, and malformed or ambiguous model payloads fail closed without deleting obligations (§3).
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_rest_launch_does_not_invent_default_models
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision §3; real TaskExecutor::start_task over SQLite: a REST launch that names no model records =LaunchModelSelection::AgentDefault= in the capsule and the independently re-prepared command carries no AH-selected model, while a named model is recorded verbatim and reaches the command unchanged.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_codex_basic_launcher
       file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
@@ -996,27 +996,27 @@
     - test_name: test_session_supervision_rest_launch_persists_capsule_before_spawn
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision SS-1 and §3.1; real TaskExecutor::start_task over SQLite and the real spawn: the redacted capsule and the consumed launch fence are committed no later than the launcher's own first instruction, and the live identity (pid, process group, start time) matches the spawned process. Only the ah launcher is a shell script.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_rest_capsule_never_holds_secret_values
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision §3.1; secret values planted in the executor environment overrides and the request's provider key (argv for a compatibility agent) reach the launched process yet appear in no durable supervision column; only environment key names are recorded and the sensitive option is dropped.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_rest_launch_pins_installed_runtime_payload
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision §3; an installed runtime's activation payload is pinned by the open obligation before launch and cannot be cleaned after the current activation advances.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_rest_launch_refused_when_ledger_unavailable
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision SS-1; a launch whose obligation cannot be committed starts no process and registers no running task.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_rest_spawn_failure_leaves_reconcilable_intent
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision §3.1 rule 4; a spawn that fails after the consumed fence leaves a launching, consumed, outstanding fence, no invented identity and no terminal outcome.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_local_launch_persists_capsule_before_spawn
       file: crates/ah-session-supervision/tests/session_supervision_m1.rs
@@ -1066,27 +1066,27 @@
     - test_name: test_session_supervision_rest_acp_launch_without_model_is_admitted
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision §3.1; an ACP launch that names no model records the agent default instead of an empty explicit model the ledger refuses. Found because four real-ah REST tests (rest_session_releases_its_git_workspace_* and the multi-agent campaign verification) failed with the wiring and passed on origin/agents.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_rest_workspace_intent_precedes_provisioning
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision SS-1, §3 and §3.1 rule 7; real TaskExecutor::start_task over SQLite and a real git repository (the stand-in =ah= creates real worktrees): the obligation naming the branch and its owner identity is committed with a provisional capsule before =ah branch create= runs; a launch dropped at that instant leaves a durable open =planned= obligation and no fence, workspace or process; a provisioning failure leaves the same intent and a second start cannot launch; a normal launch continues the same obligation (same id), hands the allocator the obligation's branch, replaces the capsule with the final one naming the realized worktree and =workspaceBranchId=, and the open obligation still names the branch after the launcher exits.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_rest_launch_handoff_is_discoverable_after_cancel
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision SS-1 and §4, specs/REST-Service/API.md Stop / Cancel; real TaskExecutor::start_task: a launch future dropped after its process runs and while the registry write lock is contended leaves the process published to the registry, a later cancel joins its retirement (a launcher that ignores SIGTERM is gone when the cancel returns), and the obligation stays open with the published live identity.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_activation_pin_binds_loaded_runtime_identity
       file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
       description: Agent Session Supervision §3; advancing the current activation to v2 while a v1 process remains pins v1, never v2, so v1 cleanup stays blocked; the =AH_DAEMON_PAYLOAD_VERSION= label minted by source-built daemons is not an installed-runtime marker by itself; a genuinely incomplete installation fails closed.
-      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (12 selected tests passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_)' (14 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_workspace_intent_capsule_binds_once_before_any_fence
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Agent Session Supervision SS-1 and §3.1 rule 7; real SQLite and PostgreSQL: an obligation admitted with a provisional capsule names its branch, the capsule is replaced exactly once by compare-and-swap (another branch, another runtime payload, a stale revision and any swap after an allocation fence are refused; an exact replay writes nothing), and the retention guard names the branch for exactly as long as the obligation is open.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_runtime_binds_loaded_version_not_current
       file: crates/ah-session-supervision/tests/session_supervision_m1.rs
@@ -1111,7 +1111,7 @@
     - test_name: test_session_obligation_provisional_capsule_migration_upgrades_a_populated_database
       file: crates/ah-local-db/tests/session_obligation_provisional_capsule_migration.rs
       description: Agent Session Supervision §3.1 rule 7; real SQLite and PostgreSQL, the migration applied to a populated database with raw SQL (not the store): the provisional capsule is replaced exactly once and is refused after that, for a replacement that is itself provisional, with an allocation or launch fence, a payload pin, a non-progressing or started obligation, a changed release authority or start-effect root, and for a capsule that never was provisional or has no marker; seeded rows survive the upgrade; the down migration restores the strict trigger. Each trigger condition falsified separately by removing it.
-      status: passing 2026-11-14; just test-rust-package ah-local-db (814/814 passed, exit 0)
+      status: passing 2026-11-15; just test-rust-package ah-local-db (817/817 passed, exit 0)
 
     - test_name: test_session_supervision_branch_id_must_be_named_by_open_obligation
       file: crates/ah-cli/src/rest_branch_cmd.rs
@@ -1124,8 +1124,14 @@
       status: passing 2026-11-15; just test-rust-package-focused ah-cli -E 'test(test_session_supervision_branch_id_must_be_named_by_open_obligation) | test(e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation)' (2 selected tests passed, exit 0)
 
     - test_name: test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator
-      description: Agent Session Supervision SS-1 and §3.1 rule 7; the real REST server on a database that is not the daemon's default one and the real =ah=: the obligation the launch commits before provisioning is the one the allocator's =--branch-id= guard finds, so a =git_worktree= session reaches its stand-in agent. The three tests of =crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs= (=rest_session_releases_its_git_workspace_on_stop_after_a_restart=, =..._on_cancel_after_a_restart=, =..._on_stop_without_a_restart=) fail on this tree with "--branch-id ... is not named by an open session obligation" and are its regression guard.
-      status: pending
+      file: crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs
+      description: Agent Session Supervision SS-1 and §3.1 rule 7; the real REST server on a SQLite ledger that is not the daemon's default database and the real =ah=: the obligation the launch commits before provisioning is the one the allocator's =--branch-id= guard finds (the launcher names its ledger in =AH_WORKSPACE_RESERVATION_DB_PATH=), so a =git_worktree= session reaches its stand-in agent; the obligation is in the server's ledger and not in the daemon's. The three tests of the same file (=rest_session_releases_its_git_workspace_on_stop_after_a_restart=, =..._on_cancel_after_a_restart=, =..._on_stop_without_a_restart=) failed before the fix with "--branch-id ... is not named by an open session obligation" and are its regression guard.
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_) | test(rest_session_releases_its_git_workspace) | test(/workspace|launch/) & binary(/executor/)' (21 selected tests passed, exit 0)
+
+    - test_name: test_session_supervision_rest_workspace_obligation_guard_still_refuses_unreserved_ids
+      file: crates/ah-rest-server/tests/rest_session_releases_git_workspace_after_restart.rs
+      description: Agent Session Supervision §3.1 rule 7; the real =ah branch create --branch-id= against real SQLite ledgers: an id the named ledger does not name, another session's open id from a caller that names a different ledger or none, an id whose obligation is terminal, and a named ledger file that does not exist are each refused with nothing allocated (and the missing file is not created); the id an open obligation of the named ledger names is created.
+      status: passing 2026-11-15; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_) | test(rest_session_releases_its_git_workspace) | test(/workspace|launch/) & binary(/executor/)' (21 selected tests passed, exit 0)
 
 *** Implementation Details
     - Ledger (=crates/ah-local-db=). =SessionObligationStore= (=src/session_obligations.rs=) is
@@ -1214,13 +1220,17 @@
       =credential-ref:= provider references. A one-off key supplied by flag or
       environment is recorded by variable name only (the flag and its value are
       removed from the recorded arguments), and a recovery that needs it reports a
-      missing credential (=BlockedRecoveryKind::CredentialUnavailable=, SS-3).
-      The specification is silent on the retention policy (§3.1 rule 3 leaves it
-      open); M1 ships the behaviour described here and decides nothing beyond it.
-      The options, for the credential work to choose from, are (a) record the
-      name only and report a missing credential (today), (b) keep the key sealed
-      in a credential store until the obligation closes, and (c) refuse a one-off
-      key for any launch that needs recovery; they and their costs are in
+      missing credential (=BlockedRecoveryKind::CredentialUnavailable=, SS-3) and
+      neither guesses a value nor reuses another key. This is the behaviour
+      specification §3.1 rule 3 states; sealed retention of a one-off key is out
+      of scope of the specification until a human approves a credential-retention
+      requirement. M1 records the name and never the value (entries
+      =test_session_supervision_rest_capsule_never_holds_secret_values=,
+      =test_session_supervision_environment_keys_are_names_only= and
+      =test_session_supervision_local_launch_persists_capsule_before_spawn=); the
+      recovery pass that reports the missing credential is M5's, with its pending
+      entry =test_session_supervision_one_off_key_recovery_reports_missing_credential=.
+      The alternatives to this behaviour stay named only in
       =issues/2026-11-14-no-specification-decides-whether-a-one-off-provider-key-is-retained-for-session-recovery.org=.
     - Supervision library (=crates/ah-session-supervision=). =CanonicalLaunchIntent::build=
       (=canonical_launch.rs=) derives the capsule revision, the seven policy digests,
@@ -1280,10 +1290,14 @@
       process dies. =ah branch create --branch-id= (hidden) allocates under a caller-supplied
       =branch-<uuid>= id, and only when an open obligation of the local ledger already names
       that id; any other id is refused before a hook runs or anything is allocated. The
-      local ledger is the daemon's default database (=open_branch_intent_db=), which is the
-      REST server's database only inside the daemon; a REST server on another database
-      commits the obligation where the allocator does not look
-      (=issues/2026-11-15-a-rest-server-whose-ledger-is-not-the-daemons-refuses-every-workspace-allocating-launch.org=).
+      guard reads the ledger the launch committed to: a launcher whose ledger is a SQLite
+      file names it in =AH_WORKSPACE_RESERVATION_DB_PATH= (=ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV=,
+      set by =provision_workspace= from =Database::sqlite_file_path=) and the allocator opens it
+      read-only (=open_reservation_ledger=); with no variable it reads the daemon's default
+      database (=open_branch_intent_db=), the daemon's own server's ledger. A launcher whose
+      ledger is not a SQLite file (PostgreSQL, in memory) cannot name it, so such a server
+      cannot allocate a workspace through =ah branch create= until the hosted ledger path of M4
+      (=issues/2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org=).
     - Process owner (=crates/ah-core/src/agent_executor.rs=, =agent_executor/process.rs=).
       =assemble_launch_command= is the one command assembly shared by spawn and capsule
       projection (=prepare_launch_command=). =AgentProcessHandle= is a cooperative,
@@ -1337,17 +1351,25 @@
       =crates/ah-rest-server/src/executor/tests/managed_launch.rs= -- proof.
 
 *** Outstanding Tasks
-    - What keeps M1 from =completed= (2026-11-15):
-      1. The pending entry =test_session_supervision_rest_workspace_obligation_is_found_by_the_real_allocator=. With the real =ah=, a REST server whose database is not the daemon's default one commits the workspace obligation where =ah branch create --branch-id= does not look, so every workspace-allocating launch of such a server fails; three existing tests fail on it (=issues/2026-11-15-a-rest-server-whose-ledger-is-not-the-daemons-refuses-every-workspace-allocating-launch.org=). Fix it where it lives, without weakening the guard, then run the three tests and write the entry =passing=.
-      2. After item 1, re-run the M1 entries on the resulting tree and close the milestone with =ah milestone complete M1=; every other entry passed on 2026-11-14 and 2026-11-15 (each records its command).
+    - What is left to close M1 (2026-11-15): nothing in code or tests. Every deliverable is checked and every verification entry above was re-run on 2026-11-15 on the tree of =53e7bade102= (the REST workspace obligation is found by the real allocator for a server whose ledger is a SQLite file other than the daemon's default); each entry records its command and the number of selected tests, and the nextest output of each run named every entry's test among the passed tests. A server whose ledger is not a SQLite file is M4's (issue =2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org=). The closing step, =ah milestone complete M1=, was done by the reviewer in a plan-only commit after this change.
     - Decisions that do not block M1 (operator):
-      - One-off provider key retention (specification §3.1 rule 3, SS-3): the specification is silent, and M1 ships option (a), recording the variable name only so a recovery that needs the key reports a missing credential (Implementation Details, Credentials). The options and their costs are in =issues/2026-11-14-no-specification-decides-whether-a-one-off-provider-key-is-retained-for-session-recovery.org=. Rule 3 still calls the decision "an open requirement of M1"; when M1 closes, that sentence needs the operator's decision or a pointer to the credential work.
+      - One-off provider key retention (specification §3.1 rule 3, SS-3): the specification now states that the capsule records the variable name only and that recovery of a session whose one-off key is gone reports a missing credential; M1 ships exactly that (Implementation Details, Credentials). Sealed retention of a one-off key is out of scope of the specification until a human approves a credential-retention requirement; the alternatives are named only in =issues/2026-11-14-no-specification-decides-whether-a-one-off-provider-key-is-retained-for-session-recovery.org=.
       - The Git worktree of a stopped or interrupted session: SS-6 and §2.1 conflict with =specs/FS-Snapshots/Git-Based-Snapshots.md= (=issues/2026-11-13-a-stopped-or-interrupted-session-loses-its-git-worktree-at-session-end-and-at-daemon-restart.org=). No M1 entry depends on either reading; the issue names the entries that are neutral.
-      - Approval, by a named person, of the specification amendments of 2026-11-14 (§3.1 rules 4, 7 and 8, SS-1, §3, =specs/REST-Service/API.md= Stop / Cancel) and of the =20261114001000_session_obligation_provisional_capsule= migration pair. The specifications stay =Draft=; an agent cannot approve them.
+      - Operator review of the agent-authored specification amendments and the migration pair listed under "Agent-authored amendments awaiting operator review" below in this list. No named approver exists for them, and the specifications stay =Draft=; an agent cannot approve them.
     - Gates: =ah lint --check-tests= on this plan and =prek run --files= over the files of the change (including the plan lint hook) passed on 2026-11-15. The link check of =just lint-specs= (it failed on environmental certificate errors on 2026-11-14) and the whole-tree =repro= / =prek= runs were not re-run.
     - Left to M5 by design, as explicit deliverables with pending verification entries there: reclaiming by reconciliation the branch of an obligation that stays open without ever launching (a provisional capsule never bound, a failed workspace provisioning that leaves an open =planned= obligation naming a branch; specification §3.1 rule 7) and its fenced terminal cleanup, and making the salvage reaper of the resource-intent reconciler (=ah-fs-snapshots= =decide_reap=) consult the obligation ledger. Until then only the owner-death teardown and the leak collector do, and neither reclaims such a branch.
     - Known gap, not yet owned: the image-backed starting-point launches of =provision_workspace= (provider-native launcher, source-only delta) allocate a workspace before any obligation exists; the create-before-admit deliverable covers =ah branch create= only. Recorded in =issues/2026-11-14-image-backed-starting-point-launches-allocate-a-workspace-before-any-session-obligation.org=.
     - Owned elsewhere, and therefore not M1 acceptance work: launch admission of every non-daemon surface, direct-launcher account and model admission, §9.1 shared services and the hosted PostgreSQL ledger path (M4); dormant resume (M5); macOS and Windows process identity (M4m, M4w); the Windows-only and non-Linux tests (M4w, M4m, M7w).
+    - Agent-authored amendments awaiting operator review: These specification amendments and the migration pair were authored by agents while implementing M1. They have no named human approver and are not approved. The manager relayed this on 2026-11-15: M1 is completed on its code and tests without waiting for an approver, and the operator reviews the list afterwards. Each entry says what the specification now says and why it changed.
+      - SS-6 (=4e2c2600844=, 2026-11-14): a lost execution is recorded =interrupted=, a deliberate stop =stopped=, and neither closes the obligation or releases its pins; it draws out what §2.1 and the operator decisions of 2026-11-12 imply and adds normative detail beyond them (the stop-record test that tells a stop from a loss, the legacy classification of dormant rows, the in-use guards for starting points and image artifacts), so no code path closes a dormant session.
+      - §3.1 rules 1 to 6 (=c8c607caf6c=, 2026-11-13; wording fix =2248712b71e=): what a launch records (redacted arguments, prompt digest, environment names, order, live identity, scope), because the REST first launch needed one place that states it.
+      - SS-1 workspace-first paragraph and §3.1 rule 4 (=1ab2b2ebe3a=, 2026-11-14): a workspace the launch allocates is an allocation, so the obligation is committed first with a provisional capsule; the order rule points at it.
+      - §3.1 rule 7, Workspace (=1ab2b2ebe3a=, 2026-11-14): branch id derived from the session id, provisional capsule replaced once by compare-and-swap, branch kept while the obligation is open; added because implementing the create-before-admit window showed the spec silent.
+      - §3.1 rule 8, Runtime payload, and the matching §3 sentence (=1ab2b2ebe3a=, 2026-11-14): a launch pins the runtime its process loaded, not the activation store's current pointer, because a daemon that outlives an activation would otherwise pin the wrong version.
+      - =specs/REST-Service/API.md= Stop / Cancel paragraph (=1ab2b2ebe3a=, 2026-11-14): the spawn and agent registration do not depend on the task that began the launch, so a later stop or cancel finds the agent and returns after its process tree is retired.
+      - §3.1 rule 7, ledger lookup of the allocator (=53e7bade102=, 2026-11-15, code =4a5c5402ebb=): the allocator reads the ledger the launch committed to (=AH_WORKSPACE_RESERVATION_DB_PATH= for a SQLite file), because a server with its own ledger could not allocate.
+      - §3.1 rule 3 rewrite (2026-11-15, in the change that adds this list): the specification states option (a) and puts sealed retention out of scope, at the operator's decision relayed by the manager; recorded here because no human approved the wording.
+      - Migration pair =20261114001000_session_obligation_provisional_capsule= (SQLite and PostgreSQL; =730e4951737=, 2026-11-14; described in plan commit =16b3e8f7dd6=): lets the database replace a provisional capsule exactly once, so no writer can replace it twice; it implements rule 7.
 
 ** M2: Versioned Recovery Capability Registry and Agent Recipes
    :PROPERTIES:
@@ -1365,9 +1387,11 @@
     - [ ] Introduce a library-owned =RecoveryStrategy= registry keyed by =AgentSoftware=, transport/backend, and probed version range; represent state authority, identity discovery, resume materialization, =WakeBehavior=, prompt transport, completion evidence, containment, and incompatibility policy.
     - [ ] Make launch recipes structured argv/env values and remove drift among resume booleans, name/writer maps, generic CLI arguments, executor mappings, and E2E lists; no shell concatenation or credential exposure is allowed.
     - [ ] Register the tested native layouts and writers for Claude, Codex, Goose, OpenCode, Gemini, Qwen, Grok, and AntiGravity, preserving each agent's interrupted/dangling tool-call normalization.
-      Status (2026-11-14): registered and proven by =test_session_supervision_native_resume_history_matrix= for Claude 2.1.312, Codex 0.154.0, Goose 1.50.1, OpenCode 1.14.31, Gemini 0.40.1 and Qwen 0.23.4. Open: Grok (the production import writes no session directory or search index for it); AntiGravity (its entry declares no AHR import, so it is no matrix cell, and the dev shell's agy 1.2.3 is outside its tested 1.3.5); and the dangling tool-call normalization (the AHR reader closes an unanswered tool call as a successful empty result, so no import carries a dangling call to any agent).
-    - [ ] Add proven Copilot and Cursor native/synced recovery plus Amp's server-thread strategy using isolated homes and authoritative identifiers; query thread state before attach, continuation, or blocking.
+      Status (2026-11-15): registered and proven by =test_session_supervision_native_resume_history_matrix= for Claude 2.1.312, Codex 0.154.0, Goose 1.50.1, OpenCode 1.14.31, Gemini 0.40.1, Qwen 0.23.4 and Grok 0.2.82, each through its production AHR import (Grok's is =native= since 2026-11-15: it installs the session directory in =$GROK_HOME= and adds its row to Grok's shared search index, beside a session grok created itself, whose row stays unchanged). AntiGravity is no AHR import target (=agy= resumes only its own =conversations/<id>.db=, §7.3), so its proof is its registered writer and the native-id cell of agy 1.2.3 (the recorded conversation resumed by =--conversation=<id>= beside a newer decoy). Open: the dangling tool-call normalization (the AHR reader closes an unanswered tool call as a successful empty result, so no import carries a dangling call to any agent).
+    - [X] Add native-id resume for Cursor and Copilot (each CLI's own =--resume <id>= continuation of a recorded id; no synced or cloud recovery), each proven by a native-id cell of =test_session_supervision_native_resume_history_matrix= or reported there as an explicit gap; and Amp's server-thread strategy, which stays Unproven and fails closed, with its never-duplicate rule proven by injected provider responses (=test_session_supervision_remote_recipe_never_duplicates_job=). The operator decided this provisionally on 2026-11-15 and may change it.
+      Status (2026-11-15): Copilot 1.0.40 and Cursor 2026.09.28 are each proven by their native-id cell (the recorded id resumed beside a newer decoy session) and are Supported; Cursor's cell runs against the repository's mocked Cursor endpoint (=llm-api-proxy= =cursor_proto=), which serves the conversation state Cursor's protocol carries. Amp stays Unproven and fails closed.
     - [ ] Add ACP capability negotiation and GUI/cloud provider strategies that persist exact identities, query authoritative state, and prohibit blind duplicate job creation.
+      Status (2026-11-15): ACP adapters are probed by the =initialize= handshake and an adapter that withholds =loadSession= is refused (=ah-agents= =recovery_probe.rs=, against the in-repo mock ACP agent); GUI and cloud entries are attach-only and fail closed; the remote decision (=ah-recovery-capability= =remote.rs=) queries the authoritative state through =RemoteStateQuery= and has no outcome that creates a job, which =test_session_supervision_remote_recipe_never_duplicates_job= proves. Open: no supervision record persists the exact remote identity (thread, session or job id) of an Amp, ACP, GUI or cloud launch, and =RemoteStateQuery= has no production implementation, so nothing calls the decision yet.
     - [ ] Probe the actual binary/backend at admission and recovery, persist the capability digest, require explicit compatible migration after recipe changes, and generate documentation/matrix cells whose unsupported or blocked results cannot pass.
     - [X] Add versioned =AhrImportCapability= metadata around the existing production =AgentSessionWriter=, =ah session-file convert=/AHR export, and =SessionForker= registry: report covered sequence/event types, import mode, tool mappings, context limits, compaction/loss, and artifact digest; never build a second cross-agent converter or advertise a target from writer presence alone.
 
@@ -1378,8 +1402,8 @@
       command: just test-rust-package ah-recovery-capability
       status: passing
       vacuity_guard: Every AgentSoftware is looked up through every Backend, and every entry's revision id, wake behavior, completion predicate, disposition, probe plan and supervision promise are checked one by one; the tested ranges of one software × backend never overlap, at most one is undeclared, and every entry of a pair agrees with its classification on identity, resume operation, probe and AHR import, so a probed version selects at most one entry; the probe-failure, digest, unreadable-version, range and undeclared-probe refusals are each asserted by their wire tag, including a version between the two tested Codex ranges.
-      negative_control: Unknown and ambiguous names, unclassified backends and a Supported entry that names no evidence test are refused or not promised; a reordered recipe or a changed env binding changes the digest; the set of Supported entries must equal the six the native resume history matrix proved, so an accidental promotion fails.
-      evidence: =just test-rust-package ah-recovery-capability= passed 4/4 on 2026-11-14.
+      negative_control: Unknown and ambiguous names, unclassified backends and a Supported entry that names no evidence test are refused or not promised; a reordered recipe or a changed env binding changes the digest; the set of Supported entries must equal the eleven the native resume history matrix proved (seven AHR-import entries, Grok 0.2.82 among them, and the native-id entries Copilot 1.0.40, Cursor 2026.9.28, Muse 1.4.14 and agy 1.2.3), so an accidental promotion fails.
+      evidence: =just test-rust-package ah-recovery-capability= passed 7/7 on 2026-11-16, on the merge of origin/agents aa7e6144c7.
 
     - test_name: test_session_supervision_resume_argv_golden_matrix
       description: Golden argv/env tests cover exact resume identities, cwd, model, sandbox, approval, prompt/no-prompt behavior, and secret redaction for every supported recipe and version boundary.
@@ -1388,29 +1412,34 @@
       status: passing
       vacuity_guard: Every registry entry with a resume launch recipe renders 18 cases against its golden file (one per tested range), and each tested range is probed below the minimum, at the minimum's pre-release, at both bounds and above the maximum, where a selection must name that very entry; a cell outside the range must carry the version_outside_range refusal, and an undeclared range the no_tested_version_range refusal, or version_outside_range when another entry of its pair has a tested range.
       negative_control: A canary credential is resolved for every secret reference and must appear in no printed, serialized or golden form, while still reaching the child environment.
-      evidence: =just test-rust-package ah-recovery-capability= passed 4/4 on 2026-11-14.
+      evidence: =just test-rust-package ah-recovery-capability= passed 7/7 on 2026-11-16, on the merge of origin/agents aa7e6144c7.
 
     - test_name: test_session_supervision_registry_is_single_source
       description: Contract checks prove admission, ProductionResumeMachinery, executor launch, direct launchers, capability reporting, and generated E2E cells consume the same registry.
       file: crates/ah-cli/tests/session_supervision_registry_single_source.rs
       command: just test-rust-package-focused ah-cli session_supervision_registry
       status: passing
-      vacuity_guard: Every native resume recipe is driven through the forker, the executor relaunch, the live-upgrade resume, the archived resume and the process fork; every report row is compared with its entry; the e2e resume cells must equal the registry's seeded resume software, the generated native resume history matrix must hold one test per cell that runs that cell's software, and each cell's launch helpers (=resume_cells::render_resume_launch=, =launcher_selection_args=) must render exactly the registry's argv and selection words with the mocked endpoint's key as the only credential, redacted in every printed form; every agent arm of the resume test checks its spawned argv against the registry's selection; and every tested entry's admission of an in-range probe records that entry's own revision and exact version, while a probe no entry selects (an unplanned pair, or a version outside every tested range of the pair) records the refusal and the pair's classified revision.
+      vacuity_guard: Every native resume recipe is driven through the forker, the executor relaunch, the live-upgrade resume, the archived resume and the process fork; every report row is compared with its entry; the e2e AHR-import cells must equal the registry's seeded resume software and its native-id cells its native-id resume software (=Registry::native_id_resume_software=, disjoint from the seeded set and holding Copilot and Cursor), every cell must have its own name, the generated native resume history matrix must hold one test per cell that runs that cell's software through the runner of its kind, and each cell's launch helpers (=resume_cells::render_resume_launch=, =launcher_selection_args=) must render exactly the registry's argv and selection words with the mocked endpoint's key as the only credential, redacted in every printed form; every agent arm of the resume test checks its spawned argv against the registry's selection; and every tested entry's admission of an in-range probe records that entry's own revision and exact version, while a probe no entry selects (an unplanned pair, or a version outside every tested range of the pair) records the refusal and the pair's classified revision.
       negative_control: An unknown agent is refused by every surface, the mock agent resumes only through the test-only recipe, the mocked endpoint's key resolves no other agent's credential reference, and a conversation-selection literal in the resume test fails it: with =.arg("--resume")= injected into the Claude arm the test failed on 2026-11-14 naming that line.
-      evidence: =just test-rust-package-focused ah-cli -E 'test(session_supervision_registry) | test(no_resume_flag_literal) | (binary(session_supervision_ahr_import) & test(test_session_supervision_ahr_))'= passed 4/4 on 2026-11-14.
+      evidence: =just test-rust-package-focused ah-cli -E 'test(session_supervision_registry) | test(no_resume_flag_literal) | (binary(session_supervision_ahr_import) & test(test_session_supervision_ahr_))'= passed 4/4 on 2026-11-15.
 
     - test_name: test_session_supervision_native_resume_history_matrix
       description: Real supported binaries resume their exact durable id through the production recipe and the first mocked-LLM request contains the required AHR/native history; gaps are reported but cannot pass.
       file: tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs
       command: just test-rust-package-focused acp-client-runs-scenario --test resume_from_ahr_matrix -E 'test(test_session_supervision_native_resume_history_matrix)'
-      status: pending
-      vacuity_guard: One cell per registry seeded resume target, generated by build.rs from the registry. Each probes the dev shell's binary with the entry's declared probe and selects the entry of the probed version as admission does, imports a recorded AHR through the production =ah session resume-ahr --no-launch --target-version <probed version>= (whose reported digest and history markers are rechecked on the written file; OpenCode's store is the empty one the installed binary migrates itself), launches the agent with the argv and environment rendered from the registry's recipe, requires the argv to carry the registry's selection words for exactly the id the import reported, the import's registry revision to be the selected one, the selected entry to be Supported by this test, and the first mocked-LLM request (for OpenCode, a resumed request after its title request) to hold every required history marker, tool history and both roles.
-      negative_control: A cell fails as a reported gap when the entry declares no tested range, the probed version is outside it, the agent has no production-path arm, or the selected entry is not Supported by this test (SS-7), even when its real resume delivered the history: on 2026-11-14, before the promotions, the codex, gemini, goose, opencode and qwen cells failed as not_supported although each real resume delivered the history.
-      evidence: On 2026-11-14 the command ran 7 cells: 6 passed and 1 failed as a gap, so the entry stays pending. Passed, each on the dev shell's binary through the production import and the registry's recipe: claude 2.1.312, codex 0.154.0, gemini 0.40.1, goose 1.50.1, opencode 1.14.31 and qwen 0.23.4 (=qwen -r <id>=). Gap: grok 0.2.82 (version_outside_range; the tested range is 1.0.70), which has no production-import arm because the production import writes only Grok's =chat_history.jsonl=, not its session directory and search index, and whether a structured_context import may install them in =$GROK_HOME= is not settled.
+      status: passing
+      vacuity_guard: One cell per registry seeded resume target (an AHR-import cell) and per native-id resume target (=Registry::native_id_resume_software=: a native resume recipe, no AHR import), generated by build.rs from the registry. A native-id cell has the real binary create a session and a newer decoy against the mocked LLM, resumes the recorded id with the registry's recipe and requires the first resumed request to carry the recorded turn and not the decoy's. Each probes the dev shell's binary with the entry's declared probe and selects the entry of the probed version as admission does, imports a recorded AHR through the production =ah session resume-ahr --no-launch --target-version <probed version>= (whose reported digest and history markers are rechecked on the written file; OpenCode's store is the empty one the installed binary migrates itself), launches the agent with the argv and environment rendered from the registry's recipe, requires the argv to carry the registry's selection words for exactly the id the import reported, the import's registry revision to be the selected one, the selected entry to be Supported by this test, and the first mocked-LLM request (for OpenCode, a resumed request after its title request) to hold every required history marker, tool history and both roles. Grok's cell first has the real grok create and index a session of its own in the same =GROK_HOME=, and requires the import to leave that session's index row byte for byte unchanged and the first resumed request to carry none of its turn.
+      negative_control: A cell fails as a reported gap when the entry declares no tested range, the probed version is outside it, the agent has no production-path arm, or the selected entry is not Supported by this test (SS-7), even when its real resume delivered the history: on 2026-11-14, before the promotions, the codex, gemini, goose, opencode and qwen cells failed as not_supported although each real resume delivered the history. On 2026-11-15 three mutations each failed it: the Muse cell resuming the decoy's id (exit 100, the first resumed request did not carry the recorded turn; the Cursor arm with the same mutation failed alike), the Grok install deleting every other session's index row (the Grok cell failed naming the changed row, and the store's unit test failed), and an accidental promotion of Codex 0.165.0 (=registry_coverage= failed on the Supported set).
+      evidence: On 2026-11-16, on the merge of origin/agents aa7e6144c7, the command (with =| test(e2e_grok_resume_from_checkpoint)=) ran 12 tests and all passed: the 11 cells, each on the dev shell's binary and its probed entry, and the Grok checkpoint test. AHR-import cells, through the production =ah session resume-ahr --no-launch --target-version <probed>= and the registry's recipe: claude 2.1.312, codex 0.154.0, gemini 0.40.1, goose 1.50.1, opencode 1.14.31, qwen 0.23.4 and grok 0.2.82 (=native=: installed in =$GROK_HOME= beside a session grok created itself, whose index row stayed unchanged). Native-id cells (no AHR import; the recorded id resumed beside a newer decoy, the first resumed request carrying the recorded turn and not the decoy's): copilot 1.0.40, cursor-agent 2026.09.28 (the mocked Cursor endpoint serves the conversation state), Muse Code 1.4.14 (=muse … resume <id>= in a terminal; the dev shell pins no Muse Code, so the cell ran =muse= from the host user's Nix profile, =issues/2026-11-16-muse-code-is-not-in-the-dev-shell-so-the-resume-matrix-runs-whatever-muse-the-host-has.org=) and agy 1.2.3 (through =llm-api-proxy raw-tls-mitm= as its =HTTPS_PROXY=).
 
     - test_name: test_session_supervision_remote_recipe_never_duplicates_job
       description: Amp, ACP, GUI, and cloud strategies attach to an active authoritative id and refuse to create a new job when remote state is active, ambiguous, or unsupported.
-      status: pending
+      file: crates/ah-recovery-capability/tests/remote_recipe_never_duplicates.rs
+      command: just test-rust-package ah-recovery-capability
+      status: passing
+      vacuity_guard: The strategies are every registry entry =is_remote_strategy= selects (13 on 2026-11-15), and all four families (Amp's server thread, ACP, GUI, cloud) must be present. Each is driven, as registered and as a Supported copy, through every =RemoteStateReport= variant (an exhaustive match fails to compile on a new one) plus an identity mismatch of each state that names an id, through a scripted provider; every decision must have made exactly one query, for the exact recorded identity, the attached or continued id must equal the recorded one byte for byte, =RemoteAction= is matched exhaustively, an Unproven entry never promises supervision, and a wrong-kind or empty identity and every local entry are refused before any query.
+      negative_control: On 2026-11-15, mapping "not found" to a continued new job (=id + "-new-job"=) failed the test with 26 failures (13 entries, registered and Supported), and adding a =RemoteAction::CreateNew= variant for "not found" failed it to compile (E0004, non-exhaustive match in the test).
+      evidence: =just test-rust-package ah-recovery-capability= passed 7/7 on 2026-11-16, on the merge of origin/agents aa7e6144c7.
 
     - test_name: test_session_supervision_ahr_import_capability_registry
       description: Every advertised transition/fork target uses the production writer/conversion registry, emits exact AHR coverage and fidelity metadata, and fails closed on unsupported or unapproved lossy conversions.
@@ -1435,6 +1464,7 @@
     - =crates/ah-rest-server/src/executor.rs= — Current resumed process launcher.
     - =crates/ah-agents/src= — Per-agent launchers, readers, writers, and session schemas.
     - =tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs= — Existing real resume-arm evidence.
+    - =crates/ah-recovery-capability/src/remote.rs= — The SS-9 remote and attach-only recovery decision and its provider-query trait.
 
 ** M3: Completion Proof, Recovery Cause, and Continuation Policy
    :PROPERTIES:
@@ -1505,7 +1535,7 @@
 *** Deliverables
     - [ ] Add a reusable supervisor/runner library and daemon RPC that atomically accepts a committed obligation or continuation assignment, verifies operation/profile/checkpoint/epoch identity, spawns the per-session runner, and returns an attachable terminal/event handle; route REST, TUI, task, ask, and continuation-aware executor =LaunchSession= through it.
     - [ ] Route direct =ah <agent>= launchers through the same boundary while preserving PTY/headless behavior, detach/reattach, AHR recording, question automation, and explicit unmanaged modes. Name the surfaces: =ah claude=, =ah agent start=, =ah ask=, every other direct =ah <agent>= launcher, and sandboxed launches. Until a surface is routed it stays unmanaged or =legacy_unmanaged= and claims no ledger row; no CLI-to-ledger transport exists outside this daemon RPC.
-    - [ ] Admit launches through the hosted PostgreSQL ledger path by the same daemon RPC, with SQLite/PostgreSQL parity; until then hosted launches stay unmanaged or =legacy_unmanaged= and claim no ledger row.
+    - [ ] Admit launches through the hosted PostgreSQL ledger path by the same daemon RPC, with SQLite/PostgreSQL parity; until then hosted launches stay unmanaged or =legacy_unmanaged= and claim no ledger row. The same path lets the workspace allocator (=ah branch create --branch-id=) reach the ledger of a launcher that is not a SQLite file (specification §3.1 rule 7; =issues/2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org=).
     - [ ] Make the runner survive/reconnect across daemon loss and publish an owner-only, secret-free, write-ahead manifest with obligation/execution/epoch, process birth, socket, runtime, native/remote, and containment identities.
     - [ ] Implement Unix containment and strong termination behind the existing =ProcessContainer= trait (=crates/ah-proc-contain/src/traits.rs=, extended as the contract suite requires): process group/cgroup/pidfd where available and VM/container provider STONITH, each confirming the exact tree is gone before replacement. The macOS (process-group/audit-token equivalent) and Windows (Job Object/process-creation identity, no accidental kill-on-daemon-close) controllers are completed and verified on their own hosts in M4m and M4w against the same contract suite, so M4 builds and passes on Linux.
     - [ ] Send heartbeats and structured lifecycle/completion evidence through the reconnecting protocol, spooling while the daemon is absent and replaying idempotently on reconnect.
@@ -1922,6 +1952,7 @@
     - [ ] Implement one crash-resumable =SessionContinuationCoordinator= around existing seams: dispatch acknowledged live model switches through =RunningAgent::set_model=; drive restart-backed transitions from AHR checkpoint through the production writer/resumer; extend =SessionForker= branch handlers for target/executor selection; and adapt =SwitchOsOrchestrator= to the same operation/assignment state machine without changing its CLI contract.
     - [ ] Route dormant resume (=TaskExecutor::launch_resumed_task= and the CLI resume path, production inventory surface =RestDormantResume=) through the §3.1 start sequence as a recovery attempt under a recovery claim (§3.1 rule 6, §4): claim, bump the epoch and commit the attempt, its idempotency key and the capsule pin before the spawn, consume the fence, publish the process identity, and never run as a second first launch.
     - [ ] Reclaim, by reconciliation, the branch of an obligation that stays open without ever launching (Agent Session Supervision §3.1 rule 7, section 4): a provisional launch capsule that was never bound, and a failed workspace provisioning that leaves an open =planned= obligation naming a branch. Under a recovery claim the reconciler either binds the workspace and launches it as a recovery attempt, or, when an authorized action closes the obligation, runs the fenced terminal cleanup of the branch; owner-death teardown never does either. The salvage reaper of the resource-intent reconciler (=ah-fs-snapshots= =decide_reap=) and the reconciler consult the obligation ledger before reaping a branch an open obligation names, so the 24-hour reap neither takes it from an open obligation nor leaves it unreclaimed after the obligation closes.
+    - [ ] Report a missing credential when recovery needs a one-off provider key that is no longer available (Agent Session Supervision §3.1 rule 3, SS-3): the capsule names only the variable, so recovery records =recovery_blocked= with the missing-credential cause, keeps the obligation open, and neither guesses a value nor reuses another key.
 
 *** Verification
     - test_name: test_session_supervision_startup_salvage_then_recover
@@ -1967,6 +1998,10 @@
 
     - test_name: test_session_supervision_open_planned_obligation_branch_is_reclaimed_by_reconciliation
       description: Agent Session Supervision §3.1 rule 7 and §4; real SQLite ledger and a real Git repository: a REST launch whose workspace intent was committed and never bound (the launch dropped before the allocator returned, or the allocator failed) leaves an open =planned= obligation naming a branch, owner-death teardown and the leak collector keep that branch, and the reconciler under a recovery claim either binds and launches it as a recovery attempt or, once an authorized action closes the obligation, runs the fenced terminal cleanup of the branch exactly once and returns it to the ordinary rules.
+      status: pending
+
+    - test_name: test_session_supervision_one_off_key_recovery_reports_missing_credential
+      description: Agent Session Supervision §3.1 rule 3 and SS-3; a session launched with a one-off key (flag and environment) whose key is no longer available is recovered by the supervisor, which records =recovery_blocked= with the missing-credential cause, leaves the obligation open and non-terminal, starts nothing, never reuses another account's key, and lets the owner's re-supplied key unblock it.
       status: pending
 
     - test_name: test_session_supervision_salvage_reaper_consults_open_obligation

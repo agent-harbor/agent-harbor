@@ -126,8 +126,8 @@
           hash = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
         };
         "oq-core-0.1.0" = {
-          rev = "fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc";
-          hash = "sha256-XBACTYfo0aYIQmoVcnaR9PmdQZogGq/lTdzFOpTJ0N8=";
+          rev = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8";
+          hash = "sha256-nvKBdu/PZ/b0UHGQxqPRw1GAfDtxJENQwGgmEUcG66Y=";
         };
         "tokio-1.52.3" = {
           rev = "15756c882a7b9ab8e0a7bb51972e708a45e5afb1";
@@ -193,6 +193,56 @@
         inherit (pkgs) rustPlatform fetchurl;
         inherit (pkgs.buildPackages) perl;
       };
+
+      # The `oq` CLI (https://github.com/agent-harbor/oq), which the TypeScript
+      # packages run as a subprocess (`js-libs/milestones-file`,
+      # `packages/workflow-sdk/src/manager-journal.ts`; operator decision
+      # 2026-11-08, ah-lib/specs/Milestones-Files.md § "Declarative
+      # Org-Document Schema & oq"). It is built from the SAME source the Rust
+      # side links as `oq-core`: the URL and revision come from that crate's
+      # Cargo.lock entry and the source hash from `gitDeps` above (already
+      # checked against the lock), so the CLI and the crate cannot drift apart:
+      # a pin move is the Cargo.lock change, the `gitDeps` source hash and the
+      # `cargoHash` below.
+      #
+      # `cargoHash` vendors oq's own Cargo.lock (registry crates only) without
+      # import-from-derivation. When the pin moves and this hash is not
+      # updated, cargoSetupHook refuses the build because the vendored
+      # Cargo.lock differs from the source's, so a stale hash cannot silently
+      # build the previous dependency set.
+      oq =
+        let
+          lockEntry =
+            lib.findFirst (package: package.name == "oq-core" && lib.hasPrefix "git+" (package.source or ""))
+              (throw "nix/packages.nix: Cargo.lock has no git-sourced oq-core entry")
+              (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
+          # `git+<url>?rev=<rev>#<rev>`
+          sourceUrl = lib.removePrefix "git+" (lib.head (lib.splitString "?" lockEntry.source));
+          src = pkgs.fetchgit {
+            url = sourceUrl;
+            rev = lockGitRevs."oq-core-${lockEntry.version}";
+            inherit (gitDeps."oq-core-${lockEntry.version}") hash;
+          };
+        in
+        workspaceRustPlatform.buildRustPackage {
+          pname = "oq";
+          inherit (lockEntry) version;
+          inherit src;
+          cargoHash = "sha256-pL3MU21k+qPpePoQYSHb5czFPaSnz+EfoeduJUYqaK0=";
+          cargoBuildFlags = [
+            "-p"
+            "oq"
+          ];
+          # oq's own suite runs in its repository's CI; here it would only
+          # re-test a reviewed, published revision on every dev-shell build.
+          doCheck = false;
+          meta = {
+            description = "Query, edit and validate Org documents (jq for Org)";
+            homepage = "https://github.com/agent-harbor/oq";
+            license = lib.licenses.asl20;
+            mainProgram = "oq";
+          };
+        };
 
       # LC_RPATH to the Nix ONNX Runtime for every darwin binary that links it.
       #
@@ -830,6 +880,12 @@
         inherit pkgs lib;
         binaryBase = ah-binary-unwrapped;
       };
+      # The AppImage runtime we build (type2-runtime with the teardown fix) and
+      # the electron-builder AppImage toolset that carries it
+      # (specs/Packaging.md § "The AppImage runtime and the electron-builder
+      # toolset").
+      appimageRuntime = import ./appimage-runtime.nix { inherit pkgs lib; };
+
       linuxBackgroundRelease = withReleaseChannel (releaseOutputName "ah-background-release") linuxBackground.binary;
 
       # The postInstall of an `ah` package (see `ah-binary`), bundling the
@@ -2784,6 +2840,18 @@
         webui-csr-offline = webuiCsr.webui-csr;
       }
       // lib.optionalAttrs isLinux {
+        # Both runtimes and the toolset: static PIEs of the right machine with
+        # no interpreter, NEEDED or RUNPATH, the magic bytes, the four
+        # zero-filled sections, the fork's commit as the version (run for the
+        # host's architecture), and the manifest's hashes
+        # (scripts/appimage-toolset.py verify-toolset).
+        appimage-toolset =
+          pkgs.runCommand "appimage-toolset-check" { nativeBuildInputs = [ pkgs.python3 ]; }
+            ''
+              python3 -I ${../scripts/appimage-toolset.py} verify-toolset --run-version ${appimageRuntime.toolset}
+              touch "$out"
+            '';
+
         # Compile the production custody crate against musl's ancillary-header
         # field widths and execute the real recvmsg/SCM_RIGHTS kernel tests.
         # The rest of the crate's integration suite runs natively via just;
@@ -3161,6 +3229,9 @@
         # #692: `nix build .#cargo-target-prune`; what a host timer runs.
         inherit cargo-target-prune;
         pjdfstest = pjdfstest;
+        # The `oq` Org query/validation CLI at the revision Cargo.lock pins for
+        # `oq-core`; on the dev shell's PATH for the TypeScript oq consumers.
+        inherit oq;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         doc2dash = doc2dash;
         # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
@@ -3185,6 +3256,11 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
+        # teardown test's negative control.
+        appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;
+        appimage-runtime-aarch64 = appimageRuntime.runtimes.aarch64;
+        appimage-toolset = appimageRuntime.toolset;
         ah-background = linuxBackground.native;
         ah-background-portable = linuxBackground.portable;
         ah-background-release = linuxBackground.mkNative linuxBackgroundRelease;

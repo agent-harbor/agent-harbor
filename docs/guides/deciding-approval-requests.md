@@ -27,7 +27,9 @@ Each needs two things together:
    a daemon with REST authentication off.
 2. **Your operating system's confirmation, for that request.** The first time
    you decide a request or open its page from a UI, the daemon asks the
-   operating system to confirm it is you, naming the request:
+   operating system to confirm it is you (macOS and Windows show which
+   request; polkit's dialog on Linux shows the action's fixed message, and
+   the request is the one the UI you used is showing):
    - macOS: Touch ID, an Apple Watch or your login password
      (LocalAuthentication);
    - Windows: Windows Hello;
@@ -77,6 +79,14 @@ includes it, is refused with a message naming APR-AREQ6, and a payment grant
 recorded earlier covers nothing: the person pays on the prepared page.
 Capability ceilings may still name it.
 
+Where it can be granted, only you grant it. A session holding it pays a covered
+request without anyone deciding that request, so granting it, or making it a
+workspace default, needs the same two things as a decision: a signed-in UI's
+credential, and your operating system's confirmation, asked for every grant.
+Any other capability grant, and any change to a capability policy, needs the
+signed-in UI's credential on a local daemon, with or without REST
+authentication: a grant lets a session act without asking you each time.
+
 ## How the prepared page is driven
 
 The page runs in a real Chromium that the daemon drives over the browser's
@@ -113,5 +123,8 @@ directory (found beside the `novnc` launcher on `PATH`, or set
   contain such a program; run agents in their sandbox.
 - A program running unsandboxed as you that gets hold of a UI credential (it
   can read your files and may be able to read other programs' memory) can
-  raise the operating system's prompt, though not answer it. The prompt names
-  the request; confirm only a request you meant to act on.
+  raise the operating system's prompt, though not answer it. Confirm only a
+  prompt that follows something you just did in an Agent Harbor UI; on macOS
+  and Windows the prompt also names the request. A prompt the daemon stops
+  waiting for (after two minutes, or when the page that asked goes away) is
+  withdrawn.

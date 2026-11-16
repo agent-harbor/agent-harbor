@@ -711,7 +711,12 @@ runtime teardown, so a hot-upgrade successor is never held up by a daemon
 that has finished draining but not yet exited. Step 5 concerns agents launched
 from a terminal; sessions the daemon launched itself through its REST
 executor are bound to its lifetime and end with any daemon exit, graceful,
-watchdog-cut or forced.
+watchdog-cut or forced. The ACP adapters an access point started
+(`ah server start` without `--no-access-point-loop`) end with it too: their
+process groups are retired as soon as the stop is requested, concurrently with
+the steps above, and a group watchdog retires them if the process is killed or
+cut short ([ACP.md § Adapter Process Lifetime](ACP.md#adapter-process-lifetime)).
+A hot upgrade hands the successor no adapter; the predecessor retires its own.
 
 ### Descriptor limit at startup
 
@@ -1557,7 +1562,11 @@ What belongs here is the daemon-side lifecycle:
    API key; for each platform session in the login store, ensure an `auto`
    enrollment row exists and its connection loop is up; for each `auto` row
    with no matching session and no declaration (the user logged out),
-   disconnect it and wipe its identity material. A daemon that started with a
+   disconnect it and wipe its identity material. Two sessions that reach one
+   hub under two URLs hold one executor; only one of their rows is run, and
+   the other is parked with a diagnostic
+   ([Executor-Enrollment.md §2.4.4](Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)).
+   A daemon that started with a
    declared enrollment also retries the pass on its own, with back-off, while
    that enrollment is not established.
 2. **On `ah login` / `ah logout`**, the CLI pokes the daemon's control socket

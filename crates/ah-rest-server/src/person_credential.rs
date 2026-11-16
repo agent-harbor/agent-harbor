@@ -53,7 +53,8 @@
 //! any of this: it can read the user's files and may be able to read other
 //! processes' memory. What
 //! still stands between it and a decision is the operating system's prompt,
-//! which it can raise but not answer, and which names the request.
+//! which it can raise but not answer (on macOS and Windows it names the
+//! request; polkit's dialog shows the action's fixed message).
 //!
 //! On a multi-tenant deployment there is no person's operating system to ask
 //! and no UI credential (`person_ui_credential` answers `None` there); the
@@ -161,24 +162,7 @@ impl PersonCredentials {
         credential: &UiCredentialId,
         reason: &str,
     ) -> Result<(), Refusal> {
-        if let Availability::Unavailable(why) = self.presence.availability() {
-            return Err(Refusal(format!(
-                "this host cannot confirm the person, which APR-AREQ6 requires: {why}"
-            )));
-        }
-        match self.presence.confirm(reason).await {
-            Ok(PresenceOutcome::Confirmed) => {}
-            Ok(PresenceOutcome::Declined(why)) => {
-                return Err(Refusal(format!(
-                    "the operating system did not confirm the person (APR-AREQ6): {why}"
-                )));
-            }
-            Err(error) => {
-                return Err(Refusal(format!(
-                    "the operating system could not confirm the person (APR-AREQ6): {error}"
-                )));
-            }
-        }
+        self.confirm_now(reason).await?;
         let now = Instant::now();
         let mut confirmations = self
             .confirmations
@@ -197,6 +181,32 @@ impl PersonCredentials {
             credential: *credential,
             expires_at: now + CONFIRMATION_TTL,
         });
+        Ok(())
+    }
+
+    /// Ask the operating system to confirm the person now, showing `reason`,
+    /// and keep nothing: for an act that is confirmed each time it is done
+    /// rather than bound to a request (granting the payment capability,
+    /// [`require_person_for_payment`]).
+    pub async fn confirm_now(&self, reason: &str) -> Result<(), Refusal> {
+        if let Availability::Unavailable(why) = self.presence.availability() {
+            return Err(Refusal(format!(
+                "this host cannot confirm the person, which APR-AREQ6 requires: {why}"
+            )));
+        }
+        match self.presence.confirm(reason).await {
+            Ok(PresenceOutcome::Confirmed) => {}
+            Ok(PresenceOutcome::Declined(why)) => {
+                return Err(Refusal(format!(
+                    "the operating system did not confirm the person (APR-AREQ6): {why}"
+                )));
+            }
+            Err(error) => {
+                return Err(Refusal(format!(
+                    "the operating system could not confirm the person (APR-AREQ6): {error}"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -237,6 +247,64 @@ pub fn payment_refusal(why: &str) -> String {
          (only the person can decide a request or drive its surface, even on the agent's own \
          host): {why}"
     )
+}
+
+/// Require the person's UI credential for a standing approval: granting a
+/// session a capability, or changing a capability policy (`what` names it in
+/// the refusal). A capability grant lets a session take steps of its kind with
+/// nobody deciding each one, so on a single-user daemon it is the person's,
+/// like a decision: without this, any process of the user that reaches a local
+/// daemon whose REST authentication is off is taken for the person and could
+/// grant its own session what it would otherwise have to ask for. A
+/// multi-tenant deployment keeps the credential the tenant middleware
+/// validated (see the module documentation). `Err` is the refusal, naming
+/// APR-AREQ6; the caller audits it. The payment capability needs the
+/// operating system's confirmation as well ([`require_person_for_payment`]).
+pub fn require_person_ui_credential(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    method: &axum::http::Method,
+    what: &str,
+) -> Result<(), String> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+        || crate::data_auth::person_ui_credential(state, headers, method).is_some()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} needs the person credential (APR-AREQ6): a signed-in Agent Harbor UI; this \
+         request carried no UI credential"
+    ))
+}
+
+/// Require the person, confirmed now, for granting the payment capability
+/// (`what` names the grant in the prompt). A session holding a payment grant
+/// pays a covered request without anyone deciding it, so granting one is a
+/// decision only the person may take (APR-AREQ6): the deployment must meet
+/// APR-AREQ6 ([`apr_areq6_status`]), the call must carry the person's UI
+/// credential, and the operating system must confirm the person, every time.
+/// Without this, any process of the user that reaches a local daemon whose
+/// REST authentication is off could grant its own session the payment
+/// capability and skip every decision the person credential guards. `Err` is
+/// the refusal, naming APR-AREQ6; the caller audits it.
+pub async fn require_person_for_payment(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    method: &axum::http::Method,
+    what: &str,
+) -> Result<(), String> {
+    apr_areq6_status(state).map_err(|why| payment_refusal(&why))?;
+    if crate::data_auth::person_ui_credential(state, headers, method).is_none() {
+        return Err(payment_refusal(
+            "granting it needs the person credential, a signed-in Agent Harbor UI confirmed by \
+             the operating system, and this request carried no UI credential",
+        ));
+    }
+    state
+        .person_credentials
+        .confirm_now(&format!("confirm it is you {what}"))
+        .await
+        .map_err(|refusal| payment_refusal(&refusal.0))
 }
 
 #[cfg(test)]

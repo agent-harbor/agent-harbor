@@ -36,10 +36,14 @@
 //!   leaders to exit, then `SIGKILL` — and only then ends the process with
 //!   the signal's default action, exactly as it ended before.
 //!
-//! A daemon that hosts ACP agents (the access point, the shared process pool)
-//! does not install the signal handling: it owns its own shutdown and
-//! hot-upgrade lifecycle; the shared pool and the access point release their
-//! registrations at once, and no signal retires their groups.
+//! A daemon that hosts ACP agents does not install the signal handling: it
+//! owns its own shutdown and hot-upgrade lifecycle. The ACP access point
+//! (`ah agent access-point`, `ah server start`) keeps each adapter's
+//! registration with the adapter and retires the adapter's group itself on
+//! every orderly stop and when the adapter goes idle; a [`watchdog`] it
+//! starts in each adapter's group retires the group when the access point is
+//! killed (`specs/ACP.md` § "Adapter Process Lifetime"). The shared process
+//! pool releases its registrations at once, and no signal retires its groups.
 //!
 //! Windows has no process groups. There the executor contains the whole
 //! launch in a Job object, which the agent inherits and which is retired with
@@ -68,6 +72,21 @@ use std::time::Duration;
 /// killed before it can send the `SIGKILL` that a busy or `SIGTERM`-ignoring
 /// agent needs.
 pub const TERMINATION_GRACE: Duration = Duration::from_secs(1);
+
+/// How long an ACP access point's adapter gets to exit on its own once its
+/// standard input has closed, before its group is sent `SIGTERM`
+/// (`specs/ACP.md` § "Adapter Process Lifetime"). Adapters that end their
+/// sessions on end of input (`claude-agent-acp` 0.52.0 took 0.5 s) are not
+/// signalled at all.
+pub const INPUT_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// The longest an adapter group's retirement takes once it begins:
+/// [`INPUT_CLOSE_GRACE`], then [`TERMINATION_GRACE`], then `SIGKILL`.
+pub const RETIREMENT_BOUND: Duration =
+    Duration::from_secs(INPUT_CLOSE_GRACE.as_secs() + TERMINATION_GRACE.as_secs());
+
+#[cfg(unix)]
+pub mod watchdog;
 
 #[cfg(unix)]
 pub use unix::*;
@@ -115,6 +134,21 @@ mod unix {
         /// The group's ID: its leader's PID.
         pub fn group_id(&self) -> libc::pid_t {
             self.group
+        }
+
+        /// Whether the group's leader is still running (this process's own
+        /// unreaped child that has not exited).
+        pub fn leader_running(&self) -> bool {
+            leader_running(self.group)
+        }
+
+        /// Retire this one group as [`ProcessGroupRegistry::retire_all`]
+        /// retires every group: `SIGTERM`, at most `grace` for the leader to
+        /// exit, then `SIGKILL`. Whether the group was signalled; a group
+        /// whose leader was already reaped is not (module documentation,
+        /// § Identity).
+        pub async fn retire(&self, grace: Duration) -> bool {
+            retire_groups(&[self.group], grace).await == 1
         }
     }
 
@@ -201,21 +235,27 @@ mod unix {
                 state.retiring = true;
                 state.groups.clone()
             };
-            let signalled =
-                groups.iter().filter(|group| signal_owned_group(**group, libc::SIGTERM)).count();
-            let deadline = tokio::time::Instant::now() + grace;
-            while groups.iter().any(|group| leader_running(*group))
-                && tokio::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-            // Unconditionally: a leader that exited may have left a payload
-            // in its group, busy or ignoring SIGTERM.
-            for group in &groups {
-                signal_owned_group(*group, libc::SIGKILL);
-            }
-            signalled
+            retire_groups(&groups, grace).await
         }
+    }
+
+    /// `SIGTERM` to each of `groups`, at most `grace` for their leaders to
+    /// exit, then `SIGKILL` to each; the number signalled.
+    async fn retire_groups(groups: &[libc::pid_t], grace: Duration) -> usize {
+        let signalled =
+            groups.iter().filter(|group| signal_owned_group(**group, libc::SIGTERM)).count();
+        let deadline = tokio::time::Instant::now() + grace;
+        while groups.iter().any(|group| leader_running(*group))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        // Unconditionally: a leader that exited may have left a payload in
+        // its group, busy or ignoring SIGTERM.
+        for group in groups {
+            signal_owned_group(*group, libc::SIGKILL);
+        }
+        signalled
     }
 
     /// Whether `leader` is this process's own child that has not been reaped,
@@ -329,8 +369,14 @@ mod unix {
     }
 
     /// Whether `signal`'s disposition, as this process inherited it, is to be
-    /// ignored.
-    fn inherited_ignored(signal: libc::c_int) -> io::Result<bool> {
+    /// ignored (`nohup`'s `SIGHUP`, a background job's `SIGINT`). A process
+    /// that installs a listener for a signal should first check this and
+    /// leave an inherited `SIG_IGN` alone.
+    ///
+    /// # Errors
+    ///
+    /// Querying the disposition failed.
+    pub fn inherited_ignored(signal: libc::c_int) -> io::Result<bool> {
         // SAFETY: a null new action only queries the current one.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         if unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) } == -1 {
@@ -475,6 +521,45 @@ mod unix {
                 "the agent was given its grace before the kill"
             );
             drop(registration);
+        }
+
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn retiring_one_registration_kills_only_its_group() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let other_dir = tempfile::tempdir().expect("temp dir");
+            let registry = leaked_registry();
+            let (mut child, registration) =
+                registry.spawn(&mut stubborn_agent(dir.path())).expect("spawn the agent");
+            let (mut other, other_registration) =
+                registry.spawn(&mut stubborn_agent(other_dir.path())).expect("spawn another");
+            let helper = read_pid(&dir.path().join("helper.pid")).await;
+            let other_helper = read_pid(&other_dir.path().join("helper.pid")).await;
+
+            assert!(registration.leader_running(), "the leader runs");
+            assert!(
+                registration.retire(Duration::from_millis(200)).await,
+                "signalled"
+            );
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("the agent leader exited")
+                .expect("reap the agent leader");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while exists(helper) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!exists(helper), "the retired group's helper was killed");
+            assert!(
+                other.try_wait().expect("inspect").is_none() && exists(other_helper),
+                "the other group was left alone"
+            );
+            assert!(
+                !registration.retire(Duration::from_millis(10)).await,
+                "a reaped leader's group is not signalled again"
+            );
+            assert!(other_registration.retire(Duration::from_millis(10)).await);
+            other.wait().await.expect("reap the other agent");
         }
 
         #[tokio::test]

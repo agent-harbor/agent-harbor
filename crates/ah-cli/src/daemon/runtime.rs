@@ -181,6 +181,10 @@ pub struct UnifiedServerConfig {
     /// command already loaded ([`crate::llm_proxy_client::server_llm_proxy_section`]).
     /// `None` loads the configuration when the server starts.
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
+    /// The leaf certificate the fleet listener in this process serves (empty
+    /// when there is none). Cloud launches derive their guests' server TLS
+    /// pin from it (`crate::agent::cloud_callbacks`).
+    pub fleet_server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
 }
 
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
@@ -217,6 +221,11 @@ pub fn api_key_auth_configured_from_env() -> bool {
     ah_rest_server::config::ApiKeySources::from_process_env()
         .resolve()
         .is_ok_and(|(shared, named)| shared.is_some() || named.is_some())
+        // A bootstrap-token hub (`AH_HUB_STATE_DIR`) requires API-key
+        // authentication from its first start, before any key exists, so its
+        // sessions are signed with the persistent token key like any API-key
+        // hub's.
+        || nonempty_env(ah_rest_server::bootstrap_token::STATE_DIR_ENV).is_some()
 }
 
 /// Environment variable selecting the daemon's production sandbox VM backend.
@@ -999,6 +1008,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_upload_tokens,
         account_limits_scheduler,
         llm_proxy,
+        fleet_server_leaf,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1305,7 +1315,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .resolve()
             .map_err(anyhow::Error::msg)
             .context("reading the REST API keys")?;
-    let api_key_auth_configured = env_api_key.is_some() || env_named_api_keys.is_some();
+    // One-Click-Cloud-Launchers: a hub with a state directory
+    // (`AH_HUB_STATE_DIR`) serves the first-boot bootstrap-token redemption and
+    // authenticates with the owner key it mints. An unreadable state is
+    // refused here, like a broken key file: starting with fewer credentials
+    // than the operator provisioned would lock the owner out silently.
+    let bootstrap_state = ah_rest_server::bootstrap_token::BootstrapState::from_process_env()
+        .map_err(anyhow::Error::new)
+        .context("opening the hub bootstrap state (AH_HUB_STATE_DIR)")?
+        .map(Arc::new);
+    let api_key_auth_configured =
+        env_api_key.is_some() || env_named_api_keys.is_some() || bootstrap_state.is_some();
     // Without an explicit `AH_JWT_SECRET`, an API-key-authenticated hub with a
     // persistent token-signing key signs its exchanged sessions with a secret
     // derived from that key, so `ah login` works out of the box and sessions
@@ -1606,6 +1626,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             public_base_url,
             platform_bot_token_source,
             named_api_keys: env_named_api_keys.clone(),
+            bootstrap_state: bootstrap_state.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
@@ -1684,10 +1705,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         server_config.platform.apply_executor_env_overrides();
 
         startup.step("REST server dependencies (database, background workers)");
-        let deps =
-            ah_rest_server::dependencies::DefaultServerDependencies::new(server_config.clone())
-                .await
-                .context("constructing REST server dependencies")?;
+        // NSP10: the task executor's `cloud-vm-image` route launches through a
+        // backend installed once the cloud VM session launcher exists (below,
+        // just before the REST server is built).
+        let cloud_vm_image_backend =
+            ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
+        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+            server_config.clone(),
+            cloud_vm_image_backend.clone(),
+        )
+        .await
+        .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
         // retained listener. Publish the same port through AppState so task
@@ -2066,11 +2094,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             crate::agent::session_isolation::SessionIsolationConfig::from_env()
                                 .resolved_tenant_trust(),
                     };
-                    let l =
-                        crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::new(
-                            db.pool().clone(),
-                            identity,
-                        );
+                    // NSP9: cloud guests call back on the configured public
+                    // address and pin the fleet listener's certificate.
+                    let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
+                        db.pool().clone(),
+                        identity,
+                        fleet_server_leaf.clone(),
+                    );
                     tracing::info!(
                         "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
                          cloud orchestrator ids through the durable lease layer"
@@ -2704,6 +2734,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         local_session_store = Some(Arc::clone(&state.session_store));
         idle_session_controller = state.task_controller.clone();
         idle_executor_presence = Some(state.executor_presence.clone());
+        // NSP10: REST tasks whose selected artifact is an `aws-ec2` cloud image
+        // launch through the cloud launcher installed above, by the same path
+        // as `vm-sessions/launch`. The backend holds this (final) state.
+        cloud_vm_image_backend.install(
+            crate::agent::cloud_image_task_backend::DaemonCloudImageTaskBackend::new(
+                state.clone(),
+                crate::agent::cloud_image_task_backend::DaemonEndpoints::PidFile(
+                    pid_file_path.clone(),
+                ),
+            ),
+        );
         startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
@@ -4533,6 +4574,7 @@ mod tests {
             recording_upload_tokens: None,
             account_limits_scheduler: false,
             llm_proxy: None,
+            fleet_server_leaf: Default::default(),
         };
 
         assert_send(run_unified_server(config));

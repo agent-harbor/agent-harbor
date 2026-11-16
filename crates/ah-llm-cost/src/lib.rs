@@ -50,6 +50,7 @@ pub mod prompt;
 pub mod quota;
 pub mod session_cost;
 pub mod shell_words;
+pub mod side_calls;
 pub mod spend;
 pub mod surfaces;
 pub mod tokenizer_data;
@@ -68,9 +69,9 @@ pub use prices::{CostBreakdown, PriceTable, PricingModifiers, ResolvedRates, rep
 pub use prompt::{CacheDirectives, CachePoint};
 pub use quota::{PlanQuota, QuotaStatus};
 pub use spend::{
-    ScopeSpend, SpendCrossing, SpendEnforcer, SpendEnforcerPolicy, SpendLimit, SpendNotice,
-    SpendRefusal, SpendUtilization, SubscriptionWindowReading, TurnAdmission, TurnRequest,
-    TurnSettlement,
+    DispatchAdmission, DispatchRefusal, DispatchScope, RoleReservation, ScopeSpend, SpendCrossing,
+    SpendEnforcer, SpendEnforcerPolicy, SpendLimit, SpendNotice, SpendRefusal, SpendUtilization,
+    SubscriptionWindowReading, TurnAdmission, TurnRequest, TurnSettlement,
 };
 pub use surfaces::{
     AuthMode, DEFAULT_ACTIVITY_MARGIN_SECS, Expiry, ForkKeepWarm, Mechanism, PlanState,

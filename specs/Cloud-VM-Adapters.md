@@ -5,7 +5,7 @@
 
 title: Cloud VM Adapters — pluggable backends for public and local clouds
 status: Draft, Needs-Implementation
-last_updated: 2026-06-09
+last_updated: 2026-11-14
 
 ---
 
@@ -252,6 +252,230 @@ secrets is not an acceptable degradation.
 See [REST-Service/API.md §"Credential bootstrap for cloud VM
 images"](REST-Service/API.md#credential-bootstrap-for-cloud-vm-images)
 for the protocol-level rationale.
+
+## The in-tree AWS EC2 adapter
+
+The external-executable model above is the long-term shape. Until it
+lands, the AWS adapter is in-tree (`crates/ah-cloud-vm/src/aws.rs`,
+behind `--vm-orchestrator aws-ec2` and the daemon's cloud launcher), and
+this section is its contract. It serves NSP-AREQ9 of
+[Named-Starting-Points.md](Named-Starting-Points.md), and is proven
+against mocks and recorded API shapes before any real launch
+(NSP-AREQ8).
+
+### Credentials
+
+Credentials are resolved in this order, the AWS SDKs' standard chain
+([standardized credential providers](https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html)):
+
+1. **Environment**: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with
+   `AWS_SESSION_TOKEN` when the keys are temporary.
+2. **Shared profile**: the profile `AWS_PROFILE` names (default
+   `default`), from the shared credentials file
+   (`AWS_SHARED_CREDENTIALS_FILE`, default `~/.aws/credentials`, sections
+   `[name]`) and the shared config file (`AWS_CONFIG_FILE`, default
+   `~/.aws/config`, sections `[profile name]`; the default profile is
+   `[default]`). Within the profile, in order: static keys (credentials
+   file first, then config file); `credential_process`
+   ([process credentials](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html)),
+   whose command line is split into words without a shell; and, for a
+   profile the AWS CLI logs in to (it names `sso_session`,
+   `sso_start_url` or `login_session`: `aws sso login`, `aws login`),
+   `aws configure export-credentials --profile <name> --format process`,
+   which prints the same JSON document. A helper that fails, times out
+   (60 s) or prints anything but a `Version: 1` document is an error
+   naming the helper; the chain does not fall through to other
+   credentials behind a broken one.
+3. **EC2 instance role (IMDSv2)**: `PUT /latest/api/token`, then
+   `GET /latest/meta-data/iam/security-credentials/` and the role's
+   document, each with the session token
+   ([instance metadata credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html)).
+   `AWS_EC2_METADATA_SERVICE_ENDPOINT` overrides the endpoint and
+   `AWS_EC2_METADATA_DISABLED=true` turns the source off. The source is
+   tried once, without retries, with a one-second bound on the
+   connection and on each response (the AWS SDKs' default
+   [IMDS client settings](https://docs.aws.amazon.com/sdkref/latest/guide/feature-imds-client.html)),
+   so a host that is not an EC2 instance fails it quickly.
+
+The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the
+profile's `region` in the config file, else (for instance-role
+credentials) the instance's placement region, else `us-east-1`. A named
+profile's region is read only from `[profile name]`; a config-file
+section written `[name]` is not that profile.
+
+Building the adapter performs no network I/O and runs no credential
+helper: the chain runs on the first request that needs credentials. The
+daemon builds its cloud adapters while it starts (image GC, the
+reconciler, the operations worker, the pre-warm loop), and nothing on
+that path waits for credential resolution, so an instance-metadata probe
+cannot hold up the daemon's start on a host that is not an EC2 instance.
+Building the adapter fails, reporting AWS as not configured on that host,
+only when no source of the chain is configured at all, which is decided
+from the environment and the shared files alone: environment keys; a
+profile that names static keys, a `credential_process` or an AWS CLI
+login; or, for the instance role, an `AWS_EC2_METADATA_SERVICE_ENDPOINT`
+override or local evidence that the host is an EC2 instance (on Linux,
+the DMI system or board vendor `Amazon EC2`, or a Xen hypervisor UUID
+starting with `ec2`, as
+[identifying an EC2 instance](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/identify_ec2_instances.html)
+describes; elsewhere only the override counts). A configured source that
+then fails (a helper that exits non-zero, an unreachable metadata
+service) fails the request that needed the credentials, naming the
+source, and the next request tries again.
+
+Temporary credentials carry an expiry. The adapter resolves the chain
+again before signing a request when its credentials expire within five
+minutes, not only once when the daemon starts (the daemon builds its
+AWS adapter once, so this is what keeps a long-running daemon working
+past the lifetime of the temporary credentials it started with); a
+failed re-resolution keeps the old credentials while they are still
+valid and fails the request once they are not. Long-lived keys (no
+expiry) are not re-resolved. Re-resolution never changes the region the
+first resolution settled on.
+
+### Request signing
+
+Every request is signed with Signature Version 4
+([signing elements](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-signing-elements.html)).
+`x-amz-security-token` is one of the signed headers whenever a session
+token is present. There is no unsigned request path, whatever the access
+key id. The signer is proven against AWS's published SigV4
+test suite, vendored under `third_party/aws-sig-v4-test-suite/`.
+
+### Launch parameters
+
+`RunInstances` carries these optional parameters
+([RunInstances](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html))
+when they are set, and none of them otherwise, so the account's
+defaults apply. They come from the host's `[cloud.aws]` configuration
+([Configuration.md](Configuration.md)), overlaid field by field with the
+launch's own options; a launch's requested disk size is the root volume
+size when its options name none. A launch's own options are the
+adapter's per-launch `AwsLaunchOptions`, its requested CPU count and
+disk size, and a plain user-data launch's flavor (its instance type).
+The session launch handoff (`vm-sessions/launch`) carries none of them
+to the operations worker today, so a session's instance is shaped by
+`[cloud.aws]` alone; carrying per-session launch options through the
+outbox is not yet specified.
+
+| Setting                                        | Request parameters                                                                                                                                                                                   |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instance-type`                                | `InstanceType` (a launch's explicit type or CPU-count sizing wins)                                                                                                                                   |
+| `subnet-id`                                    | `SubnetId`                                                                                                                                                                                           |
+| `security-group-ids`                           | `SecurityGroupId.N`                                                                                                                                                                                  |
+| `key-name`                                     | `KeyName`                                                                                                                                                                                            |
+| `iam-instance-profile`                         | `IamInstanceProfile.Arn` for an ARN, else `IamInstanceProfile.Name`                                                                                                                                  |
+| `root-volume-size-gb`, `root-volume-encrypted` | `BlockDeviceMapping.1` on the AMI's root device (`DescribeImages` `rootDeviceName`): `Ebs.VolumeSize`, `Ebs.Encrypted`                                                                               |
+| `architecture`                                 | no `RunInstances` parameter; it is the architecture of the base image the launcher looks up ([Base image lookup](#base-image-lookup))                                                                |
+| `require-imdsv2`                               | `MetadataOptions.HttpTokens` = `required` or `optional`, `MetadataOptions.HttpEndpoint=enabled`                                                                                                      |
+| `associate-public-ip`                          | `NetworkInterface.1.AssociatePublicIpAddress`; the subnet and security groups then move onto that interface (`NetworkInterface.1.SubnetId`, `NetworkInterface.1.SecurityGroupId.N`), as EC2 requires |
+
+An unknown `[cloud.aws]` key or a value of the wrong type is an error
+naming the key: an instance is never launched with a parameter silently
+dropped.
+
+`get_vm` and `list_vms` always call `DescribeInstances`: the state,
+public IP (`ipAddress`), private IP and architecture are the instance's
+own, as EC2 reports them now, never remembered from the launch. EC2's
+`arm64` is reported as `aarch64`. `list_vms` lists the instances that
+carry the `ah-vm-id` tag, without terminated or terminating ones.
+
+### Base image lookup
+
+A launch whose image is an `ami-…` id boots that AMI. Any other image
+names the Agent Harbor base image
+([Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md) §1, §2.2): `default`
+(the sentinel a launch without an image passes), `agent-harbor-base-<arch>`
+(the newest image of a channel) or `agent-harbor-base-<arch>-<version>`
+(one version, deprecated or not), each optionally suffixed `@<channel>`
+(`edge`, `stable` or `lts`; `stable` when absent). The architecture is the
+one the reference names, else `[cloud.aws] architecture` (EC2's `arm64` is
+AH's `aarch64`), else `x86_64`; a reference that names an architecture
+other than the configured one is refused, as is any other image string.
+
+The launcher calls `DescribeImages` for the account's own images
+(`Owner=self`) carrying the `ah-name` tag key and of the requested EC2
+`architecture`, and selects among them on its side. An image matches when
+its tags say `ah-name=agent-harbor-base-<arch>`, `ah-arch=<arch>`, the
+requested `ah-channel`, and a well-formed `ah-version` (the requested one,
+when the reference pins one), and EC2's own `architecture` attribute is the
+requested architecture: the tag is what the image was published as, the
+attribute what it boots as, and a mislabelled image is never launched.
+Among the matches the newest `ah-version` wins, compared field by field as
+numbers; equal versions are ordered by `creationDate` (newest first) and
+then by image id, so the choice does not depend on the order EC2 lists
+images in. When nothing matches the launch is refused before
+`RunInstances`, and the error lists every image `DescribeImages` returned
+with its tags and the reason it was passed over. The session base image
+template (`infra/packer/aws-session-base.pkr.hcl`) applies exactly these
+tags.
+
+### Guest callbacks and the server TLS pin
+
+A cloud guest calls the server back over the network, so it cannot use
+the loopback URLs the daemon knows itself by. For an `aws-ec2` launch the
+daemon's cloud launcher replaces the host of the daemon's REST (server)
+and fleet URLs with the server's configured public address,
+`cloud.public-address` (a host name or IP address; scheme and ports are
+kept), and refuses the launch, naming the setting, when none is
+configured. The other public-cloud adapters adopt the same rule when
+their own adapter work does; until then their launches are unchanged.
+
+The launch also carries `server_tls_pin_sha256`, the SHA-256 of the
+leaf certificate (DER) the daemon's fleet listener serves, as
+[Cloud-VM-Bootstrap-Wire.md §2](Cloud-VM-Bootstrap-Wire.md#2-canonical-bootstrap-payload)
+defines the pin; the listener keeps it current when its certificate
+rotates. When the daemon runs no fleet listener (`ah daemon serve`), a
+pin the launch request itself carries is used instead. A launch with
+no pin is refused before anything is created (no operation is
+enqueued, so `RunInstances` is never called). The guest checks the
+server against the pin before it sends its enrollment token, so a
+wrong pin fails the enrollment closed.
+
+The daemon must be reachable at the public address on its REST and fleet
+ports; binding and exposing them is deployment work outside this
+contract.
+
+The pin covers the fleet listener's certificate only. An AWS launch
+always carries its bootstrap payload in band (`UserData`): the adapter
+renders it with no second-stage pickup ticket, so a payload too large
+for `UserData` fails the launch instead of switching to the second-stage
+fetch of [Cloud-VM-Bootstrap-Wire.md §5](Cloud-VM-Bootstrap-Wire.md#5-payload-too-large-fallback-second-stage-fetch),
+and no AWS guest dials the REST pickup endpoint, whose certificate this
+pin does not cover. Wiring the second stage for AWS needs the REST
+listener's own pin in the descriptor (recorded in
+`issues/2026-11-15-aws-launches-never-take-the-second-stage-pickup.org`).
+
+### Cloud VM image starting points
+
+A REST task may name a starting point whose selected artifact is a
+`cloud-vm-image` exactly (`from_snapshot` set to the starting point's
+id). Automatic selection does not reach a cloud image today: its
+runtime selectors map only the `local` and `devcontainer` runtimes, to
+OCI images. Whether automatic selection may ever pick a cloud image (a
+launch costs money) is **pending a manager decision**; no spec settles
+it, and until it is decided only an exact selection reaches the route.
+The task executor routes it to the cloud VM image
+launcher, which launches it through the daemon's cloud launcher for
+provider `aws-ec2`, the provider whose guest callbacks are derived from
+`cloud.public-address`. The launch takes the same path as
+`POST /api/v1/vm-sessions/launch`, called in process by the daemon: the
+server mints the instance's bootstrap token, reserves its lease, and the
+operations worker calls `RunInstances` with the artifact's AMI as
+`ImageId` and the BI1 payload as `UserData`; the server waits for the
+guest to enroll and runs the session's agent and prompt there as a child
+VM session whose parent is the task's session, then tears the instance
+down. The task's session completes when the child's agent exits with 0
+and fails otherwise, with a delegation event naming the child; a launch
+that is refused, or whose guest does not enroll before its bootstrap
+token expires, fails the session with the reason. A cloud image cannot
+take a dirty source-only delta first.
+
+Not carried to the child yet: agent credentials and Extras (which
+`ah agent start` gathers on the client), and per-session launch options
+(the instance is shaped by `[cloud.aws]`). Other cloud providers, and a
+REST server that is not the daemon (`ah-rest-server`), still fail the
+route closed with a configuration error.
 
 ## Image management
 

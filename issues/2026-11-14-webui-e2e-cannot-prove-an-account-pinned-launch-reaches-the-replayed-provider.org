@@ -54,3 +54,18 @@
 
   - specs/WebUI-PRD.md WPAR-AREQ4
   - specs/Credentials-Management.md ACCP-AREQ2
+
+* Also affects M12b (context breakdown)
+
+  The same missing real hub, remote proxy and replay provider leaves three
+  parts of M12b's first Verification entry
+  (=webui/e2e-tests/tests/status-row-parity-context-breakdown.spec.ts=)
+  uncovered: the files and line ranges coming from a replayed Claude Code
+  conversation's own tool calls through the component that holds the request;
+  the ask count the hub received (the spec counts the mock's request log and the
+  browser's own requests); and the authorization negative control (a viewer who
+  may not see the session gets =not available= from the real route; the spec
+  serves that refusal as a fixture). The entry stays =pending= for this reason.
+  The route's own behaviour is covered by the Rust tests
+  (=crates/ah-rest-server/tests/context_breakdown_hub.rs=,
+  =crates/ah-tui/tests/context_breakdown_endpoint.rs=).

@@ -223,6 +223,65 @@ describe('task details: the next item is warm', () => {
     expect(screen.getAllByTestId('warm-item').length).toBeGreaterThanOrEqual(2);
   });
 
+  it('wpar_areq1_only_the_shown_page_holds_a_usage_summary_stream', async () => {
+    // A browser keeps six connections per origin over HTTP/1.1 (WDASH-AREQ1, "Live activity"):
+    // the warm pages must not each hold a usage-summary stream.
+    const open: string[] = [];
+    const base = createMockTaskDetailsServices(fixture);
+    const stubbed: TaskDetailsServices = {
+      ...base,
+      statusChips: {
+        ...base.statusChips,
+        openStream: (sessionId, handlers) => {
+          open.push(sessionId);
+          const close = base.statusChips.openStream(sessionId, handlers);
+          return () => {
+            open.splice(open.indexOf(sessionId), 1);
+            close();
+          };
+        },
+      },
+    };
+    const history = createMemoryHistory();
+    history.set({ value: `/tasks/${SHOWN}` });
+    render(() => (
+      <StorybookProviders>
+        <InboxContext.Provider
+          value={stubInbox([], { next: () => NEXT, prev: () => null, opening: () => null })}
+        >
+          <MemoryRouter history={history}>
+            <Route
+              path="/tasks/:id"
+              component={() => {
+                const params = useParams();
+                return (
+                  <TaskDetailsServicesProvider
+                    services={{
+                      ...stubbed,
+                      router: { ...stubbed.router, routeId: () => params['id'] },
+                    }}
+                  >
+                    <TaskDetailsRoute />
+                  </TaskDetailsServicesProvider>
+                );
+              }}
+            />
+          </MemoryRouter>
+        </InboxContext.Provider>
+      </StorybookProviders>
+    ));
+    await waitFor(() => expect(screen.getAllByTestId('warm-item')).toHaveLength(2));
+    await waitFor(() => expect(open).toHaveLength(1));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(open).toHaveLength(1);
+    history.set({ value: `/tasks/${NEXT}` });
+    await waitFor(() => expect(item(NEXT).hasAttribute('hidden')).toBe(false));
+    // Showing the next page moves the stream: still exactly one is open.
+    await waitFor(() => expect(open).toHaveLength(1));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(open).toHaveLength(1);
+  });
+
   it('tdp_areq1_a_warm_page_binds_no_window_shortcuts', async () => {
     const { navigated } = await renderRoute();
     // Esc leaves the task page: once, by the shown page, not once per page.

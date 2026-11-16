@@ -61,6 +61,7 @@ use ah_rest_api_contract::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
+    http::{HeaderMap, Method},
 };
 use chrono::{DateTime, Duration, Utc};
 use tracing::warn;
@@ -204,7 +205,14 @@ pub(crate) async fn workspace_template(
 /// PUT /api/v1/capability-policy/{scope}
 ///
 /// A person holding `org.change` sets the ceiling, defaults and profiles of a
-/// scope. The change is audited on the policy record.
+/// scope. The change is audited on the policy record. On a single-user daemon
+/// it needs the person's UI credential (APR-AREQ6,
+/// [`crate::person_credential::require_person_ui_credential`]). A default that pays
+/// grants every new session the payment capability with no one asked, so it
+/// needs the person, confirmed by the operating system
+/// ([`crate::person_credential::require_person_for_payment`]).
+// One parameter per axum extractor.
+#[allow(clippy::too_many_arguments)]
 pub async fn put_capability_policy(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -212,6 +220,7 @@ pub async fn put_capability_policy(
     sdk: Option<Extension<SdkAuthContext>>,
     State(state): State<AppState>,
     Path(scope): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<CapabilityPolicyBody>,
 ) -> ServerResult<Json<CapabilityPolicy>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
@@ -219,6 +228,23 @@ pub async fn put_capability_policy(
         &caller,
         "an agent's credential cannot change a capability policy",
     )?;
+    // A policy sets what sessions may be granted and what every new session
+    // holds: the person's, as a grant is (APR-AREQ6).
+    if let Err(refusal) = crate::person_credential::require_person_ui_credential(
+        &state,
+        &headers,
+        &Method::PUT,
+        "changing a capability policy",
+    ) {
+        warn!(
+            target: "ah_audit",
+            event = "person_credential_refused",
+            actor = %caller.id,
+            reason = %refusal,
+            "a capability policy change was refused without the person credential"
+        );
+        return Err(ServerError::Forbidden(refusal));
+    }
     if !caller_holds(&state, &tenant, &principal, RequestCategory::OrgChange).await {
         return Err(ServerError::Forbidden(
             "changing a capability policy needs the org.change grant".to_string(),
@@ -253,7 +279,10 @@ pub async fn put_capability_policy(
     check_specs_shape(&body.defaults)?;
     // A default or a profile that pays would grant the payment capability to
     // sessions: refused, like a grant, where APR-AREQ6 is not met. A ceiling
-    // only caps and may name it.
+    // only caps and may name it. A paying profile is granted only through
+    // `create_capability_grants`, which asks for the person then; a paying
+    // default is materialized for every new session with nobody asked, so the
+    // person confirms it now (APR-AREQ6).
     let pays = |specs: &[GrantSpec]| {
         specs
             .iter()
@@ -272,6 +301,21 @@ pub async fn put_capability_policy(
                 &crate::person_credential::payment_refusal(&why),
             )
             .await);
+        }
+    }
+    if let Some(spec) = pays(&body.defaults) {
+        // Boxed: the prompt's future would otherwise sit inline in this
+        // handler's, on a stack a debug build already runs near its end
+        // (issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org).
+        if let Err(refusal) = Box::pin(crate::person_credential::require_person_for_payment(
+            &state,
+            &headers,
+            &Method::PUT,
+            "making the payment capability a default of every new Agent Harbor session",
+        ))
+        .await
+        {
+            return Err(refuse_grant(&state, &tenant, &caller, &spec, &refusal).await);
         }
     }
     for (name, template) in &body.templates {
@@ -594,13 +638,18 @@ async fn refuse_grant(
 /// A person grants a session capabilities by profile name, explicitly, or both.
 /// Each needs the person to hold the capability's category and must stay within
 /// the ceilings of the organization and workspace policies; one that does not is
-/// refused and audited, and nothing at all is granted.
+/// refused and audited, and nothing at all is granted. On a single-user daemon
+/// every grant needs the person's UI credential
+/// ([`crate::person_credential::require_person_ui_credential`]). Granting the payment
+/// capability also needs the person, confirmed by the operating system each
+/// time (APR-AREQ6, [`crate::person_credential::require_person_for_payment`]).
 pub async fn create_capability_grants(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
     Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
     sdk: Option<Extension<SdkAuthContext>>,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<CreateCapabilityGrants>,
 ) -> ServerResult<Json<CapabilityGrantList>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
@@ -622,6 +671,24 @@ pub async fn create_capability_grants(
             "an agent's credential cannot grant a session capabilities",
         )
         .await);
+    }
+    // A grant lets the session take steps of its kind with nobody deciding
+    // each: the person's, as a decision is (APR-AREQ6).
+    if let Err(refusal) = crate::person_credential::require_person_ui_credential(
+        &state,
+        &headers,
+        &Method::POST,
+        "granting a session capabilities",
+    ) {
+        let spec = body.grants.first().cloned().unwrap_or(GrantSpec {
+            capability: Capability::Pay,
+            limits: Default::default(),
+            cancel_window_seconds: None,
+            expires_at: None,
+            duration_seconds: None,
+            deny: false,
+        });
+        return Err(refuse_grant(&state, &tenant, &caller, &spec, &refusal).await);
     }
     if state.session_store.get_session(&body.session_id).await?.is_none() {
         return Err(ServerError::SessionNotFound(body.session_id.clone()));
@@ -693,6 +760,27 @@ pub async fn create_capability_grants(
         match check_ceilings(&state, &tenant, spec).await? {
             Ok(expires) => checked.push((spec, source, expires)),
             Err(why) => return Err(refuse_grant(&state, &tenant, &caller, spec, &why).await),
+        }
+    }
+    // Only the person grants a session the payment capability (APR-AREQ6):
+    // asked last, so nobody is prompted for a grant refused anyway.
+    if let Some((spec, _, _)) = checked
+        .iter()
+        .find(|(spec, _, _)| spec.capability == Capability::Pay && !spec.deny)
+    {
+        // Boxed, as in `put_capability_policy`.
+        if let Err(refusal) = Box::pin(crate::person_credential::require_person_for_payment(
+            &state,
+            &headers,
+            &Method::POST,
+            &format!(
+                "granting Agent Harbor session {} the payment capability",
+                body.session_id
+            ),
+        ))
+        .await
+        {
+            return Err(refuse_grant(&state, &tenant, &caller, spec, &refusal).await);
         }
     }
 

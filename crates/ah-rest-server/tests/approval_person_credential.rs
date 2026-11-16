@@ -26,7 +26,7 @@
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -871,27 +871,49 @@ fn ceiling(capability: Capability) -> CeilingEntry {
     }
 }
 
+/// Set the workspace policy as the person, with a UI credential.
 async fn put_policy(daemon: &Daemon, body: &CapabilityPolicyBody) -> (StatusCode, String) {
-    let response = client()
-        .put(daemon.url("/api/v1/capability-policy/workspace"))
-        .json(body)
-        .send()
-        .await
-        .expect("policy");
+    put_policy_with(daemon, body, Some(&daemon.ui_token())).await
+}
+
+/// Set the workspace policy, with `token` as the UI credential if any.
+async fn put_policy_with(
+    daemon: &Daemon,
+    body: &CapabilityPolicyBody,
+    token: Option<&str>,
+) -> (StatusCode, String) {
+    let mut request = client().put(daemon.url("/api/v1/capability-policy/workspace")).json(body);
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("AhUiToken {token}"));
+    }
+    let response = request.send().await.expect("policy");
     (response.status(), response.text().await.expect("body"))
 }
 
+/// Grant the daemon's session `grants` as the person, with a UI credential.
 async fn grant(daemon: &Daemon, grants: Vec<GrantSpec>) -> (StatusCode, String) {
-    let response = client()
-        .post(daemon.url("/api/v1/capability-grants"))
-        .json(&CreateCapabilityGrants {
-            session_id: daemon.session_id.clone(),
-            profile: None,
-            grants,
-        })
-        .send()
-        .await
-        .expect("grant");
+    grant_with(daemon, grants, Some(&daemon.ui_token())).await
+}
+
+/// Grant the daemon's session `grants`, with `token` as the UI credential if
+/// any.
+async fn grant_with(
+    daemon: &Daemon,
+    grants: Vec<GrantSpec>,
+    token: Option<&str>,
+) -> (StatusCode, String) {
+    let mut request =
+        client()
+            .post(daemon.url("/api/v1/capability-grants"))
+            .json(&CreateCapabilityGrants {
+                session_id: daemon.session_id.clone(),
+                profile: None,
+                grants,
+            });
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("AhUiToken {token}"));
+    }
+    let response = request.send().await.expect("grant");
     (response.status(), response.text().await.expect("body"))
 }
 
@@ -949,18 +971,83 @@ async fn payment_capability_refused_without_aprareq6() {
         capability: Capability::SolveCaptcha,
         ..pay_spec()
     };
-    let (status, body) = grant(&daemon, vec![captcha]).await;
+    let (status, body) = grant(&daemon, vec![captcha.clone()]).await;
     log.record(format_args!("captcha grant: {status} {body}"));
     assert!(status.is_success(), "{status} {body}");
 
-    // Where the operating system confirms the person, the payment capability
-    // is granted.
-    let able = start_daemon(&ScriptedPresence::confirming()).await;
+    // Any grant, and any policy change, is the person's: a process of the
+    // same user on the loopback port with no UI credential is refused, so it
+    // cannot grant its own session what it would otherwise have to ask for.
+    let (status, body) = grant_with(&daemon, vec![captcha], None).await;
+    log.record(format_args!(
+        "captcha grant without a UI credential: {status} {body}"
+    ));
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("APR-AREQ6"), "{body}");
+    let (status, body) = put_policy_with(&daemon, &ceilings, None).await;
+    log.record(format_args!(
+        "policy change without a UI credential: {status} {body}"
+    ));
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("APR-AREQ6"), "{body}");
+
+    // Where the operating system can confirm the person, the payment
+    // capability is granted, but only by the person: a session holding it
+    // pays a covered request with nobody deciding, so granting it is such a
+    // decision. A process of the same user on the loopback port with no UI
+    // credential is refused, and nobody is prompted.
+    let presence = ScriptedPresence::confirming();
+    let able = start_daemon(&presence).await;
     let (status, body) = put_policy(&able, &ceilings).await;
     assert!(status.is_success(), "{status} {body}");
-    let (status, body) = grant(&able, vec![pay_spec()]).await;
+    let (status, body) = grant_with(&able, vec![pay_spec()], None).await;
     log.record(format_args!(
-        "payment grant where APR-AREQ6 holds: {status} {body}"
+        "payment grant without a UI credential where APR-AREQ6 holds: {status} {body}"
+    ));
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("APR-AREQ6"), "{body}");
+    assert_eq!(presence.prompts(), 0, "no prompt without a UI credential");
+    // A default that pays would grant it to every new session the same way.
+    let paying_default = CapabilityPolicyBody {
+        defaults: vec![pay_spec()],
+        ..ceilings.clone()
+    };
+    let (status, body) = put_policy_with(&able, &paying_default, None).await;
+    log.record(format_args!(
+        "payment default without a UI credential: {status} {body}"
+    ));
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("APR-AREQ6"), "{body}");
+    assert_eq!(presence.prompts(), 0);
+
+    // The person's UI credential without the person: the prompt is declined.
+    let token = able.ui_token();
+    presence.then(PresenceOutcome::Declined("the person cancelled".into()));
+    let (status, body) = grant_with(&able, vec![pay_spec()], Some(&token)).await;
+    log.record(format_args!(
+        "payment grant, prompt declined: {status} {body}"
+    ));
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("APR-AREQ6"), "{body}");
+    assert_eq!(presence.prompts(), 1);
+
+    // The person, confirmed by the operating system: granted, and asked
+    // again for each grant.
+    let (status, body) = grant_with(&able, vec![pay_spec()], Some(&token)).await;
+    log.record(format_args!(
+        "payment grant by the person where APR-AREQ6 holds: {status} {body}"
     ));
     assert!(status.is_success(), "{status} {body}");
+    assert_eq!(presence.prompts(), 2);
+    assert!(
+        presence.reasons()[1].contains("payment capability"),
+        "{:?}",
+        presence.reasons()
+    );
+    let (status, body) = put_policy_with(&able, &paying_default, Some(&token)).await;
+    log.record(format_args!(
+        "payment default by the person: {status} {body}"
+    ));
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(presence.prompts(), 3);
 }

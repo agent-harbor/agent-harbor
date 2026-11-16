@@ -22,10 +22,14 @@
 
 import type {
   AgentHarborFsBranchDiffResponse,
+  ContextBreakdown,
   Session,
   SessionEvent,
+  SessionUsageSummary,
   TaskSessionsResponse,
 } from '@agent-harbor/rest-client';
+import { ApiClientError } from '@agent-harbor/rest-client';
+import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { createSessionListStore } from '../../state/session-list-store';
@@ -65,6 +69,15 @@ export interface TaskDetailsFixture {
   centerView: CenterView;
   /** Capabilities of the deployment. */
   capabilities: PlatformCapabilities;
+  /**
+   * The `summary` frames of the session's usage-summary stream, delivered once in order
+   * on connect; none (the default) is a session with no usage source, which shows no chip.
+   */
+  usageSummaries?: SessionUsageSummary[];
+  /** The answer of the context popup's ask; none (the default) refuses it as `not available`. */
+  contextBreakdown?: ContextBreakdown;
+  /** The stored `show_real_cost` preference; unset reads as on. */
+  showRealCost?: boolean;
 }
 
 const LOCAL_CAPABILITIES: PlatformCapabilities = {
@@ -209,6 +222,27 @@ function createMockEvents(fixture: TaskDetailsFixture): SessionEvents {
   };
 }
 
+/** The fake status-row chips' services: the stored preference and the fixture's frames. */
+function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices {
+  return {
+    readShowRealCost: async () => fixture.showRealCost,
+    writeShowRealCost: async () => undefined,
+    openStream: (_sessionId, handlers) => {
+      let active = true;
+      const timer = setTimeout(() => {
+        for (const summary of fixture.usageSummaries ?? []) {
+          if (!active) return;
+          handlers.onSummary(summary);
+        }
+      }, 0);
+      return () => {
+        active = false;
+        clearTimeout(timer);
+      };
+    },
+  };
+}
+
 /** Fake services for `createTaskDetailsPageVM`. `navigated` records the page's navigations. */
 export function createMockTaskDetailsServices(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
@@ -232,6 +266,16 @@ export function createMockTaskDetailsServices(
     preferences: {
       readCenterView: () => fixture.centerView,
       writeCenterView: () => undefined,
+    },
+    statusChips: createMockStatusChips(fixture),
+    contextBreakdown: {
+      // The stories have no hub: an ask gets the fixture's answer, or is refused as a session the
+      // caller may not read.
+      fetchBreakdown: () =>
+        fixture.contextBreakdown
+          ? Promise.resolve(fixture.contextBreakdown)
+          : Promise.reject(new ApiClientError('not available', 404)),
+      now: () => Date.now(),
     },
     router: {
       routeId: () => fixture.taskId,

@@ -562,7 +562,7 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =59481ec130189b68cd62f37f60526a7aa4060b7e=.
+      reviewed platform commit =8ec8983a66951a700a01875c6623fbb31356eee7=.
       (2026-11-08: the gitlink moves to =0c42ff5=, platform#62, which makes the
       hosted org-context posture accept the managed-PostgreSQL crypto shape --
       a privileged SECURITY DEFINER wrapper over a pgcrypto kept in a separate
@@ -833,7 +833,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-rFibDzTGbaLimpBuUYJV307vR/5R7/+Dsm2D79jNlUM== with lastModified =1794678218=.
+      reviewed platform lock NAR =sha256-+JYENsN6J1pJLXk9+fm7NUuEJUyLNBSWsv2Y1Kne5cw== with lastModified =1794753098=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

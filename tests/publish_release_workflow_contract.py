@@ -26,7 +26,12 @@ regressing:
   then, before any download, a step that resolves each run's head commit and
   runs scripts/check-release-ref-ancestry.sh on them without the job token.
   The job simulation runs it against a fake checker and proves that a failed
-  check publishes nothing;
+  check publishes nothing. Between the checkout and that step,
+  scripts/deinit-unrequested-submodules.sh removes the submodule worktrees a
+  reused persistent-runner workspace keeps from an earlier job, which the
+  clean-tree check would otherwise report; the simulation runs the real
+  script, and tests/release_channel_ancestry_contract.py proves what it does
+  against a stale submodule worktree;
 * the App token is scoped to the one public repository and to
   `contents: write` (https://github.com/actions/create-github-app-token#inputs);
 * every expected artifact must download. The download step is executed
@@ -75,6 +80,8 @@ JOB_PERMISSIONS = {"contents": "write", "actions": "read"}
 VALIDATE_STEP = "Validate inputs"
 ANCESTRY_STEP = "Check release ref ancestry of the published runs"
 ANCESTRY_SCRIPT = "scripts/check-release-ref-ancestry.sh"
+NORMALISE_STEP = "Drop submodule worktrees left by earlier jobs"
+NORMALISE_SCRIPT = "scripts/deinit-unrequested-submodules.sh"
 # The head commit the fake `gh api` reports for every run.
 FAKE_HEAD_SHA = "0123456789abcdef0123456789abcdef01234567"
 DOWNLOAD_STEP = "Download release artifacts"
@@ -442,6 +449,21 @@ def validate_static(text: str) -> None:
         and checkout_index < labels.index(ANCESTRY_STEP) < labels.index(DOWNLOAD_STEP),
         f"{ANCESTRY_STEP!r} must run after the checkout and before {DOWNLOAD_STEP!r}",
     )
+    require(
+        NORMALISE_STEP in labels
+        and checkout_index < labels.index(NORMALISE_STEP) < labels.index(ANCESTRY_STEP),
+        f"{NORMALISE_STEP!r} must run after the checkout and before {ANCESTRY_STEP!r}: "
+        "a reused persistent-runner workspace keeps an earlier job's submodule "
+        "worktrees, which the clean-tree check reports",
+    )
+    normalise = step_named(steps, NORMALISE_STEP)
+    require(
+        "if" not in normalise
+        and "env" not in normalise
+        and str(normalise.get("run", "")).strip() == NORMALISE_SCRIPT,
+        f"{NORMALISE_STEP}: must run exactly {NORMALISE_SCRIPT}, in every mode, "
+        "with no step `env:`",
+    )
     ancestry = step_named(steps, ANCESTRY_STEP)
     require(
         "if" not in ancestry,
@@ -793,6 +815,19 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
             )
         install_executable(workspace / HOMEBREW_SCRIPT, FAKE_HOMEBREW)
         install_executable(workspace / ANCESTRY_SCRIPT, FAKE_ANCESTRY)
+        # The real submodule normalisation, in a real (submodule-less) git
+        # checkout, as the job runs it after actions/checkout.
+        install_executable(
+            workspace / NORMALISE_SCRIPT, (ROOT / NORMALISE_SCRIPT).read_text(encoding="utf-8")
+        )
+        subprocess.run(
+            ["git", "init", "--quiet", str(workspace)],
+            env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
         (cwd / "runner-temp").mkdir()
         logs = {
             name: cwd / f"{name}.log"
@@ -1130,6 +1165,13 @@ def mutation_suite(text: str) -> int:
         "ancestry-check-removed": mutate(
             f'          env -u GH_TOKEN {ANCESTRY_SCRIPT} --require-clean "${{commits[@]}}"\n',
             "          :\n",
+        ),
+        "normalisation-step-removed": mutate(
+            f"      - name: {NORMALISE_STEP}\n        run: {NORMALISE_SCRIPT}\n\n", ""
+        ),
+        "normalisation-only-in-full-publish": mutate(
+            f"      - name: {NORMALISE_STEP}\n",
+            f"      - name: {NORMALISE_STEP}\n        if: ${{{{ !inputs.r2_only }}}}\n",
         ),
         "ancestry-check-only-in-full-publish": mutate(
             f"      - name: {ANCESTRY_STEP}\n",

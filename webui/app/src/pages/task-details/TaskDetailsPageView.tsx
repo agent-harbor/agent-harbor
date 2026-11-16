@@ -29,6 +29,7 @@ import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { TaskPriorityLight } from '../../components/task-details/TaskPriorityLight';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
+import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
 import { InboxNavigation } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FileDiff } from '../../components/task-details/FileDiff';
@@ -430,6 +431,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     startingPointImageGcStatus,
     startingPointMaintenanceStatus,
     startingPointSummary,
+    statusChips,
+    contextBreakdown,
     statusFilter,
     sudoApprovals,
     suggestions,
@@ -628,6 +631,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             <Show when={healthChips()}>
               <TaskHealthChips chips={healthChips()!} onActivate={handleHealthChipActivate} />
             </Show>
+
+            {/* WPAR-AREQ1, WPAR-AREQ2: cost, spending rate and context, after the halts and
+                changes chips (the runway chip of WPAR-AREQ3 goes between the rate and the
+                context). Each opens its popup; none shows without a usage source. */}
+            <StatusRowChips
+              chips={statusChips.chips()}
+              costPopup={statusChips.costPopup()}
+              contextPopup={statusChips.contextPopup()}
+              contextBreakdown={contextBreakdown.view()}
+              onContextOpen={contextBreakdown.open}
+              onContextRefresh={contextBreakdown.refresh}
+              onContextTick={contextBreakdown.tick}
+              onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
+              preferenceError={statusChips.state().preferenceError}
+            />
 
             <Show when={pendingFeedbackCount() > 0}>
               <FeedbackBadge

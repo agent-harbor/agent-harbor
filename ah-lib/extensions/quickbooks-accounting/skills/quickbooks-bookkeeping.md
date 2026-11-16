@@ -1,0 +1,57 @@
+---
+name: quickbooks-bookkeeping
+description: Read the QuickBooks Online chart of accounts, vendor bills and financial reports through the quickbooks-accounting connector, reconcile them into the department ledgers, and propose journal entries, bill categorizations and invoices for human approval. Use when a finance task needs QuickBooks data or a QuickBooks-side correction.
+---
+
+# QuickBooks bookkeeping
+
+This skill is the QuickBooks Online step of the `accounting-operations` loop
+(acquire → reconcile → report → approve → file → learn). The connector's MCP
+server is `quickbooks`; every call goes through the Connector Tool Gateway.
+
+Every tool takes `realm_id`, the QuickBooks company id. Use the one the
+workspace's books configuration or the task names, or ask the operator;
+never guess one.
+
+## Acquire
+
+| Need                           | Tool                                 |
+| ------------------------------ | ------------------------------------ |
+| Chart of accounts and balances | `quickbooks.accounts.list`           |
+| Vendor bills and their lines   | `quickbooks.bills.list`              |
+| Balance sheet as of a date     | `quickbooks.reports.balance_sheet`   |
+| Profit and loss for a period   | `quickbooks.reports.profit_and_loss` |
+| General ledger for a period    | `quickbooks.reports.general_ledger`  |
+| Trial balance for a period     | `quickbooks.reports.trial_balance`   |
+
+Lists page with `start_position` and `max_results`; continue from
+`page.next_start_position` while `page.has_more` is true. Reports come back
+flattened: `columns`, and `rows` that each carry their `section` path, a
+`type` (`data` or `summary`) and `cells` (an account cell carries its `id`).
+
+Save what you ingest as JSON under `${options.artifact_inbox_dir}/` (one file
+per pull, named by report and period, for example
+`balance-sheet-2026-10-31.json`) exactly as returned, and post the reconciled
+figures to `departments/finance/ledgers/`, each citing its `source_id` or
+report cell id.
+
+## Reconcile
+
+Tie the trial balance to the ledger, check that the balance sheet balances,
+and match vendor bills to their supporting invoices in
+`departments/finance/inbox/`. Flag every difference with its evidence.
+
+## Propose (never act)
+
+Journal entries, bill categorizations and invoices are **write-gated**:
+
+- `quickbooks.journal_entries.create`: `total_usd` and `lines` whose debits
+  and credits each sum to `total_usd` (an unbalanced entry is refused);
+- `quickbooks.bills.categorize`: `bill_id` and the `lines` to re-point to
+  another account;
+- `quickbooks.invoices.create`: `customer_id` and the invoice `lines`.
+
+Calling one holds it as a `spend.approve` proposal under
+`departments/finance/outbox/` for a human to approve; a journal entry's
+`total_usd` is checked against the approver's spend envelope. Amounts are US
+dollars. Payments, transfers and company deletion are forbidden.

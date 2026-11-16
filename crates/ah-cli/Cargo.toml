@@ -412,6 +412,8 @@ ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
+# The approval surface browser's command line and debugging pipe (APR-AREQ6).
+ah-approval-surface = { workspace = true }
 ah-authenticator = { workspace = true }
 # Human cadence on the GuiAssert desktop substrate (use_cmd/desktop/substrate_pacing.rs)
 # and the account-limits browser collector's run pacing (milestone AL13).
@@ -453,8 +455,6 @@ ah-recovery-capability = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
-# The approval surface browser's command line and debugging pipe (APR-AREQ6).
-ah-approval-surface = { workspace = true }
 # Human-cadence jitter only (substrate_pacing.rs): never keys, tokens or
 # anything else that must be unpredictable.
 rand = { version = "0.8", features = ["std", "std_rng"] }

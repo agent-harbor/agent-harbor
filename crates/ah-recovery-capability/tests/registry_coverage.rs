@@ -336,8 +336,10 @@ fn test_session_supervision_registry_covers_agent_software() {
         check_live_upgrade(entry, &mut fail);
     }
     // Exactly the entries the native resume history matrix proved on the dev
-    // shell's binaries are Supported (M2 P5, 2026-11-14), so an accidental
-    // promotion, or a lost one, fails here.
+    // shell's binaries are Supported (M2 P5, 2026-11-14; Copilot's native-id
+    // cell, M2 P6, 2026-11-15; Grok Build's native import and the native-id
+    // cells of Muse Code and AntiGravity, M2 P7, 2026-11-15), so an
+    // accidental promotion, or a lost one, fails here.
     let promoted: BTreeSet<String> = [
         "claude/native_cli@2.1.312..=2.1.312",
         "codex/native_cli@0.154.0..=0.154.0",
@@ -345,6 +347,17 @@ fn test_session_supervision_registry_covers_agent_software() {
         "opencode/native_cli@1.14.31..=1.14.31",
         "qwen/native_cli@0.23.4..=0.23.4",
         "goose/native_cli@1.50.1..=1.50.1",
+        // The native-id cell (no AHR import; Copilot is native-id resume
+        // only, SS-9), M2 P6, 2026-11-15.
+        "copilot/native_cli@1.0.40..=1.0.40",
+        // M2 P7, 2026-11-15: Grok's AHR import is installed in GROK_HOME
+        // (`native`); Muse and agy are native-id resume only.
+        "grok/native_cli@0.2.82..=0.2.82",
+        "muse/native_cli@1.4.14..=1.4.14",
+        "agy/native_cli@1.2.3..=1.2.3",
+        // M2 P7, 2026-11-15: the Cursor native-id cell, once the mocked
+        // Cursor endpoint serves the conversation state.
+        "cursor-cli/native_cli@2026.9.28..=2026.9.28",
     ]
     .into_iter()
     .map(|key| {
@@ -363,12 +376,13 @@ fn test_session_supervision_registry_covers_agent_software() {
     // ---- §7.3 AHR import table ---------------------------------------------
     for software in AgentSoftware::all() {
         let expected = match software {
-            AgentSoftware::Claude | AgentSoftware::Codex => Some(AhrImportMode::Native),
+            AgentSoftware::Claude | AgentSoftware::Codex | AgentSoftware::Grok => {
+                Some(AhrImportMode::Native)
+            }
             AgentSoftware::Goose
             | AgentSoftware::Opencode
             | AgentSoftware::Gemini
-            | AgentSoftware::Qwen
-            | AgentSoftware::Grok => Some(AhrImportMode::StructuredContext),
+            | AgentSoftware::Qwen => Some(AhrImportMode::StructuredContext),
             _ => None,
         };
         for entry in registry.entries_of(*software, Backend::NativeCli) {
@@ -532,11 +546,19 @@ fn test_session_supervision_registry_covers_agent_software() {
             probe("2.1.313"),
             "version_outside_range",
         ),
+        // Amp declares no tested range (Copilot has one since M2 P6, Muse
+        // since M2 P7).
+        (
+            "amp",
+            Backend::NativeCli,
+            probe("1.0.0"),
+            "no_tested_version_range",
+        ),
         (
             "copilot",
             Backend::NativeCli,
             probe("1.0.0"),
-            "no_tested_version_range",
+            "version_outside_range",
         ),
         // A pair with an undeclared and a tested entry: only the tested
         // range selects.
@@ -1016,6 +1038,19 @@ const CLAUDE_R3: &str = "claude/native_cli@2.1.312..=2.1.312#r3+sha256:370d112fb
 const QWEN_R1: &str = "qwen/native_cli@undeclared#r1+sha256:c1a34a9efc7d7d082f2e8dc34bfd1be8f7dcf0fb8be665a16d94c294231252f1";
 const QWEN_R2: &str = "qwen/native_cli@undeclared#r2+sha256:1cd258aecfd421a7e34bc261a684dbbbf04eceb4551715af6d7f3a9d8ac58760";
 
+/// The Grok Build revisions recorded before M2 P7 made its AHR import
+/// `native` (r3): r1 up to M2 P3 (b7de599dbb), r2 since.
+const GROK_R1: &str = "grok/native_cli@1.0.70..=1.0.70#r1+sha256:f8644b3dd679a32dc5a4ca09357a3ed672db19a06687fafb6a19f86723110e03";
+const GROK_R2: &str = "grok/native_cli@1.0.70..=1.0.70#r2+sha256:2bf64c67f69968c76a7b86106c7e544065301b9ca2de4abc2eff7ed84d05f50d";
+
+/// The Cursor CLI 2026.9.28 revision M2 P6 builds recorded before M2 P7
+/// promoted the entry (r2).
+const CURSOR_R1: &str = "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20";
+
+/// The disposition Cursor CLI 2026.9.28 r1 declared.
+const CURSOR_R1_UNPROVEN: &str = "the native-id cell of \
+     test_session_supervision_native_resume_history_matrix has not passed on this version";
+
 /// The live-upgrade sub-agent report Claude Code r1 declared (62a30b2450^).
 const CLAUDE_R1_SUB_AGENT_REPORT: &str = "Agent tool: PreToolUse (matcher Agent) at the call, SubagentStop at the end (verified, 2.1.312)";
 
@@ -1055,7 +1090,8 @@ fn rebuilt_revision(
 }
 
 /// SS-8: every revision production builds recorded for Claude Code (r1, r2,
-/// r3) and Qwen Code (r1, r2) recovers under the entry's current revision
+/// r3), Qwen Code (r1, r2), Grok Build (r1, r2) and Cursor CLI 2026.9.28
+/// (r1) recovers under the entry's current revision
 /// through its own explicit pair, because the revisions differ from the
 /// current one in declarations only (operator rule, 2026-11-14: a pair is
 /// listed when the resume argv, identity discovery, state authority and
@@ -1065,7 +1101,9 @@ fn rebuilt_revision(
 /// each step changed (Claude Code: the disposition, the matrix source and
 /// `tested_versions` text of M2 P5, the bare `ahr_import` mode of M2 P3, the
 /// sub-agent report of NI-M5; Qwen Code: the Blocked disposition, sources
-/// and compaction reason of M2 P5, the bare mode of M2 P3) reproduces each
+/// and compaction reason of M2 P5, the bare mode of M2 P3; Grok Build: the
+/// structured_context mode of M2 P7, the bare mode of M2 P3; Cursor CLI: the
+/// Unproven disposition of M2 P7) reproduces each
 /// recorded digest from the current entry, so every resume-relevant field is
 /// byte-for-byte the recorded one. A resume-relevant change (the resume
 /// recipe, the identity format) on top refuses every old revision, and pairs
@@ -1082,8 +1120,27 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
     let qwen = registry
         .classification(AgentSoftware::Qwen, Backend::NativeCli)
         .expect("qwen entry");
+    let grok = registry
+        .classification(AgentSoftware::Grok, Backend::NativeCli)
+        .expect("grok entry");
+    let cursor_version = semver::Version::new(2026, 9, 28);
+    let cursor = registry
+        .entry_for_version(
+            AgentSoftware::CursorCli,
+            Backend::NativeCli,
+            &cursor_version,
+        )
+        .expect("the cursor 2026.9.28 entry");
     let r4 = claude.revision_id();
     let qwen_r3 = qwen.revision_id();
+    let grok_r3 = grok.revision_id();
+    let cursor_r2 = cursor.revision_id();
+    log.line(format!(
+        "grok current={grok_r3}\ncursor current={cursor_r2}"
+    ));
+    if grok.revision != 3 || cursor.revision != 2 {
+        fail(format!("grok is {grok_r3}, cursor is {cursor_r2}"));
+    }
     log.line(format!("claude current={r4}\nqwen current={qwen_r3}"));
     if claude.revision != 4 || !claude.supervision_promised() {
         fail(format!("claude is {r4}, {:?}", claude.disposition));
@@ -1122,7 +1179,32 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             serde_json::to_value(Declared::<String>::undeclared(QWEN_R2_COMPACTION))
                 .expect("serialize a declaration");
     };
+    // M2 P7: Grok Build's import mode back to structured_context; Cursor
+    // CLI 2026.9.28's disposition back to Unproven.
+    let revert_p7_grok = |value: &mut serde_json::Value| {
+        value["ahr_import"]["mode"] =
+            serde_json::to_value(AhrImportMode::StructuredContext).expect("serialize the mode");
+    };
+    let revert_p7_cursor = |value: &mut serde_json::Value| {
+        value["disposition"] =
+            serde_json::json!({ "kind": "unproven", "reason": CURSOR_R1_UNPROVEN });
+    };
     let rebuilt = [
+        (
+            GROK_R2,
+            rebuilt_revision(grok, 2, |value| revert_p7_grok(value)),
+        ),
+        (
+            GROK_R1,
+            rebuilt_revision(grok, 1, |value| {
+                revert_p7_grok(value);
+                revert_p3(value);
+            }),
+        ),
+        (
+            CURSOR_R1,
+            rebuilt_revision(cursor, 1, |value| revert_p7_cursor(value)),
+        ),
         (
             CLAUDE_R3,
             rebuilt_revision(claude, 3, |value| revert_p5_claude(value)),
@@ -1230,7 +1312,34 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             }
         }
     }
+    for (software, recorded, version, current) in [
+        (AgentSoftware::Grok, GROK_R1, "1.0.70", grok_r3.as_str()),
+        (AgentSoftware::Grok, GROK_R2, "1.0.70", grok_r3.as_str()),
+        (
+            AgentSoftware::CursorCli,
+            CURSOR_R1,
+            "2026.9.28",
+            cursor_r2.as_str(),
+        ),
+    ] {
+        let tag = decide(registry, software, recorded, version, COMPATIBLE_MIGRATIONS);
+        log.line(format!("{recorded}: {tag}"));
+        if tag != format!("migrated:{current}") {
+            fail(format!(
+                "a record of {recorded} answered {tag}, expected migrated to {current}"
+            ));
+        }
+        let without = decide(registry, software, recorded, version, &[]);
+        if without != "revision_not_migrated" {
+            fail(format!(
+                "without its pair a record of {recorded} answered {without}"
+            ));
+        }
+    }
     for (from, to) in [
+        (GROK_R1, grok_r3.as_str()),
+        (GROK_R2, grok_r3.as_str()),
+        (CURSOR_R1, cursor_r2.as_str()),
         (CLAUDE_R1, r4.as_str()),
         (CLAUDE_R2, r4.as_str()),
         (CLAUDE_R3, r4.as_str()),
@@ -1299,6 +1408,18 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
                 qwen,
                 vec![QWEN_R1, QWEN_R2, qwen_r3.as_str()],
                 "0.23.4",
+            ),
+            (
+                AgentSoftware::Grok,
+                grok,
+                vec![GROK_R1, GROK_R2, grok_r3.as_str()],
+                "1.0.70",
+            ),
+            (
+                AgentSoftware::CursorCli,
+                cursor,
+                vec![CURSOR_R1, cursor_r2.as_str()],
+                "2026.9.28",
             ),
         ] {
             let mut changed = original.clone();

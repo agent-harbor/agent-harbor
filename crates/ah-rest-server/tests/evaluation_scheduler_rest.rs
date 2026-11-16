@@ -41,6 +41,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_config_types::manager::ManagerContextConfig;
+use ah_core::agent_selection::ManagerAgentChoice;
+use ah_domain_types::AgentSoftware;
 use ah_manager_agent::decision::{ManagerSituation, ScriptedManagerLlm};
 use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
 use ah_manager_agent::seed::{JournalWindow, build_seed};
@@ -53,6 +55,7 @@ use ah_rest_server::cache_warmth::{ManualWarmthClock, WarmthClock as _};
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
 use ah_rest_server::inbox_claims::InboxClaims;
+use ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig;
 use ah_rest_server::manager_session::{self, ManagerMechanisms, ManagerSessionHost};
 use ah_rest_server::models::SessionStore as _;
 use ah_rest_server::test_harness::test_controller::{InjectedFrame, TestTaskController};
@@ -1358,7 +1361,7 @@ async fn e2e_manager_status_says_why_evaluation_does_not_run() {
             }),
             "manager_session_unavailable",
             Some("claude"),
-            "does not start a Manager session",
+            "not told where to make its Manager sessions from",
         ),
     ];
     for (resolved, code, agent, says) in cases {
@@ -1698,10 +1701,10 @@ async fn e2e_the_manager_spawns_through_its_agents_mechanism() {
     let mechanisms = ManagerMechanisms::default()
         .with(
             ManagerAgent::ClaudeCode,
-            Mechanism::SpawnPerEvent,
+            Mechanism::FreshSpawn,
             claude.clone(),
         )
-        .with(ManagerAgent::Codex, Mechanism::SpawnPerEvent, codex.clone());
+        .with(ManagerAgent::Codex, Mechanism::FreshSpawn, codex.clone());
     let claims = InboxClaims::default();
     let workspace = journal_workspace();
     let Ok(manager) = manager_session::SessionSpawnManagerLlm::for_agent(
@@ -1731,7 +1734,7 @@ async fn e2e_the_manager_spawns_through_its_agents_mechanism() {
 }
 
 /// The first mechanism an agent declares that is built is the one used:
-/// Codex declares a native fork, then spawn per event.
+/// Codex declares a native fork, then a fresh spawn.
 #[test]
 fn an_agent_uses_the_first_declared_mechanism_that_is_built() {
     let fork = Arc::new(ScriptedSpawnHost::replying("{}"));
@@ -1741,11 +1744,11 @@ fn an_agent_uses_the_first_declared_mechanism_that_is_built() {
 
     let only_spawn = ManagerMechanisms::default().with(
         ManagerAgent::Codex,
-        Mechanism::SpawnPerEvent,
+        Mechanism::FreshSpawn,
         spawn.clone(),
     );
     let (mechanism, host) = only_spawn.for_agent(ManagerAgent::Codex).expect("A is built");
-    assert_eq!(mechanism, Mechanism::SpawnPerEvent);
+    assert_eq!(mechanism, Mechanism::FreshSpawn);
     assert!(Arc::ptr_eq(&host, &spawn_host));
 
     let both = only_spawn.with(ManagerAgent::Codex, Mechanism::NativeFork, fork.clone());
@@ -1768,7 +1771,7 @@ fn an_agent_without_a_mechanism_cannot_run_the_manager() {
     let mechanisms = ManagerMechanisms::default()
         .with(
             ManagerAgent::ClaudeCode,
-            Mechanism::SpawnPerEvent,
+            Mechanism::FreshSpawn,
             claude.clone(),
         )
         // agy declares no native fork.
@@ -2147,5 +2150,548 @@ async fn e2e_a_manager_sessions_ended_turn_is_evaluated_like_any_other() {
         delivered.len(),
         1,
         "the Manager session's ended turn is evaluated: {delivered:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Spend-Circuit-Breakers M4 (`specs/Spend-Circuit-Breakers.md` §"Boundary 2"):
+// every Manager turn is admitted against the spend caps of the evaluated
+// session's hierarchy before the Manager is asked, and an admitted turn's
+// context carries the soft spend warning.
+//
+// Beyond the stand-ins in the module documentation, the organization's spend
+// cap and its committed spend are written straight to the server's database:
+// the cap as the org configuration layer `PUT /api/v1/config` stores, and the
+// spend as the ledger rows the proxies' turn settlement stores (no proxy runs
+// here). Both are the rows production reads.
+// ---------------------------------------------------------------------------
+
+/// The organization's daily token cap in the spend tests.
+const ORG_DAILY_TOKENS: u64 = 1_000_000;
+
+impl Fixture {
+    /// Set the organization's `[spend] daily_tokens` cap.
+    async fn install_org_daily_token_cap(&self, cap: u64) {
+        use ah_local_db::{ConfigFragmentsStore, FragmentScope, NewConfigFragment};
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        ConfigFragmentsStore::for_database(&self.harness.db)
+            .upsert_fragment(
+                &org,
+                &NewConfigFragment {
+                    scope: FragmentScope::Org,
+                    scope_key: String::new(),
+                    fragment_name: "spend-m4".to_string(),
+                    document: serde_json::json!({ "spend": { "daily_tokens": cap } }),
+                    enforced: Vec::new(),
+                    updated_by: None,
+                },
+            )
+            .await
+            .expect("install the org spend cap");
+    }
+
+    /// Commit `tokens` of the organization's spend today, as a settled turn.
+    async fn commit_org_spend(&self, tokens: u64) {
+        use ah_domain_types::spend::SpendTurnUsage;
+        use ah_local_db::{SpendLedgerStore, SpendTurn, SpendTurnScopes};
+        SpendLedgerStore::new(self.harness.db.pool())
+            .record_turn(&SpendTurn {
+                scopes: SpendTurnScopes {
+                    org_id: ah_local_db::TenantContext::default().org_id().as_str().to_string(),
+                    team_id: None,
+                    campaign_id: None,
+                    session_id: "spend-m4-worker".to_string(),
+                    role: "implementer".to_string(),
+                },
+                request_id: uuid::Uuid::new_v4().to_string(),
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-5-5".to_string(),
+                credential_account: None,
+                usage: SpendTurnUsage {
+                    uncached_input: tokens,
+                    ..SpendTurnUsage::default()
+                },
+                cost_microdollars: None,
+                recorded_at_ms: Utc::now().timestamp_millis(),
+            })
+            .await
+            .expect("record the turn");
+    }
+}
+
+/// Below the soft threshold the Manager's decision prompt carries no spend
+/// notice; at 80% of the organization's daily cap it ends with the notice
+/// (scope, window, percentage, what is left, and the instruction to avoid
+/// speculative forks and ask for a top-up). Once committed spend leaves no
+/// room for the Manager turn's own reservation, the turn is refused before
+/// the Manager is asked, and nothing is delivered.
+///
+/// @spec specs/Spend-Circuit-Breakers.md#boundary-2-ah-manager-agent-and-task-orchestration-sdk-dispatch-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_manager_turn_is_spend_gated_and_its_context_carries_the_soft_warning() {
+    let mut log = TestLog::new("spend-warning");
+    let fixture = Fixture::start().await;
+    fixture.install_org_daily_token_cap(ORG_DAILY_TOKENS).await;
+    let heartbeat_prompts = |fixture: &Fixture| -> Vec<String> {
+        fixture
+            .llm
+            .recorded_prompts()
+            .into_iter()
+            .filter(|(situation, _)| *situation == ManagerSituation::HeartbeatDecision)
+            .map(|(_, prompt)| prompt)
+            .collect()
+    };
+
+    // 79%: the turn is admitted and its prompt carries no notice.
+    fixture.commit_org_spend(790_000).await;
+    let (quiet_session, _) = fixture.ended_turn().await;
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&quiet_session, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the Manager decided at 79%: {delivered:?}"
+    );
+    let prompts = heartbeat_prompts(&fixture);
+    assert_eq!(prompts.len(), 1, "one evaluation so far");
+    assert!(
+        !prompts[0].contains("SPEND NOTICE"),
+        "no notice below 80%: {}",
+        prompts[0]
+    );
+
+    // 80%: the notice is in the Manager's context, after the prompt.
+    fixture.commit_org_spend(10_000).await;
+    let (warned_session, _) = fixture.ended_turn().await;
+    let delivered = fixture.delivered_within(&warned_session, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the Manager decided at 80%: {delivered:?}"
+    );
+    let prompts = heartbeat_prompts(&fixture);
+    assert_eq!(prompts.len(), 2, "two evaluations so far");
+    let warned = &prompts[1];
+    log.record(format!("warned prompt: {warned}"));
+    assert!(
+        warned.contains(
+            "# Spend notice\n\nSPEND NOTICE: the org budget for the daily window is at 80.0% and has \
+             200000 tokens left."
+        ),
+        "the notice names the scope, window, percentage and remainder: {warned}"
+    );
+    assert!(
+        warned.contains("speculative parallel forks") && warned.contains("feedback.ask"),
+        "{warned}"
+    );
+    assert!(
+        warned.trim_end().ends_with("rather than after the cap trips."),
+        "the notice comes last, after the cache-stable prompt: {warned}"
+    );
+
+    // 97.5%: the Manager turn's own 30,000-token reservation does not fit, so
+    // the turn is refused before the Manager is asked.
+    fixture.commit_org_spend(175_000).await;
+    let (refused_session, _) = fixture.ended_turn().await;
+    // The evaluation ran and ended deferred: its point is used up (an
+    // evaluated position) and nothing was delivered. A turn the spend read
+    // failed on would instead be retried with no evaluated position, and an
+    // evaluation that never ran would leave no record, so neither passes here.
+    let until = tokio::time::Instant::now() + DUE;
+    let record = loop {
+        let records = ah_local_db::ManagerItemEvaluations::all(fixture.harness.db.pool())
+            .await
+            .expect("read the scheduler's records");
+        if let Some(record) = records.into_iter().find(|record| {
+            record.session_id == refused_session && record.evaluated_position_ms.is_some()
+        }) {
+            break record;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the refused session's evaluation was not recorded as evaluated"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    log.record(format!("refused evaluation record: {record:?}"));
+    assert!(
+        !record.delivered,
+        "the refused evaluation is deferred, not delivered: {record:?}"
+    );
+    let delivered = fixture.delivered(&refused_session).await;
+    assert!(
+        delivered.is_empty(),
+        "a refused Manager turn delivers nothing: {delivered:?}"
+    );
+    assert_eq!(
+        heartbeat_prompts(&fixture).len(),
+        2,
+        "the Manager is not asked when its turn is refused"
+    );
+}
+
+/// A server configured with a Manager agent and where its sessions are made
+/// from, which installs its Manager itself over the fresh-spawn mechanism
+/// (`ah_rest_server::manager_fresh_spawn::install`), as a production server
+/// does. Its sessions run in a directory under `workdir`.
+async fn start_fresh_spawn(
+    choice: ManagerAgentChoice,
+    workspace: tempfile::TempDir,
+    workdir: &std::path::Path,
+    database: Option<Arc<ah_local_db::Database>>,
+) -> Fixture {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+        api_key: None,
+        manager_agent: Some(Ok(choice)),
+        manager_spawn: Some(ManagerSpawnConfig {
+            seed: context_of(&workspace),
+            workdir: workdir.join("manager"),
+        }),
+        ..ServerConfig::default()
+    };
+    let installed = config.manager_evaluation.clone();
+    let controller = Arc::new(TestTaskController::new());
+    let harness = match database {
+        Some(database) => {
+            RestHarness::start_with_config_and_database(controller.clone(), config, database).await
+        }
+        None => RestHarness::start_with_config(controller.clone(), config).await,
+    };
+    let setup = installed.get().expect("the server installed its Manager");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    harness.cache_warmth.use_clock(clock.clone());
+    Fixture {
+        harness,
+        controller,
+        clock,
+        holds: setup.holds,
+        llm: Arc::new(ScriptedManagerLlm::new()),
+        now,
+        workspace: Some(workspace),
+    }
+}
+
+impl Fixture {
+    /// The Manager sessions the server launched, waiting up to `within` for
+    /// `count` of them.
+    async fn manager_sessions_within(
+        &self,
+        count: usize,
+        within: Duration,
+    ) -> Vec<ah_rest_api_contract::Session> {
+        let until = tokio::time::Instant::now() + within;
+        loop {
+            let sessions: Vec<_> = self
+                .harness
+                .session_store
+                .list_sessions(&ah_rest_api_contract::FilterQuery::default())
+                .await
+                .expect("list sessions")
+                .into_iter()
+                .filter(|session| {
+                    session.task.labels.get(manager_session::MANAGER_ROLE_LABEL).map(String::as_str)
+                        == Some(manager_session::EVALUATION_ROLE)
+                })
+                .collect();
+            if sessions.len() >= count || tokio::time::Instant::now() >= until {
+                return sessions;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `session`'s stored status.
+    async fn status_of(&self, session: &str) -> Option<SessionStatus> {
+        self.harness
+            .session_store
+            .get_session(session)
+            .await
+            .expect("read the session")
+            .map(|session| session.session.status)
+    }
+}
+
+/// The fresh-spawn host in a real server
+/// (`specs/Manager-Agent.md` § The seed, "the fresh spawn host"): given a
+/// Manager agent and where its sessions are made from, the server installs
+/// its Manager itself, and an evaluation launches the Manager's session as
+/// an ordinary task through admission: caller `manager`, the Manager's
+/// agent and model, no repository, the evaluation label, and the seed and
+/// then the event as its prompt. What the session's agent says is the
+/// decision delivered, and the session is then ended by cancelling its task.
+///
+/// The agent's process is the harness's `TestTaskController`, which runs no
+/// agent, so the test speaks the agent's turn into the session's timeline as
+/// a recorder would; what is under test is the launch and the end.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22
+#[tokio::test]
+async fn e2e_a_fresh_spawn_launches_the_managers_session_as_a_task() {
+    let mut log = TestLog::new("fresh-spawn");
+    let workdir = tempfile::tempdir().expect("a directory outside any repository");
+    let fixture = start_fresh_spawn(
+        ManagerAgentChoice {
+            agent: AgentSoftware::Codex,
+            model: Some("gpt-5-codex".into()),
+        },
+        journal_workspace(),
+        workdir.path(),
+        None,
+    )
+    .await;
+    let (session_id, _item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    let launched = fixture.manager_sessions_within(1, DUE).await;
+    log.record(format!("launched: {launched:#?}"));
+    assert_eq!(
+        launched.len(),
+        1,
+        "one session per evaluation: {launched:?}"
+    );
+    let manager = &launched[0];
+    let workspace = fixture.workspace.as_ref().expect("a seeded Manager");
+    let read = read_seed_source(
+        workspace.path(),
+        &ManagerContextConfig::default(),
+        role_prompt(),
+    )
+    .expect("the workspace's Manager context");
+    let seed = build_seed(&read, JournalWindow::default());
+    let event = manager
+        .task
+        .prompt
+        .strip_prefix(&seed.text)
+        .unwrap_or_else(|| panic!("the prompt starts with the seed: {}", manager.task.prompt));
+    assert!(
+        !event.is_empty() && !event.contains(&role_prompt()),
+        "the event part follows, without the role prompt the seed holds: {event}"
+    );
+    assert_eq!(
+        manager.agent.agent.software,
+        AgentSoftware::Codex,
+        "{manager:?}"
+    );
+    assert_eq!(manager.agent.model, "gpt-5-codex", "{manager:?}");
+
+    let contract: serde_json::Value = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/sessions/{}/execution-contract",
+            fixture.harness.rest_url, manager.id
+        ))
+        .send()
+        .await
+        .expect("read the contract")
+        .json()
+        .await
+        .expect("a contract");
+    log.record(format!("contract: {contract:#}"));
+    assert_eq!(contract["caller"]["kind"], "manager", "{contract}");
+    assert_eq!(contract["caller"]["reference"], "evaluation", "{contract}");
+    let record = ah_local_db::SessionStore::for_database(
+        fixture.harness.db.as_ref(),
+        &ah_local_db::TenantContext::default(),
+    )
+    .get(&manager.id)
+    .await
+    .expect("read the session's record")
+    .expect("the session's record");
+    let expected_dir = dunce::canonicalize(workdir.path().join("manager")).expect("the directory");
+    assert_eq!(
+        record.workspace_path.as_deref(),
+        expected_dir.to_str(),
+        "the session runs in the Manager's directory: {record:?}"
+    );
+    assert!(
+        ah_rest_server::manager_fresh_spawn::repository_containing(&expected_dir)
+            .expect("resolve the directory")
+            .is_none(),
+        "outside any repository"
+    );
+
+    // The agent's turn: it says the decision and ends its turn.
+    let at = millis(fixture.clock.now());
+    fixture
+        .event(
+            &manager.id,
+            SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#),
+                None,
+                at,
+            ),
+        )
+        .await;
+    fixture
+        .event(
+            &manager.id,
+            SessionEvent::session_awaiting_input("turn", at),
+        )
+        .await;
+
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "the reply is delivered: {delivered:?}");
+    assert!(delivered[0].contains(CONTINUE), "{delivered:?}");
+    let until = tokio::time::Instant::now() + DUE;
+    while fixture.status_of(&manager.id).await != Some(SessionStatus::Cancelled)
+        && tokio::time::Instant::now() < until
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        fixture.status_of(&manager.id).await,
+        Some(SessionStatus::Cancelled),
+        "the Manager's session is ended by cancelling its task"
+    );
+}
+
+/// A Manager directory inside a git repository is refused: the agent would
+/// add the repository's changing status ahead of the seed. The server then
+/// installs no Manager and says why.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22
+#[tokio::test]
+async fn a_manager_directory_inside_a_repository_is_refused() {
+    let workspace = journal_workspace();
+    let inside = workspace.path().join("manager");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+        api_key: None,
+        manager_agent: Some(Ok(ManagerAgentChoice {
+            agent: AgentSoftware::Codex,
+            model: None,
+        })),
+        manager_spawn: Some(ManagerSpawnConfig {
+            seed: context_of(&workspace),
+            workdir: inside,
+        }),
+        ..ServerConfig::default()
+    };
+    let status = manager_status(config).await;
+    assert_eq!(status["evaluation"]["running"], false, "{status}");
+    assert_eq!(
+        status["evaluation"]["reason"]["code"], "manager_session_unavailable",
+        "{status}"
+    );
+    assert!(
+        status["evaluation"]["reason"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is inside the git repository")),
+        "{status}"
+    );
+    assert!(
+        !workspace.path().join("manager").exists(),
+        "a refused directory is not created"
+    );
+}
+
+/// `manager.agent` naming an ACP agent starts no Manager: it names no ACP
+/// command to launch one with, so every spawn would fail.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22
+#[tokio::test]
+async fn an_acp_manager_agent_is_refused() {
+    let workspace = journal_workspace();
+    let workdir = tempfile::tempdir().expect("a directory outside any repository");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+        api_key: None,
+        manager_agent: Some(Ok(ManagerAgentChoice {
+            agent: AgentSoftware::Acp,
+            model: None,
+        })),
+        manager_spawn: Some(ManagerSpawnConfig {
+            seed: context_of(&workspace),
+            workdir: workdir.path().join("manager"),
+        }),
+        ..ServerConfig::default()
+    };
+    let status = manager_status(config).await;
+    assert_eq!(status["evaluation"]["running"], false, "{status}");
+    assert!(
+        status["evaluation"]["reason"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("ACP")),
+        "{status}"
+    );
+}
+
+/// An evaluation does not survive a restart: a Manager session the first
+/// server spawned and never ended is ended when the next server starts its
+/// Manager, so its turn end is not continued like any other session's.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test]
+async fn a_restart_ends_the_manager_sessions_the_last_run_left() {
+    let mut log = TestLog::new("fresh-spawn-restart");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("state.sqlite").display());
+    let database = Arc::new(
+        ah_local_db::Database::open(&url, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("open db"),
+    );
+    let workdir = tempfile::tempdir().expect("a directory outside any repository");
+    let codex = || ManagerAgentChoice {
+        agent: AgentSoftware::Codex,
+        model: None,
+    };
+    let first = start_fresh_spawn(
+        codex(),
+        journal_workspace(),
+        workdir.path(),
+        Some(database.clone()),
+    )
+    .await;
+    let _waiting = first.ended_turn().await;
+    first.at(ChronoDuration::minutes(54));
+    let launched = first.manager_sessions_within(1, DUE).await;
+    assert_eq!(launched.len(), 1, "{launched:?}");
+    let left = launched[0].id.clone();
+    log.record(format!("the first server's Manager session: {left}"));
+    first.harness.shutdown();
+    tokio::time::sleep(QUIET).await;
+    let after_shutdown = ah_local_db::SessionStore::for_database(
+        database.as_ref(),
+        &ah_local_db::TenantContext::default(),
+    )
+    .get(&left)
+    .await
+    .expect("read the session")
+    .expect("the session");
+    log.record(format!(
+        "after the first server stopped: {after_shutdown:?}"
+    ));
+    assert!(
+        !matches!(
+            after_shutdown.status.as_str(),
+            "cancelled" | "completed" | "failed"
+        ),
+        "the session the first server left is still running: {after_shutdown:?}"
+    );
+
+    let second = start_fresh_spawn(
+        codex(),
+        journal_workspace(),
+        workdir.path(),
+        Some(database.clone()),
+    )
+    .await;
+    let until = tokio::time::Instant::now() + DUE;
+    while second.status_of(&left).await != Some(SessionStatus::Cancelled)
+        && tokio::time::Instant::now() < until
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        second.status_of(&left).await,
+        Some(SessionStatus::Cancelled),
+        "the next server ends the session the last run left"
     );
 }

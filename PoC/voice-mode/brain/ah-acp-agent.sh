@@ -59,16 +59,17 @@ stop() {
   for pid in "$client" "$watchdog" "$server"; do
     if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
   done
-  # SIGTERM ends the access point at once: it installs no handler and does
-  # not stop its adapters, which run in process groups of their own
-  # (crates/ah-agents/src/agent_process_group.rs: "A daemon that hosts ACP
-  # agents (the access point ...) does not install the signal handling").
-  # The adapter ends itself when the access point's end of its standard input
-  # closes, which happens however the access point ends, SIGKILL included:
-  # claude-agent-acp's connection.closed then runs its shutdown, which
-  # disposes of its Claude Code sessions and exits (dist/index.js, 0.52.0;
-  # checked on m3 on 2026-11-14 with ah 0.6.17: the adapter and its Claude
-  # Code were gone within a second of the access point's SIGTERM or SIGKILL).
+  # On SIGTERM the access point retires its adapters' process groups before
+  # it exits, and if it is killed their group watchdogs retire them within
+  # 4 s (agent-harbor specs/ACP.md, "Adapter Process Lifetime"). A released
+  # ah up to 0.6.17 does neither: SIGTERM ends it at once, and the adapter
+  # ends itself when the access point's end of its standard input closes,
+  # which happens however the access point ends: claude-agent-acp's
+  # connection.closed then runs its shutdown, which disposes of its Claude
+  # Code sessions and exits (dist/index.js, 0.52.0; checked on m3 on
+  # 2026-11-14 with ah 0.6.17: the adapter and its Claude Code were gone
+  # within a second of the access point's SIGTERM or SIGKILL). Either way the
+  # `wait` below returns within a few seconds.
   wait 2>/dev/null || true
   rm -rf "$sock_dir"
 }

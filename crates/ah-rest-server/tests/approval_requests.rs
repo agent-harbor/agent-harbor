@@ -876,6 +876,8 @@ async fn approval_request_expires_and_withdraws() {
                 decision: None,
                 covered_by: None,
                 pending_grant: None,
+                also_requires: vec![],
+                order: None,
                 audit: vec![],
             })
             .unwrap(),
@@ -1141,15 +1143,19 @@ impl Harness {
         scope: &str,
         body: CapabilityPolicyBody,
     ) -> Result<CapabilityPolicy, ServerError> {
-        put_capability_policy(
+        // Boxed: these handlers' futures are large in a debug build, and
+        // inline they overflow the 2 MiB test thread (see
+        // issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org).
+        Box::pin(put_capability_policy(
             Extension(self.tenant.clone()),
             Extension(caller.principal()),
             Extension(AuthenticatedTenantPrincipal::default()),
             caller.sdk(),
             State(self.state.clone()),
             Path(scope.to_string()),
+            self.headers(caller),
             Json(body),
-        )
+        ))
         .await
         .map(|json| json.0)
     }
@@ -1172,14 +1178,16 @@ impl Harness {
         caller: &Caller,
         body: CreateCapabilityGrants,
     ) -> Result<CapabilityGrantList, ServerError> {
-        create_capability_grants(
+        // Boxed, as in `put_policy`.
+        Box::pin(create_capability_grants(
             Extension(self.tenant.clone()),
             Extension(caller.principal()),
             Extension(AuthenticatedTenantPrincipal::default()),
             caller.sdk(),
             State(self.state.clone()),
+            self.headers(caller),
             Json(body),
-        )
+        ))
         .await
         .map(|json| json.0)
     }

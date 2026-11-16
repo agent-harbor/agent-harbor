@@ -141,36 +141,9 @@ pub fn person_presence() -> Arc<dyn UserPresence> {
     }
 }
 
-/// polkit as a [`UserPresence`], one prompt at a time (see [`polkit`]).
+/// polkit as a [`UserPresence`] (see [`polkit`]).
 #[cfg(target_os = "linux")]
-#[derive(Debug, Default)]
-pub struct PolkitUserPresence {
-    polkit: polkit::PolkitPresence,
-    prompt: tokio::sync::Mutex<()>,
-}
-
-#[cfg(target_os = "linux")]
-#[async_trait::async_trait]
-impl UserPresence for PolkitUserPresence {
-    fn availability(&self) -> Availability {
-        self.polkit.availability()
-    }
-
-    async fn confirm(&self, reason: &str) -> Result<PresenceOutcome, PresenceError> {
-        let _one_prompt_at_a_time = self.prompt.lock().await;
-        let polkit = self.polkit.clone();
-        let reason = reason.to_owned();
-        let task = tokio::task::spawn_blocking(move || polkit.confirm(&reason));
-        match tokio::time::timeout(PROMPT_TIMEOUT, task).await {
-            Ok(joined) => joined.map_err(|error| {
-                PresenceError::Failed(format!("the prompt task failed: {error}"))
-            })?,
-            Err(_) => Ok(PresenceOutcome::Declined(
-                "the prompt was not answered in time".to_string(),
-            )),
-        }
-    }
-}
+pub use polkit::PolkitUserPresence;
 
 #[cfg(target_os = "macos")]
 mod platform {

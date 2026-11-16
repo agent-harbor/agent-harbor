@@ -141,6 +141,11 @@ pub fn command_outside_the_session(program: &Path, vars: &[(&str, &OsStr)]) -> C
             command.arg("-u").arg(key).env_remove(key);
         }
     }
+    // The test process's own shim would otherwise propagate itself into `env`
+    // and from there into the program. A shim that supports the marker
+    // (`stackable_hooks::auto_propagation::LEAVE_MARKER`) starts `env` without
+    // itself; an older one is stopped by the variable in `env`'s own environment.
+    command.env("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1");
     for (key, value) in vars {
         let mut assignment = std::ffi::OsString::from(key);
         assignment.push("=");

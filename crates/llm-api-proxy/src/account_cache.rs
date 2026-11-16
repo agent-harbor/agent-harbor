@@ -385,6 +385,11 @@ impl ResolvedCredential {
     }
 }
 
+/// `skip_serializing_if` helper: keeps ledgers without a tier split byte-stable.
+fn is_zero_tokens(tokens: &u64) -> bool {
+    *tokens == 0
+}
+
 /// One inference request/response pair in the ledger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountCacheLedgerEntry {
@@ -415,6 +420,22 @@ pub struct AccountCacheLedgerEntry {
     pub cache_read_tokens: u64,
     /// Every cache write, whatever its lifetime tier.
     pub cache_creation_tokens: u64,
+    /// Of `cache_creation_tokens`, the part written to a 5-minute entry.
+    ///
+    /// The tier split is what the cold-cache loss classifier
+    /// ([`crate::cold_cache_loss`]) needs: the cache lifetime and the write
+    /// price both depend on the tier. Ledgers written before the split
+    /// existed read these three as zero, which the classifier treats as an
+    /// untiered write (never as a guessed tier).
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub cache_creation_5m_tokens: u64,
+    /// Of `cache_creation_tokens`, the part written to a 1-hour entry.
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub cache_creation_1h_tokens: u64,
+    /// Of `cache_creation_tokens`, the part written at the provider's single
+    /// default lifetime (OpenAI).
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub cache_creation_default_tokens: u64,
     pub output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_ratio: Option<f64>,
@@ -564,6 +585,19 @@ impl AccountCacheLedger {
 
     /// Attribute, measure and append one exchange.
     pub fn record(&self, exchange: ObservedExchange<'_>) -> Result<AccountCacheLedgerEntry> {
+        self.record_at(exchange, chrono::Utc::now())
+    }
+
+    /// [`Self::record`] with the completion time given instead of read from
+    /// the wall clock. A cache lifetime is minutes to an hour, so a test of
+    /// anything that reads the gap between turns
+    /// ([`crate::cold_cache_loss`]) must be able to place turns on a clock it
+    /// controls, over the same real recording path.
+    pub fn record_at(
+        &self,
+        exchange: ObservedExchange<'_>,
+        completed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<AccountCacheLedgerEntry> {
         let request = serde_json::from_slice::<serde_json::Value>(exchange.request_body).ok();
         let model = request
             .as_ref()
@@ -629,7 +663,7 @@ impl AccountCacheLedger {
         state.next_seq += 1;
         let entry = AccountCacheLedgerEntry {
             seq,
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: completed_at.to_rfc3339(),
             session_id: exchange.session_id.to_string(),
             credential_id: credential.id.clone(),
             credential_source: credential.source,
@@ -646,6 +680,9 @@ impl AccountCacheLedger {
             uncached_input_tokens: tokens.uncached_input,
             cache_read_tokens: tokens.cache_read,
             cache_creation_tokens: tokens.cache_write(),
+            cache_creation_5m_tokens: tokens.cache_write_5m,
+            cache_creation_1h_tokens: tokens.cache_write_1h,
+            cache_creation_default_tokens: tokens.cache_write_default,
             output_tokens: tokens.output,
             cache_hit_ratio: tokens.cache_hit_rate(),
             error_type,

@@ -5,55 +5,59 @@
 //! order of preference (`specs/Manager-Agent.md` § The seed, "which
 //! mechanism an agent uses"; `FM-AREQ34`).
 //!
-//! The order is the recommendation, then the fallback, of the latest
-//! per-agent table in § How a Manager Session Is Made (2026-11-14, part 2),
-//! then spawn per event as the last resort for every agent (operator,
-//! 2026-11-14). The server uses the first mechanism built for the agent. A
-//! declaration names mechanisms, not implementations: a native fork is a
-//! process fork for one agent and an ACP `session/fork` for another, each
-//! built and registered for its own agent.
+//! Every mechanism must reach the same caching results (operator,
+//! 2026-11-14), so the order is not a choice on cost. Claude Code's and
+//! claude-code-acp's are the operator's decisions: the proxy-fed baseline
+//! (2026-11-14, 2026-11-15; `FM-AREQ36`, `FM-AREQ37`). agy's is too: its
+//! in-process fork with prefix normalization (2026-11-15, `FM-AREQ37`).
+//! Until the cache-parity measurements settle the other agents' choices,
+//! theirs is the order of the per-agent table in § How a Manager Session Is
+//! Made (2026-11-14, part 2).
+//! Every agent declares a fresh spawn last, as its last resort. The server uses the first
+//! mechanism built for the agent. A declaration names mechanisms, not
+//! implementations: a native fork is a process fork for one agent and an
+//! ACP `session/fork` for another, each built and registered for its own
+//! agent.
 
 use ah_domain_types::model_defaults::acp_agent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 
-use Mechanism::{
-    ForkConversationNormalized, NativeFork, ProxyFed, ReconstructFromSeed, Rewind, SpawnPerEvent,
-};
+use Mechanism::{AgyInProcessFork, FreshSpawn, NativeFork, ProxyFedBaseline};
 
 /// A way of making a Manager session that holds the seed (§ How a Manager
-/// Session Is Made: fresh spawn, native fork, session-file seeding, agy's
-/// in-process fork and rewind, proxy-fed baseline, prefix normalization).
+/// Session Is Made).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mechanism {
-    /// Fresh spawn: a fresh session per event, given the whole seed as its prompt.
-    SpawnPerEvent,
-    /// Native fork: a fork of a seed session, as a process or over the agent's
-    /// control protocol.
+    /// Fresh spawn: a new session per event, given the whole seed as its
+    /// prompt.
+    FreshSpawn,
+    /// Native fork: a fork of a seed session, as a process or over the
+    /// agent's control protocol.
     NativeFork,
-    /// Session-file seeding: a session reconstructed in the agent's own session format
-    /// from a preamble-only baseline, then resumed.
-    ReconstructFromSeed,
-    /// agy in-process fork: an agent-RPC fork (agy's `ForkConversation`),
-    /// with the proxy's prefix normalization.
-    ForkConversationNormalized,
-    /// agy rewind: an agent-RPC rewind of the baseline (agy's
-    /// `RevertToCascadeStep`), one event at a time.
-    Rewind,
-    /// Proxy-fed baseline: a baseline whose feed turns the LLM proxy answers, forked per
-    /// event.
-    ProxyFed,
+    /// Session-file seeding: a session written in the agent's own session
+    /// format from a preamble-only baseline, then resumed.
+    SessionFileSeeding,
+    /// agy in-process fork: agy's `ForkConversation` RPC, with the proxy's
+    /// prefix normalization.
+    AgyInProcessFork,
+    /// agy rewind: agy's `RevertToCascadeStep` back to the baseline, one
+    /// event at a time.
+    AgyRewind,
+    /// Proxy-fed baseline: a baseline whose feed turns the LLM proxy
+    /// answers, forked per event.
+    ProxyFedBaseline,
 }
 
 impl Mechanism {
     /// The spec's name for it.
     pub fn name(self) -> &'static str {
         match self {
-            Self::SpawnPerEvent => "fresh spawn",
+            Self::FreshSpawn => "fresh spawn",
             Self::NativeFork => "native fork",
-            Self::ReconstructFromSeed => "session-file seeding",
-            Self::ForkConversationNormalized => "agy in-process fork with prefix normalization",
-            Self::Rewind => "agy rewind",
-            Self::ProxyFed => "proxy-fed baseline",
+            Self::SessionFileSeeding => "session-file seeding",
+            Self::AgyInProcessFork => "agy in-process fork with prefix normalization",
+            Self::AgyRewind => "agy rewind",
+            Self::ProxyFedBaseline => "proxy-fed baseline",
         }
     }
 }
@@ -120,16 +124,16 @@ impl ManagerAgent {
     /// Its mechanisms, most preferred first.
     pub fn declared(self) -> &'static [Mechanism] {
         match self {
-            // Session-file seeding and the proxy-fed baseline are equal on
-            // tokens; the table names session-file seeding first.
-            Self::ClaudeCode => &[ReconstructFromSeed, ProxyFed, NativeFork, SpawnPerEvent],
-            Self::ClaudeCodeAcp => &[ProxyFed, NativeFork, SpawnPerEvent],
-            Self::Codex | Self::Goose | Self::Opencode => &[NativeFork, SpawnPerEvent],
-            // Recommended on Claude, and named first on Gemini, where rewind
-            // measured about 6% cheaper: a ForkConversation fork allows
-            // concurrent forks, a rewind one event at a time.
-            Self::Agy => &[ForkConversationNormalized, Rewind, SpawnPerEvent],
-            Self::Other(_) => &[SpawnPerEvent],
+            // The operator's choice for Claude Code (2026-11-14) and
+            // claude-code-acp (2026-11-15): forks of a baseline the proxy
+            // feeds, on one pinned account. Their native fork is not built.
+            Self::ClaudeCode | Self::ClaudeCodeAcp => &[ProxyFedBaseline, FreshSpawn],
+            Self::Codex | Self::Goose | Self::Opencode => &[NativeFork, FreshSpawn],
+            // The operator's choice (2026-11-15): an in-process fork allows
+            // concurrent forks, where a rewind serves one event at a time,
+            // so agy rewind is not built.
+            Self::Agy => &[AgyInProcessFork, FreshSpawn],
+            Self::Other(_) => &[FreshSpawn],
         }
     }
 }

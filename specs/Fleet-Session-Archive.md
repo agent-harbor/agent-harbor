@@ -1022,21 +1022,50 @@ stores, searches and excerpts entries).
   (`ah server start`) and the standalone `ah-rest-server`, whose history key
   storage is configured; a server built from `ServerConfig::default()` (tests,
   embeds) does not index on upload, so an upload never provisions a key in an
-  OS credential store as a side effect. Whatever the flag, a search, an
-  excerpt and the chat-history routes first index the tenant's sessions whose
-  entry is missing or older than their recording (an entry stores the
-  recording's `acknowledged_seq` it was built from, `index_source_seq`):
-  up to 32 of them, most recently started first, before answering, and the
-  rest in one background task per tenant. That covers the recordings the
-  server writes itself (`push_event`, the delivery worker), which no upload
-  route sees, and any upload whose indexing failed. On a single-user server it
-  also covers the recordings it holds without a session row (its own
-  recorder's).
+  OS credential store as a side effect. Whatever the flag, a search and an
+  excerpt first index the tenant's sessions whose entry is missing or older
+  than their recording (an entry stores the recording's `acknowledged_seq` it
+  was built from, `index_source_seq`): up to 32 of them, most recently
+  started first, before answering, and the rest in one background task per
+  tenant. The chat-history routes (`/api/v1/chat-history/*`,
+  `/api/v1/history/*`) index before answering only the sessions with **no**
+  entry, up to 32, which a listing could not show otherwise; an entry that is
+  only older than its recording is listed as it is, and the background task
+  they start refreshes it (`session_index::catch_up_unlisted`). That holds
+  for every route behind `index_recorded_sessions`: the list and its `?q=`
+  filter, the facets, a session's detail and transcript, and the
+  `/api/v1/history/*` reads and export serve a live session as of its last
+  successful index. Only the session search routes (`handlers/session_search.rs`:
+  `catch_up` before a search, `refresh_session` before an excerpt) refresh a
+  stale entry first. That covers
+  the recordings the server writes itself (`push_event`, the delivery
+  worker), which no upload route sees, and any upload whose indexing failed.
+  On a single-user server it also covers the recordings it holds without a
+  session row (its own recorder's).
+
+  Why the chat-history routes do not refresh stale entries first: every live
+  session's entry is stale between its appends, and stays stale while its
+  appends fail to index. Each rebuild waits for the session's events lock
+  and the server's one rebuild turn, and writes through SQLite's one writer,
+  so a list that rebuilt them cost the backlog, not its page. The fleet hub's
+  `GET /api/v1/chat-history/sessions` took 79 s with `limit=1` for nine live
+  sessions whose 19 MB of recordings it rebuilt on every request, while the
+  query that answers it took 21 ms (issue
+  `2026-11-14-the-chat-history-list-rebuilds-stale-index-entries-before-it-answers`).
 
 - **Never twice.** An append adds only events whose `event_idx` is newer than
   the newest the entry holds, and writes the entry back with a
-  compare-and-set on its content hash (a lost race reads again); a rebuild
-  replaces the entry. A rebuild holds the session's events lock (the lock a
+  compare-and-set on its content hash and the `index_source_seq` it read (a
+  lost race reads again; the sequence is in the guard because a rebuild can
+  write identical content while marking the entry pending); a rebuild
+  replaces the entry. The read and the write are two transactions: the read
+  only fetches the sealed row and ends, and the entry is decrypted, merged,
+  resealed and tokenized with no transaction open (no read snapshot holds
+  back a WAL checkpoint meanwhile); the
+  write's first statement is the compare-and-set, so on SQLite it waits for
+  the writer instead of failing a read-to-write upgrade with
+  `database is locked` (State-Persistence.md "Concurrency and Locking";
+  `append_session_index_retrying`). A rebuild holds the session's events lock (the lock a
   re-import's truncation holds, §3) from reading `events.ahr` to committing
   the entry.
 - **Re-import.** The re-import's transaction that truncates the recording
@@ -1197,8 +1226,8 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
   `ah session resume <server-session-id> --agent claude-code|codex
 [--executor local|<executor-id>]`.
   It fetches the AHR and writes a native session for the target agent
-  through its `AgentSessionWriter`. Claude Code and Codex use the import
-  mode `native`; the other agents use `structured_context`.
+  through its `AgentSessionWriter`. Claude Code, Codex and Grok Build use
+  the import mode `native`; the other agents use `structured_context`.
   `AhrImportCapability` is the contract of Agent-Session-Supervision.md
   §7.3 (`crates/ah-agents/src/ahr_import.rs`). The agent is then launched
   with its resume flag, under `ah agent record`, so the continuation is
@@ -1331,9 +1360,12 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     same operation, for an AHR file on this machine: steps 2 to 4, and no
     registration (the continuation's recording is written beside the AHR, or
     to `--record-to`). It takes every agent with a capability: for a
-    `structured_context` agent (goose, opencode, Gemini CLI, Qwen Code, Grok
-    Build) it writes the agent's session file to `--output` and launches
-    nothing. `ah session resume --agent` takes only the two `native` agents.
+    `structured_context` agent (goose, opencode, Gemini CLI, Qwen Code) it
+    writes the agent's session file to `--output` and launches nothing; Grok
+    Build's `native` session is installed in `$GROK_HOME` and its resume
+    command printed, not launched, because `ah agent record` follows only
+    Claude Code's and Codex's transcripts. `ah session resume --agent` takes
+    only Claude Code and Codex.
 - **Native session in place:**
   `ah session resume --native <agent>:<native-id> --executor <e> --non-interactive --message <turn>`,
   where `<agent>` is `claude-code` or `codex`. It resumes a native session

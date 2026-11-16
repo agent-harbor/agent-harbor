@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-14
 ---
 
 # Fleet Balance
@@ -150,6 +150,18 @@ paying, is the operator's grant. Observed: a review recommending a purchase
 yields one approval request with the order lines; a session without the
 payment capability cannot complete it; it is marked verified when a machine
 matching the order enrolls.
+
+### FBAL-AREQ10: A hunted finding is provisional until a test demonstrates it
+
+A suspected issue that a hunting campaign finds is filed through the
+workspace's issue filing process with a provisional status. It becomes ready
+work only when an adversarial test demonstrates it, and once the issue is fixed
+that test stays as a regression test. The mechanism is general: Agent Harbor
+applies it to any project a workspace manages, third-party projects included.
+Rationale: the operator, 2026-11-14: a finding made by reading is a suspicion
+until someone watches it fail, and a fix session spent on a suspicion is
+wasted. Observed: every issue a campaign made ready names a test that failed
+for the stated reason, and the fix of each ships that test passing.
 
 ## Non-Goals
 

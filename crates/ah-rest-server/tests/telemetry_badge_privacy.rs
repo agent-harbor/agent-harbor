@@ -964,3 +964,272 @@ async fn badge_scope_local_owner_org_opt_out_and_hidden_orgs() {
         log.hint()
     );
 }
+
+/// One public response, for the privacy checks.
+struct PublicResponse {
+    status: u16,
+    /// Every header but the per-request ones (`date`, `x-request-id`), sorted.
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+async fn fetch_public(http: &reqwest::Client, url: &str) -> PublicResponse {
+    let response = http.get(url).send().await.expect("public get");
+    let status = response.status().as_u16();
+    let mut headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "date" | "x-request-id"))
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                value.to_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    headers.sort();
+    PublicResponse {
+        status,
+        headers,
+        body: response.text().await.expect("body"),
+    }
+}
+
+/// **M4** — over the real bound server (in-memory SQLite, the real routes;
+/// nothing mocked), a badge seeded with a session in a repository whose name,
+/// commit ids, patch id, message digest, prompt and session id are all known
+/// shows none of them, nor their fingerprints, nor any organization id, in
+/// any public SVG or JSON body or response header; the organization ids the
+/// owner's own settings list carry stay there. A disabled badge, a handle
+/// nobody holds and a malformed handle get byte-identical 404 bodies with
+/// identical headers, on both public routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_public_telemetry_svg_never_leaks_private_names_or_disabled_handles() {
+    use ah_badge_attribution::RepoIdentity;
+    use ah_local_db::DEFAULT_TENANT_ID;
+    use ah_rest_api_contract::telemetry_badge::TelemetryBadgeConfigResponse;
+    use ah_rest_server::Server;
+    use ah_rest_server::config::ServerConfig;
+    use ah_rest_server::dependencies::DefaultServerDependencies;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(
+        dir.path(),
+        "test_public_telemetry_svg_never_leaks_private_names_or_disabled_handles",
+    );
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        database_path: ":memory:".to_string(),
+        ..ServerConfig::default()
+    };
+    let state = DefaultServerDependencies::new(config.clone())
+        .await
+        .expect("dependencies")
+        .into_state();
+
+    // The private names: a repository, its commits and their message, the
+    // prompt, and an organization alice hides.
+    let remote = "github.com/acme-private/secret-widgets";
+    let identity = RepoIdentity::Remote(remote.to_string());
+    let widgets = RepoFingerprints {
+        repo: identity.repo_fingerprint(),
+        project: identity.project_fingerprint(),
+    };
+    let prompt = "PROMPT-classified rewrite of secret-widgets for acme-private";
+    let message = "secret-widgets: rotate the acme-private signing keys";
+    let hidden_org = "org-hidden-7f3a9c";
+    let task_id = format!("task-{}", uuid::Uuid::new_v4());
+    TaskStore::new(state.db.pool(), &TenantContext::default())
+        .create(&CreateTaskParams {
+            id: Some(TaskId(task_id.clone())),
+            prompt: prompt.to_string(),
+            workspace_path: None,
+            created_by_user_id: Some(ALICE.to_string()),
+        })
+        .await
+        .expect("alice's task");
+    let store = DatabaseSessionStore::new(Arc::clone(&state.db));
+    let at = ah_badge_attribution::unix_now() - 600;
+    let first = CommitStats {
+        sha: "c0ffee1234567890abcdef1234567890abcdef12".to_string(),
+        message_digest_sha256: ah_badge_attribution::commit_message_digest(message),
+        ..commit('1', 'd', (40, 4))
+    };
+    let second = CommitStats {
+        sha: "deadbeef00112233445566778899aabbccddeeff".to_string(),
+        ..commit('2', 'e', (9, 1))
+    };
+    let session_id = session_with_events(&store, Some(&task_id), SessionStatus::Completed, |id| {
+        let mut events = commit_events(id, &widgets, &first, at);
+        events.extend(commit_events(id, &widgets, &second, at));
+        events.push(pull_request_event(
+            id,
+            &PullRequestAttribution {
+                repo_fingerprint: widgets.repo.clone(),
+                forge_kind: BadgeForgeKind::Github,
+                number: 4242,
+                head_sha: second.sha.clone(),
+                state: BadgePullRequestState::Opened,
+            },
+            at,
+        ));
+        events.push(llm(5_000, 700, 100, at));
+        events.push(inventory_event(
+            id,
+            &widgets.repo,
+            &Inventory {
+                code_loc: 12_000,
+                doc_loc: 900,
+                test_count: None,
+            },
+            at,
+        ));
+        events
+    })
+    .await;
+    let mut private: Vec<String> = [
+        "acme-private",
+        "secret-widgets",
+        "PROMPT-classified",
+        "rotate the",
+        hidden_org,
+        DEFAULT_TENANT_ID,
+        ALICE,
+        "user-bob",
+    ]
+    .map(String::from)
+    .to_vec();
+    private.extend([
+        widgets.repo.clone(),
+        widgets.project.clone(),
+        first.sha.clone(),
+        second.sha.clone(),
+        first.patch_id_sha256.clone().expect("patch id"),
+        second.patch_id_sha256.clone().expect("patch id"),
+        first.message_digest_sha256.clone().expect("message digest"),
+        session_id.clone(),
+        task_id.clone(),
+    ]);
+    log.line(format!("session {session_id}, task {task_id}"));
+
+    let server = Server::with_state(config, state.clone()).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let base = format!("http://{}", bound.local_addr());
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    let http = reqwest::Client::new();
+    let put = |user: &'static str, body: serde_json::Value| {
+        let http = http.clone();
+        let url = format!("{base}/api/v1/user/telemetry-badge-config");
+        async move {
+            let response =
+                http.put(url).header("X-User-Id", user).json(&body).send().await.expect("put");
+            (
+                response.status().as_u16(),
+                response.text().await.expect("body"),
+            )
+        }
+    };
+    let mut everything = serde_json::to_value(everything_on()).expect("config json");
+    everything["hidden_org_ids"] = json!([hidden_org]);
+    let (status, body) = put(ALICE, everything).await;
+    log.line(format!("alice put: {status} {body}"));
+    assert_eq!(status, 200, "{}", log.hint());
+    let settings: TelemetryBadgeConfigResponse = serde_json::from_str(&body).expect("settings");
+    // The owner's own list carries the organization ids.
+    let listed: Vec<(&str, bool, bool)> = settings
+        .organizations
+        .iter()
+        .map(|org| (org.org_id.as_str(), org.included, org.hidden))
+        .collect();
+    assert_eq!(
+        listed,
+        [(DEFAULT_TENANT_ID, true, false), (hidden_org, false, true)],
+        "{}",
+        log.hint()
+    );
+    // Bob keeps his badge disabled under a handle he holds.
+    let (status, _) = put(
+        "user-bob",
+        json!({ "enabled": false, "handle": "bob", "visibility": everything_on().visibility }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Every public rendering of alice's badge.
+    let mut public = Vec::new();
+    for query in [
+        "",
+        "?theme=light",
+        "?window=30d",
+        "?window=90d&compact=true",
+        "?window=7d&theme=light&compact=true",
+    ] {
+        public.push(
+            fetch_public(
+                &http,
+                &format!("{base}/badges/users/alice/telemetry.svg{query}"),
+            )
+            .await,
+        );
+    }
+    public.push(
+        fetch_public(
+            &http,
+            &format!("{base}/api/v1/users/alice/telemetry-badge.json"),
+        )
+        .await,
+    );
+    for response in &public {
+        log.line(format!(
+            "{} {:?}\n{}",
+            response.status, response.headers, response.body
+        ));
+        assert_eq!(response.status, 200, "{}", log.hint());
+        assert!(response.body.contains("2 commits") || response.body.contains("\"commits\":2"));
+        let headers = format!("{:?}", response.headers);
+        for secret in &private {
+            assert!(
+                !response.body.contains(secret.as_str()),
+                "{secret} in a body; {}",
+                log.hint()
+            );
+            assert!(
+                !headers.contains(secret.as_str()),
+                "{secret} in a header; {}",
+                log.hint()
+            );
+        }
+    }
+
+    // Unavailable badges are indistinguishable.
+    for (path, kind) in [
+        ("/badges/users/{}/telemetry.svg", "svg"),
+        ("/api/v1/users/{}/telemetry-badge.json", "json"),
+    ] {
+        let mut answers = Vec::new();
+        for handle in ["bob", "nobody-holds-this", "bad.handle", "-x", "BOB"] {
+            answers
+                .push(fetch_public(&http, &format!("{base}{}", path.replace("{}", handle))).await);
+        }
+        for answer in &answers {
+            log.line(format!(
+                "{kind}: {} {:?} {}",
+                answer.status, answer.headers, answer.body
+            ));
+            assert_eq!(answer.status, 404, "{}", log.hint());
+            assert_eq!(
+                (&answer.headers, &answer.body),
+                (&answers[0].headers, &answers[0].body),
+                "a disabled, unknown and malformed handle answer alike; {}",
+                log.hint()
+            );
+            assert!(!answer.headers.iter().any(|(name, _)| name == "etag"));
+        }
+        if kind == "svg" {
+            assert!(answers[0].body.contains("Telemetry badge unavailable"));
+        }
+    }
+    serve.abort();
+}

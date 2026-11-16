@@ -1,0 +1,37 @@
+---
+name: google-docs-intake
+description: Ingest Google Docs contracts and Drive intake folders as Markdown with their suggestions and comment threads, and read Sheets tables, through the read-only google-workspace-docs connector. Use when a legal or ops task needs a document, its review comments or a spreadsheet range. This connector changes nothing.
+---
+
+# Google Docs intake
+
+The connector's MCP server is `google-workspace`; every call goes through
+the Connector Tool Gateway. It is **read-only**.
+
+## Acquire
+
+| Need                                  | Tool                                          |
+| ------------------------------------- | --------------------------------------------- |
+| What is in an intake folder           | `gdrive.files.list` (`google_docs_only`)      |
+| A document as Markdown, with comments | `gdocs.documents.markdown`                    |
+| Only the comment threads (paged)      | `gdocs.comments.list`                         |
+| A table of a spreadsheet              | `gsheets.values.get` (`range` in A1 notation) |
+
+`gdocs.documents.markdown` shows suggested edits inline as CriticMarkup
+(`{++inserted++}`, `{--deleted--}`) and returns the comment threads both as
+records and as `comments_markdown`.
+
+## File
+
+Save each counterparty contract as Markdown under
+`${options.artifact_inbox_dir}/` (one file per document, named after it),
+with its comment threads appended and the document id and revision noted at
+the top, exactly as returned. To compare it with the playbook, pass the
+Markdown to `legal.clauses.diff` (the `docusign-pandadoc-legal` connector)
+and save the diff beside it.
+
+## Propose
+
+Replies and suggestions on a document are not available through this
+connector. Write the proposed redline into the workspace (the clause diff's
+redline is a starting point) and leave the decision to the legal approver.

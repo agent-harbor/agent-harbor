@@ -1,0 +1,43 @@
+#+TITLE: Two specs name different argv for the on-demand daemon spawn: a hidden =ah daemon serve= and =ah server start --no-access-point-loop=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor =agents= after =e41592df4fb=, by reading the specs and the spawners
+  :area: =specs/CLI/server.md=, =specs/Auto-Daemonization.md=; the on-demand spawners, e.g. =crates/ah-tui/src/record.rs= (=recording_daemon_ensure_options=) and =crates/ah-background/src/lib.rs=
+  :related: =issues/2026-11-02-resident-mode-commands-exist-as-ah-daemon-and-ah-server-but-specs-name-only-ah-server.org= (the resident-mode switches, a different surface)
+  :END:
+
+* Observed
+
+  =specs/CLI/server.md= (planned table at the top) reverses SC2: the
+  on-demand spawn, today =ah daemon serve=, becomes =ah daemon start= with a
+  hidden =serve= "kept for the spawn". =specs/Auto-Daemonization.md= § On-demand
+  spawn, § Activity and idle shutdown and the startup-service section still
+  name =ah server start --no-access-point-loop …= as "the argv both the
+  on-demand spawn and the resident registration start".
+
+  The spawners run =ah daemon serve --daemon-child …=, the spelling
+  =CLI/server.md= keeps, but as today's deprecated command rather than a
+  hidden one, and not the argv =Auto-Daemonization.md= names, because
+  =ah server start= refuses to
+  start without ACP agents (=TODO(daemon-spawn-command)= in
+  =crates/ah-background/src/lib.rs=), and each spawn writes the
+  =ah daemon serve= deprecation banner into the daemon's log.
+  Found while diagnosing
+  =…_cold_start_keeps_the_recorders_daemon= in
+  =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs=,
+  where the banner was the only line in =daemon.log= (the cause there was an
+  inherited =RUST_LOG=error=, not the spelling).
+
+* Expected
+
+  One argv for the spawn, named the same in both specs, and the spawners
+  using it. Not specified which: =CLI/server.md= is the later decision, so
+  =Auto-Daemonization.md= presumably follows it, and the banner goes once the
+  spawn's spelling is no longer deprecated.
+
+* Owner
+
+  Whoever owns =specs/CLI/server.md= and =specs/Auto-Daemonization.md=.

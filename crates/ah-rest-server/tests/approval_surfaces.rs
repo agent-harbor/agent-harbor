@@ -821,6 +821,7 @@ impl Harness {
             None,
             State(self.state.clone()),
             Path(scope.to_string()),
+            self.headers(&Caller::Person("operator")),
             Json(body),
         )
         .await
@@ -850,6 +851,7 @@ impl Harness {
             Extension(AuthenticatedTenantPrincipal::default()),
             None,
             State(self.state.clone()),
+            self.headers(&Caller::Person("operator")),
             Json(CreateCapabilityGrants {
                 session_id: session.to_string(),
                 profile: None,
@@ -1518,11 +1520,7 @@ async fn an_earlier_payment_grant_covers_nothing_where_aprareq6_is_not_met() {
         "raised: {:?} covered_by {:?}",
         raised.status, raised.covered_by
     ));
-    assert_eq!(
-        raised.status,
-        LoginStatus::Pending,
-        "the person decides it"
-    );
+    assert_eq!(raised.status, LoginStatus::Pending, "the person decides it");
     assert!(raised.covered_by.is_none(), "{raised:?}");
 
     let other = harness.parked_session().await;
@@ -1532,6 +1530,7 @@ async fn an_earlier_payment_grant_covers_nothing_where_aprareq6_is_not_met() {
         Extension(AuthenticatedTenantPrincipal::default()),
         None,
         State(harness.state.clone()),
+        harness.headers(&Caller::Person("operator")),
         Json(CreateCapabilityGrants {
             session_id: other,
             profile: Some("procurement".into()),
@@ -1544,6 +1543,69 @@ async fn an_earlier_payment_grant_covers_nothing_where_aprareq6_is_not_met() {
         Err(ServerError::Forbidden(reason)) => assert!(reason.contains("APR-AREQ6"), "{reason}"),
         other => panic!("the paying profile must be refused: {:?}", other.err()),
     }
+}
+
+/// APR-AREQ6 on a payment covered while the deployment met it: if the host
+/// can no longer confirm the person before Agent Harbor fills the payment (the
+/// polkit action removed, say), the fill is refused with a message naming
+/// APR-AREQ6 and audited, and no payment detail reaches the page; the person
+/// pays on the surface.
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn a_covered_payment_is_not_filled_once_aprareq6_is_no_longer_met() {
+    let mut log = FailureLog::new(
+        "approval-surfaces",
+        "covered-payment-not-filled-without-aprareq6",
+    );
+    let mut world = World::new().await;
+    world.with_vault(&card());
+    let session = world.harness.parked_session().await;
+    world.harness.grant_payment(&session, 5_000, &[PAYEE], &[SHOP_HOST]).await;
+    let covered = world
+        .agent_raises_with(
+            payment(SHOP_HOST, PAYEE, 4_200),
+            &session,
+            Some(world.surface(
+                "/checkout",
+                ApprovalCompletion::PersonConfirms,
+                Some(METHOD),
+            )),
+        )
+        .await
+        .expect("raise the payment");
+    log.record(format_args!(
+        "covered: {:?} by {:?}",
+        covered.status, covered.covered_by
+    ));
+    assert!(
+        covered.covered_by.is_some(),
+        "the grant covers it: {covered:?}"
+    );
+
+    // The host can no longer confirm the person.
+    world.harness.presence.set_available(false);
+
+    let refused = world.agent_acts(&covered.id, SurfaceAction::FillPayment).await;
+    log.record(format_args!("fill: {refused:?}"));
+    match &refused {
+        Err(ServerError::Forbidden(reason)) => {
+            assert!(reason.contains("APR-AREQ6"), "{reason}")
+        }
+        other => panic!("the fill must be refused: {other:?}"),
+    }
+    for field in ["#cc", "#exp-m", "#exp-y", "#cvc", "#holder"] {
+        assert_eq!(world.value(field).await, "", "{field} must stay empty");
+    }
+    let after = world.agent_reads(&covered.id).await;
+    assert!(
+        after.audit.iter().any(|entry| entry
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("APR-AREQ6")),
+        "the refusal is audited on the request: {:#?}",
+        after.audit
+    );
 }
 
 async fn verify(world: &World, caller: &Caller, id: &str) -> Result<ApprovalRequest, ServerError> {

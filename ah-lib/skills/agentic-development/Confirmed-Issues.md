@@ -33,6 +33,11 @@ the file is the durable record, the notification only the nudge.
   `blocking_issues` entry with `--report <file> --entry <n>`, or a milestones file's
   `:executive_summary:` with `--milestone <file>`). With nothing on disk it refuses
   and publishes nothing. File the issue, then announce it.
+- **A provisional issue is not confirmed yet.** A finding you read rather than measured
+  is filed `provisional` and announced only after a test built to make it fail has
+  failed for the stated reason and the record is `open`. The command refuses a
+  `provisional` or `filed` record. See
+  [Provisional-Issues.md](../../guides/Provisional-Issues.md).
 - **Running it twice costs nothing.** The notification is keyed by the issue, so a
   re-run updates the one line in place. Run it whenever unsure.
 - **Deleting the issue withdraws it.** `ah agent issue withdrawn --issue <name>`

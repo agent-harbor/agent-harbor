@@ -2,9 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 OSS Hub appliance image, /var/lib/ah volume layout, and ah server bootstrap-token
-  :last_updated: 2026-10-22
+  :next_steps: M1 is partially completed: a human must decide whether the hub's own database may run on PostgreSQL (a PostgreSQL URL switches ah server start into the hosted multi-tenant mode; see the Database Profile Selection amendment), after which the last M1 deliverable is implemented; then M2 automatic TLS provisioning (ACME and the internal CA with the _fp_ pin that ah login must verify)
+  :last_updated: 2026-11-14
   :current_milestone: M1
+  :manager: @fm-mgr
   :executive_summary: Provide 1-click cloud marketplace launchers, pre-baked appliance images, and Terraform/IaC modules for deploying the self-hosted Agent Harbor OSS fleet hub across AWS, GCP, Azure, Hetzner Cloud, DigitalOcean, and Oracle Cloud, with automatic TLS provisioning, persistent /var/lib/ah block storage, and single-use bootstrap-token onboarding via ah login --server.
   :END:
 
@@ -38,33 +39,53 @@
 
 ** M1: Base OSS Hub appliance module, persistent /var/lib/ah volume layout, and ah server bootstrap-token
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Extend =nix/nixos-modules/ah-fleet-hub.nix= and systemd packaging units to enforce the =/var/lib/ah= directory hierarchy (=config/=, =identity/=, =bootstrap/=, =api-keys/=, =db/=, =recordings/=, =vault/=, =acme/=) with =RequiresMountsFor=/var/lib/ah= and selectable =sqlite= (WAL + hourly zstd backup) or =postgresql= (=ah-postgresql.nix=) backend.
-    - [ ] Implement =ah server bootstrap-token= in =crates/ah-cli= and =POST /api/v1/auth/bootstrap-token/redeem= in =crates/ah-rest-server=, storing only the SHA-256 verifier hash on disk and atomically minting the owner's durable API key while shredding the bootstrap token on first redemption (=410 Gone= on replay).
-    - [ ] Extend =ah login --server <url> --bootstrap-token <token>= to redeem the bootstrap token, write the =[servers.<name>]= catalog entry, store the exchanged session, and self-enroll the local workstation executor.
+    - [X] Extend =nix/nixos-modules/ah-fleet-hub.nix= and systemd packaging units to enforce the =/var/lib/ah= directory hierarchy (=config/=, =identity/=, =bootstrap/=, =api-keys/=, =db/=, =recordings/=, =vault/=, =acme/=) with =RequiresMountsFor=/var/lib/ah=, and a selectable =database.backend= that provisions either =sqlite= (WAL + hourly zstd backup) or =postgresql= (=ah-postgresql.nix=) on the volume.
+    - [ ] With =database.backend = "postgresql"=, the hub's own state (=daemon.sqlite= today) lives in that PostgreSQL. Blocked on a human decision, not on effort: =ah server start= accepts a PostgreSQL URL only through the hosted multi-tenant path (=DeploymentMode::from_database_url= makes it =MultiTenant=, JWT required and the real-hosted RLS pools), which is not the single-owner OSS hub, and no spec says how a single-owner hub is to use PostgreSQL.
+    - [X] Implement =ah server bootstrap-token= in =crates/ah-cli= and =POST /api/v1/auth/bootstrap-token/redeem= in =crates/ah-rest-server=, storing only the SHA-256 verifier hash on disk and atomically minting the owner's durable API key while shredding the bootstrap token on first redemption (=410 Gone= on replay).
+    - [X] Extend =ah login --server <url> --bootstrap-token <token>= to redeem the bootstrap token, write the =[servers.<name>]= catalog entry, store the exchanged session, and self-enroll the local workstation executor.
 
 *** Verification
     - test_name: test_oss_bootstrap_token_init_and_single_use_redeem
       file: crates/ah-rest-server/tests/oss_bootstrap_token.rs
       description: Redeeming a bootstrap token once returns a durable API key and JWT session; a second redemption attempt returns 410 Gone; wrong tokens return 401
-      status: pending
+      status: passing
     - test_name: test_login_with_bootstrap_token_enrolls_workstation
       file: crates/ah-cli/tests/login_bootstrap_token_e2e.rs
       description: ah login --server <url> --bootstrap-token <token> redeems the token, saves the server catalog entry, and self-enrolls the local daemon
-      status: pending
+      status: passing
+    - test_name: nix build .#checks.x86_64-linux.ah-fleet-hub-volume-eval-test
+      file: nix/nixos-modules/tests/ah-fleet-hub-volume-eval-test.nix
+      description: The fleet hub module's appliance mode declares the /var/lib/ah hierarchy with its modes, RequiresMountsFor on every unit that touches the volume, the sqlite and postgresql profiles, the first-boot bootstrap token, and leaves the classic layout unchanged (evaluation only, no VM)
+      status: passing (2026-11-15, nix eval --raw .#checks.x86_64-linux.ah-fleet-hub-volume-eval-test.EVAL_PROBLEMS, findings empty; evaluated, not built as a derivation, and no VM was booted. Review found the postgresql profile did not evaluate (ah-postgresql.nix defaults enableSSL = true with no certificate) and fixed it in ah-fleet-hub.nix)
+    - test_name: nix build .#checks.x86_64-linux.ah-fleet-hub-volume-test (locally: just test-nixos-fleet-hub-volume)
+      file: nix/nixos-modules/tests/ah-fleet-hub-volume-test.nix
+      description: A NixOS VM boots the hub with dataVolume.enable on a separate ext4 disk (nosuid,nodev) and checks the /var/lib/ah hierarchy owners and modes, RequiresMountsFor, the first-boot bootstrap token (only the SHA-256 of its secret on the volume, plaintext on tmpfs and in no file or journal line), redemption once (200), replay (410) and a wrong token (401), unlinking of the plaintext and verifier, a zstd SQLite snapshot that passes PRAGMA integrity_check, persistence over a hub restart, and that a second machine without the volume refuses to start and leaves no state on the root volume
+      status: passing (2026-11-15, real KVM VM via tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume, against a locally built debug `ah` from the cargo target cache (built 2026-11-15 09:53, after the last commit touching the bootstrap-token state machine, handler and CLI command, but not from a clean build of this exact HEAD), not the packaged `ah`; the flake check `ah-fleet-hub-volume-test` instantiates but was not built. Booting it found two module bugs, fixed in ah-fleet-hub.nix: the module did not import ah-postgresql.nix although its postgresql profile sets that module's options, so it failed to evaluate on its own; and the mountpoint refusal never fired, because the unit's own sandbox (ProtectSystem=strict with ReadWritePaths=/var/lib/ah) bind-mounts the directory inside the unit's mount namespace, so `mountpoint` always succeeded; it now asks PID 1's mount table. The module's own `fileSystems` declaration from dataVolume.device is overridden by the VM framework, so the test declares the mount again via virtualisation.fileSystems; the module's rendering of it is covered by the evaluation test only)
 
 *** Implementation Details
     - Keep the plaintext bootstrap token only in tmpfs (=/run/ah-bootstrap/initial-token=, mode =0600=) for =sudo ah server bootstrap-token= inspection and unlink both the tmpfs file and =/var/lib/ah/bootstrap/bootstrap-token.hash= in the redemption transaction.
 
+    - Implemented in =crates/ah-rest-server/src/bootstrap_token.rs= (the state machine: init, show, atomic redeem, owner-key verification), =crates/ah-rest-server/src/handlers/bootstrap_token.rs= (the route), =crates/ah-cli/src/server/bootstrap_token.rs= (=ah server bootstrap-token=) and =crates/ah-cli/src/login/bootstrap_token.rs= (the =ah login= form). The hub opens its state from =AH_HUB_STATE_DIR= and the tmpfs directory from =AH_BOOTSTRAP_RUNTIME_DIR=.
+    - Not part of M1, by design: the =_fp_= TLS pin check (M2; =ah login= refuses a pinned token until it can verify it) and formatting a blank volume on first attachment (=ah-hub-volume-mount.service=, the provider launchers).
+    - Open point for a human decision: the =postgresql= profile provisions and orders PostgreSQL on the volume, but =ah server start= still keeps the hub's own database on SQLite (PostgreSQL is accepted only as the shared fleet-gateway database). See the amendment in =specs/One-Click-Cloud-Launchers.md= § Database Profile Selection.
+    - The NixOS appliance mode is verified by evaluation (=ah-fleet-hub-volume-eval-test=) and by booting it in a VM (=ah-fleet-hub-volume-test=): the mount enforcement, first-boot ordering, redemption and snapshot job were exercised on a real systemd. Not covered by a VM: the module's own =fileSystems= declaration from =dataVolume.device= (the test framework replaces it), the =postgresql= profile, and the packaged (non-debug) =ah=.
+
 *** Key Source Files
     - nix/nixos-modules/ah-fleet-hub.nix
+    - nix/nixos-modules/tests/ah-fleet-hub-volume-test.nix
+    - nix/nixos-modules/tests/ah-vm-test-package.nix
+    - nix/nixos-modules/tests/ah-fleet-hub-volume-eval-test.nix
+    - crates/ah-rest-server/src/bootstrap_token.rs
+    - crates/ah-rest-server/src/handlers/bootstrap_token.rs
     - crates/ah-rest-server/src/handlers/api_key_session.rs
-    - crates/ah-cli/src/main.rs
+    - crates/ah-cli/src/server/bootstrap_token.rs
+    - crates/ah-cli/src/login/bootstrap_token.rs
 
 ** M2: Automatic TLS provisioning (ACME and IP/tailnet internal CA with fingerprint pinning)
    :PROPERTIES:

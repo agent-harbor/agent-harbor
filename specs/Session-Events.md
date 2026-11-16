@@ -192,7 +192,11 @@ decoding the stream while a newer one is in use:
    decode each to the same sample and write each sample to the same bytes,
    and a variant the fixture lacks must come after every variant it has. The
    fixture is extended from each pin's own commit when the pin is cut, never
-   edited. Narrower vectors pin individual rules
+   edited. The golden stops at the oldest pin it was cut from, so
+   `fixtures/session_event_variant_order.txt` pins the declaration order of
+   every variant any fleet pin shipped (the declaration must start with that
+   list); it is extended by appending when a pin is cut, and an insertion
+   anywhere before its end fails at `agents`. Narrower vectors pin individual rules
    (`awaiting_input_kind_lu_m5.rs`,
    `legacy_awaiting_input_bytes_still_decode_and_are_unchanged`).
 5. **A layout that shipped by mistake still decodes.** When a build reshaped a

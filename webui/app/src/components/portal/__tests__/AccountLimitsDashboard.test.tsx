@@ -1346,3 +1346,49 @@ describe('AccountLimitsDashboard rolled-over cell (AL51)', () => {
     );
   });
 });
+
+describe('AccountLimitsDashboard expiry lines (MAS-AREQ7)', () => {
+  const weeklyWindow = (overrides: Partial<AccountLimitWindow> = {}) =>
+    window({
+      window_kind: 'weekly',
+      used_percent: 30,
+      reset_at_ms: NOW + 3 * DAY + 12 * HOUR,
+      window_seconds: 604_800,
+      ...overrides,
+    });
+
+  it('shows the weekly reset and the unspent share, never the 5-hour reset', () => {
+    // The 5-hour window resets in ten minutes: it must not be read as the weekly reset.
+    const worked = account('claude:worked', {}, [window({ used_percent: 90 }), weeklyWindow()]);
+    const nearly = account('claude:nearly', {}, [
+      weeklyWindow({ used_percent: 95, reset_at_ms: NOW + 20 * HOUR }),
+    ]);
+    const unreported = account('claude:unreported', {}, [window()]);
+    renderDashboard(
+      toDashboardModel([worked, nearly, unreported], 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+
+    screen.getByTestId('account-limits-toggle-claude-worked').click();
+    expect(
+      screen.getByTestId('account-limits-expiry-claude-worked').getAttribute('data-bucket'),
+    ).toBe('2-4');
+    expect(screen.getByTestId('account-limits-expiry-weekly-claude-worked').textContent).toMatch(
+      /^Weekly reset .+ \(in 3d 12h\), 70% unspent$/,
+    );
+
+    screen.getByTestId('account-limits-toggle-claude-nearly').click();
+    expect(
+      screen.getByTestId('account-limits-expiry-claude-nearly').getAttribute('data-bucket'),
+    ).toBe('0-1');
+    expect(screen.getByTestId('account-limits-expiry-weekly-claude-nearly').textContent).toMatch(
+      /\(in 20h 0m\), 5% unspent$/,
+    );
+
+    // No weekly window: nothing is invented.
+    screen.getByTestId('account-limits-toggle-claude-unreported').click();
+    expect(screen.getByTestId('account-limits-expiry-weekly-claude-unreported').textContent).toBe(
+      'Weekly reset unknown, unspent share unknown',
+    );
+  });
+});

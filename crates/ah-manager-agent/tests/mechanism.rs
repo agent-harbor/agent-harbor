@@ -10,29 +10,18 @@
 use ah_domain_types::AgentSoftware;
 use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
 
-use Mechanism::{
-    ForkConversationNormalized, NativeFork, ProxyFed, ReconstructFromSeed, Rewind, SpawnPerEvent,
-};
+use Mechanism::{AgyInProcessFork, FreshSpawn, NativeFork, ProxyFedBaseline};
 
 #[test]
-fn each_agent_declares_the_tables_order_then_spawn_per_event() {
+fn each_agent_declares_the_tables_order_then_fresh_spawn() {
     let table: [(ManagerAgent, &[Mechanism]); 7] = [
-        (
-            ManagerAgent::ClaudeCode,
-            &[ReconstructFromSeed, ProxyFed, NativeFork, SpawnPerEvent],
-        ),
-        (
-            ManagerAgent::ClaudeCodeAcp,
-            &[ProxyFed, NativeFork, SpawnPerEvent],
-        ),
-        (ManagerAgent::Codex, &[NativeFork, SpawnPerEvent]),
-        (
-            ManagerAgent::Agy,
-            &[ForkConversationNormalized, Rewind, SpawnPerEvent],
-        ),
-        (ManagerAgent::Goose, &[NativeFork, SpawnPerEvent]),
-        (ManagerAgent::Opencode, &[NativeFork, SpawnPerEvent]),
-        (ManagerAgent::Other(AgentSoftware::Gemini), &[SpawnPerEvent]),
+        (ManagerAgent::ClaudeCode, &[ProxyFedBaseline, FreshSpawn]),
+        (ManagerAgent::ClaudeCodeAcp, &[ProxyFedBaseline, FreshSpawn]),
+        (ManagerAgent::Codex, &[NativeFork, FreshSpawn]),
+        (ManagerAgent::Agy, &[AgyInProcessFork, FreshSpawn]),
+        (ManagerAgent::Goose, &[NativeFork, FreshSpawn]),
+        (ManagerAgent::Opencode, &[NativeFork, FreshSpawn]),
+        (ManagerAgent::Other(AgentSoftware::Gemini), &[FreshSpawn]),
     ];
     for (agent, declared) in table {
         assert_eq!(agent.declared(), declared, "{agent}");
@@ -98,7 +87,7 @@ fn the_launch_names_the_tables_row() {
 }
 
 #[test]
-fn every_agent_can_fall_back_to_spawn_per_event() {
+fn every_agent_can_fall_back_to_fresh_spawn() {
     let launches = [
         (AgentSoftware::Claude, None),
         (AgentSoftware::Acp, Some("claude-code-acp")),
@@ -111,6 +100,6 @@ fn every_agent_can_fall_back_to_spawn_per_event() {
     ];
     for (software, command) in launches {
         let agent = ManagerAgent::of(software, command);
-        assert_eq!(agent.declared().last(), Some(&SpawnPerEvent), "{agent}");
+        assert_eq!(agent.declared().last(), Some(&FreshSpawn), "{agent}");
     }
 }

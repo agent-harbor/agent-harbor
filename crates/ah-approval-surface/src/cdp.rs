@@ -242,6 +242,17 @@ impl CdpConnection {
         method: &str,
         params: Value,
     ) -> Result<Value, DriverError> {
+        self.call_within(session, method, params, COMMAND_TIMEOUT).await
+    }
+
+    /// [`Self::call`], waiting at most `timeout` for the reply.
+    async fn call_within(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, DriverError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         // Only the method is traced: the parameters may carry a value.
         tracing::trace!(method, id, "surface command");
@@ -268,7 +279,7 @@ impl CdpConnection {
             }
             waiting.insert(id, sender);
         }
-        let outcome = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        let outcome = tokio::time::timeout(timeout, async {
             self.write(&bytes).await?;
             receiver.await.map_err(|_| {
                 DriverError::Connect("the surface browser closed its debugging pipe".into())
@@ -335,9 +346,26 @@ impl CdpPageDriver {
         connection: Arc<CdpConnection>,
         wait: Duration,
     ) -> Result<Self, DriverError> {
+        Self::attach_within(connection, wait, COMMAND_TIMEOUT).await
+    }
+
+    /// [`Self::attach`], with `command_timeout` for each command once the
+    /// browser answers.
+    async fn attach_within(
+        connection: Arc<CdpConnection>,
+        wait: Duration,
+        command_timeout: Duration,
+    ) -> Result<Self, DriverError> {
         let deadline = tokio::time::Instant::now() + wait;
         let target = loop {
-            let targets = connection.call(None, "Target.getTargets", json!({})).await?;
+            // A browser that was just started answers its first command only
+            // once it is up, which on a loaded host can take longer than one
+            // command may: the browser has the whole of `wait` for it.
+            let budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(command_timeout);
+            let targets =
+                connection.call_within(None, "Target.getTargets", json!({}), budget).await?;
             let page = targets["targetInfos"]
                 .as_array()
                 .into_iter()
@@ -356,10 +384,11 @@ impl CdpPageDriver {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         let attached = connection
-            .call(
+            .call_within(
                 None,
                 "Target.attachToTarget",
                 json!({ "targetId": target, "flatten": true }),
+                command_timeout,
             )
             .await?;
         let session = attached["sessionId"]
@@ -598,6 +627,82 @@ impl PageDriver for CdpPageDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser on the far end of a real debugging pipe that answers its
+    /// first command only after `first_reply_after` (it is still starting),
+    /// then each at once: one page target, and its session.
+    #[cfg(unix)]
+    fn slow_starting_browser(first_reply_after: Duration) -> Arc<CdpConnection> {
+        use std::io::{BufRead, Write};
+        let (browser_reads, commands) = std::io::pipe().expect("the command pipe");
+        let (replies, mut browser_writes) = std::io::pipe().expect("the reply pipe");
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(browser_reads);
+            let mut first = true;
+            loop {
+                let mut raw = Vec::new();
+                match reader.read_until(0, &mut raw) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                raw.pop();
+                let command: Value = serde_json::from_slice(&raw).expect("a command");
+                if std::mem::take(&mut first) {
+                    std::thread::sleep(first_reply_after);
+                }
+                let result = match command["method"].as_str() {
+                    Some("Target.getTargets") => {
+                        json!({ "targetInfos": [{ "type": "page", "targetId": "T1" }] })
+                    }
+                    Some("Target.attachToTarget") => json!({ "sessionId": "S1" }),
+                    _ => json!({}),
+                };
+                let mut reply =
+                    serde_json::to_vec(&json!({ "id": command["id"], "result": result }))
+                        .expect("a reply");
+                reply.push(0);
+                if browser_writes.write_all(&reply).is_err() {
+                    return;
+                }
+            }
+        });
+        CdpConnection::open(crate::browser::ServerPipeEnds {
+            commands: commands.into(),
+            replies: replies.into(),
+        })
+        .expect("the connection")
+    }
+
+    /// A browser that takes longer to start than one command may take still
+    /// gets attached within the attach's own wait (the surface's
+    /// `ATTACH_WAIT`), rather than failing at the first command's timeout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_browser_slower_to_start_than_one_command_is_attached_within_the_wait() {
+        let connection = slow_starting_browser(Duration::from_millis(600));
+        let driver = CdpPageDriver::attach_within(
+            connection,
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("attached within the wait");
+        assert_eq!(driver.session, "S1");
+
+        // A browser that never answers within the wait still fails.
+        let connection = slow_starting_browser(Duration::from_secs(3));
+        let refused = CdpPageDriver::attach_within(
+            connection,
+            Duration::from_millis(500),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(DriverError::Timeout)),
+            "{:?}",
+            refused.map(|driver| driver.session)
+        );
+    }
 
     #[test]
     fn a_script_carries_its_argument_as_json_never_as_code() {

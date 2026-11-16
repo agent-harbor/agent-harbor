@@ -460,6 +460,11 @@ impl Server {
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
         // when the server was given a Manager LLM.
+        // Its Manager makes a fresh session per evaluation when the server is
+        // told where they are made from (`crate::manager_fresh_spawn`).
+        if let Err(error) = crate::manager_fresh_spawn::install(&state).await {
+            state.config.manager_evaluation.refuse(format!("{error:#}"));
+        }
         if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
             dependency_tasks.push(
                 task_names::MANAGER_EVALUATION_SCHEDULER,
@@ -1505,6 +1510,16 @@ impl Server {
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
             )
+            // A prepared compute order (FBAL-AREQ9): an acquisition review's
+            // recommendation as an approval request needing spend.approve.
+            .route(
+                "/compute-orders",
+                post(handlers::compute_orders::create_compute_order),
+            )
+            .route(
+                "/compute-orders/:id",
+                get(handlers::compute_orders::get_compute_order),
+            )
             // The first message an agent sends from an agent mailbox to a new
             // address (EML-AREQ2): waits on an approval request, sent once it
             // is approved; and the addresses a bounce or complaint suppressed.
@@ -1996,6 +2011,9 @@ impl Server {
                 "/sessions/:id/events",
                 get(handlers::sessions::stream_session_events),
             )
+            // The session's usage summary and its own stream, never part of
+            // the event stream (`usage_summary_routes`).
+            .merge(usage_summary_routes())
             .route(
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
@@ -3038,6 +3056,9 @@ impl Server {
             // User preferences
             .route("/user/preferences", get(handlers::user::get_preferences))
             .route("/user/preferences", put(handlers::user::update_preferences))
+            // Public Telemetry Badges M4: the JSON badge (public) and the
+            // settings endpoints (`telemetry_badge_routes`).
+            .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
 
@@ -3106,6 +3127,14 @@ impl Server {
                     post(handlers::api_key_session::api_key_session),
                 )
                 .route("/auth/token", post(handlers::api_key_session::token_grant))
+                // One-Click-Cloud-Launchers.md: the first-boot owner claim. It
+                // authenticates by the single-use bootstrap token in its body
+                // (tenant-exempt) and answers 404 when the hub has no
+                // bootstrap state configured.
+                .route(
+                    "/auth/bootstrap-token/redeem",
+                    post(handlers::bootstrap_token::redeem),
+                )
                 // SDS5: the WebUI's one-time login exchange. Only redeems a
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
@@ -3278,6 +3307,12 @@ impl Server {
 
         // Combine all routes
         let mut router = Router::new()
+            // Public Telemetry Badges M4: the SVG badge sits outside `/api`
+            // (`handlers::badges`; tenant-exempt, it needs no credential).
+            .route(
+                "/badges/users/:handle/telemetry.svg",
+                get(handlers::badges::get_badge_svg),
+            )
             .nest("/api/v1", api_routes)
             .nest("/api", onboard_routes)
             .merge(matrix_appservice_routes)
@@ -4551,6 +4586,26 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
+/// Summary): the one-shot read and its own SSE stream, which is never part of
+/// the session event stream. Built in a function of its own, like
+/// [`llm_proxy_routes`], so its router temporaries do not enlarge
+/// `build_app`'s frame, which debug builds keep close to a test thread's
+/// stack size (two server tests that start a server from their body overflow
+/// a 2 MiB thread when these routes are chained inline).
+#[inline(never)]
+fn usage_summary_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/usage-summary",
+            get(handlers::usage_summary::get_usage_summary),
+        )
+        .route(
+            "/sessions/:id/usage-summary/stream",
+            get(handlers::usage_summary::stream_usage_summary),
+        )
+}
+
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
 /// milestone M3): device tokens, device revocation, the proxy service token,
 /// introspection and the CA fingerprint report. Mounted on the open server
@@ -4612,6 +4667,31 @@ fn llm_proxy_routes() -> Router<AppState> {
         )
 }
 
+/// The telemetry badge routes, relative to `/api/v1`
+/// (`specs/Public-Telemetry-Badges.md` § "HTTP Endpoints & Caching
+/// Contract", badge milestone M4): the public JSON badge, the signed-in
+/// user's settings and the organization opt-out (`handlers::badges`). Served
+/// on every plane; on the real-hosted one the badge stores run on the badge
+/// service pool. Built in a function of its own, like [`llm_proxy_routes`],
+/// to keep its router temporaries out of `build_app`'s frame.
+#[inline(never)]
+fn telemetry_badge_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/users/:handle/telemetry-badge.json",
+            get(handlers::badges::get_badge_json),
+        )
+        .route(
+            "/user/telemetry-badge-config",
+            get(handlers::badges::get_badge_config).put(handlers::badges::put_badge_config),
+        )
+        .route(
+            "/org/telemetry-badge-settings",
+            get(handlers::badges::get_org_badge_settings)
+                .put(handlers::badges::put_org_badge_settings),
+        )
+}
+
 /// The account limits dashboard's routes, relative to `/api/v1`
 /// (`specs/Account-Limits-Dashboard.md` § REST API: the reads of milestone
 /// AL3, the ingest of AL15 and the manual refresh of AL11). An SDS5 data
@@ -4636,6 +4716,14 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/sync/windows",
             get(handlers::account_limits::sync_account_limit_windows),
+        )
+        // The exchange of account standing records (Account-Onboarding.md
+        // § Synchronised, milestone ASC2). `standings` names no account (an
+        // account id always holds `:`), so the static route and the
+        // `{account_id}` pattern never overlap.
+        .route(
+            "/account-limits/standings",
+            post(handlers::account_standings::exchange_account_standings),
         )
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the

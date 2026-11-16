@@ -88,15 +88,127 @@ struct AgentProcess {
     /// the adapter's own id, both ways (`specs/ACP.md` § "Session ids").
     /// A `std` lock: it is never held across an `.await`.
     session_ids: std::sync::Mutex<AdapterSessionIds>,
+
+    /// The adapter's key in its pool.
+    key: AdapterPoolKey,
+
+    /// The pool the adapter belongs to, told when its last session leaves.
+    /// Weak: the pool owns its adapters.
+    pool: std::sync::Weak<PoolShared>,
+
+    /// Changed by every session that joins or leaves the adapter: an idle
+    /// retirement scheduled when the last session left proceeds only if it
+    /// has not changed since (`specs/ACP.md` § "Adapter Process Lifetime").
+    session_generation: std::sync::atomic::AtomicU64,
+
+    /// The adapter's process group and its watchdog, until the adapter is
+    /// retired; `take`n by whichever retires it, so it is retired once.
+    #[cfg(unix)]
+    group: std::sync::Mutex<Option<AdapterGroup>>,
 }
+
+/// The process group an adapter leads, and the watchdog that retires it if
+/// the access point is killed (`ah_agents::agent_process_group::watchdog`).
+#[cfg(unix)]
+struct AdapterGroup {
+    registration: ah_agents::agent_process_group::ProcessGroupRegistration,
+    watchdog: Option<ah_agents::agent_process_group::watchdog::GroupWatchdog>,
+}
+
+#[cfg(unix)]
+impl AdapterGroup {
+    /// Retire the group: through its watchdog, which waits
+    /// [`ah_agents::agent_process_group::INPUT_CLOSE_GRACE`] for the leader,
+    /// then `SIGTERM`, [`ah_agents::agent_process_group::TERMINATION_GRACE`],
+    /// `SIGKILL`; directly if the watchdog does not finish in that bound (its
+    /// group is then `SIGTERM`ed and `SIGKILL`ed from here, which reaches it
+    /// only while the leader is unreaped). A group started without a
+    /// watchdog gets the same escalation from here, the input grace
+    /// included.
+    async fn retire(mut self) {
+        use ah_agents::agent_process_group::{
+            INPUT_CLOSE_GRACE, RETIREMENT_BOUND, TERMINATION_GRACE,
+        };
+        if let Some(mut watchdog) = self.watchdog.take() {
+            if watchdog.retire(RETIREMENT_BOUND + WATCHDOG_RETIREMENT_SLACK).await {
+                return;
+            }
+            warn!(
+                group = self.registration.group_id(),
+                "the adapter's group watchdog did not finish; retiring the group directly"
+            );
+            watchdog.kill().await;
+        } else {
+            // The leader's input is already closed (`AgentProcess::retire`):
+            // give it its grace to exit on its own before any signal.
+            let deadline = tokio::time::Instant::now() + INPUT_CLOSE_GRACE;
+            while self.registration.leader_running() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.registration.retire(TERMINATION_GRACE).await;
+    }
+}
+
+/// What a group watchdog may take beyond its own retirement bound before the
+/// access point retires the group itself: the watchdog's start-up and polling.
+#[cfg(unix)]
+const WATCHDOG_RETIREMENT_SLACK: Duration = Duration::from_secs(2);
 
 impl AgentProcess {
     /// Create a new agent process entry with a shared process
-    fn new(agent: AgentDescriptor, shared_process: Arc<SharedAgentProcess>) -> Self {
+    fn new(
+        agent: AgentDescriptor,
+        shared_process: Arc<SharedAgentProcess>,
+        key: AdapterPoolKey,
+        pool: std::sync::Weak<PoolShared>,
+    ) -> Self {
         Self {
             agent,
             shared_process,
             session_ids: std::sync::Mutex::new(AdapterSessionIds::default()),
+            key,
+            pool,
+            session_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(unix)]
+            group: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Keep the adapter's process group (and watchdog) for its retirement.
+    #[cfg(unix)]
+    fn keep_group(&self, group: AdapterGroup) {
+        *self.group.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(group);
+    }
+
+    /// Retire the adapter (`specs/ACP.md` § "Adapter Process Lifetime"):
+    /// close its standard input, then retire its process group. Returns once
+    /// the group is gone, at most about
+    /// [`ah_agents::agent_process_group::RETIREMENT_BOUND`] later. Retiring
+    /// an adapter twice does nothing the second time.
+    async fn retire(&self) {
+        // Counted among the pool's retirements in flight, so a concurrent
+        // stop waits for this one ([`PoolShared::retirements`]).
+        let pool = self.pool.upgrade();
+        let _in_flight = match &pool {
+            Some(pool) => Some(pool.retirements.read().await),
+            None => None,
+        };
+        self.retire_counted().await;
+    }
+
+    /// [`Self::retire`] for a caller that already holds a read guard of its
+    /// pool's [`PoolShared::retirements`] (taken before it removed the
+    /// adapter from the pool). A second read guard is never taken: Tokio's
+    /// lock queues a reader behind a waiting writer, which would deadlock.
+    async fn retire_counted(&self) {
+        self.shared_process.close_input().await;
+        #[cfg(unix)]
+        {
+            let group = self.group.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            if let Some(group) = group {
+                group.retire().await;
+            }
         }
     }
 
@@ -176,16 +288,28 @@ impl AgentProcess {
         self.shared_process.take_request_session(request_id).await
     }
 
+    /// Count `session_id` among the adapter's sessions. Called under the
+    /// pool's spawn lock when a session joins (`AgentProcessPool::get_or_spawn`),
+    /// so an idle retirement, which decides under the same lock, sees it.
     async fn add_session(&self, session_id: String) {
         self.shared_process.add_session(session_id).await;
+        self.session_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
-    async fn remove_session(&self, session_id: &str) {
-        self.shared_process.remove_session(session_id).await;
+    /// The session `session_id` left the adapter; when it was the last, the
+    /// adapter's idle retirement is scheduled.
+    async fn remove_session(self: &Arc<Self>, session_id: &str) {
+        let last = self.shared_process.remove_session(session_id).await;
         self.session_ids().forget(session_id);
+        let generation =
+            self.session_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        if last {
+            if let Some(pool) = self.pool.upgrade() {
+                PoolShared::schedule_idle_retirement(pool, self.clone(), generation);
+            }
+        }
     }
 
-    #[allow(dead_code)]
     async fn session_count(&self) -> usize {
         self.shared_process.session_count().await
     }
@@ -209,39 +333,117 @@ type AdapterPoolKey = (String, crate::agent::launch_credentials::AccountKey);
 ///
 /// Manages agent process instances, allowing multiple sessions to share
 /// the same agent process. Each (agent binary, account) pair has at most one
-/// running process at a time (`specs/ACP.md` § "Credentials").
+/// running process at a time (`specs/ACP.md` § "Credentials"). The pool owns
+/// the lifetime of every adapter it starts (`specs/ACP.md` § "Adapter Process
+/// Lifetime"): it retires an adapter whose last session left once
+/// [`PoolShared::idle_timeout`] passes with no session joining, one whose
+/// process exited on its own, and every adapter when the access point stops
+/// ([`Self::retire_all`]).
 ///
 /// Note: Access Point stores AgentProcess (AgentDescriptor + SharedAgentProcess)
 /// whereas ACP Pool stores only SharedAgentProcess. Both use similar pooling logic
 /// but with different value types, so we maintain separate implementations.
 #[derive(Clone)]
 struct AgentProcessPool {
+    shared: Arc<PoolShared>,
+}
+
+/// The state an [`AgentProcessPool`] shares with its adapters' idle timers.
+struct PoolShared {
     /// Map of (agent prefix, account) to agent process (descriptor + shared process)
-    processes: Arc<RwLock<HashMap<AdapterPoolKey, Arc<AgentProcess>>>>,
+    processes: RwLock<HashMap<AdapterPoolKey, Arc<AgentProcess>>>,
 
     /// Held while a session selects its account and finds or starts the
     /// adapter for it, so two sessions selecting the same account start one
     /// adapter, and an account's login is prepared (a claude.ai token
-    /// refreshed) by one start at a time.
-    spawn_lock: Arc<tokio::sync::Mutex<()>>,
+    /// refreshed) by one start at a time. An idle retirement decides under it
+    /// too, so a session joins an adapter either before the retirement
+    /// decides (and keeps it) or after it is out of the pool (and starts a
+    /// fresh one).
+    spawn_lock: tokio::sync::Mutex<()>,
 
-    /// Idle timeout for agent processes with no active sessions
-    ///
-    /// This is stored for potential future cleanup logic.
-    #[allow(dead_code)]
+    /// How long an adapter with no sessions is kept before it is retired.
     idle_timeout: Duration,
+
+    /// Set when the access point stops: no adapter is started or pooled after
+    /// it.
+    stopping: std::sync::atomic::AtomicBool,
+
+    /// Held for the whole of [`AgentProcessPool::retire_all`], so a second
+    /// call returns only once the first has retired every adapter.
+    retiring: tokio::sync::Mutex<()>,
+
+    /// Read-held by every adapter retirement while it runs, whoever started
+    /// it (an idle timer, the exit of the adapter's process, a refused
+    /// start); [`AgentProcessPool::retire_all`] takes it for writing last, so
+    /// a stop also waits for retirements that began outside it and the access
+    /// point exits only once every adapter it retired is gone.
+    retirements: tokio::sync::RwLock<()>,
+
+    /// The executable that serves the adapters' group watchdogs (this
+    /// process's own; `None` starts none).
+    group_watchdog: Option<PathBuf>,
+}
+
+impl PoolShared {
+    /// Retire `adapter` once `idle_timeout` has passed since its last session
+    /// left (`generation`), if no session joined or left it meanwhile.
+    fn schedule_idle_retirement(pool: Arc<Self>, adapter: Arc<AgentProcess>, generation: u64) {
+        tokio::spawn(async move {
+            tokio::time::sleep(pool.idle_timeout).await;
+            let decide = pool.spawn_lock.lock().await;
+            let unchanged =
+                adapter.session_generation.load(std::sync::atomic::Ordering::Acquire) == generation;
+            if !unchanged || adapter.session_count().await != 0 {
+                return;
+            }
+            // Counted as in flight before it leaves the pool, so a stop that
+            // drains the pool after this point waits for it.
+            let _in_flight = pool.retirements.read().await;
+            let retired = pool.remove_if_pooled(&adapter).await;
+            drop(decide);
+            if retired {
+                info!(
+                    prefix = %adapter.agent.prefix,
+                    account = %adapter.key.1,
+                    idle_timeout_secs = pool.idle_timeout.as_secs(),
+                    "retiring an adapter with no sessions"
+                );
+                adapter.retire_counted().await;
+            }
+        });
+    }
+
+    /// Remove `adapter` from the pool if the pool still holds it (and not a
+    /// newer adapter under its key); whether it did.
+    async fn remove_if_pooled(&self, adapter: &Arc<AgentProcess>) -> bool {
+        let mut processes = self.processes.write().await;
+        let pooled =
+            processes.get(&adapter.key).is_some_and(|current| Arc::ptr_eq(current, adapter));
+        if pooled {
+            processes.remove(&adapter.key);
+        }
+        pooled
+    }
 }
 
 impl AgentProcessPool {
-    fn new(idle_timeout: Duration) -> Self {
+    fn new(idle_timeout: Duration, group_watchdog: Option<PathBuf>) -> Self {
         Self {
-            processes: Arc::new(RwLock::new(HashMap::new())),
-            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
-            idle_timeout,
+            shared: Arc::new(PoolShared {
+                processes: RwLock::new(HashMap::new()),
+                spawn_lock: tokio::sync::Mutex::new(()),
+                idle_timeout,
+                stopping: std::sync::atomic::AtomicBool::new(false),
+                retiring: tokio::sync::Mutex::new(()),
+                retirements: tokio::sync::RwLock::new(()),
+                group_watchdog,
+            }),
         }
     }
 
-    /// Get or spawn the agent process that serves a new session.
+    /// Get or spawn the agent process that serves a new session, and count
+    /// the session among its sessions.
     ///
     /// The session's account is selected first, in every case
     /// ([`crate::agent::launch_credentials::select_for_adapter`]): an adapter
@@ -258,7 +460,11 @@ impl AgentProcessPool {
         session_id: &str,
     ) -> Result<Arc<AgentProcess>> {
         let prefix = &agent.prefix;
-        let _spawning = self.spawn_lock.lock().await;
+        let pool = &self.shared;
+        let _spawning = pool.spawn_lock.lock().await;
+        if pool.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("the access point is stopping; no session is started");
+        }
 
         let selection = crate::agent::launch_credentials::select_for_adapter(
             crate::agent::launch_credentials::AdapterSelectionRequest {
@@ -271,20 +477,21 @@ impl AgentProcessPool {
         let key: AdapterPoolKey = (prefix.clone(), selection.pool_key().clone());
 
         // Check if an adapter of this account already exists in the pool
-        {
-            let processes = self.processes.read().await;
-            if let Some(agent_proc) = processes.get(&key) {
-                // The session's account, recorded where an access-point
-                // session is recorded: it has no session row
-                // (`specs/ACP.md` § "Credentials").
-                info!(
-                    session_id = %session_id,
-                    prefix = %prefix,
-                    account = %key.1,
-                    "access-point session joins the adapter of its account"
-                );
-                return Ok(agent_proc.clone());
-            }
+        let pooled = pool.processes.read().await.get(&key).cloned();
+        if let Some(agent_proc) = pooled {
+            // The session's account, recorded where an access-point
+            // session is recorded: it has no session row
+            // (`specs/ACP.md` § "Credentials").
+            info!(
+                session_id = %session_id,
+                prefix = %prefix,
+                account = %key.1,
+                "access-point session joins the adapter of its account"
+            );
+            // Counted under the spawn lock: an idle retirement of this
+            // adapter, which decides under it, now keeps it.
+            agent_proc.add_session(session_id.to_string()).await;
+            return Ok(agent_proc);
         }
 
         // Spawn new agent process using shared initialization logic
@@ -300,10 +507,13 @@ impl AgentProcessPool {
             "access-point session starts an adapter on its account"
         );
 
-        let init_config = AgentInitConfig::new()
+        let mut init_config = AgentInitConfig::new()
             .client_capabilities(init_params.clone())
             .env_vars(launch.env_vars)
             .env_remove(launch.env_remove);
+        if let Some(program) = &pool.group_watchdog {
+            init_config = init_config.group_watchdog(program);
+        }
 
         let init_result = spawn_and_initialize(&launch.command, &init_config)
             .await
@@ -319,7 +529,19 @@ impl AgentProcessPool {
         ));
 
         // Wrap SharedAgentProcess with AgentDescriptor
-        let agent_process = Arc::new(AgentProcess::new(agent.clone(), shared_process.clone()));
+        let agent_process = Arc::new(AgentProcess::new(
+            agent.clone(),
+            shared_process.clone(),
+            key.clone(),
+            Arc::downgrade(pool),
+        ));
+        // The adapter's group stays registered, with its watchdog, until the
+        // adapter is retired (`specs/ACP.md` § "Adapter Process Lifetime").
+        #[cfg(unix)]
+        agent_process.keep_group(AdapterGroup {
+            registration: init_result.process_group,
+            watchdog: init_result.group_watchdog,
+        });
 
         // Spawn message router task for this agent using the stdout_reader from initialization
         // (stdout was already taken and framed during spawn_and_initialize)
@@ -329,19 +551,66 @@ impl AgentProcessPool {
             session_registry.clone(),
         );
 
-        // Register in pool so subsequent sessions on this account reuse this agent
+        // Register in pool so subsequent sessions on this account reuse this
+        // agent, unless the access point began stopping meanwhile: its
+        // retirement drains the pool after setting `stopping`, so an adapter
+        // pooled before it is retired with the rest, and one refused here is
+        // retired now.
         {
-            let mut processes = self.processes.write().await;
+            let mut processes = pool.processes.write().await;
+            if pool.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                drop(processes);
+                agent_process.retire().await;
+                bail!("the access point is stopping; no session is started");
+            }
             processes.insert(key, agent_process.clone());
         }
+        agent_process.add_session(session_id.to_string()).await;
 
         Ok(agent_process)
+    }
+
+    /// Retire every adapter the pool holds, concurrently, and start no other
+    /// (`specs/ACP.md` § "Adapter Process Lifetime"). Returns once every
+    /// adapter's group is gone, at most about
+    /// [`ah_agents::agent_process_group::RETIREMENT_BOUND`] later.
+    async fn retire_all(&self) -> usize {
+        let _retiring = self.shared.retiring.lock().await;
+        let started = Instant::now();
+        self.shared.stopping.store(true, std::sync::atomic::Ordering::Release);
+        let adapters: Vec<Arc<AgentProcess>> = self
+            .shared
+            .processes
+            .write()
+            .await
+            .drain()
+            .map(|(_, adapter)| adapter)
+            .collect();
+        let count = adapters.len();
+        futures_util::future::join_all(adapters.iter().map(|adapter| adapter.retire())).await;
+        // Retirements that began elsewhere (an idle timer, an adapter that
+        // exited) took their adapters out of the pool before this drained
+        // it; wait for them too. One that begins later belongs to an adapter
+        // whose start the stop refused, and its group watchdog finishes it if
+        // the process exits first.
+        drop(self.shared.retirements.write().await);
+        // Logged while the stop still holds `retiring`, so a concurrent
+        // stop that waited for this one returns (and the process may exit)
+        // only after the line is written.
+        if count > 0 {
+            info!(
+                adapters = count,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "retired the access point's adapters"
+            );
+        }
+        count
     }
 
     /// The number of adapter processes the pool holds.
     #[allow(dead_code)]
     async fn len(&self) -> usize {
-        self.processes.read().await.len()
+        self.shared.processes.read().await.len()
     }
 }
 
@@ -615,6 +884,8 @@ fn spawn_agent_message_router(
                             let _ = session_entry.agent_broadcast.send(error_msg);
                         }
                     }
+                    drop(sessions);
+                    retire_exited_adapter(&agent_process).await;
 
                     return;
                 }
@@ -658,9 +929,31 @@ fn spawn_agent_message_router(
             }
         }
 
+        drop(sessions);
+        retire_exited_adapter(&agent_process).await;
+
         // Notify via exit notifier
         let _ = agent_process.shared_process.exit_notifier().send(());
     });
+}
+
+/// An adapter whose process exited on its own: out of the pool, so the next
+/// session of its account starts a fresh one, and its process group retired,
+/// which ends whatever the exited leader left in it (`specs/ACP.md`
+/// § "Adapter Process Lifetime").
+async fn retire_exited_adapter(adapter: &Arc<AgentProcess>) {
+    let pool = adapter.pool.upgrade();
+    // Counted as in flight before it leaves the pool, so a stop that drains
+    // the pool after this point waits for it ([`PoolShared::retirements`]).
+    let _in_flight = match &pool {
+        Some(pool) => {
+            let in_flight = pool.retirements.read().await;
+            pool.remove_if_pooled(adapter).await;
+            Some(in_flight)
+        }
+        None => None,
+    };
+    adapter.retire_counted().await;
 }
 
 /// Registry tracking active agent sessions for multi-client support
@@ -1216,18 +1509,36 @@ impl ExecutorRegistry {
 struct FleetServerTls {
     server_config: ServerConfig,
     rotator: Option<ServerTlsRotator>,
+    /// The leaf certificate the listener serves, kept current across
+    /// rotations; cloud launches derive their guests' server TLS pin from it
+    /// (`crate::agent::cloud_callbacks`).
+    leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+}
+
+/// A [`ServerLeafCertificate`](crate::agent::cloud_callbacks::ServerLeafCertificate)
+/// holding `chain`'s leaf (its first certificate).
+fn leaf_of(chain: &[CertificateDer<'_>]) -> crate::agent::cloud_callbacks::ServerLeafCertificate {
+    let leaf = crate::agent::cloud_callbacks::ServerLeafCertificate::default();
+    leaf.set(chain.first().map(|c| c.as_ref().to_vec()));
+    leaf
 }
 
 struct ServerTlsRotator {
     provider: Arc<dyn IdentityProvider>,
     peer_policy: PeerPolicy,
+    leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
 }
 
 impl ServerTlsRotator {
-    fn new(provider: Arc<dyn IdentityProvider>, peer_policy: PeerPolicy) -> Self {
+    fn new(
+        provider: Arc<dyn IdentityProvider>,
+        peer_policy: PeerPolicy,
+        leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+    ) -> Self {
         Self {
             provider,
             peer_policy,
+            leaf,
         }
     }
 
@@ -1244,6 +1555,8 @@ impl ServerTlsRotator {
                                     "server TLS materials rotated successfully"
                                 );
                                 endpoint.set_server_config(Some(config));
+                                self.leaf
+                                    .set(materials.cert_chain.first().map(|c| c.as_ref().to_vec()));
                             }
                             Err(err) => {
                                 warn!(
@@ -1467,6 +1780,7 @@ fn build_server_tls_from_shared_issuer_inner(
     Ok(FleetServerTls {
         server_config,
         rotator: None,
+        leaf: leaf_of(&materials.cert_chain),
     })
 }
 
@@ -2303,12 +2617,34 @@ impl AccessPointArgs {
         let idx = Arc::new(Mutex::new(0usize));
 
         // Create session registry for multi-client session support
-        let registry = SessionRegistry::new(Duration::from_secs(300)); // 5 minute idle timeout
-        info!("Session registry initialized with 5 minute idle timeout");
+        let session_idle_timeout =
+            timeout_from_env(SESSION_IDLE_TIMEOUT_ENV, DEFAULT_SESSION_IDLE_TIMEOUT);
+        let registry = SessionRegistry::new(session_idle_timeout);
+        info!(
+            idle_timeout_secs = session_idle_timeout.as_secs(),
+            "Session registry initialized"
+        );
 
-        // Create agent process pool for sharing agent processes across sessions
-        let agent_pool = AgentProcessPool::new(Duration::from_secs(600)); // 10 minute idle timeout
-        info!("Agent process pool initialized with 10 minute idle timeout");
+        // Create agent process pool for sharing agent processes across
+        // sessions. Each adapter's group gets a watchdog, served by this very
+        // executable, that retires it if this process is killed
+        // (`specs/ACP.md` § "Adapter Process Lifetime").
+        let adapter_idle_timeout =
+            timeout_from_env(ADAPTER_IDLE_TIMEOUT_ENV, DEFAULT_ADAPTER_IDLE_TIMEOUT);
+        #[cfg(unix)]
+        let group_watchdog = Some(
+            ah_proc_contain::command_supervisor::executable()
+                .context("locate this executable to serve the adapters' group watchdogs")?,
+        );
+        #[cfg(not(unix))]
+        let group_watchdog = None;
+        let agent_pool = AgentProcessPool::new(adapter_idle_timeout, group_watchdog);
+        info!(
+            idle_timeout_secs = adapter_idle_timeout.as_secs(),
+            "Agent process pool initialized"
+        );
+        // Every adapter is retired however the access point stops below.
+        let adapters_to_retire = agent_pool.clone();
 
         // Spawn cleanup task for stale sessions
         let registry_cleanup = registry.clone();
@@ -2401,6 +2737,27 @@ impl AccessPointArgs {
                 }
             });
 
+            // The unified runtime stops in order on SIGTERM and SIGINT; a
+            // hang-up stops it the same way (`specs/ACP.md` § "Adapter
+            // Process Lifetime").
+            #[cfg(unix)]
+            forward_hangup_as_terminate();
+            // The adapters are retired as soon as a stop is requested, while
+            // the unified runtime drains, so their retirement overlaps the
+            // drain instead of following it; whatever ends the runtime, they
+            // are retired again (a no-op once done) before this returns.
+            {
+                let pool = adapters_to_retire.clone();
+                tokio::spawn(async move {
+                    let signal = termination_requested().await;
+                    info!(
+                        signal,
+                        "server told to stop; retiring the access point's adapters"
+                    );
+                    retire_adapters_on_stop(&pool).await;
+                });
+            }
+
             // Run ACP and fleet services concurrently
             let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
             let server_tls = self
@@ -2415,7 +2772,7 @@ impl AccessPointArgs {
             // file) alongside the ACP and fleet services. Honors
             // `--no-rest` (the resulting config skips the REST bind +
             // legacy `webui.pid` shim but still publishes the PID file).
-            let unified_config = self
+            let mut unified_config = self
                 .unified_server_config(
                     Some(shared_svid_issuer.clone()),
                     Some(shared_executor_presence.clone()),
@@ -2423,6 +2780,7 @@ impl AccessPointArgs {
                     Some(shared_host_registry.clone()),
                 )
                 .await?;
+            unified_config.fleet_server_leaf = server_tls.leaf.clone();
             let pid_file_path = unified_config.pid_file_path.clone();
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
@@ -2486,10 +2844,20 @@ impl AccessPointArgs {
                 }
             };
             fleet_endpoint.close_gracefully(FLEET_SHUTDOWN_DRAIN_TIMEOUT).await;
+            retire_adapters_on_stop(&adapters_to_retire).await;
             result
         } else {
-            // ACP-only mode (backward compatible)
-            let result = self.run_acp_loop(listener, agents, idx, registry, agent_pool).await;
+            // ACP-only mode (backward compatible). A termination signal stops
+            // it in order: the adapters are retired and their projections
+            // released before the process exits (status 0).
+            let result = tokio::select! {
+                result = self.run_acp_loop(listener, agents, idx, registry, agent_pool) => result,
+                signal = termination_requested() => {
+                    info!(signal, "access point told to stop; retiring its adapters");
+                    Ok(())
+                }
+            };
+            retire_adapters_on_stop(&adapters_to_retire).await;
             // Re-import what the adapters refreshed and remove the
             // projection homes made for them (`specs/ACP.md`
             // § "Credentials"); a home left behind is reclaimed later.
@@ -2594,6 +2962,8 @@ impl AccessPointArgs {
             // refresh scheduler (AL10, spec § Refresh scheduler).
             account_limits_scheduler: false,
             llm_proxy: self.server_llm_proxy.clone(),
+            // Set by the caller once the fleet listener's TLS is built.
+            fleet_server_leaf: Default::default(),
         })
     }
 
@@ -2715,6 +3085,8 @@ impl AccessPointArgs {
             // roles that reuse daemon mode do not.
             account_limits_scheduler: self.is_device_daemon(),
             llm_proxy: self.server_llm_proxy.clone(),
+            // Set by the caller once the fleet listener's TLS is built.
+            fleet_server_leaf: Default::default(),
         })
     }
 
@@ -2776,7 +3148,7 @@ impl AccessPointArgs {
                 Some(fleet_listen_addr.as_str()),
             )
             .await?;
-        let unified_config = self
+        let mut unified_config = self
             .unified_server_config_for_daemon_mode(
                 Some(shared_svid_issuer.clone()),
                 Some(shared_executor_presence.clone()),
@@ -2784,6 +3156,7 @@ impl AccessPointArgs {
                 Some(shared_host_registry.clone()),
             )
             .await?;
+        unified_config.fleet_server_leaf = server_tls.leaf.clone();
         let pid_file_path = unified_config.pid_file_path.clone();
         let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
@@ -2961,6 +3334,7 @@ impl AccessPointArgs {
         let FleetServerTls {
             server_config,
             rotator,
+            leaf: _,
         } = server_tls;
 
         // Create QUIC server endpoint. With a persistent hub key, the endpoint's
@@ -3488,10 +3862,11 @@ impl AccessPointArgs {
                     .context("SC3: derive fleet QUIC server cert from shared SvidIssuer")?;
                     return Ok(server_tls);
                 }
-                let (server_config, _) = gen_fleet_server_config();
+                let (server_config, cert_der) = gen_fleet_server_config();
                 Ok(FleetServerTls {
                     server_config,
                     rotator: None,
+                    leaf: leaf_of(std::slice::from_ref(&cert_der)),
                 })
             }
             FleetServerIdentityMode::Files => {
@@ -3549,9 +3924,11 @@ impl AccessPointArgs {
                     .await
                     .context("load TLS materials from --server-cert/--server-key/--server-ca")?;
                 let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                let leaf = leaf_of(&materials.cert_chain);
                 Ok(FleetServerTls {
                     server_config,
-                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy, leaf.clone())),
+                    leaf,
                 })
             }
             FleetServerIdentityMode::Spiffe => {
@@ -3572,9 +3949,11 @@ impl AccessPointArgs {
                 let materials =
                     provider.load().await.context("load SPIFFE TLS materials from Workload API")?;
                 let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                let leaf = leaf_of(&materials.cert_chain);
                 Ok(FleetServerTls {
                     server_config,
-                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy, leaf.clone())),
+                    leaf,
                 })
             }
         }
@@ -4302,6 +4681,38 @@ pub struct LiveSvid {
     /// that session's work. `None` for an executor of the fleet, and for a
     /// serial the local store does not know.
     pub session: Option<ah_local_db::SvidSessionScope>,
+}
+
+/// When the organization of the SVID with serial `serial_hex` enrolled the
+/// executor it names: the first SVID that organization issued to that
+/// executor id ([`ah_local_db::IssuedSvidStore::first_issued_at_for_tenant_and_vm`]).
+/// A rotation or renewal adds a later row, so a machine that reconnects keeps
+/// its first instant. `None` when the issuance store does not hold the serial
+/// (a workstation gateway admits such an executor under its local tenant) or
+/// cannot be read: an unknown enrollment verifies no compute order.
+async fn executor_enrolled_at(
+    database: &Database,
+    serial_hex: &str,
+) -> Option<chrono::DateTime<Utc>> {
+    let store = ah_local_db::IssuedSvidStore::new(database.pool());
+    let presented = match store.get_by_serial(serial_hex).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return None,
+        Err(error) => {
+            debug!(serial = %serial_hex, error = %error, "the SVID issuance store could not be read for the enrollment instant");
+            return None;
+        }
+    };
+    match store
+        .first_issued_at_for_tenant_and_vm(&presented.tenant, &presented.vm_id)
+        .await
+    {
+        Ok(first) => first.and_then(|seconds| chrono::DateTime::<Utc>::from_timestamp(seconds, 0)),
+        Err(error) => {
+            debug!(serial = %serial_hex, error = %error, "the first SVID issuance could not be read");
+            None
+        }
+    }
 }
 
 /// Check the SVID a connection presents (or, after a renewal, answers for)
@@ -5114,6 +5525,25 @@ pub async fn handle_executor_connection(
         org_id = %authoritative_tenant_id,
         "the gateway accepted an executor connection"
     );
+
+    // A machine a compute order bought may have enrolled: record it on the
+    // approved order it matches (AQ8, FBAL-AREQ9). The facts are what its
+    // verified connection reported, and its enrollment instant is the first
+    // SVID its organization issued it (the issuance store, never the Hello),
+    // so a machine enrolled before an order's approval, or one that merely
+    // reconnects, verifies nothing. The check never affects the connection.
+    if let Some(db) = database.as_deref() {
+        let enrolled_at = executor_enrolled_at(db, &cert_identity.serial_hex).await;
+        let facts = ah_rest_server::compute_orders::ExecutorFacts::from_hello(
+            &executor_id,
+            &hello_data.labels,
+            &hello_data.resources,
+            &hello_data.features,
+            enrolled_at,
+        );
+        ah_rest_server::compute_orders::report_enrollment(db, &authoritative_tenant_id, &facts)
+            .await;
+    }
 
     // And make it placeable. Fleet assignment resolves
     // `fleet.required_hosts` against the REST host registry, so an executor
@@ -6158,6 +6588,121 @@ fn unique_agent_prefix(seen: &mut HashMap<String, usize>, base: &str) -> String 
     prefix
 }
 
+/// The default of [`ADAPTER_IDLE_TIMEOUT_ENV`]: how long an adapter with no
+/// sessions is kept before it is retired (`specs/ACP.md` § "Adapter Process
+/// Lifetime").
+const DEFAULT_ADAPTER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Seconds an adapter with no sessions is kept before it is retired.
+const ADAPTER_IDLE_TIMEOUT_ENV: &str = "AH_ACCESS_POINT_ADAPTER_IDLE_TIMEOUT_SECS";
+
+/// The default of [`SESSION_IDLE_TIMEOUT_ENV`]: how long a session with no
+/// client activity is kept before it is cleaned up.
+const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Test hook: seconds a session with no client activity is kept before it is
+/// cleaned up, so a test can make a session leave its adapter in seconds
+/// (`specs/ACP.md` § "Adapter Process Lifetime"). Not an operator setting.
+const SESSION_IDLE_TIMEOUT_ENV: &str = "AH_ACCESS_POINT_SESSION_IDLE_TIMEOUT_SECS";
+
+/// The timeout `name` gives in whole seconds, or `default` when it is unset
+/// or not a number (logged).
+fn timeout_from_env(name: &str, default: Duration) -> Duration {
+    match std::env::var(name) {
+        Ok(value) => match value.trim().parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => {
+                warn!(variable = name, %value, default_secs = default.as_secs(), "not a number of seconds; using the default");
+                default
+            }
+        },
+        Err(_) => default,
+    }
+}
+
+/// Retire every adapter of the stopping access point (`specs/ACP.md`
+/// § "Adapter Process Lifetime").
+async fn retire_adapters_on_stop(pool: &AgentProcessPool) {
+    pool.retire_all().await;
+}
+
+/// Resolve once the access point is told to stop: `SIGTERM`, `SIGINT` or
+/// `SIGHUP` (Ctrl-C on Windows), with the signal's name. A signal this
+/// process inherited as ignored (`nohup`'s `SIGHUP`, a background job's
+/// `SIGINT`) stays ignored and is not listened for. Never resolves if no
+/// listener could be installed (the signals then keep their default action).
+async fn termination_requested() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut listeners = Vec::new();
+        for (kind, number, name) in [
+            (SignalKind::terminate(), libc::SIGTERM, "SIGTERM"),
+            (SignalKind::interrupt(), libc::SIGINT, "SIGINT"),
+            (SignalKind::hangup(), libc::SIGHUP, "SIGHUP"),
+        ] {
+            match ah_agents::agent_process_group::inherited_ignored(number) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(signal = name, %error, "cannot read the signal's disposition; listening for it");
+                }
+            }
+            match signal(kind) {
+                Ok(listener) => listeners.push((listener, name)),
+                Err(error) => warn!(signal = name, %error, "cannot listen for the signal"),
+            }
+        }
+        if listeners.is_empty() {
+            return std::future::pending().await;
+        }
+        std::future::poll_fn(|cx| {
+            for (listener, name) in &mut listeners {
+                if listener.poll_recv(cx).is_ready() {
+                    return std::task::Poll::Ready(*name);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => "Ctrl-C",
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
+/// Make a hang-up stop the unified runtime the way `SIGTERM` does, by
+/// raising `SIGTERM` on this process when `SIGHUP` arrives. The unified
+/// runtime's shutdown handles `SIGTERM` and `SIGINT` only; without this a
+/// hang-up would end the server by its default action, skipping the
+/// retirement of its adapters. An inherited `SIG_IGN` (`nohup`) stays.
+#[cfg(unix)]
+fn forward_hangup_as_terminate() {
+    use tokio::signal::unix::{SignalKind, signal};
+    if !matches!(
+        ah_agents::agent_process_group::inherited_ignored(libc::SIGHUP),
+        Ok(false)
+    ) {
+        return;
+    }
+    match signal(SignalKind::hangup()) {
+        Ok(mut hangup) => {
+            tokio::spawn(async move {
+                if hangup.recv().await.is_some() {
+                    info!("hang-up received; stopping as for SIGTERM");
+                    // SAFETY: signalling this process itself.
+                    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                }
+            });
+        }
+        Err(error) => warn!(%error, "cannot listen for SIGHUP"),
+    }
+}
+
 async fn handle_connection(
     stream: BoxedIpcStream,
     agents: Arc<Vec<AgentDescriptor>>,
@@ -6484,8 +7029,9 @@ async fn create_new_session(
         None, // the adapter's id lives in the adapter's map
     );
 
+    // The session already counts among the adapter's sessions: the pool
+    // counted it under its spawn lock (`AgentProcessPool::get_or_spawn`).
     registry.insert(new_session_id.clone(), session_entry).await;
-    agent_process.add_session(new_session_id.clone()).await;
 
     // Get the entry back from registry
     let session_entry = registry.get(&new_session_id).await.expect("session just inserted");
@@ -6824,7 +7370,9 @@ async fn join_existing_session(
 /// This task runs in the background and removes sessions from the registry
 /// when they have exceeded the idle timeout with no client activity.
 async fn cleanup_stale_sessions(registry: SessionRegistry) {
-    let check_interval = Duration::from_secs(60); // Check every minute
+    // Every minute, or as often as the idle timeout when that is shorter.
+    let check_interval =
+        registry.idle_timeout.clamp(Duration::from_secs(1), Duration::from_secs(60));
     loop {
         tokio::time::sleep(check_interval).await;
 
@@ -7252,7 +7800,19 @@ mod tests {
             agent_name: Some("M19 test agent".to_string()),
             models: Vec::new(),
         };
-        let process = Arc::new(AgentProcess::new(agent.clone(), shared));
+        // No pool: the test drives the session registry alone.
+        let process = Arc::new(AgentProcess::new(
+            agent.clone(),
+            shared,
+            (
+                agent.prefix.clone(),
+                crate::agent::launch_credentials::AccountKey {
+                    mode: crate::agent::launch_credentials::CredentialMode::AgentLogin,
+                    account: None,
+                },
+            ),
+            std::sync::Weak::new(),
+        ));
         let session_id = uuid::Uuid::new_v4().to_string();
         process.add_session(session_id.clone()).await;
         let registry = SessionRegistry::new(idle_timeout);
@@ -7271,6 +7831,163 @@ mod tests {
             .await;
         let entry = registry.get(&session_id).await.expect("test session registered");
         (registry, entry)
+    }
+
+    /// An adapter in `pool` whose process is `cat` (it reads its input until
+    /// it closes), with no process group of its own: its retirement only
+    /// closes its input. The caller stops the `cat`.
+    async fn pooled_test_adapter(pool: &AgentProcessPool) -> Arc<AgentProcess> {
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn test agent process");
+        let stdin = child.stdin.take().expect("test agent stdin");
+        let shared = Arc::new(SharedAgentProcess::new(
+            child,
+            FramedWrite::new(stdin, LinesCodec::new()),
+            "idle-test-agent".to_string(),
+        ));
+        let agent = AgentDescriptor {
+            cmd: AcpLaunchCommand {
+                binary: PathBuf::from("cat"),
+                args: Vec::new(),
+            },
+            prefix: "idle-test-agent".to_string(),
+            agent_name: None,
+            models: Vec::new(),
+        };
+        let key: AdapterPoolKey = (
+            agent.prefix.clone(),
+            crate::agent::launch_credentials::AccountKey {
+                mode: crate::agent::launch_credentials::CredentialMode::AgentLogin,
+                account: None,
+            },
+        );
+        let adapter = Arc::new(AgentProcess::new(
+            agent,
+            shared,
+            key.clone(),
+            Arc::downgrade(&pool.shared),
+        ));
+        pool.shared.processes.write().await.insert(key, adapter.clone());
+        adapter
+    }
+
+    /// A session joins as `AgentProcessPool::get_or_spawn` joins it: under
+    /// the pool's spawn lock.
+    async fn join_test_adapter(pool: &AgentProcessPool, adapter: &AgentProcess, session: &str) {
+        let _spawning = pool.shared.spawn_lock.lock().await;
+        adapter.add_session(session.to_string()).await;
+    }
+
+    async fn is_pooled(pool: &AgentProcessPool, adapter: &Arc<AgentProcess>) -> bool {
+        pool.shared
+            .processes
+            .read()
+            .await
+            .get(&adapter.key)
+            .is_some_and(|pooled| Arc::ptr_eq(pooled, adapter))
+    }
+
+    /// The idle window starts in full when the *last* session leaves
+    /// (`specs/ACP.md` § "Adapter Process Lifetime"): a session that joined
+    /// and left within an earlier window makes that window's timer stale, so
+    /// it must not retire the adapter even though the adapter has no session
+    /// when it fires. Only the join/leave generation can tell the two timers
+    /// apart; the session count cannot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_idle_timer_does_not_retire_the_adapter() {
+        const IDLE: Duration = Duration::from_secs(2);
+        let pool = AgentProcessPool::new(IDLE, None);
+        let adapter = pooled_test_adapter(&pool).await;
+
+        join_test_adapter(&pool, &adapter, "first").await;
+        adapter.remove_session("first").await;
+        let first_left = std::time::Instant::now();
+
+        // A second session joins and leaves half-way through the window.
+        tokio::time::sleep(IDLE / 2).await;
+        join_test_adapter(&pool, &adapter, "second").await;
+        adapter.remove_session("second").await;
+        let second_left = std::time::Instant::now();
+
+        // Past the first window, inside the second: the stale timer has fired
+        // and must have kept the adapter.
+        tokio::time::sleep(
+            (first_left + IDLE + IDLE / 4).saturating_duration_since(std::time::Instant::now()),
+        )
+        .await;
+        assert!(
+            second_left.elapsed() < IDLE,
+            "the host was too slow to test inside the second window"
+        );
+        assert!(
+            is_pooled(&pool, &adapter).await,
+            "the timer of the first idle window retired the adapter after a later session left"
+        );
+        assert!(
+            adapter.shared_process.send_message("{}").await.is_ok(),
+            "the kept adapter's input is open"
+        );
+
+        // The second window's own timer retires it.
+        let deadline = second_left + IDLE + Duration::from_secs(5);
+        while is_pooled(&pool, &adapter).await && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !is_pooled(&pool, &adapter).await,
+            "the idle adapter was retired"
+        );
+        assert!(
+            second_left.elapsed() >= IDLE,
+            "the adapter was retired before its idle window ended"
+        );
+        // Its retirement closes the input (after it leaves the pool).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while adapter.shared_process.send_message("{}").await.is_ok()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            adapter.shared_process.send_message("{}").await.is_err(),
+            "the retired adapter's input was closed"
+        );
+    }
+
+    /// A stop waits for a retirement that began outside it: one whose
+    /// adapter had already left the pool when the stop drained it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_waits_for_retirements_in_flight() {
+        let pool = AgentProcessPool::new(Duration::from_secs(600), None);
+        let adapter = pooled_test_adapter(&pool).await;
+        // An idle timer's retirement, held in flight after it took the
+        // adapter out of the pool.
+        let in_flight = pool.shared.retirements.read().await;
+        assert!(pool.shared.remove_if_pooled(&adapter).await);
+
+        let stopping = pool.clone();
+        let stop = tokio::spawn(async move { stopping.retire_all().await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !stop.is_finished(),
+            "the stop did not wait for the retirement in flight"
+        );
+        adapter.retire_counted().await;
+        drop(in_flight);
+        let retired = tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("the stop finished once the retirement did")
+            .expect("join the stop");
+        assert_eq!(retired, 0, "the adapter was no longer the stop's to retire");
+        assert!(
+            pool.shared.stopping.load(std::sync::atomic::Ordering::Acquire),
+            "no adapter starts after the stop"
+        );
     }
 
     async fn stop_test_agent(entry: &SessionEntry) {

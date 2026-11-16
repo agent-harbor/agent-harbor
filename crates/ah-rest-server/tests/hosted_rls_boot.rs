@@ -4117,6 +4117,18 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
         ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
         ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES
     );
+    let order_listing = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION,
+        ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENT_TYPES
+    );
+    let order_recorder = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION,
+        ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENT_TYPES
+    );
+    let schema_owner = quote_ident(&names.owner).expect("quote the schema owner role");
+    let order_update_policy = ah_local_db::HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY;
     let tenant_predicate = format!("tenant = {}.current_org_id()", names.sec_schema);
     let lease_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
     // (label that must appear in the refusal, drift, exact revert)
@@ -4337,6 +4349,42 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
             "executor_session_placement_is_live",
             format!("REVOKE EXECUTE ON FUNCTION {placement} FROM {gateway}"),
             format!("GRANT EXECUTE ON FUNCTION {placement} TO {gateway}"),
+        ),
+        // AQ8: the compute-order definers, executable by the gateway alone,
+        // and the schema owner's write to `login_requests`, UPDATE of
+        // `approval` alone through its own update policy.
+        (
+            "compute_orders_for_enrollment",
+            format!("GRANT EXECUTE ON FUNCTION {order_listing} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {order_listing} FROM PUBLIC"),
+        ),
+        (
+            "compute_orders_for_enrollment",
+            format!("REVOKE EXECUTE ON FUNCTION {order_listing} FROM {gateway}"),
+            format!("GRANT EXECUTE ON FUNCTION {order_listing} TO {gateway}"),
+        ),
+        (
+            "compute_order_record_enrollment",
+            format!("GRANT EXECUTE ON FUNCTION {order_recorder} TO {request}"),
+            format!("REVOKE EXECUTE ON FUNCTION {order_recorder} FROM {request}"),
+        ),
+        (
+            "compute_order_record_enrollment",
+            format!("REVOKE EXECUTE ON FUNCTION {order_recorder} FROM {gateway}"),
+            format!("GRANT EXECUTE ON FUNCTION {order_recorder} TO {gateway}"),
+        ),
+        (
+            "login_requests",
+            format!("GRANT UPDATE (status) ON TABLE public.login_requests TO {schema_owner}"),
+            format!("REVOKE UPDATE (status) ON TABLE public.login_requests FROM {schema_owner}"),
+        ),
+        (
+            "login_requests",
+            format!("DROP POLICY {order_update_policy} ON public.login_requests"),
+            format!(
+                "CREATE POLICY {order_update_policy} ON public.login_requests \
+                 FOR UPDATE TO {schema_owner} USING (true) WITH CHECK (true)"
+            ),
         ),
     ];
     let mut refusals = Vec::new();
@@ -5380,4 +5428,321 @@ async fn aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor()
         log.path.display()
     );
     admin.close().await;
+}
+
+/// The public badge on the real-hosted plane (`specs/Public-Telemetry-Badges.md`
+/// badge milestone M4, hosted serving; `specs/Hosted-Tenant-Isolation.md`
+/// class B): `GET /api/v1/users/{handle}/telemetry-badge.json`, and
+/// `GET /badges/users/{handle}/telemetry.svg` fetched as an image (the GitHub
+/// image proxy's request), through the real hosted boot, its front door and
+/// routes, with no credential. The
+/// handle, settings, ledger and materialized rollup are read and written on
+/// the badge service pool; alice's sessions are listed per organization —
+/// those `user_memberships` (the platform's resolver) names and those her
+/// ledger counts under — in that organization's signed request transaction,
+/// where their durable events are read too. Alice's session in organization
+/// A counts (tokens and its commit, which the materialization writes into
+/// her ledger under A); her session in organization B, which she hides,
+/// does not; bob's session in A is not hers. Neither public body names an
+/// organization, fingerprint or commit, and an unknown handle is `404` on
+/// both routes.
+#[tokio::test]
+async fn hosted_public_badge_reads_sessions_per_org_through_the_badge_service_pool() {
+    use ah_badge_attribution::{CommitStats, RepoFingerprints, commit_events};
+    use ah_domain_types::telemetry_badge::{TelemetryBadgeConfig, TelemetryBadgeVisibility};
+    use ah_local_db::{BadgeLedgerStore, TelemetryBadgeConfigStore};
+    use ah_rest_api_contract::telemetry_badge::TelemetryBadgeJson;
+    use ah_rest_api_contract::{
+        SessionEvent, SessionLlmRequestEvent, TokenUsage, TokenUsageSource,
+    };
+
+    let mut log = FailureLog::new("badge-hosted-public");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badge_public_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs();
+    let at = now - 600;
+    let llm = |input: u64| {
+        SessionEvent::LlmRequest(SessionLlmRequestEvent {
+            model: b"claude-opus".to_vec(),
+            message_count: 1,
+            response_summary: Vec::new(),
+            has_tool_calls: false,
+            usage: Some(
+                TokenUsage {
+                    source: TokenUsageSource::ProviderReported,
+                    input_tokens: Some(input),
+                    output_tokens: Some(0),
+                    input_cached_tokens: Some(0),
+                    ..TokenUsage::default()
+                }
+                .into(),
+            ),
+            serving_credential_account: None,
+            is_session_tied: true,
+            timestamp: at,
+            capture: None,
+        })
+    };
+    let fingerprints = RepoFingerprints {
+        repo: "a".repeat(64),
+        project: "b".repeat(64),
+    };
+    let commit_sha = "1".repeat(40);
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let admin = admin_pool(&db_url).await;
+    for org in [&org_a, &org_b] {
+        let slug = format!("badge-public-{org}");
+        for schema in ["public", names.schema.as_str()] {
+            sqlx::query(&format!(
+                "INSERT INTO {schema}.orgs (id, name, slug, status) \
+                 VALUES (CAST($1 AS UUID), $2, $2, 'active')"
+            ))
+            .bind(org)
+            .bind(&slug)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed {schema}.orgs: {error}"));
+        }
+    }
+    // Alice is an active member of both organizations (the platform catalog
+    // `user_memberships` reads).
+    sqlx::query(&format!(
+        "INSERT INTO {}.users (id, email, name) VALUES ('alice', 'alice@example.test', 'Alice')",
+        names.schema
+    ))
+    .execute(&admin)
+    .await
+    .expect("seed user");
+    for org in [&org_a, &org_b] {
+        sqlx::query(&format!(
+            "INSERT INTO {}.org_members (id, org_id, user_id, role) \
+             VALUES ($1, CAST($2 AS UUID), 'alice', 'operator')",
+            names.schema
+        ))
+        .bind(format!("member-{org}"))
+        .bind(org)
+        .execute(&admin)
+        .await
+        .expect("seed membership");
+    }
+    // Sessions: alice's in A (tokens and a commit) and in B (tokens), bob's
+    // in A (tokens). Each event goes into the durable log.
+    let seeded = [
+        (&org_a, "alice", 1_000_u64, true),
+        (&org_b, "alice", 50, false),
+        (&org_a, "bob", 70_000, false),
+    ];
+    for (index, (org, creator, tokens, with_commit)) in seeded.into_iter().enumerate() {
+        let session = format!("badge-public-{index}-{}", uniq());
+        let task = format!("task-{session}");
+        sqlx::query(
+            "INSERT INTO public.tasks (id, org_id, prompt, status, created_by_user_id) \
+             VALUES ($1, CAST($2 AS UUID), 'badge public', 'running', $3)",
+        )
+        .bind(&task)
+        .bind(org)
+        .bind(creator)
+        .execute(&admin)
+        .await
+        .expect("seed task");
+        sqlx::query(
+            "INSERT INTO public.sessions (id, org_id, task_id, status, started_at) \
+             VALUES ($1, CAST($2 AS UUID), $3, 'completed', NOW())",
+        )
+        .bind(&session)
+        .bind(org)
+        .bind(&task)
+        .execute(&admin)
+        .await
+        .expect("seed session");
+        let mut events = vec![llm(tokens)];
+        if with_commit {
+            events.extend(commit_events(
+                &session,
+                &fingerprints,
+                &CommitStats {
+                    sha: commit_sha.clone(),
+                    parents: vec!["0".repeat(40)],
+                    authored_at: "2026-11-01T08:00:00Z".to_string(),
+                    committed_at: 0,
+                    lines_added: 12,
+                    lines_removed: 2,
+                    doc_lines_delta: 0,
+                    patch_id_sha256: Some("d".repeat(64)),
+                    message_digest_sha256: None,
+                },
+                at,
+            ));
+        }
+        for (seq, event) in events.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO public.session_events (session_id, seq, kind, payload, created_at) \
+                 VALUES ($1, $2, 'event', $3, '2026-11-15T00:00:00Z')",
+            )
+            .bind(&session)
+            .bind(i32::try_from(seq + 1).expect("seq"))
+            .bind(serde_json::to_string(event).expect("event json"))
+            .execute(&admin)
+            .await
+            .expect("seed event");
+        }
+    }
+    // Production keeps the product and platform catalogs in one schema, where
+    // the platform migration grants the request login the product relations
+    // and puts `sessions` and `tasks` under the tenant floor (`ah-platform-api`
+    // `schema/rls.sql`); `session_events` carries no organization and is
+    // reached through an authorized session. This fixture keeps the platform
+    // catalog in its own schema, so reproduce that posture on the three
+    // relations the badge read touches, with the platform's own policy text.
+    for table in ["sessions", "tasks"] {
+        sqlx::raw_sql(&format!(
+            "GRANT SELECT ON TABLE public.{table} TO {request}; \
+             ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY; \
+             ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY; \
+             DROP POLICY IF EXISTS ah_tenant_isolation ON public.{table}; \
+             CREATE POLICY ah_tenant_isolation ON public.{table} \
+               USING (org_id::text = {sec}.current_org_id()) \
+               WITH CHECK (org_id::text = {sec}.current_org_id());",
+            request = names.request,
+            sec = names.sec_schema,
+        ))
+        .execute(&admin)
+        .await
+        .unwrap_or_else(|error| panic!("production request posture on {table}: {error}"));
+    }
+    sqlx::raw_sql(&format!(
+        "GRANT SELECT ON TABLE public.session_events TO {};",
+        names.request
+    ))
+    .execute(&admin)
+    .await
+    .expect("production request grant on session_events");
+    admin.close().await;
+
+    let server = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await
+    .expect("hosted boot");
+    let badge_pool = server.badge_store_pool();
+    TelemetryBadgeConfigStore::new(&badge_pool)
+        .save(
+            "alice",
+            &TelemetryBadgeConfig {
+                enabled: true,
+                handle: Some("alice".to_string()),
+                visibility: TelemetryBadgeVisibility {
+                    expose_token_counts: true,
+                    expose_git_throughput: true,
+                    expose_project_and_repo_counts: true,
+                    ..TelemetryBadgeVisibility::default()
+                },
+                hidden_org_ids: vec![org_b.clone()],
+                ..TelemetryBadgeConfig::default()
+            },
+        )
+        .await
+        .expect("save alice's settings on the badge pool");
+    let bound = server.bind().await.expect("bind hosted server");
+    let base_url = format!("http://{}", bound.local_addr());
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{base_url}/api/v1/users/alice/telemetry-badge.json"
+        ))
+        .send()
+        .await
+        .expect("public badge");
+    let status = response.status().as_u16();
+    let body = response.text().await.expect("body");
+    let unknown = reqwest::Client::new()
+        .get(format!(
+            "{base_url}/api/v1/users/nobody/telemetry-badge.json"
+        ))
+        .send()
+        .await
+        .expect("unknown badge")
+        .status()
+        .as_u16();
+    // The SVG badge, fetched the way the GitHub image proxy or a browser
+    // `<img>` fetches it: no credential and an image `Accept`, so the front
+    // door sees no session and no navigation.
+    let svg_get = |handle: &'static str| {
+        reqwest::Client::new()
+            .get(format!("{base_url}/badges/users/{handle}/telemetry.svg"))
+            .header(
+                reqwest::header::ACCEPT,
+                "image/avif,image/webp,image/svg+xml,image/*;q=0.8",
+            )
+            .send()
+    };
+    let svg_response = svg_get("alice").await.expect("public svg badge");
+    let svg_status = svg_response.status().as_u16();
+    let svg_type = svg_response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let svg = svg_response.text().await.expect("svg body");
+    let svg_unknown = svg_get("nobody").await.expect("unknown svg badge").status().as_u16();
+    let commits = BadgeLedgerStore::new(&badge_pool).commits("alice").await.expect("ledger");
+    log.record(format!(
+        "status={status} body={body} unknown={unknown} svg_status={svg_status} \
+         svg_type={svg_type} svg_unknown={svg_unknown} commits={commits:?}"
+    ));
+    log.record(format!("svg={svg}"));
+    // The serving task owns the server; wait for its abort so its pools are
+    // closed before the fixture is released.
+    serve.abort();
+    let _ = serve.await;
+    drop(badge_pool);
+    fixture.release().await;
+
+    assert_eq!(status, 200, "{body}");
+    let badge: TelemetryBadgeJson = serde_json::from_str(&body).expect("badge json");
+    let week = &badge.windows.days_7;
+    assert_eq!(week.tokens_total, Some(1_000), "only alice's session in A");
+    assert_eq!((week.commits, week.lines_added), (Some(1), Some(12)));
+    assert_eq!(badge.active_repos, Some(1));
+    assert_eq!(week.autonomous_sessions, None, "private");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].org_id.as_deref(), Some(org_a.as_str()));
+    for private in [
+        &org_a,
+        &org_b,
+        &fingerprints.repo,
+        &fingerprints.project,
+        &commit_sha,
+    ] {
+        assert!(
+            !body.contains(private.as_str()),
+            "{private} in the public badge"
+        );
+        assert!(
+            !svg.contains(private.as_str()),
+            "{private} in the public SVG badge"
+        );
+    }
+    assert_eq!(unknown, 404);
+    assert_eq!(svg_status, 200, "{svg}");
+    assert!(svg_type.starts_with("image/svg+xml"), "{svg_type}");
+    assert!(svg.starts_with("<svg"), "{svg}");
+    assert_eq!(svg_unknown, 404);
 }

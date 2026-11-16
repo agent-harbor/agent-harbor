@@ -49,6 +49,17 @@ The `201` answer names the bound `account` (always set now) and its
 `associated_account`, `only_account`, `policy` or `load_fallback`. The body
 limit is 64 KiB.
 
+A request may also carry `manager_feed`, the Manager proxy-fed baseline's
+feed spec for the session
+([Active-Proxy.md § Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)):
+the proxy's interception of the session then answers a baseline's
+journal-feed turns. Its `state_dir` names a path on the device and is
+ignored; a spec that does not validate is refused as an invalid request. A
+proxy host older than the feed stage refuses `manager_feed` as an unknown
+field. Unlike `continues_native_session` (below), the device must not open the
+session again without it: a baseline whose proxy does not answer its feed
+turns would send them to the model, so that refusal fails the launch.
+
 A proxy host older than decision Q119 refuses `continues_native_session` as
 an unknown field (`400 remote_proxy_invalid_capture_session_request`). The
 device then opens the session once more without it, logs that the proxy
@@ -152,7 +163,7 @@ In order; the first that applies wins:
      load, and step 5 keeps its reason.
 5. **Load fallback.** When every permitted candidate is at the cap, backed
    off or limited, the least-loaded permitted active account is bound
-   (ties: preference tier, then name), reason `load_fallback`. Load never
+   (ties: preference tier, then earliest weekly reset, then name; the decision reason says when the reset decided, not on the wire), reason `load_fallback`. Load never
    refuses a session, as locally (`PolicyFallbackMostRecentlyUsed`).
 
 🚧 Proposed, pending operator: banked reset credits (Codex) add no step to this order. A reset-backed
@@ -1382,4 +1393,9 @@ hi claude` started on an account `ah credentials status` showed at 100 %
   The id is only a key: the record names an account the proxy host already
   holds, re-checked against the policy and the limit book like every other
   affinity step, so a forged or guessed id can at most choose among the
-  accounts the device token could already name.
+  accounts the device token could already name. The Manager's proxy-fed
+  baseline relies on the order of the two: the proxy records a request's
+  conversation when it observes the request, before its feed stage answers
+  it, so a baseline none of whose turns reach the provider still records its
+  account, and its forks land there
+  ([Active-Proxy.md § Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).

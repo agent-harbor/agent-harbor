@@ -1,0 +1,936 @@
+#+TITLE: Model Access and Reserve Planning Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @model-access-reserve-planning
+  :next_steps: Approved by the operator 2026-11-15 with two changes (the hub-from-database invariant for MRP9, the probe milestone MRP0). MRP0 was then changed on 2026-11-15 to read Prometheus instead of the providers (the Codex analyses wait for the Codex series, which the operator is having fixed); the first claim stays the operator's; MRP1 and MRP2 are independent of the Expiry-Weighted-Selection campaign and can start at once; MRP3 onward wait for EWS8 (the admission gate) to be completed on agents.
+  :last_updated: 2026-11-15
+  :current_milestone: MRP0
+  :executive_summary: The rest of MAS after the weekly-reset ordering: model access, entitlement, the hub's reserve planner, queue and interactive gate, banked-reset claims, the Luna knob; all decided 2026-11-14, none built.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The fleet keeps access to each scarce model through its limit window (MAS-AREQ1), never selects an account whose plan cannot serve the need (MAS-AREQ6), strands no launch and refuses no interactive one (MAS-AREQ4), spends banked resets by the value rule (OD-29..35), and tells the operator when it is mis-balanced (MAS-AREQ5); one library at the local launcher and the proxy host (MAS-CON1), enforcing at once (OD-16).
+  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (Model Access and Reserve Planning: MAS-AREQ1..6, MAS-CON1..5, MAS-INV1..28, E1..E28, OD-1..35, AL48-SEL), [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] (SEL-T-101..910, SEL-P-S/L, MUT-01..93), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-AREQ8), [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]], [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:2026-11-14-Expiry-Weighted-Selection.milestones.org][2026-11-14-Expiry-Weighted-Selection.milestones.org]] (EWS8, the admission gate)
+  :external_prereqs: EWS8
+  :END:
+
+  The specs are the authority; this file is the delivery ledger and defines no
+  product behavior. Every mechanism ships enforcing (OD-16); the exceptions are
+  Codex entitlement, which stays in =advise= until its plan structure is probed
+  (OD-4, OD-22), and reset claims, which stay in =advise= until the first
+  supervised claim is recorded (OD-32). No milestone builds an =off= or =advise=
+  ladder beyond those two.
+
+  *Not in this file.* The weekly-reset ordering (MAS-AREQ7) is the
+  Expiry-Weighted-Selection campaign (EWS1 to EWS7). The 5-hour/binding-window
+  admission gate (MAS-AREQ2, OD-5, OD-10, OD-11, OD-13, OD-15, OD-17, AL48-SEL) is
+  EWS8 in that file and is /not/ repeated here; the milestones below take it as a
+  prerequisite (=:external_prereqs: EWS8=) and call its entry point. Reading
+  rules for readings and credits (OD-11) are part of EWS8's inputs.
+
+  *Dependency order* (the EWS7 note): admission first (EWS8), then access map and
+  entitlement, then the estimator and forecast, then the reserve planner, banked
+  resets last. The queue and interactive gate need only admission. The Luna knob
+  and the simulator harness need nothing.
+
+  *Executors.* Everything is platform-neutral Rust or spec work (=os.linux=). Two
+  rules from the 2026-11-14 campaign: at most one heavy Rust build per bare host
+  (a ~5 GB =rustc= on a 31 GB host at load 57 was OOM-killed), and drivers cap
+  builds at =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4=. Hosts are chosen at
+  launch with =fleet-campaign capacity=; the table is the intended spread.
+
+  | Executor (window)                     | Milestones                          | Why                                                                                              |
+  |---------------------------------------+-------------------------------------+--------------------------------------------------------------------------------------------------|
+  | nixos-ci-bare-003 (mrp-a)             | MRP1, then MRP4, MRP5               | the proxy and entitlement chain; MRP1 is small, so entitlement follows on the same host          |
+  | nixos-ci-bare-001 (mrp-b)             | MRP2, then MRP3                     | the simulator harness and the access map and planner crate; they share the new crate             |
+  | nixos-ci-bare-002 (mrp-c) (after ews-b) | MRP6, MRP7, MRP8                  | estimator, forecast and reserve planner; one crate chain, built one at a time                    |
+  | nixos-ci-bare-004 (mrp-d) (after ews-a) | MRP10, MRP11                      | queue, backfill and the interactive gate (launcher, ACP, daemon)                                 |
+  | high-mem-server (mrp-e), if capacity    | MRP12, MRP13, MRP9                | banked resets and the hub redundancy design; needs the planner (MRP8) and a hub test process      |
+  | (manager, in a tmux pane on the host holding the vault) | MRP0       | Prometheus probes and the exporter prerequisites; the first claim is the operator's, observed     |
+  | (manager)                             | MRP14 review, MRP15                 | status-surface acceptance, landing on agents, the dotfiles pin bump, applying, comparing          |
+
+  Two executors run on =nixos-ci-bare-002= and =-004= today (ews-b, ews-a). Their
+  windows must be finished or closed before mrp-c and mrp-d start there.
+
+* Milestones
+
+** MRP0: The probes read Prometheus (Codex narrowed to server behaviour) and the first-claim experiment (the manager's, operator-supervised)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   The operator decided on 2026-11-15 that the probes get their data from the
+   fleet's Prometheus (=high-mem-server.home.arpa:9090=, 15 days of retention,
+   one-minute scrape of the exporter on =macbook-2012:9111=) and not from the
+   providers. A probe Prometheus can answer is a read-only PromQL analysis: one
+   script per probe, =scripts/probes/prom/p<N>.py=, taking =--prometheus URL=,
+   =--start= and =--end=, making no provider call, replacing account names by
+   =acct-N= and printing only the fields named. A probe it cannot answer names the
+   metric the exporter must gain (name, labels, source) and that metric is a small
+   prerequisite deliverable here. The collector then records a fact it already
+   reads, so no probe calls a provider. Every live provider call stays on hold,
+   pending operator (Credentials-Management.md § Probes for the manager). P8 spends
+   model requests and stays *not approved*; no probe ever calls consume (MAS-INV22)
+   or sends the Luna reserve header.
+
+   *The Codex protocol is not discovered here.* The Codex client source
+   (=third-party/codex=, EV17, EV34) already shows it: the usage body field
+   =rate_limit_reset_credits.available_count=, the list =GET= (soonest expiry
+   first, only available credits), the consume =POST {redeem_request_id,
+   credit_id?}=, the Luna header on the usage =GET= only, and that Codex asks a
+   human to confirm. The Codex items below settle only what the source cannot
+   show, the server's behaviour.
+
+   *The Codex series gate every Codex analysis.* On 2026-11-15 the three Codex
+   weekly utilization series (=codex-zahary-agent-harbor-com=,
+   =codex-zahary-gmail-com=, =codex-zaharyk-gmail-com=) read 0 for their whole
+   retention (2026-11-03 onward, 339, 333 and 333 samples), the hub lists three
+   differently named Codex accounts (=codex-imported=, =koynov=, =metacraft=) with
+   "no data yet", and the =reset_timestamp= series hold values that lie minutes
+   before their own sample (a stale or unset reading, not a schedule). The operator
+   and another manager are fixing the collection; this campaign does not. Until
+   the series carry real data, a Codex analysis does not run on them. If the
+   history before the fix is only the dead series, use, in this order: (1) the
+   operator's recollection of the dates and accounts of the resets, as the
+   analysis's input; (2) the hub's limit history, if its SQLite store (AL18
+   retention) holds Codex rows for those dates (read it with =ah credentials
+   status= on the hub host; the query is read-only); (3) a snapshot export of
+   whatever exists, committed as a fixture the way EWS2 committed its recorded
+   series (=crates/ah-credentials/tests/fixtures/=), so an analysis can be
+   replayed. A snapshot of 2026-11-15 (21 days, all five account metrics) is in
+   the manager's scratchpad and shows no real Codex window data.
+
+*** Deliverables
+    - [ ] *Exporter prerequisites* (small; one change in the Account-Limits
+      collector and the exporter, no wire change). Each metric is recorded by the
+      collector from a read it already makes, no new provider call, and appears on
+      the proxy's =/metrics= with one-minute freshness:
+      - =ah_llm_proxy_account_plan_info{agent,account,source,plan_type,tier}= (1).
+        =source= is =stored_token= (the id token's =chatgpt_plan_type=),
+        =usage_body=, =accounts_check=, =oauth_profile= (Claude =subscriptionType=
+        and =rateLimitTier=) or =load_code_assist= (Gemini =currentTier=,
+        =paidTier=, =allowedTiers= ids). For P1, P2, P5.
+      - =ah_llm_proxy_account_credential_issued_timestamp_seconds= and
+        =_credential_expiry_timestamp_seconds{agent,account,credential}= from the
+        id token's =iat= and =exp= (decoded locally). For P1.
+      - =ah_llm_proxy_account_window_seconds{agent,account,window}= (the window's
+        =limit_window_seconds=), and a =kind= and =model= label on the =other=
+        windows. For P3, P4, P5.
+      - =ah_llm_proxy_account_reset_credits_available{agent,account,source}=
+        (=usage_body= or =list=, OD-33) and
+        =ah_llm_proxy_account_reset_credit_expiry_timestamp_seconds{agent,account,credit}=
+        (=credit= is the hashed id; the series is absent when a credit has no
+        expiry, and a companion =_reset_credit_no_expiry{...}= says so). For P4.
+      - =ah_llm_proxy_account_model_info{agent,account,model}= (1), for P5 and P6.
+      - =ah_llm_proxy_account_tokens_total{agent,account,direction}= (=input=,
+        =output=, =cache_read=, =cache_creation=) from the =LlmRequest= events.
+        For P10.
+      - =ah_llm_proxy_upstream_errors_total{agent,account,status,error_type,error_code,model,plan}=
+        for every 4xx and 429 through the proxy; no message text. For P7.
+    - [ ] *Prometheus analyses, one script per probe* (read-only, no provider
+      call, =acct-N= names, a test over a recorded fixture). The query text:
+      - *P3* (weekly instant and the idle five-hour window): =ah_llm_proxy_account_window_reset_timestamp_seconds{window="weekly"}=
+        over the range, each distinct value reduced to UTC weekday, hour and
+        minute; =count_over_time(ah_llm_proxy_account_window_utilization_ratio{window="rolling_5h"}[1d])=
+        per account against =ah_llm_proxy_account_live_sessions= for the idle
+        accounts.
+      - *P9* (fresh window before the old reset): the distinct =reset_timestamp=
+        per account and window reduced to UTC weekday and hour; and every
+        interval where =ah_llm_proxy_account_window_utilization_ratio{window="weekly"}=
+        falls from at least 0.15 to at most 0.05 between two samples while the
+        =reset_timestamp= in force at the earlier sample is more than 7200 s after
+        the later one; the count of those intervals.
+      - *P10, in part* (drain against use): =deriv=-style change of
+        =ah_llm_proxy_account_window_utilization_ratio{window="weekly"}= per hour
+        for one account against =ah_llm_proxy_account_live_sessions=; with the
+        tokens prerequisite, =increase(ah_llm_proxy_account_tokens_total[1h])=; the
+        residual of utilization not explained by tokens is the background drain.
+      - *P1, P2, P4, P5, P7 after their prerequisites:* P1 the difference between
+        =plan_info= of two =source= values per account and the time each took to
+        show a change (=changes()= over the range); P4 =reset_credits_available=
+        with =source="usage_body"= against =source="list"=, and the credit
+        series' presence of an expiry; P5 the Gemini tiers and one window per
+        bucket; P7 =sum by (status,error_type,error_code,plan)(increase(ah_llm_proxy_upstream_errors_total[14d]))=.
+      - *P6:* the xAI model list is =ah_llm_proxy_account_model_info= after the
+        prerequisite; the Grok CLI's own account endpoints stay a live call, on
+        hold, pending operator, and are not part of this milestone.
+    - [ ] *The claim-effect analysis* (=scripts/probes/prom/claims.py=,
+      read-only). Input: a Codex account and the operator's recollected dates. For
+      each account it prints every fall of weekly utilization that is not at the
+      =reset_at= in force before it (a claim, not the schedule) with the =reset_at=
+      before and after, and classifies it =shift_none=, =shift_later= or
+      =shift_earlier= (X13's simulator parameter). It runs on the live series after
+      the Codex fix; before then it runs on the hub's limit history or a snapshot
+      fixture (the gate above). It also states, for the 2026-11-15 snapshot, that
+      no Codex series carries a window reading.
+    - [ ] *Codex (c), the first-claim experiment (not a probe).* How a claim moves
+      the weekly reset and the five-hour window can be learned only from a real
+      claim. It is run by the operator by hand through the normal Codex client or
+      =ah= claim, with the operator present, on one account the operator chooses;
+      never a probe, never by the manager or any automation (MAS-INV22). The
+      manager's part is observation: =claims.py= over the series before, during and
+      for an hour after the claim, recording =reset_at= of both windows and
+      =available_count=. *Scrape cadence:* the exporter is scraped every minute, so
+      the series carry one point a minute; that is enough to see the window
+      reading step (a =reset_at= is a step change), provided the collector's own poll
+      of that account is at most a minute during the experiment. The collector's
+      poll interval is not known here; the milestone reads it and, if it is longer
+      than a minute, adds a temporary, read-only "poll this account every 30 s"
+      setting for the experiment (no provider call beyond the usage read the
+      collector already makes). Where it is not enough, the claim's response body
+      keys and the credit list before and after are copied by hand by the
+      operator. Settles OD-32 (supervised first claim) and the schedule shift, so
+      SEL-T-440 to SEL-T-458 and the claim policy (MRP13).
+    - [ ] *The findings* of each analysis written back into the spec's open
+      questions and decision rows, not left in a script's output, with a findings
+      note in this file naming what it settled, the row it changes and the MRPs it
+      unblocks; the manager records the run time and Prometheus range here.
+
+*** Notes
+    - *What each answer decides.*
+      - P1 (claim age and plan lag): OD-4 and OD-22, the entitlement lag; unblocks
+        Codex entitlement enforcement (MRP4, MRP5). Needs the plan and
+        credential metrics, and live Codex data.
+      - P4 (credit shape): OD-33 and E25's credit shape; unblocks the read side of
+        banked resets (MRP12). The collector may already parse =available_count=
+        (Account-Limits-Dashboard.md § Banked resets, "N resets" in =ah
+        credentials status=); then only the series is missing.
+      - The claim-effect analysis and the first claim: OD-32 and X13's schedule
+        shift; unblock the claim decision and automatic claims (MRP13), and the
+        value rule's stopping point.
+    - *The other probes unblock:* P2, P5 and P6 the access map's provider rows and
+      entitlement for those providers (MRP3, MRP4); P3 and P9 the weekly-reset
+      questions (1, 2, 8, 19, 23, 24, 31); P9 and P10 the burn estimator's reading
+      and background-drain assumptions (MRP6) and the reading rule (OD-11, EWS8);
+      P7 questions 5 and 41.
+    - *What Prometheus holds today* (2026-11-15, read through the API): the five
+      account series, =requests_total= with only an =outcome= label, and no
+      per-account token counter, plan, credit or error-class series; so P3 and P9
+      run now (Claude and the Grok =per_minute= window), P10 runs in part, and the
+      rest wait for the prerequisites above.
+
+*** Verification
+    - test_name: test_probe_output_discipline
+      file: crates/ah-credentials/tests/live_probe_output.rs
+      description: SEL-T-916 over a recorded Prometheus answer that carries canary account names, tokens and emails in its labels: every probe script prints only its named fields, replaces account names by =acct-N=, and never calls a provider, consume or switch (no network beyond the recorded answer).
+      status: pending
+      allowed_mocks: a recorded Prometheus range answer (the live run is the supervised one below)
+      falsifying_mutation: MUT-99 (a script prints a real account name, a credit id in the clear, or issues a provider request) turns it red.
+    - test_name: test_exporter_plan_credential_and_token_series
+      file: crates/llm-api-proxy/tests/exporter_probe_series.rs
+      description: The exporter prerequisites over a recorded collector registry: =plan_info=, the credential issue and expiry, =window_seconds=, the reset credits (with and without an expiry), =model_info=, =tokens_total= and =upstream_errors_total= appear with the stated labels; no token, cookie, email or message text is a label or a value; no series needs a provider call the collector does not already make.
+      status: pending
+      allowed_mocks: none (the real exporter over a recorded registry)
+      falsifying_mutation: removing the =source= label, putting the raw credit id in the =credit= label, or labelling an error with its message text turns it red.
+    - test_name: supervised first claim and findings
+      file: specs/Credentials-Management.md
+      description: The operator has made the first claim by hand with the series observed, =claims.py= classified the schedule shift on live Codex data, and the findings are written into the spec; the manager records the run time and range here.
+      status: pending
+      allowed_mocks: none
+
+** MRP1: Luna Reserve is a user setting the proxy applies only at exhaustion (RLP-AREQ8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] A user-config key for Luna fallback (default off), read by the Codex
+      launch (=crates/ah-cli=, codex launch) so that with it on Codex starts with
+      the feature enabled, and with it off no request carries
+      =x-openai-codex-luna-reserve: 1= (RLP-AREQ8, OD-30).
+    - [ ] The proxy strips the opt-in header from every Codex request while any
+      OpenAI account of the fleet can still serve, and passes it only when every
+      active, servable account is limited (including accounts only one device
+      holds), using the limit book's "all exhausted" fact. The definition of
+      "really exhausted" is written into the spec first (the issue asks for it).
+    - [ ] Passive reads and the collectors never send the header (MAS-INV22); the
+      claim and probe paths do not send it by default (=send-luna-reserve = false=).
+    - [ ] The issue =2026-11-14-the-proxy-passes-codex-s-luna-reserve-header-...= is
+      closed with the investigation of where the proxy sees the header today.
+
+*** Verification
+    - test_name: test_luna_header_is_stripped_until_every_openai_account_is_exhausted
+      file: crates/llm-api-proxy/tests/remote_luna_reserve.rs
+      description: Against a fixture provider, a Codex session on a fleet with one serving account carries no opt-in on any request; the first request after the last account is exhausted carries it when the setting is on; with the setting off it never does; Codex's own state shows the feature enabled when the setting is on.
+      status: pending
+      allowed_mocks: fixture provider only; the real proxy request path and limit book
+      falsifying_mutation: the strip is removed, or applied only when the setting is off, or "exhausted" is taken as the bound account's own limit; each turns it red.
+      vacuity_guard: the fixture asserts the header is present on the request Codex sends, so the strip is observed doing work.
+    - test_name: test_passive_reads_never_send_the_luna_header
+      file: crates/ah-account-limits/tests/passive_reset_reads.rs
+      description: SEL-T-440 with S25 over every read path (collectors, list read, claim path default): no opt-in header, no consume.
+      status: pending
+      allowed_mocks: none (the O12 request log over the real collectors)
+      falsifying_mutation: MUT-69 (a passive read sends the header) turns it red.
+
+*** Modules to Study & Entry Points
+    - =specs/Remote-LLM-Proxy.md= RLP-AREQ8, the issue file, =crates/llm-api-proxy/src/mitm.rs= and =account_limits.rs= (where the header would pass), =crates/ah-cli/src/daemon/agent_screen_collector.rs= (the collector route the 2026-10-26 issue names).
+
+** MRP2: The deterministic simulator, fakes, metric records and the mutation gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] L-b of the test strategy: the discrete-event simulator, the fake oracles
+      and clocks of the Oracle model, seeded generators for the workload families
+      WF-A.., failure injection (FM-*), reusing =ah_credentials::selection_sim=
+      from EWS6 where it already covers the shared ranking; no wall clock, no
+      sleep, no unseeded RNG (SEL-T-907).
+    - [ ] The metric record contract =sel.metric.v1= and the simulation metrics
+      report (SEL-T-906); determinism and byte-identical decisions (SEL-T-607,
+      SEL-T-904, B-5).
+    - [ ] The mutation harness for the must-kill list and the 90% score gate
+      (SEL-T-901, OD-8: ceilings ratchet, measured 95% bound times 1.25, only
+      downward) and the coverage gate (SEL-T-902); the seed corpus replay
+      (SEL-T-905).
+
+*** Verification
+    - test_name: test_sel_report_contract_and_determinism_corpus
+      file: crates/ah-credentials/tests/sim_report_contract.rs
+      description: SEL-T-906, SEL-T-904 and SEL-T-907: every metric record validates against sel.metric.v1; the golden decisions are byte-equal under 1, 4 and 16 threads and a shuffled hash seed; no wall clock, sleep or unseeded RNG in the test crates.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: a metric field renamed, or a HashMap iteration order leaking into a decision, turns it red.
+      vacuity_guard: the corpus has at least one golden decision per mechanism that exists at the time, and the test fails on an empty corpus.
+    - test_name: test_sel_mutation_gate_runs_the_must_kill_list
+      file: crates/ah-credentials/tests/sim_mutation_gate.rs
+      description: SEL-T-901: the harness applies each must-kill mutation of the strategy that targets code that exists, and reports survivors; the ratchet file only moves down.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: a planted surviving mutant makes the gate fail.
+
+*** Modules to Study & Entry Points
+    - =specs/Account-Selection-Test-Strategy.md= § Layers (L-a..L-h), § Oracle model, § Coverage and reporting; =crates/ah-credentials/src/selection_sim.rs= (EWS6).
+
+** MRP3: The model-access map and the =ah-capacity-planner= library skeleton
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP2
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The pure crate =ah-capacity-planner= (no I/O, depends on =ah-account-limits=
+      types; MAS-CON1 "one library"), with the access map of E1: five sources in
+      strength order, =access_basis= (=credits_only=, =admin_enabled=; OD-2: a
+      =credits_only= model is never supply by default), a denial classifier for
+      entitlement-class and limit-class answers (finding C3, D1: a Codex 429
+      =usage_not_included= is not a bare limit), unknown neither an exclusion nor
+      supply.
+    - [ ] The Codex facts the account-limits collector reads and drops
+      (=normal_model_slug=, =rate_limit_reset_credits=, =x-codex-active-limit=, D2)
+      are carried in the types, read-only, for MRP4 and MRP12; the label checks
+      accept uppercase and keep =iat= and =last_refresh= (D3).
+    - [ ] Per-model limit windows (source 3) and the units calibration of
+      capacity per model class and mode (C4), with "no calibration means no plan".
+
+*** Verification
+    - test_name: test_access_precedence_denial_and_unknown
+      file: crates/ah-capacity-planner/tests/access_map.rs
+      description: SEL-T-414 and SEL-T-415: the five sources, strongest first; a denial expires at 7 days and clears on a 2xx; unknown is neither an exclusion nor supply; and SEL-T-438's access_basis rules.
+      status: pending
+      allowed_mocks: none (pure functions)
+      falsifying_mutation: MUT-32 (a denied exclusion kept when nothing else remains) and MUT-66 (credits_only counted as supply without opt-in) turn it red.
+    - test_name: test_denial_classifier_and_oracle_disagreement
+      file: crates/ah-capacity-planner/tests/denial_classifier.rs
+      description: SEL-T-439 and SEL-T-701: entitlement-class denials of each provider fixture against limit and overload classes; contradiction between sources recorded.
+      status: pending
+      allowed_mocks: recorded provider fixtures
+      falsifying_mutation: MUT-67 (an entitlement-class denial classified as a time-bounded limit) turns it red.
+
+*** Modules to Study & Entry Points
+    - Credentials-Management.md § Model-access map, § Research findings (C2, C3, C4, D1..D3); =crates/ah-account-limits=.
+
+** MRP4: Entitlement gating at the local launcher (MAS-AREQ6, library and local site)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP3
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The entitlement state function of E21..E24: per-source =as_of= (never
+      =read_at=), 24 h fresh plus 48 h last-known, 6 h re-read, detection bound
+      D = 6 h (OD-23), the plan catalog with its overlay and the invalid-overlay
+      fallback, contradiction rules (newer wins, the 5-minute restrictive tie).
+    - [ ] The exclusion stage at stage 0 of the selection (only narrows, MAS-INV16..21):
+      one reason of the vocabulary per exclusion; automated launches on an
+      unknown entitlement are deferred and reported, never launched (OD-19,
+      MAS-INV17); a named account that is =not_entitled= proceeds with
+      =entitlement_override= and counts as forced (OD-20); an affinity binding to a
+      downgraded account re-binds with =entitlement_lost= (OD-21).
+    - [ ] Enforcement per provider, at once (OD-22), with *Codex* in =advise=
+      until its plan structure is probed (OD-4): the decision and reason are
+      computed and shown, nothing is excluded. Operator never-select directives
+      stay for non-plan reasons (OD-27).
+    - [ ] No token, claim object or cookie in any log, row, metric, audit event
+      or answer: the plan label only (S22).
+
+*** Verification
+    - test_name: test_entitlement_state_table_and_staleness
+      file: crates/ah-capacity-planner/tests/entitlement_state.rs
+      description: SEL-T-420, SEL-T-421, SEL-T-430, SEL-T-431, SEL-T-437: the state function to the digit, the boundaries at A and A+G, catalog lookup, contradiction rules, per-source precedence.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-50 (age from read_at), MUT-51 (boundary comparison), MUT-52, MUT-59, MUT-65, MUT-68 turn it red.
+    - test_name: test_entitlement_exclusion_narrows_and_fails_closed
+      file: crates/ah-credentials/tests/entitlement_selection.rs
+      description: SEL-T-424, SEL-T-425, SEL-T-426, SEL-T-433, SEL-T-436 and SEL-P-S18..S20: the set only narrows, automated launches defer on unknown, interactive launches get the listing or the exit status no_entitled_account, advise for Codex excludes nothing, not_gated accounts select as before.
+      status: pending
+      allowed_mocks: none (the real selection library over a recorded registry)
+      falsifying_mutation: MUT-54 (the exclusion relaxes when it would leave no candidate) and MUT-56 (--account refused) turn it red.
+    - test_name: test_entitlement_simulations_and_privacy
+      file: crates/ah-credentials/tests/entitlement_sim.rs
+      description: SEL-T-427, SEL-T-428, SEL-T-434, SEL-T-435 and SEL-T-717, SEL-T-718: downgrade, upgrade and flap traces; detection within D; running sessions not moved (S23); a forged claim cannot widen the set; the canary never reaches a decision or row.
+      status: pending
+      allowed_mocks: none (the MRP2 simulator)
+      falsifying_mutation: MUT-61 (a token or claim field reaches a log or row) turns it red.
+
+*** Modules to Study & Entry Points
+    - Credentials-Management.md § Entitlement gating, § Model-access map; test strategy § Entitlement gating; =crates/ah-credentials/src/selection.rs= and =account_policy.rs=.
+
+** MRP5: Entitlement at the proxy host, the protocol and the status surfaces
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP4
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The proxy's step 4 calls the same library; the same reason kind on the
+      same fixture at both sites (MAS-CON1, SEL-T-630). The capture-session
+      opening gains the optional =model= field (OD-17), sent only to a proxy that
+      advertises it; the =entitlement_aware= advertisement, =selection_excluded=,
+      =remote_proxy_no_account= and =remote_proxy_entitlement_unsatisfied= (listing
+      only to an =entitlement_aware= device, which offers the choice, OD-25).
+    - [ ] =ah credentials status= and the WebUI list, per account, the entitlement
+      state, plan label, age of the reading and exclusion reason; metrics for
+      exclusions by reason, =entitlement_lag=, stale and unknown states and plan
+      changes; an audit event per exclusion-set change, per escalation, per
+      override.
+    - [ ] The review-bench hook (SEL-T-632): a weight or campaign never makes a
+      =not_entitled= account eligible.
+
+*** Verification
+    - test_name: test_entitlement_site_parity_and_proxy_protocol
+      file: crates/llm-api-proxy/tests/remote_entitlement_protocol.rs
+      description: SEL-T-630, SEL-T-631, SEL-T-632: reason kinds and order identical at both sites with the model hint carried; the advertisement and both 409 kinds; a device that does not advertise gets none of the new fields.
+      status: pending
+      allowed_mocks: none (the real proxy selection over a recorded registry)
+      falsifying_mutation: MUT-62 (different reason kinds at the sites) and MUT-64 (a bench weight makes a not_entitled account eligible) turn it red.
+    - test_name: test_entitlement_payload_fuzz_and_status_surface
+      file: crates/ah-cli/tests/credentials_status_entitlement.rs
+      description: SEL-T-716 on id tokens, credentials, usage and tier bodies and model listings (no panic, no label outside the vocabulary) and the status surface lists every exclusion with its one reason.
+      status: pending
+      allowed_mocks: recorded provider payloads
+      falsifying_mutation: a status row that omits the reason, or one that prints the raw label, turns it red.
+
+** MRP6: The session-burn estimator ladder and its features (OD-6, OD-15)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP2
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The estimator of E4..E6: lognormal 0.9-quantile (OD-15), hashed
+      features with the keyed-hash properties, pinball update, non-crossing
+      quantile heads, the ladder rungs (10 and 30 observations, blend weight
+      n/(n+20), rung 4 default = the cap rule), live-burn blend, a bounded step
+      and bounded collision bias. Total over any input, no panic.
+    - [ ] The research hook for OD-6: =[credentials.burn-estimator] features= takes
+      =off=, =project= (default) and =description=; description words are
+      allowed as features with no restriction on the processor (hashing optional;
+      an embedding or a language model, any model subject to configuration).
+      The hook is an interface (a feature-source trait) plus a recorded
+      experiment, not a decision about which model reads the words.
+    - [ ] Hand the estimator's burn to EWS8's gate through the one entry point; any
+      rung EWS8 used a stand-in for is replaced and named in this entry's notes.
+
+*** Verification
+    - test_name: test_estimator_total_function_and_pinball
+      file: crates/ah-capacity-planner/tests/estimator.rs
+      description: SEL-T-201, SEL-T-203, SEL-T-204, SEL-T-205, SEL-T-206, SEL-T-207: totality over any input, the 9:1 asymmetry, heads that never cross, the ladder rungs, cold-start curve (X9), burn-head coverage (FM-11).
+      status: pending
+      allowed_mocks: none (pure functions and the MRP2 simulator)
+      falsifying_mutation: MUT-10 (burn quantile 0.5), MUT-11 (pinball asymmetry swapped), MUT-12, MUT-13, MUT-14 turn it red.
+    - test_name: test_estimator_features_and_collision_poison
+      file: crates/ah-capacity-planner/tests/estimator_features.rs
+      description: SEL-T-202 and SEL-T-715 with the OD-6 amendment: keyed-hash properties where hashing is used, a feature-source trait that accepts a non-hashing source, and a bounded collision bias.
+      status: pending
+      allowed_mocks: a fake feature source standing in for an embedding model
+      falsifying_mutation: MUT-15 (the progress-total rule), a source that returns an unbounded value leaving the step unbounded.
+
+** MRP7: Per-model demand recording and the seasonal forecast (E2, OD-3)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP3 MRP6
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] Metadata-only recording of per-request model id, token counts and times
+      for proxied sessions, off when planner =mode= is =off=, never full capture
+      (OD-3); the 90-day demand table owned by the planner owner (the hub),
+      rows keyed by model and =org_id=, deleted daily after 90 days.
+    - [ ] The forecast: hourly buckets, weekly shape, lognormal cumulative demand,
+      the empirical block-resample fallback (E2), censored demand from denied
+      attempts, seasonal and cold-start behavior, exogenous scheduled demand
+      without double counting.
+    - [ ] The two-week metadata-only recording of label reads and denials (OD-9),
+      status, error type and code, model id and plan label, no message text, 14
+      days then delete: inputs of probe P7 and experiment X11.
+
+*** Verification
+    - test_name: test_forecast_backtest_coverage_and_cold_start
+      file: crates/ah-capacity-planner/tests/forecast.rs
+      description: SEL-T-301, SEL-T-304, SEL-T-306, SEL-T-307, SEL-T-308, SEL-T-309: Q0.9 coverage within 5 points, pinball no worse than the empirical alternative by more than 5%, a known profile recovered, flat shape under 28 days, none with no data, censored demand.
+      status: pending
+      allowed_mocks: none (recorded and generated series)
+      falsifying_mutation: MUT-29 (a one-sided sign error in z_q) turns it red.
+    - test_name: test_demand_retention_and_privacy
+      file: crates/ah-capacity-planner/tests/demand_table.rs
+      description: SEL-T-314 and SEL-T-909: 90-day retention, rows keyed by model and org, no content field in any row, a canary never reaches the table.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-38 (tenant scope dropped from a query key) turns it red.
+
+** MRP8: The reserve planner on the hub (MAS-AREQ1, OD-18, OD-14)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP3 MRP4 MRP7
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The floor, hold and placement of the reserve design: newsvendor
+      service quantile q*, the floor monotone in q and the forecast, holds that
+      cap at =max-hold-fraction=, infeasible windows reported with the unfunded
+      amount, hold placement on the account with the latest weekly reset first
+      (OD-14; consistent with MAS-AREQ7), no checkpoint for a rolling window.
+    - [ ] The planner owner is the hub (OD-18): the =reserve_plan= row set with
+      =(owner, term, epoch)= lineage (MAS-INV14), applied in order, a delayed plan
+      of a previous term ignored; an operator-named =planner-owner= only for a
+      deployment with no hub, never elected. A single active hub until MRP9 lands.
+    - [ ] Both selection sites read the plan through the library (MAS-CON1,
+      stage order of MAS-INV1: hard exclusions, entitlement, admission, then the
+      reserve tier, then scores and the expiry boost); named, affinity and
+      load-fallback bindings are not held back (MAS-INV5, MAS-INV6 as amended).
+    - [ ] =[credentials.capacity-planner] mode= enforces at once (OD-16) and
+      =ah credentials reserve [--model M] [--release M] [--hold ACCOUNT:UNITS --until T]=.
+
+*** Verification
+    - test_name: test_reserve_worked_example_floor_and_hold
+      file: crates/ah-capacity-planner/tests/reserve.rs
+      description: SEL-T-401..SEL-T-407, SEL-T-410, SEL-T-411, SEL-T-413: the worked example to the unit (210, 70, hold 210 on a1), monotone floor, zero hold at the last checkpoint, rolling window none, shared-window cap, infeasible flagged, the five release rules, stale-plan grace, q* at 0.9, 0.964, 0.978 and the 0.99 cap.
+      status: pending
+      allowed_mocks: none (pure functions)
+      falsifying_mutation: MUT-19, MUT-21, MUT-27, MUT-28, MUT-30, MUT-31 turn it red.
+    - test_name: test_reserve_simulation_reachability_and_idempotence
+      file: crates/ah-capacity-planner/tests/reserve_sim.rs
+      description: SEL-T-408, SEL-T-409, SEL-T-412, SEL-T-416..SEL-T-419 and SEL-T-624: reachable until close over 10 000 traces, surplus still depleted, hold decays, a plan computed twice is byte-identical, plan lineage over every delivery order (S16).
+      status: pending
+      allowed_mocks: none (the MRP2 simulator)
+      falsifying_mutation: MUT-45 (a lower term with a higher epoch applied) turns it red.
+    - test_name: test_reserve_site_parity_and_stage_order
+      file: crates/llm-api-proxy/tests/remote_reserve_parity.rs
+      description: SEL-T-601, SEL-T-606, SEL-T-620, SEL-T-622: the stage order, the same decision at both sites, two selectors on one snapshot overshoot by at most the margin.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-20 (stages permuted) and MUT-46 (the multi-site margin dropped) turn it red.
+
+** MRP9: The hub holds no state outside its database (MAS-INV29): design and simulation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP8
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   The operator's invariant, 2026-11-15, replaces the earlier question of
+   leader-follower against active-active: *the hub holds no state that cannot be
+   derived from its database*. Planner-owner state, the limit book, admission
+   state, the persisted claim idempotency ids and queue reservations are rows or
+   pure functions of rows. Then hub high availability is database high
+   availability, a solved problem (replication with failover), and a restarted or
+   replaced hub reaches the same decisions. The further step lets several hubs
+   share one database: each learns of the others' changes through the database's
+   change channel (LISTEN/NOTIFY or a change feed over versioned rows, repaired by
+   a periodic re-read), runs each singleton job (the planner owner, the claim
+   executor) under a database lease with a fencing term, and writes idempotently
+   with optimistic concurrency, as long-lived web application servers do. The issue
+   is =2026-11-14-hub-redundancy-for-the-planner-owner-limit-store-and-admission=.
+   This milestone is design and simulation; a production multi-hub protocol is a
+   follow-on file.
+
+*** Deliverables
+    - [ ] A state inventory: every datum the hub keeps for planning, admission,
+      claims and queue reservations (the planner owner and its =(owner, term,
+      epoch)= lineage, the limit book, the admission owner and its opened-session
+      ledger, claim idempotency ids, reservations, the burn model artifact), each
+      marked as a database row or derived from rows. A datum that is neither is
+      filed as a defect in =issues/= with its name and the row it should become;
+      none may stay in memory or in a local file.
+    - [ ] The restart-from-database test: kill the hub at every step of a
+      trace, restart it on the same rows, and require the same plan lineage,
+      admission outcomes, claim ids and reservations.
+    - [ ] The change-channel protocol for several hubs on one database: the notice
+      carries a row version, a hub applies a change once and in version order, a
+      lost or delayed notice is repaired by the periodic re-read, and the bound on
+      how late a hub learns is stated.
+    - [ ] The singleton lease: the planner owner and the claim executor each hold
+      a database lease with a fencing term; a delayed holder is fenced out and two
+      holders never share a term (MAS-INV14 lineage).
+    - [ ] A simulation of two hubs on one database with a partition from the
+      database, a delayed notice and a restart, showing one admission owner per
+      term, over-admission within the margin (MAS-INV13, OD-13) and no claim beyond
+      the authorized credits (E27, FM-20).
+    - [ ] The spec section (Credentials-Management.md § Placement, cross-referenced
+      from =Durable-Execution-State-and-HA.md=) stating the invariant, the lease,
+      the change channel, the failover bound and the over-admission bound. The
+      invariant itself (MAS-INV29) and its tests (SEL-T-911 to SEL-T-915, SEL-P-L23)
+      are already in the specs.
+
+*** Verification
+    - test_name: test_hub_state_inventory_is_derived_from_the_database
+      file: crates/ah-capacity-planner/tests/hub_state_inventory.rs
+      description: SEL-T-911 and SEL-T-912: every hub datum is a row or a function of rows (a non-derivable one fails the test by name), and a hub killed at every step of a trace and restarted on the same rows decides as the uninterrupted hub did.
+      status: pending
+      allowed_mocks: none (the MRP2 simulator over a real database fixture)
+      falsifying_mutation: MUT-94 (a datum kept only in memory or a local file) and MUT-95 (term, epoch, an idempotency id or a reservation rebuilt as 0 on restart) turn it red.
+    - test_name: test_two_hubs_on_one_database
+      file: crates/ah-capacity-planner/tests/hub_failover_sim.rs
+      description: SEL-T-913, SEL-T-914, SEL-T-915 and SEL-P-L23, with SEL-T-624 and SEL-T-625 extended: the change channel applies each change once and in order and repairs a lost notice, each singleton runs under a fenced lease, and two hubs with a partition, a delayed notice and a restart keep one admission owner per term and bound over-admission by the margin.
+      status: pending
+      allowed_mocks: none (the MRP2 simulator with two hub replicas on one database)
+      falsifying_mutation: MUT-96 (a notice applied without its version check, or a lost one never repaired), MUT-97 (a lease renewed without its fencing term), MUT-98 (a hub plans or claims without the lease), MUT-45 and MUT-46 turn it red.
+
+** MRP10: The scheduler queue, backfill across classes and the bounded wait (MAS-AREQ4, OD-12)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP2
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The launch queue after EWS8's =Wait=: class order with *backfill across
+      classes allowed* (OD-12): a lower-class request may start while a higher
+      one is blocked; after 10 bypasses the blocked request reserves the next
+      freed capacity (the bounded-bypass guard); mandatory waits with the
+      saturating deferral boost; waiting set bounded by =queue-max-depth= and a
+      request beyond it handed back as deferred, never dropped.
+    - [ ] The wait witness: every eta is finite and honoured; =queue-max-wait=
+      (30 m first answer) and =max-total-deferral= (5 h 30 m, then override).
+    - [ ] Removed-account safety: no hold, row or reservation refers to a removed
+      account (L17).
+
+*** Verification
+    - test_name: test_queue_backfill_starvation_and_class_order
+      file: crates/ah-credentials/tests/queue_backfill.rs
+      description: SEL-T-111, SEL-T-621, SEL-T-623, SEL-T-629 and SEL-P-L02, SEL-P-L03: no starvation under feasible load, no head-of-line blocking, backfill across classes bounded by 10 bypasses, every eta finite and honoured (exhaustive over up to 3 accounts).
+      status: pending
+      allowed_mocks: none (the MRP2 simulator)
+      falsifying_mutation: MUT-36 (backfill ignores the bypass limit), MUT-44 (class order reversed or bypass unbounded), MUT-35 (queue bound not enforced) turn it red.
+    - test_name: test_queue_state_is_bounded_and_survives_account_removal
+      file: crates/ah-credentials/tests/queue_state.rs
+      description: SEL-T-627 and SEL-T-628: queue depth and 30-day state do not grow with trace length; a removed account's reservation does not survive the next event.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-48 (a removed account's reservation survives) turns it red.
+
+*** Notes
+    - *What the queue is.* Admission (EWS8) answers a launch with =Admit=, =Wait=
+      or a refusal. When no permitted account is admitted, or every admitted one is
+      protected by the reserve planner's hold (MAS-AREQ1), a scheduled or automated
+      request is not dropped and not forced: it waits in this queue with a finite eta
+      (the earliest instant an account would pass if its sessions kept their burn),
+      for at most =queue-max-wait= (30 min), then is handed back to the scheduler as
+      =deferred=, and after =max-total-deferral= (5 h 30 min) is launched on the
+      lowest-load account with an override and an audit event. An interactive
+      launch never waits here: it meets the gate of MRP11. The spec is
+      Credentials-Management.md § Admission, queue and the proxy (OD-12).
+    - *Order and backfill.* Requests are served by class (mandatory work that names
+      a model it cannot replace, then other scheduled work, then automated work) and
+      by deferral age inside a class. A smaller request may start ahead of a blocked
+      larger one (backfill), including a lower-class one ahead of a higher-class one
+      (OD-12), at most 10 times; then the blocked request reserves the account with
+      the earliest eta. A smaller or other-class job therefore uses capacity the
+      blocked one cannot use yet, without starving it.
+
+** MRP11: The interactive gate: proceed, wait or exit (OD-25)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP10
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] When no account passes admission, an interactive launch is never
+      refused: the launcher shows the gate (proceed on the least-harmful account
+      with a warning, wait until the eta, or exit). The operator's own choice to
+      exit is not a refusal for MAS-AREQ4. A named account is never refused.
+    - [ ] With no terminal (an ACP client, the daemon) the same choice is asked
+      through the client or a daemon notification, and the launch proceeds with
+      the warning only after a timeout.
+    - [ ] The proxy answers =409 remote_proxy_admission_deferred= only to a
+      non-interactive opening of a device that advertises it; the entitlement
+      listing goes only to an =entitlement_aware= device (MRP5).
+    - [ ] The reset offer of SEL-T-456: an interactive launch that could use a
+      claim gets an offer at once, never waits on one, never claims silently.
+
+*** Verification
+    - test_name: test_interactive_gate_never_refuses
+      file: crates/ah-cli/tests/interactive_gate.rs
+      description: SEL-T-110 as amended by OD-25 and SEL-T-112, SEL-T-456: proceed, wait and exit at a terminal; the ACP and daemon variants ask through the client and time out into proceed-with-warning; a named account never refused; exit counted as the operator's choice; the proxy answers 409 only to non-interactive devices.
+      status: pending
+      allowed_mocks: a scripted terminal and a fake ACP client; the real launcher and admission entry point
+      falsifying_mutation: MUT-86 (an interactive launch waits for a claim or claims silently) and a variant that refuses an interactive launch turn it red.
+      vacuity_guard: the fixture has no passing account, so the gate is shown.
+
+** MRP12: Banked reset credits as supply, read only (E25, OD-28, OD-33, OD-35)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP0 MRP3 MRP8
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The count of banked resets read passively for Codex ChatGPT logins only
+      (=[credentials.reset-credits] read = "passive"=), from the usage body, and from the list
+      endpoint once probe P4 confirms it spends no quota and exposes expiry (OD-33).
+    - [ ] Supply is counted conservatively: the minimum of the count and the usable
+      credits, per-credit expiry, forfeit, count-only, at the expected value of
+      the stopping rule (OD-28); fresh 6 h and last-known 18 h with =as_of=, a
+      =last_known= or unknown count is not supply; no candidate before a
+      completed claim; no =credits_only= model made supply by a claim (OD-31).
+    - [ ] Claude, Gemini, xAI, agy and an API-key Codex account have supply 0 and
+      cannot claim (OD-35); Claude is policy-defined and advisory only.
+    - [ ] =ah credentials resets= lists banked resets with expiries and as-of time;
+      =ah credentials status= shows "N banked resets (next expires in D, as of M)".
+
+*** Verification
+    - test_name: test_reset_supply_count_staleness_and_scope
+      file: crates/ah-capacity-planner/tests/reset_supply.rs
+      description: SEL-T-442, SEL-T-443, SEL-T-444, SEL-T-457 and SEL-P-S29: the minimum rule, per-credit expiry, staleness boundaries exact, as_of not read_at, never a candidate before a completed claim, provider scope.
+      status: pending
+      allowed_mocks: none (pure functions over recorded usage bodies)
+      falsifying_mutation: MUT-80 (a last_known count as supply, or age from read_at), MUT-81 (count instead of the minimum), MUT-82 (a candidate before the claim completes) turn it red.
+    - test_name: test_passive_read_paths_never_consume
+      file: crates/ah-account-limits/tests/passive_reset_reads.rs
+      description: SEL-T-440 and S25: no read path calls consume or sends the reserve header.
+      status: pending
+      allowed_mocks: the O12 request log
+      falsifying_mutation: MUT-70 (a collector claims when the count is positive) turns it red.
+
+** MRP13: The claim decision, execution and the supervised first claim (E26, E27, OD-29, OD-32, OD-34)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP12
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The claim decision rule: claim iff the value V is at least theta (0.25,
+      raised by the stopping rule while later windows remain, 0.10 at the expiry
+      deadline), gates C0 to C6 in order with one =skip_reason= each, the what-if
+      plan and the perturbation check, expiry guard 2 h, =min-interval= 24 h,
+      =max-per-day= 2 per organization. The advise decision equals the enforce
+      decision minus the call (SEL-T-455).
+    - [ ] Execution by the claim owner (the planner owner, the hub) only: one
+      =redeem_request_id= per logical claim, persisted before the send, retries and
+      restarts reuse it, an unknown outcome is reconciled by a read and freezes
+      the account until cleared, each provider answer code handled; the
+      reserve header is not sent by default.
+    - [ ] The mode ladder (OD-32): =claim= is =advise= until the supervised first
+      claim has been recorded, then =enforce= per account with =auto-claim= (true
+      by default for Codex ChatGPT logins, false per account opts out). The
+      operator's own =ah credentials resets claim ACCOUNT [--credit REF] [--dry-run] [--yes]=
+      always works. The supervised claim is performed by the operator, confirmed by
+      name, and its schedule effect (whether the next weekly reset moves to the claim
+      time plus 7 days) is recorded; the calendar recompute handles the three
+      shifts and distinguishes an own claim from a mass reset.
+    - [ ] "Consume more while credits exist": when a credit is held and unclaimed,
+      the planner's discretionary surplus rises accordingly (the operator's rule),
+      so the boost and the load order draw the account down faster; recorded as
+      experiment X13.
+
+*** Verification
+    - test_name: test_claim_decision_table_and_what_if
+      file: crates/ah-capacity-planner/tests/reset_claim.rs
+      description: SEL-T-441, SEL-T-445, SEL-T-446, SEL-T-453, SEL-T-455 and SEL-P-S26, S30: the actor and mode table over all combinations, gates C0..C6, boundary comparisons exact, negative delta with a reachability gain, perturbation, rate limits exact, advise equal to enforce.
+      status: pending
+      allowed_mocks: none (pure functions)
+      falsifying_mutation: MUT-71, MUT-83, MUT-84, MUT-85, MUT-87 turn it red.
+    - test_name: test_claim_idempotent_unknown_outcome_and_single_owner
+      file: crates/ah-capacity-planner/tests/reset_claim_exec.rs
+      description: SEL-T-447, SEL-T-448, SEL-T-449, SEL-T-450, SEL-T-451, SEL-T-452, SEL-T-454 and SEL-T-458: one id per logical claim across retries and restarts, the id persisted before the send, unknown-outcome reconciliation, answer codes, two sites racing, calendar recompute, a pre-claim reading inert, audit fields and the canary, local and proxy parity.
+      status: pending
+      allowed_mocks: a fixture provider for the consume call; never the real endpoint in CI
+      falsifying_mutation: MUT-72, MUT-73, MUT-74, MUT-75, MUT-76, MUT-77, MUT-78, MUT-79, MUT-88 turn it red.
+
+** MRP14: Observability, the status surfaces and the capacity-balance advisor stage 1 (MAS-AREQ5)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP5 MRP8 MRP11 MRP13 MRP16
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] =ah credentials status= and the WebUI report, per scarce model, whether
+      access is protected or infeasible with the shortfall (MAS-AREQ1); the
+      reason each binding was chosen and its admission outcome; the interactive
+      gate and queue state; banked resets; entitlement; the metrics named in each
+      requirement's Observation (model-outage count, 5-hour limit events by
+      cause, wasted-quota fraction, time-to-deplete, exclusions by reason),
+      validated against =sel.metric.v1=. The display belongs to the account-limits
+      campaign; this milestone supplies the data contract and the CLI rows.
+    - [ ] The capacity-balance advisor, stage 1 (diagnosis only; stage 2, the
+      recommendation, is out of scope): too many or too few accounts given CPU,
+      RAM and the backlog, with a deadband and no recommendation under three days
+      of data (SEL-T-801..808).
+
+*** Verification
+    - test_name: test_advisor_diagnosis_deadband_and_insufficient_data
+      file: crates/ah-capacity-planner/tests/advisor.rs
+      description: SEL-T-801, SEL-T-803, SEL-T-804, SEL-T-805, SEL-T-806: W15 and the table, no flip inside the deadband, no recommendation under 3 days, lowest cost per unit, a remove-account lever refused when it would leave a pool infeasible.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-40 (the advisor's diagnosis thresholds inverted) turns it red.
+    - test_name: test_status_surface_rows_and_metric_records
+      file: crates/ah-cli/tests/credentials_status_mas.rs
+      description: SEL-T-605 and SEL-T-906: every decision has a reason variant; audit events carry ids only; the status rows and the metric records validate.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: a decision path with no reason variant turns it red.
+
+** MRP16: Account standing and its reason (MAS-AREQ8, MAS-INV30)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP2
+   :external_prereqs: ASC2 ASC3
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The automatic sources of the standing record: the provider's usage body, a 403
+      fault whose body says suspended, billing or subscription (today =classify_upstream_fault=
+      folds it into the 401 episode and drops the words) and the second-channel check each call
+      the record's library API =set_standing=, =clear_standing=, =standing_of= (ASC2:
+      =AccountStanding= with state, detail, since, source and actor, stored beside the registry
+      entry, in the vault object and in the hub's database, MAS-INV29). The operator source is
+      =ah accounts disable|enable= (ASC3, =specs/Account-Onboarding.md=; the earlier
+      =ah credentials standing set|clear= is dropped). This milestone does not define the record
+      or the verbs again. The record is cleared only by an active answer after =since= or by the
+      operator.
+    - [ ] A read of what each provider answers for a suspended or payment-expired account, taken
+      from the proxy's recorded faults (no live call): the status and body shape for
+      =zahary-karadjov-agent-harbor-dev=, recorded in the Notes as the fixture for the
+      automatic source. The Anthropic usage body's =disabled_reason= is under =extra_usage= and is
+      not this field.
+    - [ ] Stage 1 of the selection (the library, the proxy site and the local launcher) excludes
+      a non-active standing with the reason in =selection_reason=; no =limited_until=, no reset
+      time, no expiry boost; the load fallback never binds it.
+    - [ ] =ah credentials status|list= and the REST picker (=disabled.reason= gains =standing=)
+      show state, reason and since; the exporter gains
+      =ah_llm_proxy_account_standing{agent,account,state}=; one alert-free status line per
+      non-active account.
+    - [ ] The Loss-Metrics unspent-limits-loss computation and the expiry boost skip a non-active
+      account (SEL-T-921); the two campaigns share the one standing read.
+
+*** Verification
+    - test_name: test_standing_recorded_from_each_source_and_cleared_only_by_active
+      file: crates/ah-credentials/tests/account_standing.rs
+      description: SEL-T-917 and SEL-T-920: a suspended or billing 403, a usage body naming a disabled account, a confirmed second-channel check and the operator command each record state, reason, detail, since and source; a lone 401, a successful call to another endpoint and a restart do not clear it; an active answer after since does.
+      status: pending
+      allowed_mocks: none (recorded faults and bodies as fixtures)
+      falsifying_mutation: MUT-100 (the billing 403 read as a 401) and MUT-103 (cleared by another endpoint or a restart) turn it red.
+    - test_name: test_standing_is_a_hard_exclusion_and_never_a_limit
+      file: crates/llm-api-proxy/tests/remote_account_standing.rs
+      description: SEL-T-918 and SEL-T-919: a non-active account is never bound by scored selection, the load fallback or the local launcher, has no reset time or boost, and the fleet view, picker and exporter show its standing and never "available".
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-101 (it stays a candidate) and MUT-102 (it shows a reset time or available) turn it red.
+    - test_name: test_standing_account_adds_no_unspent_loss
+      file: crates/ah-credentials/tests/account_standing.rs
+      description: SEL-T-921: a non-active account contributes no unspent limits loss and no at-risk quota.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-104 turns it red.
+
+*** Notes
+    - Executor suggestion: one fresh session on a bare Linux host not running a heavy Rust
+      build (=nixos-ci-bare-003= or =-001= once the loss-metrics drivers are done), builds capped at
+      4 jobs, no more than one heavy build per host.
+    - Evidence for the requirement is in
+      =issues/2026-11-15-account-standing-has-no-recorded-reason.org=; the evidence account is
+      =zahary-karadjov-agent-harbor-dev= (the operator corrected the name 2026-11-15).
+
+** MRP15: Land, pin, apply and compare on the fleet (the manager's)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP14
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Everything landed on =agents=; the dotfiles =agent-harbor= pin bumped and
+      applied, beefiest hosts first (=m4=, =home-pc=) for the clients through the
+      dotfiles. The hub (=ah-fleet-hub= on macbook-2012) is an infra system unit,
+      and the remote LLM proxy moves to infra too (operator, 2026-11-11 and
+      2026-11-15), so their deploy steps go through the infra repository's deploy
+      agent and its pin, not through a dotfiles =home-switch=; the dotfiles
+      proxy settings (=[credentials.selection]=, the default-accounts table) are
+      carried into infra's service before the cutover. No operator approval for
+      landing and applying (the operator, 2026-11-14), but every mechanism that is not yet enforcing by design (Codex
+      entitlement, claims before the first supervised one) is reported as such.
+    - [ ] After one weekly cycle, the measures of MAS-AREQ1..6 are compared with the
+      recorded baseline and the result is written here.
+    - [ ] The hub-redundancy follow-on file (MRP9's implementation) is written and
+      shown to the operator before it is pushed.
+
+*** Verification
+    - test_name: spec review
+      file: specs/Credentials-Management.md
+      description: The operator reads the measured outcomes and confirms or changes the numbers.
+      status: pending
+      allowed_mocks: none
+
+* Decisions
+
+  Decided by the operator on 2026-11-15:
+  - The hub invariant replaces the leader-follower or active-active question (MRP9, MAS-INV29).
+  - The probes are planned in this file (MRP0) as Prometheus analyses with exporter prerequisites; no live provider call.
+  - The Luna knob (MRP1) goes first; it has no dependencies.
+  - Every other milestone as drafted.
+
+  Still open, answered when the milestone needs it:
+  1. The first claim (MRP0 item c, then MRP13): which Codex account, and when; the operator makes it by hand, after the Codex series carry real data.
+  2. P8 (cache affinity, spends model requests) stays not approved.
+
+* References
+  - [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
+  - [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]]

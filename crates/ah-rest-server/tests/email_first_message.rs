@@ -1210,6 +1210,7 @@ impl Harness {
             None,
             State(self.state.clone()),
             Path("workspace".to_string()),
+            person_presence::person_headers(&self.state),
             Json(CapabilityPolicyBody {
                 ceiling: vec![CeilingEntry {
                     capability: Capability::MessageNew,
@@ -1240,6 +1241,7 @@ impl Harness {
             Extension(AuthenticatedTenantPrincipal::default()),
             None,
             State(self.state.clone()),
+            person_presence::person_headers(&self.state),
             Json(CreateCapabilityGrants {
                 session_id: self.session.clone(),
                 profile: None,

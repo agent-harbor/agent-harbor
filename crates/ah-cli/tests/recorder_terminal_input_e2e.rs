@@ -13,7 +13,7 @@
 //! `milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org`).
 //! Esc is the agent's on every press while the agent runs; the recorder
 //! closes on the leader followed by `keys:close-session-to-dashboard`
-//! (`Ctrl+^ F10`) instead (`specs/ah-agent-record.md` § "Keys in the live
+//! (`Ctrl+6 F10`) instead (`specs/ah-agent-record.md` § "Keys in the live
 //! recorder" and §6.0.5).
 //!
 //! The launch runs in a real pseudo-terminal: a pane of a private tmux server
@@ -441,8 +441,9 @@ const HOST_HOME: &[&str] = &["--home-isolation", "host"];
 /// `keys:ah-leader`'s default, as a tmux key name: `C-^` sends 0x1E
 /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
 const LEADER: &str = "C-^";
-/// The native status row's leader caption (LRK-AREQ5).
-const LEADER_CAPTION: &str = "Ctrl+^ to execute AH commands";
+/// The native status row's leader caption (LRK-AREQ5). tmux sets
+/// `TERM_PROGRAM` to `tmux`, so the caption names the plain form (LRK-AREQ2).
+const LEADER_CAPTION: &str = "Ctrl+6 to execute AH commands";
 
 /// A stand-in agent: enables bracketed paste, puts its terminal in raw mode
 /// and appends every byte it reads, as two hex digits, to `$UXFIX_BYTES`.
@@ -1930,13 +1931,11 @@ fn recorder_leader_palette_switches_views_and_bare_f4_is_the_agents() {
         &mut log,
         "leader ? opens the palette",
         &[LEADER, "?"],
-        |screen| screen.contains("Ctrl+^ F4"),
+        |screen| screen.contains("Ctrl+6 t"),
     );
     tmux.type_text("activity");
     tmux.wait_for(&mut log, "the palette narrows to the toggle", |screen| {
-        screen.contains("activity")
-            && screen.contains("Ctrl+^ F4")
-            && !screen.contains("Ctrl+^ F10")
+        screen.contains("activity") && screen.contains("Ctrl+6 t") && !screen.contains("Ctrl+6 F10")
     });
     tmux.keys(&["Enter"]);
     tmux.wait_for(&mut log, "Enter runs the toggle", |screen| {

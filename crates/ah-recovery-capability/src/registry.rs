@@ -98,6 +98,30 @@ fn version_entry(
     entry
 }
 
+/// What the native resume history matrix proves of a native-id entry it
+/// supports, as the entry's source: no AHR import exists for the agent, so
+/// the cell resumes a session the real agent itself created.
+const NATIVE_ID_RESUME_MATRIX_SOURCE: &str = "tests/e2e-tests/acp-client-runs-scenario \
+     resume_from_ahr_matrix.rs test_session_supervision_native_resume_history_matrix, \
+     native-id cell (the real binary resumes, through this recipe, the exact recorded id of a \
+     session it created against the mocked LLM, beside a decoy session; the first resumed \
+     request carries the prior turn)";
+
+/// A native entry for exactly the dev-shell `version` of an agent Agent
+/// Harbor writes no session for ([`Registry::native_id_resume_software`]):
+/// [`version_entry`] with the native-id cell as its source instead of the
+/// AHR-import one.
+fn native_id_version_entry(
+    entry: RecoveryCapability,
+    version: &str,
+    disposition: TestDisposition,
+) -> RecoveryCapability {
+    let mut entry = version_entry(entry, version, disposition);
+    entry.sources.pop();
+    entry.sources.push(s(NATIVE_ID_RESUME_MATRIX_SOURCE));
+    entry
+}
+
 /// Why no entry declares platforms yet.
 const NO_PLATFORM_EVIDENCE: &str = "no platform-scoped recovery evidence has been recorded";
 
@@ -171,6 +195,43 @@ pub enum Refusal {
     /// `refused:<refusal>`), so the launch was never promised supervision
     /// and recovery does not promise it afterwards (SS-7, SS-8).
     SelectionRefusedAtAdmission { selection: String },
+    /// The entry is no remote or attach-only strategy (SS-9: an Amp server
+    /// thread, an ACP adapter, a GUI or a cloud entry), so the remote
+    /// recovery decision does not apply to it.
+    NotRemoteStrategy { key: String },
+    /// The recorded identity is of another kind than the entry's durable
+    /// identity, so it cannot name the entry's remote thread, session or job.
+    RemoteIdentityKindMismatch {
+        key: String,
+        expected: IdentityKind,
+        recorded: IdentityKind,
+    },
+    /// The authoritative remote state has no thread, session or job with the
+    /// recorded identity. Nothing is created in its place (SS-9).
+    RemoteIdentityNotFound { key: String, id: String },
+    /// The recorded thread, session or job is terminal at the provider, so
+    /// there is nothing to attach to or continue.
+    RemoteStateTerminal { key: String, id: String },
+    /// The authoritative remote state does not name exactly the recorded
+    /// identity: several candidates match, or the provider reports another
+    /// id than the recorded one.
+    RemoteStateAmbiguous {
+        key: String,
+        id: String,
+        detail: String,
+    },
+    /// The provider cannot report the state of the recorded identity.
+    RemoteQueryUnsupported { key: String, reason: String },
+    /// The query of the authoritative remote state failed.
+    RemoteQueryFailed { key: String, reason: String },
+    /// The recorded thread or session awaits input, but the entry is not
+    /// `Supported` for continuing it (or is attach-only), so recovery does
+    /// not continue it.
+    RemoteContinuationUnsupported {
+        key: String,
+        id: String,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -233,6 +294,39 @@ impl std::fmt::Display for Refusal {
                 f,
                 "the launch recorded its capability selection as {selection:?}, so it was never \
                  promised supervision"
+            ),
+            Self::NotRemoteStrategy { key } => {
+                write!(f, "{key} is no remote or attach-only recovery strategy")
+            }
+            Self::RemoteIdentityKindMismatch {
+                key,
+                expected,
+                recorded,
+            } => write!(
+                f,
+                "the recorded identity is a {recorded:?}, but {key} is identified by a {expected:?}"
+            ),
+            Self::RemoteIdentityNotFound { key, id } => write!(
+                f,
+                "the provider of {key} has no {id:?}; recovery creates nothing in its place"
+            ),
+            Self::RemoteStateTerminal { key, id } => {
+                write!(f, "{id:?} of {key} is terminal at the provider")
+            }
+            Self::RemoteStateAmbiguous { key, id, detail } => write!(
+                f,
+                "the remote state of {key} does not name exactly {id:?}: {detail}"
+            ),
+            Self::RemoteQueryUnsupported { key, reason } => write!(
+                f,
+                "the provider of {key} cannot report the recorded state: {reason}"
+            ),
+            Self::RemoteQueryFailed { key, reason } => {
+                write!(f, "the remote state query of {key} failed: {reason}")
+            }
+            Self::RemoteContinuationUnsupported { key, id, reason } => write!(
+                f,
+                "{id:?} of {key} awaits input, but recovery does not continue it: {reason}"
             ),
         }
     }
@@ -572,6 +666,30 @@ impl Registry {
             .collect()
     }
 
+    /// The software whose own sessions are resumed by their recorded native
+    /// id, with no session Agent Harbor writes: the native CLI resumes by a
+    /// launch recipe ([`Self::native_resume`]), Agent Harbor has no session
+    /// writer for it (no AHR import, so [`Self::seeded_resume`] refuses it),
+    /// and the session's state is not held only by the vendor's server (a
+    /// remote thread is queried first, `specs/Agent-Session-Supervision.md`
+    /// SS-9). In `AgentSoftware::all()` order: the native-id cells of the
+    /// native resume history matrix, each of which proves the resume of a
+    /// session the agent itself created.
+    pub fn native_id_resume_software(&self) -> Vec<AgentSoftware> {
+        AgentSoftware::all()
+            .iter()
+            .copied()
+            .filter(|software| {
+                self.native_resume(*software).is_ok_and(|resume| {
+                    resume.capability.is_some_and(|capability| {
+                        capability.ahr_import.is_none()
+                            && capability.state_authority != StateAuthority::Remote
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Decide a supervised launch for a selection: only a `Supported` entry
     /// is admitted; otherwise the entry's incompatibility policy either
     /// refuses or offers explicit best-effort.
@@ -704,16 +822,30 @@ fn select_among<'a>(
             digest: executable_digest.clone(),
         });
     }
-    let version =
-        parse_agent_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
-            output: version_output.clone(),
-        })?;
+    let version = probe_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
+        output: version_output.clone(),
+    })?;
     let capability = entry_in_range(&probed, &version)?;
     Ok(Selection {
         capability,
         version,
         executable_digest: executable_digest.clone(),
         revision_id: capability.revision_id(),
+    })
+}
+
+/// The version a probe's output reports: `parse_agent_version` of the
+/// output, or, when it reads none, of the output with one full stop that
+/// ends a token removed. A version can end a sentence: GitHub Copilot CLI
+/// 1.0.40 answers `--version` with `GitHub Copilot CLI 1.0.40.`. Only one
+/// stop is removed, so `1.0.40..` and `1.0.` stay unreadable.
+fn probe_version(output: &str) -> Option<semver::Version> {
+    parse_agent_version(output).or_else(|| {
+        let stripped: Vec<&str> = output
+            .split_whitespace()
+            .map(|token| token.strip_suffix('.').unwrap_or(token))
+            .collect();
+        parse_agent_version(&stripped.join(" "))
     })
 }
 
@@ -980,6 +1112,7 @@ fn build_entries() -> Vec<RecoveryCapability> {
         acp_entry(AgentSoftware::Codex, "codex-acp"),
         codex_app_server(),
         copilot_native(),
+        copilot_native_1_0_40(),
         gemini_native(),
         gemini_native_0_40_1(),
         opencode_native(),
@@ -988,6 +1121,7 @@ fn build_entries() -> Vec<RecoveryCapability> {
         qwen_native(),
         qwen_native_0_23_4(),
         cursor_cli_native(),
+        cursor_cli_native_2026_9_28(),
         gui_entry(
             AgentSoftware::Cursor,
             "specs/3rd-Party-Agents/Cursor.md (GUI; no resume operation stated)",
@@ -996,10 +1130,13 @@ fn build_entries() -> Vec<RecoveryCapability> {
         goose_native_1_50_1(),
         acp_entry(AgentSoftware::Goose, "goose acp"),
         grok_native(),
+        grok_native_0_2_82(),
         acp_entry(AgentSoftware::Grok, "grok agent stdio"),
         amp_native(),
         muse_native(),
+        muse_native_1_4_14(),
         antigravity_cli_native(),
+        antigravity_cli_native_1_2_3(),
         gui_entry(
             AgentSoftware::Antigravity,
             "specs/3rd-Party-Agents/AntiGravity.md § Session continuation (GUI conversations \
@@ -1308,6 +1445,19 @@ fn copilot_native() -> RecoveryCapability {
     entry
 }
 
+/// Copilot CLI 1.0.40, the dev shell's: native-id resume only (operator
+/// decision 2026-11-15, `specs/Agent-Session-Supervision.md` SS-9). The
+/// classification's recipe, `copilot --resume <id>`, measured on 1.0.40 and
+/// proven by the native-id cell of the native resume history matrix
+/// (2026-11-15).
+fn copilot_native_1_0_40() -> RecoveryCapability {
+    native_id_version_entry(
+        copilot_native(),
+        "1.0.40",
+        supported_by_native_resume_history_matrix(),
+    )
+}
+
 fn gemini_native() -> RecoveryCapability {
     let software = AgentSoftware::Gemini;
     let mut entry = base(
@@ -1566,6 +1716,24 @@ fn cursor_cli_native() -> RecoveryCapability {
     entry
 }
 
+/// Cursor Agent CLI 2026.09.28 (`2026.09.28-64d2043`, read as 2026.9.28),
+/// the dev shell's: native-id resume only (operator decision 2026-11-15,
+/// SS-9). The classification's recipe, `cursor-agent --resume <id>`, proven
+/// by the native-id cell of the native resume history matrix once the mocked
+/// Cursor endpoint serves the conversation state Cursor's protocol carries
+/// (M2 P7, 2026-11-15). r1 (M2 P6) was the same entry, `Unproven` until the
+/// cell passed; a launch that probed 2026.9.28 recorded it, so r1 migrates
+/// to r2 by an explicit pair.
+fn cursor_cli_native_2026_9_28() -> RecoveryCapability {
+    let mut entry = native_id_version_entry(
+        cursor_cli_native(),
+        "2026.9.28",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.revision = 2;
+    entry
+}
+
 fn goose_native() -> RecoveryCapability {
     let software = AgentSoftware::Goose;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
@@ -1695,10 +1863,15 @@ fn grok_native() -> RecoveryCapability {
         tested_versions: declared("1.0.70 (lab)"),
     };
     entry.probe = version_probe("grok");
-    // ah-agents ahr_import.rs offers it only with the `grok-build` feature.
+    // `set_ahr_import` below made r1 into r2 (2026-11-13, M2 P3). M2 P7
+    // (2026-11-15) made the import `native`: it installs the session in
+    // `$GROK_HOME` (operator decision, provisional; §7.3), so the entry
+    // starts at 2 and is r3. ah-agents ahr_import.rs offers the import only
+    // with the `grok-build` feature.
+    entry.revision = 2;
     set_ahr_import(
         &mut entry,
-        AhrImportMode::StructuredContext,
+        AhrImportMode::Native,
         declared(
             "compacts manually and automatically: /compact, with compaction_checkpoints/ (specs/3rd-Party-Agents/Grok-Build.md § Checkpointing)",
         ),
@@ -1710,6 +1883,28 @@ fn grok_native() -> RecoveryCapability {
             "specs/3rd-Party-Agents/Grok-Build.md § Session continuation, § Live-upgrade declaration",
         ),
     ];
+    entry
+}
+
+/// Grok Build 0.2.82 (`grok 0.2.82 (6d0b07d2de)`), the dev shell's: the
+/// classification's identity, `--resume <id>` recipe and native AHR import,
+/// which the native resume history matrix proves on 0.2.82 (the production
+/// import installs the session in `$GROK_HOME`, and the real binary resumes
+/// it). What the lab measured on 1.0.70 only (the wake evidence and the
+/// live-upgrade re-arm and resume behaviour) is not measured on 0.2.82.
+fn grok_native_0_2_82() -> RecoveryCapability {
+    let mut entry = version_entry(
+        grok_native(),
+        "0.2.82",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 1.0.70 only; unmeasured on 0.2.82");
+    let declaration = &mut entry.live_upgrade;
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions =
+        declared("0.2.82 (native resume by test_session_supervision_native_resume_history_matrix)");
     entry
 }
 
@@ -1820,6 +2015,28 @@ fn muse_native() -> RecoveryCapability {
     entry
 }
 
+/// Muse Code 1.4.14 (`Muse Code 1.4.14 (1.4.14-R7309.1)`), the dev shell's:
+/// native-id resume only (no AHR import, §7.3). The classification's recipe,
+/// `muse … resume <id>` (the TUI, which takes the prompt from the terminal),
+/// measured on 1.4.14 and proven by the native-id cell of the native resume
+/// history matrix (2026-11-15). The agent's spec carries no live-upgrade
+/// declaration. The dev shell does not pin Muse Code, so the cell ran the
+/// host profile's binary; the entry's sources say so.
+fn muse_native_1_4_14() -> RecoveryCapability {
+    let mut entry = native_id_version_entry(
+        muse_native(),
+        "1.4.14",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.sources.push(s(
+        "binary provenance: the agent-harbor dev shell pins no Muse Code; the native-id cell \
+         ran the first `muse` on PATH, Muse Code 1.4.14 (1.4.14-R7309.1) from the host user's \
+         Nix profile (issues/2026-11-16-muse-code-is-not-in-the-dev-shell-so-the-resume-matrix-\
+         runs-whatever-muse-the-host-has.org)",
+    ));
+    entry
+}
+
 fn antigravity_cli_native() -> RecoveryCapability {
     let software = AgentSoftware::AntiGravity;
     let mut entry = base(
@@ -1895,6 +2112,34 @@ fn antigravity_cli_native() -> RecoveryCapability {
     entry
 }
 
+/// AntiGravity CLI 1.2.3 (`agy --version` prints `1.2.3`), the dev shell's:
+/// native-id resume only (agy resumes only its own `conversations/<id>.db`,
+/// so there is no AHR import, §7.3). The classification's recipe,
+/// `agy --conversation=<id>`, measured on 1.2.3 and proven by the native-id
+/// cell of the native resume history matrix (2026-11-15). What the lab
+/// measured on 1.3.5 only (the wake evidence, and the live-upgrade quit,
+/// watcher classes, re-arm, resume behaviour and quirks) is not measured on
+/// 1.2.3.
+fn antigravity_cli_native_1_2_3() -> RecoveryCapability {
+    let mut entry = native_id_version_entry(
+        antigravity_cli_native(),
+        "1.2.3",
+        supported_by_native_resume_history_matrix(),
+    );
+    entry.wake_evidence =
+        Declared::undeclared("resume_behavior is measured on 1.3.5 only; unmeasured on 1.2.3");
+    let declaration = &mut entry.live_upgrade;
+    declaration.quit = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.watcher_classes = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.rearm = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.resume_behavior = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.quirks = Declared::undeclared(NOT_MEASURED_ON_THIS_VERSION);
+    declaration.tested_versions = declared(
+        "1.2.3 (native-id resume by test_session_supervision_native_resume_history_matrix)",
+    );
+    entry
+}
+
 /// Recipes for test agents. They are not registry entries: no production
 /// lookup ([`Registry::native_resume`], [`canonical_software`]) returns them,
 /// and they carry no [`RecoveryCapability`], so they can never admit a
@@ -1937,6 +2182,67 @@ pub mod test_only {
             capability: None,
             id_format,
             recipe,
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe_version_tests {
+    use super::*;
+
+    fn probe(output: &str) -> ProbeOutcome {
+        ProbeOutcome::Succeeded {
+            version_output: output.to_string(),
+            executable_digest: format!("sha256:{}", "a".repeat(64)),
+        }
+    }
+
+    /// A version that ends a sentence is read without its full stop, and
+    /// only one stop is removed.
+    #[test]
+    fn a_sentence_final_version_is_read() {
+        assert_eq!(
+            probe_version("GitHub Copilot CLI 1.0.40.\nRun 'copilot update' to check for updates."),
+            Some(semver::Version::new(1, 0, 40))
+        );
+        assert_eq!(
+            probe_version("codex-cli 0.154.0"),
+            Some(semver::Version::new(0, 154, 0))
+        );
+        assert_eq!(probe_version("GitHub Copilot CLI 1.0.40.."), None);
+        assert_eq!(probe_version("GitHub Copilot CLI 1.0."), None);
+        assert_eq!(probe_version("1.0"), None);
+    }
+
+    /// Copilot CLI 1.0.40's real `--version` banner selects its entry; a
+    /// malformed one is refused as unreadable.
+    #[test]
+    fn copilot_banner_selects_its_entry() {
+        let registry = registry();
+        let selection = registry
+            .select_software(
+                AgentSoftware::Copilot,
+                Backend::NativeCli,
+                &probe("GitHub Copilot CLI 1.0.40.\nRun 'copilot update' to check for updates."),
+            )
+            .expect("the 1.0.40 banner selects");
+        assert_eq!(selection.version, semver::Version::new(1, 0, 40));
+        assert_eq!(
+            selection.capability.key.versions,
+            VersionRange::tested("1.0.40", "1.0.40")
+        );
+        for unreadable in ["GitHub Copilot CLI 1.0.40..", "GitHub Copilot CLI 1.0"] {
+            assert!(
+                matches!(
+                    registry.select_software(
+                        AgentSoftware::Copilot,
+                        Backend::NativeCli,
+                        &probe(unreadable)
+                    ),
+                    Err(Refusal::VersionUnreadable { .. })
+                ),
+                "{unreadable}"
+            );
         }
     }
 }

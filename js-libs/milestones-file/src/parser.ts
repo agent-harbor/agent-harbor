@@ -5,27 +5,38 @@
  * Parser for org-mode milestone files.
  *
  * Parses .milestones.org files into structured data following the specification
- * in specs/Milestones-Files.md.
+ * in ah-lib/specs/Milestones-Files.md.
  *
- * Org content is turned into an AST by `./org-parse.js` — the `orga` grammar
- * driven by a stack-safe, chunk-at-a-time driver, because `orga`'s own driver
- * recurses once per token and overflows on any plan past ~95 KB. See that
- * module for the full account. This file walks the resulting AST to extract our
- * milestone file structure.
+ * This module does not parse Org. The `oq` CLI does (see `./oq.js`): an
+ * `oq query` projection supplies the heading tree, drawers, list items,
+ * description-record fields, tables and paragraphs, and `oq validate` against
+ * `ah-lib/specs/milestones-file.schema.toml` — the schema `ah lint` evaluates
+ * through `oq-core` — decides whether the document is admitted at all (a
+ * `#+TITLE`, an executable milestone section, and by default the `* Document`
+ * and `* Introduction` prose sections). What stays here is Agent Harbor's
+ * domain reading of that structure: milestone IDs, statuses, wiki-root
+ * resolution, and the shape of `StatusFile`.
  *
  * The milestone-heading rule here (`MILESTONE_HEADLINE_RE`) is one half of a
  * contract; the other half is `is_milestone_id` in
  * `crates/ah-cli/src/milestone.rs`, and
  * `crates/ah-cli/tests/milestone_parser_conformance.rs` holds them together
- * over every plan in `specs/`.
+ * over every plan in `milestones/`.
  *
- * @see specs/Milestones-Files.md
- * @see https://github.com/orgapp/orgajs - orga parser documentation
+ * @see ah-lib/specs/Milestones-Files.md § "Declarative Org-Document Schema & oq"
+ * @see https://github.com/agent-harbor/oq — docs/contract.md, "Parsed document"
  */
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { parse } from './org-parse.js';
+import {
+  oqQuery,
+  oqValidate,
+  resolveAhLibAsset,
+  withTemporaryOrgFile,
+  type OqDiagnostic,
+  type OqOptions,
+} from './oq.js';
 import type {
   Deliverable,
   Milestone,
@@ -40,273 +51,216 @@ import type {
 import { StatusFileParseError } from './types.js';
 
 // =============================================================================
-// Orga AST Type Definitions
+// The oq projection
 // =============================================================================
-// These types describe the structure of nodes in orga's AST.
-// They are not exported by orga, so we define them here based on observed behavior.
+
+/** The ah-lib asset that declares the milestone-file grammar. */
+export const MILESTONES_SCHEMA_ASSET = 'specs/milestones-file.schema.toml';
+
+/** A list item as oq reports it (`items[]` in oq's parsed document). */
+interface OrgItem {
+  /** `" "`, `"X"` (either `[x]` or `[X]`), `"-"`, or null without a checkbox. */
+  checkbox: string | null;
+  indent: number;
+  line: number;
+  /** The raw first line after the bullet and checkbox. */
+  text: string;
+  /** The item's own paragraphs, markup rendered, child lists excluded. */
+  text_plain: string;
+  /** The item read as a `name: value` description record (lowercase names). */
+  fields: Record<string, string>;
+}
+
+/** A heading as projected by {@link DOCUMENT_PROJECTION}. */
+interface OrgHeading {
+  /**
+   * The heading title as written. The raw title, not oq's `title_plain`: Org
+   * emphasis rules make paths such as `GET /a/b/:id` render as italics, the
+   * Rust reader keeps raw titles too, and a wiki index row's title cell is
+   * raw text that a detail page's heading must equal.
+   */
+  title: string;
+  /** Drawer properties, keys lowercased by oq. */
+  properties: Record<string, string>;
+  /** Every list item of the heading's own body, nested items included. */
+  items: OrgItem[];
+  /** Lines of the body's own paragraphs and table rows: a list cannot span them. */
+  breaks: number[];
+  /** The heading's own tables, each a list of rows of trimmed cells. */
+  tables: string[][][];
+  /** The heading's own paragraphs (`plain`, markup rendered, layout kept). */
+  paragraphs: string[];
+  children: OrgHeading[];
+}
+
+/** The document as projected by {@link DOCUMENT_PROJECTION}. */
+interface OrgDocument {
+  /** The `#+TITLE` keywords before the first heading, joined; null without one. */
+  title: string | null;
+  children: OrgHeading[];
+}
 
 /**
- * Base interface for all orga AST nodes.
+ * The jq program that projects oq's parsed document onto {@link OrgDocument}.
+ *
+ * Only the fields this module reads are emitted: oq's full document carries
+ * byte offsets, raw content lines and a second `sections` view of the same
+ * headings, which on the largest plans multiplies the JSON several times over.
  */
-interface OrgaNode {
-  type: string;
-  children?: OrgaNode[];
-  position?: {
-    start: { line: number; column: number; offset: number };
-    end: { line: number; column: number; offset: number };
+const DOCUMENT_PROJECTION = `
+def heading: {
+  title: .title,
+  properties: .properties,
+  items: [.items[] | {checkbox, indent, line, text, text_plain, fields}],
+  breaks: ([.paragraphs[].line] + [.tables[][].line]),
+  tables: [.tables[] | map(.cells)],
+  paragraphs: [.paragraphs[].plain],
+  children: [.children[] | heading]
+};
+{title: .title, children: [.children[] | heading]}
+`;
+
+/** One parsed Org file: the projection plus the schema's verdict on it. */
+interface ParsedDocument {
+  title: string;
+  topLevelSections: OrgHeading[];
+  diagnostics: OqDiagnostic[];
+}
+
+/**
+ * Parse and validate one Org file through oq.
+ *
+ * Only the title is enforced here — every caller needs one, including the
+ * split-page readers. The section rules are the caller's to apply
+ * ({@link statusFileFromDocument}), because a detail page legitimately lacks
+ * the sections a root plan must have.
+ */
+function parseOrgFile(orgFile: string, options: ParseStatusFileOptions): ParsedDocument {
+  const oq: OqOptions = options.oqPath ? { oqPath: options.oqPath } : {};
+  const schema = options.schemaPath ?? resolveAhLibAsset(MILESTONES_SCHEMA_ASSET);
+  const { diagnostics } = oqValidate(schema, orgFile, oq);
+  rejectOn(diagnostics, 'title.missing');
+
+  const [document] = oqQuery(DOCUMENT_PROJECTION, orgFile, oq) as OrgDocument[];
+  if (!document) {
+    throw new StatusFileParseError(`oq produced no document for ${orgFile}`);
+  }
+  return {
+    title: document.title ?? '',
+    topLevelSections: document.children,
+    diagnostics,
   };
 }
 
-/**
- * Document root node produced by orga.parse().
- */
-interface OrgaDocument extends OrgaNode {
-  type: 'document';
-  properties: Record<string, string>;
-  children: OrgaNode[];
+function parseOrgText(content: string, options: ParseStatusFileOptions): ParsedDocument {
+  return withTemporaryOrgFile(content, orgFile => parseOrgFile(orgFile, options));
+}
+
+async function parseOrgPath(
+  filePath: string,
+  options: ParseStatusFileOptions,
+): Promise<ParsedDocument> {
+  // Checking first gives a missing or unreadable file the filesystem's own
+  // error (ENOENT, EACCES), as before oq was involved, instead of oq's exit-2
+  // text. A directory passes this check and is oq's exit 2, an OqError.
+  await fs.access(filePath, fs.constants.R_OK);
+  return parseOrgFile(filePath, options);
 }
 
 /**
- * Section node representing content under a headline.
+ * Throw the first error diagnostic of the given schema rule, as the schema
+ * worded it: the schema, not this module, says what is structurally missing.
  */
-interface OrgaSection extends OrgaNode {
-  type: 'section';
-  level: number;
-  properties: Record<string, string>;
-  children: OrgaNode[];
-}
-
-/**
- * Headline node containing the heading text.
- */
-interface OrgaHeadline extends OrgaNode {
-  type: 'headline';
-  level: number;
-  children: OrgaNode[];
-}
-
-/**
- * Text node containing raw text content.
- */
-interface OrgaText extends OrgaNode {
-  type: 'text';
-  value: string;
-}
-
-/**
- * List node representing an unordered or ordered list.
- */
-interface OrgaList extends OrgaNode {
-  type: 'list';
-  indent: number;
-  ordered: boolean;
-  children: OrgaNode[];
-}
-
-/**
- * List item node.
- */
-interface OrgaListItem extends OrgaNode {
-  type: 'list.item';
-  indent: number;
-  children: OrgaNode[];
-}
-
-/**
- * Checkbox marker in a list item.
- */
-interface OrgaCheckbox extends OrgaNode {
-  type: 'list.item.checkbox';
-  checked: boolean;
-}
-
-/**
- * Link path node containing the href/path of a link.
- */
-interface OrgaLinkPath extends OrgaNode {
-  type: 'link.path';
-  protocol?: string;
-  value: string;
-}
-
-/**
- * Link node containing opening, path, text, and closing.
- */
-interface OrgaLink extends OrgaNode {
-  type: 'link';
-  children: OrgaNode[];
-}
-
-/**
- * Paragraph node containing text and other inline elements.
- */
-interface OrgaParagraph extends OrgaNode {
-  type: 'paragraph';
-  children: OrgaNode[];
-}
-
-// =============================================================================
-// Type Guards
-// =============================================================================
-
-function isSection(node: OrgaNode): node is OrgaSection {
-  return node.type === 'section';
-}
-
-function isHeadline(node: OrgaNode): node is OrgaHeadline {
-  return node.type === 'headline';
-}
-
-function isText(node: OrgaNode): node is OrgaText {
-  return node.type === 'text';
-}
-
-function isList(node: OrgaNode): node is OrgaList {
-  return node.type === 'list';
-}
-
-function isListItem(node: OrgaNode): node is OrgaListItem {
-  return node.type === 'list.item';
-}
-
-function isCheckbox(node: OrgaNode): node is OrgaCheckbox {
-  return node.type === 'list.item.checkbox';
-}
-
-function isLinkPath(node: OrgaNode): node is OrgaLinkPath {
-  return node.type === 'link.path';
-}
-
-function _isLink(node: OrgaNode): node is OrgaLink {
-  return node.type === 'link';
-}
-
-function isParagraph(node: OrgaNode): node is OrgaParagraph {
-  return node.type === 'paragraph';
-}
-
-// =============================================================================
-// AST Helper Functions
-// =============================================================================
-
-/**
- * Gets the text content of a headline node.
- */
-function getHeadlineText(headline: OrgaHeadline): string {
-  const textParts: string[] = [];
-  for (const child of headline.children ?? []) {
-    if (isText(child)) {
-      textParts.push(child.value);
-    }
+function rejectOn(diagnostics: OqDiagnostic[], ruleId: string): void {
+  const diagnostic = diagnostics.find(d => d.rule_id === ruleId && d.severity === 'error');
+  if (diagnostic) {
+    throw new StatusFileParseError(
+      diagnostic.message,
+      diagnostic.line ?? undefined,
+      undefined,
+      diagnostic.rule_id,
+    );
   }
-  return textParts.join('').trim();
 }
 
-/**
- * Finds a child section with a specific headline text.
- */
+// =============================================================================
+// Projection helpers
+// =============================================================================
+
+/** Finds a heading by its title, case-insensitively by default. */
 function findSectionByHeadline(
-  sections: OrgaNode[],
+  sections: OrgHeading[],
   headlineText: string,
   caseSensitive = false,
-): OrgaSection | undefined {
-  for (const node of sections) {
-    if (isSection(node)) {
-      const headline = node.children?.find(isHeadline);
-      if (headline) {
-        const text = getHeadlineText(headline);
-        const matches = caseSensitive
-          ? text === headlineText
-          : text.toLowerCase() === headlineText.toLowerCase();
-        if (matches) {
-          return node;
-        }
-      }
+): OrgHeading | undefined {
+  return sections.find(section =>
+    caseSensitive
+      ? section.title === headlineText
+      : section.title.toLowerCase() === headlineText.toLowerCase(),
+  );
+}
+
+/**
+ * The top-level items of a heading's lists, in order.
+ *
+ * oq reports every item of the body, nested ones included, with its
+ * indentation. An item is nested when an earlier item of the same list is
+ * indented less; a list ends at a paragraph or table of the heading's own
+ * body (oq does not report a list item's own prose as a heading paragraph).
+ */
+function topLevelItems(section: OrgHeading): OrgItem[] {
+  const result: OrgItem[] = [];
+  let listIndent: number | undefined;
+  let previousLine = -1;
+  for (const item of section.items) {
+    const listBroken = section.breaks.some(line => line > previousLine && line < item.line);
+    if (listIndent === undefined || listBroken || item.indent <= listIndent) {
+      listIndent = item.indent;
+      result.push(item);
     }
+    previousLine = item.line;
   }
-  return undefined;
+  return result;
+}
+
+/** Whether an item's checkbox is checked; undefined when it has none. */
+function getCheckboxState(item: OrgItem): boolean | undefined {
+  if (item.checkbox === null) return undefined;
+  return item.checkbox === 'X';
 }
 
 /**
- * Gets all section children of a node.
+ * The text of an item: its own paragraphs with inline markup rendered (oq's
+ * `text_plain`), continuation lines kept as written.
  */
-function getSectionChildren(node: OrgaNode): OrgaSection[] {
-  return (node.children ?? []).filter(isSection);
+function getListItemText(item: OrgItem): string {
+  return item.text_plain.trim();
 }
 
 /**
- * Finds all lists in a node's children (non-recursive, just immediate content).
+ * The prose of a section (Introduction, Implementation Details): one line per
+ * paragraph, a paragraph's physical lines joined with single spaces.
  */
-function findLists(node: OrgaNode): OrgaList[] {
-  const lists: OrgaList[] = [];
-  for (const child of node.children ?? []) {
-    if (isList(child)) {
-      lists.push(child);
-    }
-  }
-  return lists;
-}
-
-/**
- * Extracts all text content from a node recursively.
- */
-function extractTextContent(node: OrgaNode): string {
-  if (isText(node)) {
-    return node.value;
-  }
-  if (!node.children) {
-    return '';
-  }
-  return node.children
-    .map(child => extractTextContent(child))
-    .join('')
+function extractParagraphContent(section: OrgHeading): string {
+  return section.paragraphs
+    .map(paragraph =>
+      paragraph
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => line.length > 0)
+        .join(' '),
+    )
+    .join('\n')
     .trim();
 }
 
-/**
- * Extracts text content from list item (excluding checkbox marker).
- */
-function getListItemText(item: OrgaListItem): string {
-  const textParts: string[] = [];
-  for (const child of item.children ?? []) {
-    if (isText(child)) {
-      textParts.push(child.value);
-    } else if (child.type === 'newline') {
-      // Include newlines for multi-line content
-      textParts.push('\n');
-    }
-  }
-  return textParts.join('').trim();
+/** Every table of a heading's body and of its descendants, in document order. */
+function sectionTables(section: OrgHeading): string[][][] {
+  return [...section.tables, ...section.children.flatMap(sectionTables)];
 }
 
 /**
- * Checks if a list item has a checkbox and returns its state.
- * Returns undefined if no checkbox is present.
- */
-function getCheckboxState(item: OrgaListItem): boolean | undefined {
-  for (const child of item.children ?? []) {
-    if (isCheckbox(child)) {
-      return child.checked;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Extracts all paragraph content from a section (for implementation details, etc.).
- */
-function extractParagraphContent(section: OrgaSection): string {
-  const paragraphTexts: string[] = [];
-  for (const child of section.children ?? []) {
-    if (isParagraph(child)) {
-      paragraphTexts.push(extractTextContent(child));
-    }
-  }
-  return paragraphTexts.join('\n').trim();
-}
-
-/**
- * Extracts org-mode links from a text value.
+ * Extracts org-mode link targets from a text value.
  * Handles links like [[file:path][name]] or [[path]].
  */
 function parseOrgLinks(text: string): string[] {
@@ -323,6 +277,10 @@ function parseOrgLinks(text: string): string[] {
 
   return links;
 }
+
+// =============================================================================
+// Domain reading
+// =============================================================================
 
 const MILESTONE_HEADLINE_RE = /^((?:[A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*):\s*(.+)$/;
 
@@ -349,55 +307,6 @@ function asMilestoneComplexity(complexity: string | undefined): MilestoneComplex
     default:
       return undefined;
   }
-}
-
-function sectionRawContent(content: string, section: OrgaSection): string {
-  const startLine = section.position?.start.line;
-  const endLine = section.position?.end.line;
-  if (typeof startLine === 'number' && typeof endLine === 'number') {
-    return content
-      .split(/\r?\n/)
-      .slice(startLine - 1, endLine)
-      .join('\n');
-  }
-
-  const start = section.position?.start.offset;
-  const end = section.position?.end.offset;
-  if (typeof start !== 'number' || typeof end !== 'number') {
-    return '';
-  }
-  return content.slice(start, end);
-}
-
-function parseOrgTables(rawSection: string): string[][][] {
-  const tables: string[][][] = [];
-  let current: string[][] = [];
-
-  for (const line of rawSection.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) {
-      if (current.length > 0) {
-        tables.push(current);
-        current = [];
-      }
-      continue;
-    }
-
-    if (/^\|[-+|\s]+\|$/.test(trimmed)) continue;
-
-    current.push(
-      trimmed
-        .slice(1, -1)
-        .split('|')
-        .map(cell => cell.trim()),
-    );
-  }
-
-  if (current.length > 0) {
-    tables.push(current);
-  }
-
-  return tables;
 }
 
 function normalizeHeader(header: string): string {
@@ -468,20 +377,17 @@ function normalizedDependencyList(value: string | undefined): string[] {
 }
 
 function parseMilestoneStubEntries(
-  milestonesSection: OrgaSection | undefined,
+  milestonesSection: OrgHeading | undefined,
   rootPath: string,
 ): MilestoneWikiEntry[] {
   if (!milestonesSection) return [];
 
   const entries: MilestoneWikiEntry[] = [];
-  for (const milestoneSection of getSectionChildren(milestonesSection)) {
-    const headline = milestoneSection.children?.find(isHeadline);
-    if (!headline) continue;
-
-    const parsed = parseMilestoneHeading(getHeadlineText(headline));
+  for (const milestoneSection of milestonesSection.children) {
+    const parsed = parseMilestoneHeading(milestoneSection.title);
     if (!parsed) continue;
 
-    const props = milestoneSection.properties ?? {};
+    const props = milestoneSection.properties;
     const page = props['milestone_file'] ?? '';
     if (!page) continue;
 
@@ -547,43 +453,25 @@ function parseMilestoneTableEntries(
 }
 
 function parseMilestoneIndexEntries(
-  indexSection: OrgaSection | undefined,
-  content: string,
-  rootPath: string,
+  indexSection: OrgHeading | undefined,
+  rootPath: string | undefined,
 ): MilestoneWikiEntry[] {
   if (!indexSection) return [];
 
-  const tables = parseOrgTables(sectionRawContent(content, indexSection));
+  const tables = sectionTables(indexSection);
   if (tables.length === 0) return [];
 
   return parseMilestoneTableEntries(tables[0] ?? [], rootPath, '* Milestone Index', true);
 }
 
 function parseMilestoneGroupEntries(
-  groupsSection: OrgaSection | undefined,
-  content: string,
-  rootPath: string,
+  groupsSection: OrgHeading | undefined,
+  rootPath: string | undefined,
 ): MilestoneWikiEntry[] {
   if (!groupsSection) return [];
 
-  return parseOrgTables(sectionRawContent(content, groupsSection)).flatMap(rows =>
+  return sectionTables(groupsSection).flatMap(rows =>
     parseMilestoneTableEntries(rows, rootPath, '* Milestone Groups', false),
-  );
-}
-
-function parseMilestoneIndexAsStubs(indexSection: OrgaSection, content: string): Milestone[] {
-  const tables = parseOrgTables(sectionRawContent(content, indexSection));
-  if (tables.length === 0) return [];
-  return milestoneEntriesAsStubs(
-    parseMilestoneTableEntries(tables[0] ?? [], undefined, '* Milestone Index', true),
-  );
-}
-
-function parseMilestoneGroupsAsStubs(groupsSection: OrgaSection, content: string): Milestone[] {
-  return milestoneEntriesAsStubs(
-    parseOrgTables(sectionRawContent(content, groupsSection)).flatMap(rows =>
-      parseMilestoneTableEntries(rows, undefined, '* Milestone Groups', false),
-    ),
   );
 }
 
@@ -606,25 +494,6 @@ function milestoneEntriesAsStubs(entries: MilestoneWikiEntry[]): Milestone[] {
   });
 }
 
-/**
- * Extracts link paths from a node and its children recursively.
- */
-function extractLinkPaths(node: OrgaNode): string[] {
-  const paths: string[] = [];
-
-  if (isLinkPath(node)) {
-    paths.push(node.value);
-  }
-
-  if (node.children) {
-    for (const child of node.children) {
-      paths.push(...extractLinkPaths(child));
-    }
-  }
-
-  return paths;
-}
-
 // =============================================================================
 // Parser Implementation
 // =============================================================================
@@ -645,18 +514,33 @@ export interface ParseStatusFileOptions {
    * before any milestone is closed, so nothing is skipped by relaxing it here.
    *
    * The milestones themselves are still parsed strictly, and a file with no
-   * `* Milestones` section is still an error under either setting.
+   * executable milestone section is still an error under either setting.
    */
   requireProseSections?: boolean;
+
+  /**
+   * The milestone-file schema to validate against. Defaults to
+   * `specs/milestones-file.schema.toml` resolved through the ah-lib order
+   * (`AH_LIB_OVERLAY_DIR`, then `AH_LIB_DIR`, then this checkout's `ah-lib/`).
+   */
+  schemaPath?: string;
+
+  /** The `oq` executable; defaults to `AH_OQ_BIN`, then `oq` from `PATH`. */
+  oqPath?: string;
 }
 
 /**
  * Parses milestone Org content into structured data.
  *
+ * The text is written to a private temporary file for the duration of the
+ * call, because the `oq` CLI reads files only.
+ *
  * @param content - Raw content of the milestone file
  * @param options - See {@link ParseStatusFileOptions}
  * @returns Parsed milestone file structure
- * @throws StatusFileParseError if parsing fails
+ * @throws StatusFileParseError if the schema rejects the document's structure
+ *   (its `ruleId` names the schema rule) or a domain rule fails
+ * @throws OqNotFoundError if the `oq` CLI cannot be found
  *
  * @example
  * ```typescript
@@ -666,23 +550,28 @@ export interface ParseStatusFileOptions {
  * ```
  */
 export function parseStatusFile(content: string, options: ParseStatusFileOptions = {}): StatusFile {
-  return statusFileFromDocument(content, parseDocument(content), options);
+  return statusFileFromDocument(parseOrgText(content, options), options);
 }
 
 /**
  * The body of {@link parseStatusFile}, split out so a caller that already has
- * the document AST does not pay for a second parse of the same text.
+ * the parsed document does not pay for a second parse of the same file.
  *
- * That mattered once the parser started being handed real campaign files:
- * `parseStatusFileFromPath` used to call `parseDocument` twice, which on a
- * 450 KB plan is seconds of duplicated work for an identical result.
+ * Admission follows the schema's verdict, in the order the previous parser
+ * reported problems: the title (checked while parsing), then the executable
+ * milestone section (`sections.execution`), then — unless relaxed — the prose
+ * sections (`sections.required`).
  */
 function statusFileFromDocument(
-  content: string,
   parsed: ParsedDocument,
   options: ParseStatusFileOptions,
 ): StatusFile {
-  const { title, topLevelSections } = parsed;
+  const { title, topLevelSections, diagnostics } = parsed;
+  rejectOn(diagnostics, 'sections.execution');
+  if (options.requireProseSections ?? true) {
+    rejectOn(diagnostics, 'sections.required');
+  }
+
   const documentSection = findSectionByHeadline(topLevelSections, 'Document');
   const introductionSection = findSectionByHeadline(topLevelSections, 'Introduction');
   const milestoneContentSection = findSectionByHeadline(topLevelSections, 'Milestone Content');
@@ -691,20 +580,11 @@ function statusFileFromDocument(
   const milestoneGroupsSection = findSectionByHeadline(topLevelSections, 'Milestone Groups');
 
   const milestones = parseMilestonesForDocument(
-    content,
     milestonesSection,
     milestoneContentSection,
     milestoneIndexSection,
     milestoneGroupsSection,
   );
-
-  const requireProseSections = options.requireProseSections ?? true;
-  if (requireProseSections && !documentSection && !milestoneContentSection) {
-    throw new StatusFileParseError('Missing * Document section');
-  }
-  if (requireProseSections && !introductionSection && !milestoneContentSection) {
-    throw new StatusFileParseError('Missing * Introduction section');
-  }
 
   const document = documentSection
     ? parseDocumentSection(documentSection)
@@ -724,10 +604,6 @@ function statusFileFromDocument(
 
   // Find and parse optional References section
   const referencesSection = findSectionByHeadline(topLevelSections, 'References');
-  let references: string[] | undefined;
-  if (referencesSection) {
-    references = parseReferencesSection(referencesSection);
-  }
 
   const result: StatusFile = {
     title,
@@ -737,84 +613,18 @@ function statusFileFromDocument(
   };
 
   // Only add references if present (exactOptionalPropertyTypes requires this)
-  if (references !== undefined) {
-    result.references = references;
+  if (referencesSection) {
+    result.references = parseReferencesSection(referencesSection);
   }
 
   return result;
 }
 
-interface ParsedDocument {
-  ast: OrgaDocument;
-  title: string;
-  topLevelSections: OrgaSection[];
-}
-
-function parseDocument(content: string): ParsedDocument {
-  const ast = parse(sanitizeOrgForParser(content)) as OrgaDocument;
-  const title = ast.properties?.['title'] ?? '';
-  if (!title) {
-    throw new StatusFileParseError('Missing #+TITLE header', 1);
-  }
-  return {
-    ast,
-    title,
-    topLevelSections: getSectionChildren(ast),
-  };
-}
-
-function sanitizeOrgForParser(content: string): string {
-  let relevantListSectionLevel: number | undefined;
-  const preserveLineNumbers =
-    /^\*+\s+Milestone Index\s*$/m.test(content) || /^\*+\s+Milestone Groups\s*$/m.test(content);
-  const listContentSections = new Set([
-    'deliverables',
-    'verification',
-    'key source files',
-    'outstanding tasks',
-    'references',
-  ]);
-
-  return content
-    .split(/\r?\n/)
-    .map(line => {
-      const heading = line.match(/^(\*+)\s+(.+?)\s*$/);
-      if (heading) {
-        const level = heading[1]?.length ?? 0;
-        const headingText = heading[2]?.trim().toLowerCase() ?? '';
-        if (listContentSections.has(headingText)) {
-          relevantListSectionLevel = level;
-        } else if (relevantListSectionLevel !== undefined && level <= relevantListSectionLevel) {
-          relevantListSectionLevel = undefined;
-        }
-        return line;
-      }
-
-      if (isOrgTableLine(line)) {
-        return preserveLineNumbers ? '' : undefined;
-      }
-
-      if (relevantListSectionLevel === undefined && /^\s*[-+]\s+/.test(line)) {
-        return preserveLineNumbers ? '' : undefined;
-      }
-
-      return line;
-    })
-    .filter((line): line is string => line !== undefined)
-    .join('\n');
-}
-
-function isOrgTableLine(line: string): boolean {
-  const trimmed = line.trim();
-  return trimmed.startsWith('|') && trimmed.endsWith('|');
-}
-
 function parseMilestonesForDocument(
-  content: string,
-  milestonesSection: OrgaSection | undefined,
-  milestoneContentSection: OrgaSection | undefined,
-  milestoneIndexSection: OrgaSection | undefined,
-  milestoneGroupsSection: OrgaSection | undefined,
+  milestonesSection: OrgHeading | undefined,
+  milestoneContentSection: OrgHeading | undefined,
+  milestoneIndexSection: OrgHeading | undefined,
+  milestoneGroupsSection: OrgHeading | undefined,
 ): Milestone[] {
   if (milestonesSection) {
     const inlineMilestones = parseMilestonesSection(milestonesSection);
@@ -828,37 +638,33 @@ function parseMilestonesForDocument(
   }
 
   if (milestoneIndexSection) {
-    return parseMilestoneIndexAsStubs(milestoneIndexSection, content);
+    return milestoneEntriesAsStubs(parseMilestoneIndexEntries(milestoneIndexSection, undefined));
   }
 
   if (milestoneGroupsSection) {
-    return parseMilestoneGroupsAsStubs(milestoneGroupsSection, content);
+    return milestoneEntriesAsStubs(parseMilestoneGroupEntries(milestoneGroupsSection, undefined));
   }
 
   // A `* Milestones` section that is PRESENT but carries no milestones is a
   // plan with nothing to do, not a malformed file — `specs/`
   // Platform-Commercial.milestones.org is exactly that, a redirect stub whose
   // section holds prose pointing at the submodule that now owns the content.
-  // The Rust parser reads it as an empty list; refusing it here was the two
-  // parsers disagreeing about a file that ships in this repository, and the
-  // message ("Missing * Milestones section") was false besides.
+  // The Rust parser reads it as an empty list. A file with NO executable
+  // section never reaches here: the schema's `sections.execution` rule has
+  // already rejected it.
   //
   // Callers that need a NON-empty plan still get their error, from the place
   // that knows they need one: `ah implement` refuses an empty milestone list up
   // front (`crates/ah-cli/src/implement.rs`, asserted by
   // `plan_implement_e2e::plan_implement_rejects_empty_milestones`).
-  if (milestonesSection || milestoneContentSection) {
-    return [];
-  }
-
-  throw new StatusFileParseError('Missing * Milestones section');
+  return [];
 }
 
 /**
  * Parses the Document section.
  */
-function parseDocumentSection(section: OrgaSection): StatusFile['document'] {
-  const props = section.properties ?? {};
+function parseDocumentSection(section: OrgHeading): StatusFile['document'] {
+  const props = section.properties;
   return {
     nextSteps: props['next_steps'] ?? '',
     lastUpdated: props['last_updated'] ?? '',
@@ -869,44 +675,27 @@ function parseDocumentSection(section: OrgaSection): StatusFile['document'] {
 /**
  * Parses the Introduction section.
  */
-function parseIntroductionSection(section: OrgaSection): StatusFile['introduction'] {
-  const props = section.properties ?? {};
-
-  // Parse related_specs - it may be stored as raw text with links
-  const relatedSpecsRaw = props['related_specs'] ?? '';
-  const relatedSpecs = parseOrgLinks(relatedSpecsRaw);
-
-  // Extract paragraph content
-  const content = extractParagraphContent(section);
-
+function parseIntroductionSection(section: OrgHeading): StatusFile['introduction'] {
+  const props = section.properties;
   return {
     initiativeGoals: props['initiative_goals'] ?? '',
-    relatedSpecs,
-    content,
+    // related_specs is a property value holding Org links.
+    relatedSpecs: parseOrgLinks(props['related_specs'] ?? ''),
+    content: extractParagraphContent(section),
   };
 }
 
 /**
  * Parses the Milestones section.
  */
-function parseMilestonesSection(section: OrgaSection): Milestone[] {
+function parseMilestonesSection(section: OrgHeading): Milestone[] {
   const milestones: Milestone[] = [];
-  const milestoneSections = getSectionChildren(section);
 
-  for (const milestoneSection of milestoneSections) {
-    const headline = milestoneSection.children?.find(isHeadline);
-    if (!headline) continue;
-
-    const headlineText = getHeadlineText(headline);
-
-    const parsedHeading = parseMilestoneHeading(headlineText);
+  for (const milestoneSection of section.children) {
+    const parsedHeading = parseMilestoneHeading(milestoneSection.title);
     if (!parsedHeading) continue;
 
-    const props = milestoneSection.properties ?? {};
-    const status = asMilestoneStatus(props['status']);
-
-    // Parse milestone subsections
-    const subsections = getSectionChildren(milestoneSection);
+    const props = milestoneSection.properties;
 
     let deliverables: Deliverable[] = [];
     let verification: VerificationEntry[] = [];
@@ -914,13 +703,8 @@ function parseMilestonesSection(section: OrgaSection): Milestone[] {
     let keySourceFiles: SourceFileEntry[] = [];
     let outstandingTasks: string[] = [];
 
-    for (const subsection of subsections) {
-      const subHeadline = subsection.children?.find(isHeadline);
-      if (!subHeadline) continue;
-
-      const subsectionName = getHeadlineText(subHeadline).toLowerCase();
-
-      switch (subsectionName) {
+    for (const subsection of milestoneSection.children) {
+      switch (subsection.title.toLowerCase()) {
         case 'deliverables':
           deliverables = parseDeliverables(subsection);
           break;
@@ -943,7 +727,7 @@ function parseMilestonesSection(section: OrgaSection): Milestone[] {
     const milestone: Milestone = {
       id: parsedHeading.id,
       name: parsedHeading.name,
-      status: status as Milestone['status'],
+      status: asMilestoneStatus(props['status']),
       deliverables,
       verification,
       implementationDetails,
@@ -964,241 +748,114 @@ function parseMilestonesSection(section: OrgaSection): Milestone[] {
 }
 
 /**
- * Parses deliverables from a Deliverables subsection.
+ * Parses deliverables from a Deliverables subsection: every top-level item
+ * that carries a checkbox.
  */
-function parseDeliverables(section: OrgaSection): Deliverable[] {
-  const deliverables: Deliverable[] = [];
-  const lists = findLists(section);
-
-  for (const list of lists) {
-    for (const child of list.children ?? []) {
-      if (isListItem(child)) {
-        const checked = getCheckboxState(child);
-        // Only include items that have checkboxes
-        if (checked !== undefined) {
-          const description = getListItemText(child);
-          deliverables.push({
-            description,
-            completed: checked,
-          });
-        }
-      }
-    }
-  }
-
-  return deliverables;
-}
-
-/**
- * Creates a VerificationEntry handling the optional file field correctly
- * for exactOptionalPropertyTypes mode.
- */
-function createVerificationEntry(
-  testName: string,
-  description: string,
-  status: VerificationStatus,
-  file: string | undefined,
-  vacuityGuard?: string,
-  negativeControl?: string,
-  falsifyingMutation?: string,
-  allowedMocks?: string,
-): VerificationEntry {
-  const entry: VerificationEntry = {
-    testName,
-    description,
-    status,
-  };
-  if (file !== undefined) {
-    entry.file = file;
-  }
-  if (vacuityGuard !== undefined) {
-    entry.vacuityGuard = vacuityGuard;
-  }
-  if (negativeControl !== undefined) {
-    entry.negativeControl = negativeControl;
-  }
-  if (falsifyingMutation !== undefined) {
-    entry.falsifyingMutation = falsifyingMutation;
-  }
-  if (allowedMocks !== undefined) {
-    entry.allowedMocks = allowedMocks;
-  }
-  return entry;
+function parseDeliverables(section: OrgHeading): Deliverable[] {
+  return topLevelItems(section).flatMap(item => {
+    const completed = getCheckboxState(item);
+    return completed === undefined ? [] : [{ description: getListItemText(item), completed }];
+  });
 }
 
 /**
  * Parses verification entries from a Verification subsection.
- * The format is YAML-like with key: value pairs in list items.
+ *
+ * Each entry is a list item written as a `key: value` record; oq reads the
+ * record (`fields`, keys lowercased, continuation lines kept). An item with
+ * no `test_name` is not an entry.
  */
-function parseVerification(section: OrgaSection): VerificationEntry[] {
-  const entries: VerificationEntry[] = [];
-  const lists = findLists(section);
-
-  for (const list of lists) {
-    for (const child of list.children ?? []) {
-      if (isListItem(child)) {
-        const text = getListItemText(child);
-        const entry = parseVerificationEntry(text);
-        if (entry) {
-          entries.push(entry);
-        }
-      }
-    }
-  }
-
-  return entries;
+function parseVerification(section: OrgHeading): VerificationEntry[] {
+  return topLevelItems(section).flatMap(item => {
+    const entry = verificationEntryFromFields(item.fields);
+    return entry ? [entry] : [];
+  });
 }
 
 /**
- * Parses a single verification entry from YAML-like text.
+ * The value of the first present key among a field and its aliases, as
+ * written (markup is kept: a test name or path must stay greppable).
  */
-function parseVerificationEntry(text: string): VerificationEntry | null {
-  const lines = text.split('\n');
-
-  let testName: string | undefined;
-  let description: string | undefined;
-  let status: VerificationStatus | undefined;
-  let file: string | undefined;
-  let vacuityGuard: string | undefined;
-  let negativeControl: string | undefined;
-  let falsifyingMutation: string | undefined;
-  let allowedMocks: string | undefined;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-
-    // Skip comments
-    if (trimmed.startsWith(';;')) continue;
-
-    // Parse YAML-like key: value
-    const kvMatch = trimmed.match(/^-?\s*(\w+):\s*(.*)$/);
-    if (kvMatch) {
-      const [, key, value] = kvMatch;
-      const lowerKey = key?.toLowerCase() ?? '';
-
-      switch (lowerKey) {
-        case 'test_name':
-          testName = value?.trim();
-          break;
-        case 'description':
-          description = value?.trim();
-          break;
-        case 'status':
-          status = value?.trim() as VerificationStatus;
-          break;
-        case 'file':
-          file = value?.trim();
-          break;
-        case 'vacuity_guard':
-        case 'anti_vacuity':
-          vacuityGuard = value?.trim();
-          break;
-        case 'negative_control':
-        case 'control_arm':
-          negativeControl = value?.trim();
-          break;
-        case 'falsifying_mutation':
-        case 'mutation':
-        case 'falsifier':
-          falsifyingMutation = value?.trim();
-          break;
-        case 'allowed_mocks':
-          allowedMocks = value?.trim();
-          break;
-      }
-    }
+function field(fields: Record<string, string>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = fields[key];
+    if (value !== undefined) return value.trim();
   }
+  return undefined;
+}
 
+/**
+ * A single-valued field (`test_name`, `status`, `file`): its first line only.
+ * oq appends more-indented lines that follow a field to its value, which is
+ * right for prose fields and wrong for an identifier followed by a remark.
+ */
+function firstLine(value: string | undefined): string | undefined {
+  return value?.split(/\r?\n/)[0]?.trim();
+}
+
+/**
+ * Builds a VerificationEntry from a description record, setting optional
+ * fields only when present (exactOptionalPropertyTypes).
+ */
+function verificationEntryFromFields(fields: Record<string, string>): VerificationEntry | null {
+  const testName = firstLine(field(fields, 'test_name'));
   if (!testName) return null;
 
-  return createVerificationEntry(
+  const entry: VerificationEntry = {
     testName,
-    description ?? '',
-    status ?? 'pending',
-    file,
-    vacuityGuard,
-    negativeControl,
-    falsifyingMutation,
-    allowedMocks,
-  );
+    description: field(fields, 'description') ?? '',
+    status: (firstLine(field(fields, 'status')) ?? 'pending') as VerificationStatus,
+  };
+  const optional: Array<[keyof VerificationEntry, string | undefined]> = [
+    ['file', firstLine(field(fields, 'file'))],
+    ['vacuityGuard', field(fields, 'vacuity_guard', 'anti_vacuity')],
+    ['negativeControl', field(fields, 'negative_control', 'control_arm')],
+    ['falsifyingMutation', field(fields, 'falsifying_mutation', 'mutation', 'falsifier')],
+    ['allowedMocks', field(fields, 'allowed_mocks')],
+  ];
+  for (const [key, value] of optional) {
+    if (value !== undefined) (entry as unknown as Record<string, string>)[key] = value;
+  }
+  return entry;
 }
 
 /**
  * Parses key source files from a Key Source Files subsection.
  * Format: - path/to/file - Description
  */
-function parseSourceFiles(section: OrgaSection): SourceFileEntry[] {
-  const files: SourceFileEntry[] = [];
-  const lists = findLists(section);
-
-  for (const list of lists) {
-    for (const child of list.children ?? []) {
-      if (isListItem(child)) {
-        const text = getListItemText(child);
-        // Parse: path/to/file - Description
-        const fileMatch = text.match(/^([^\s-]+)\s+-\s+(.+)$/);
-        if (fileMatch) {
-          const [, path, description] = fileMatch;
-          files.push({
-            path: path?.trim() ?? '',
-            description: description?.trim() ?? '',
-          });
-        }
-      }
-    }
-  }
-
-  return files;
+function parseSourceFiles(section: OrgHeading): SourceFileEntry[] {
+  return topLevelItems(section).flatMap(item => {
+    const fileMatch = getListItemText(item).match(/^([^\s-]+)\s+-\s+(.+)$/);
+    if (!fileMatch) return [];
+    const [, filePath, description] = fileMatch;
+    return [{ path: filePath?.trim() ?? '', description: description?.trim() ?? '' }];
+  });
 }
 
 /**
  * Parses outstanding tasks from an Outstanding Tasks subsection.
  * Only unchecked checkbox items are included.
  */
-function parseOutstandingTasks(section: OrgaSection): string[] {
-  const tasks: string[] = [];
-  const lists = findLists(section);
-
-  for (const list of lists) {
-    for (const child of list.children ?? []) {
-      if (isListItem(child)) {
-        const checked = getCheckboxState(child);
-        // Only include unchecked items
-        if (checked === false) {
-          const description = getListItemText(child);
-          tasks.push(description);
-        }
-      }
-    }
-  }
-
-  return tasks;
+function parseOutstandingTasks(section: OrgHeading): string[] {
+  return topLevelItems(section)
+    .filter(item => getCheckboxState(item) === false)
+    .map(getListItemText);
 }
 
 /**
- * Parses the References section.
+ * Parses the References section: the link targets of its top-level items.
  */
-function parseReferencesSection(section: OrgaSection): string[] {
-  const refs: string[] = [];
-  const lists = findLists(section);
-
-  for (const list of lists) {
-    for (const child of list.children ?? []) {
-      if (isListItem(child)) {
-        // Extract link paths from the list item
-        const paths = extractLinkPaths(child);
-        refs.push(...paths);
-      }
-    }
-  }
-
-  return refs;
+function parseReferencesSection(section: OrgHeading): string[] {
+  return topLevelItems(section).flatMap(item => parseOrgLinks(item.text));
 }
 
 /**
  * Parses a milestone file or split milestone directory from a path.
  *
+ * The file is handed to `oq` in place; nothing is copied.
+ *
  * @param filePath - Path to the milestone file or split milestone directory
+ * @param options - See {@link ParseStatusFileOptions}
  * @returns Parsed milestone file structure
  *
  * @example
@@ -1212,12 +869,11 @@ export async function parseStatusFileFromPath(
 ): Promise<StatusFile> {
   const stat = await fs.stat(filePath);
   if (stat.isDirectory()) {
-    return parseSplitMilestoneDirectory(filePath);
+    return parseSplitMilestoneDirectory(filePath, options);
   }
 
-  const content = await fs.readFile(filePath, 'utf-8');
-  const parsed = parseDocument(content);
-  const statusFile = statusFileFromDocument(content, parsed, options);
+  const parsed = await parseOrgPath(filePath, options);
+  const statusFile = statusFileFromDocument(parsed, options);
 
   const rootPath = path.resolve(filePath);
   const { topLevelSections } = parsed;
@@ -1229,10 +885,10 @@ export async function parseStatusFileFromPath(
     stubEntries.length > 0
       ? stubEntries
       : (() => {
-          const indexEntries = parseMilestoneIndexEntries(milestoneIndexSection, content, rootPath);
+          const indexEntries = parseMilestoneIndexEntries(milestoneIndexSection, rootPath);
           return indexEntries.length > 0
             ? indexEntries
-            : parseMilestoneGroupEntries(milestoneGroupsSection, content, rootPath);
+            : parseMilestoneGroupEntries(milestoneGroupsSection, rootPath);
         })();
 
   if (wikiEntries.length === 0) {
@@ -1241,7 +897,7 @@ export async function parseStatusFileFromPath(
 
   const milestones: Milestone[] = [];
   for (const entry of wikiEntries) {
-    const milestone = await parseMilestoneDetailPage(entry);
+    const milestone = await parseMilestoneDetailPage(entry, options);
     milestones.push(milestone);
   }
 
@@ -1256,13 +912,16 @@ export async function parseStatusFileFromPath(
   };
 }
 
-async function parseSplitMilestoneDirectory(dirPath: string): Promise<StatusFile> {
+async function parseSplitMilestoneDirectory(
+  dirPath: string,
+  options: ParseStatusFileOptions,
+): Promise<StatusFile> {
   const rootPath = path.resolve(dirPath);
   const pagePaths = await collectMilestonePagePaths(rootPath);
   const entries: MilestoneWikiEntry[] = [];
 
   for (const pagePath of pagePaths) {
-    const entry = await parseSplitMilestoneDirectoryEntry(rootPath, pagePath);
+    const entry = await parseSplitMilestoneDirectoryEntry(rootPath, pagePath, options);
     if (entry) {
       entries.push(entry);
     }
@@ -1283,7 +942,7 @@ async function parseSplitMilestoneDirectory(dirPath: string): Promise<StatusFile
 
   const milestones: Milestone[] = [];
   for (const entry of entries) {
-    milestones.push(await parseMilestoneDetailPage(entry));
+    milestones.push(await parseMilestoneDetailPage(entry, options));
   }
 
   const currentMilestone =
@@ -1333,16 +992,16 @@ async function collectMilestonePagePaths(dirPath: string): Promise<string[]> {
 async function parseSplitMilestoneDirectoryEntry(
   rootPath: string,
   pagePath: string,
+  options: ParseStatusFileOptions,
 ): Promise<MilestoneWikiEntry | undefined> {
-  const content = await fs.readFile(pagePath, 'utf-8');
-  const { topLevelSections } = parseDocument(content);
+  const { topLevelSections } = await parseOrgPath(pagePath, options);
   const metadataSection =
     findSectionByHeadline(topLevelSections, 'Split Milestone Page') ??
     findSectionByHeadline(topLevelSections, 'Milestone Page') ??
     findSectionByHeadline(topLevelSections, 'Document');
 
   if (!metadataSection) return undefined;
-  const props = metadataSection.properties ?? {};
+  const props = metadataSection.properties;
   const id = props['milestone_id']?.trim();
   const orderRaw = props['milestone_order']?.trim();
   if (!id || !orderRaw) return undefined;
@@ -1390,9 +1049,11 @@ function assertUniqueWikiEntries(entries: MilestoneWikiEntry[], rootPath: string
   }
 }
 
-async function parseMilestoneDetailPage(entry: MilestoneWikiEntry): Promise<Milestone> {
-  const content = await fs.readFile(entry.pagePath, 'utf-8');
-  const { topLevelSections } = parseDocument(content);
+async function parseMilestoneDetailPage(
+  entry: MilestoneWikiEntry,
+  options: ParseStatusFileOptions,
+): Promise<Milestone> {
+  const { topLevelSections } = await parseOrgPath(entry.pagePath, options);
   const contentSection = findSectionByHeadline(topLevelSections, 'Milestone Content');
   const milestonesSection = findSectionByHeadline(topLevelSections, 'Milestones');
   const parsedMilestones = contentSection

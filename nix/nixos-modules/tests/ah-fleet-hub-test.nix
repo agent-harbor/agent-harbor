@@ -63,29 +63,15 @@ let
     "${hubState}/identity/token-signing.key"
   ];
 
-  runtimeLibrarySearchPath = lib.concatMapStringsSep ":" (path: "${path}/lib") runtimeLibraryPath;
-
-  ahPkg =
-    if ahPackage != null then
+  ahPkg = import ./ah-vm-test-package.nix {
+    inherit
+      pkgs
       ahPackage
-    else if ahBinary != null then
-      let
-        binary = builtins.path {
-          path = ahBinary;
-          name = "agent-harbor-fleet-hub-test-ah-binary";
-        };
-      in
-      pkgs.runCommand "agent-harbor-fleet-hub-test" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
-        mkdir -p "$out/bin" "$out/libexec"
-        cp ${binary} "$out/libexec/ah"
-        chmod +x "$out/libexec/ah"
-        makeWrapper "$out/libexec/ah" "$out/bin/ah" \
-          ${lib.optionalString (
-            runtimeLibraryPath != [ ]
-          ) "--prefix LD_LIBRARY_PATH : ${runtimeLibrarySearchPath}"}
-      ''
-    else
-      throw "ah-fleet-hub-test.nix requires ahBinary or ahPackage";
+      ahBinary
+      runtimeLibraryPath
+      ;
+    testName = "fleet-hub-test";
+  };
 
   documentationAddress = address: {
     networking.interfaces.eth1.ipv4.addresses = [

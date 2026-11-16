@@ -1,0 +1,51 @@
+#+TITLE: sr-stop kills the screen reader by command-line pattern, so it can kill processes it did not start
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ c1a71a72026 (=agents=); source read, not run
+  :area: crates/ah-cli/src/use_cmd/desktop/speech.rs (=SCREEN_READER_KILL_PATTERN=, =voiceover_teardown_argv=, the =sr-stop= teardown in =SpeechCaptureManager=)
+  :END:
+
+* Observed
+
+  =sr-stop= and =SpeechCaptureManager::stop= stop the platform's screen reader
+  with =pkill -f SCREEN_READER_KILL_PATTERN= (=speech.rs:307= and =:981=).
+
+  - On Linux the pattern is =orca=. =pkill -f= matches it as a substring of
+    every process's whole command line on the host, so it kills any process
+    whose arguments contain "orca": an editor with a file of that name open, a
+    log tail, a =grep orca=, or an agent session whose prompt quotes the word.
+    The doc comment on =SCREEN_READER_KILL_PATTERN= names this hazard for
+    macOS and fixed it there, but the Linux arm keeps the bare substring.
+  - On macOS the pattern is the VoiceOver binary's full path. That is far
+    narrower, but it is still a pattern kill and not a kill of a PID the
+    command identified.
+
+  The capture PID the same teardown kills (=libc::kill(pid, SIGTERM)= from the
+  pid file) is scoped correctly. Only the screen-reader kill is not.
+
+* Expected
+
+  The operator's rule for processes on the fleet hosts, product code
+  included: kill only the PIDs you started or identified, never =pkill -f= and
+  never =pkill= or =killall= by program name. It is in the operator's fleet
+  guide, "Scoped kills" (commit 5126e11, 2026-11-13). The earlier issue
+  [[file:2026-11-13-tests-kill-processes-by-command-line-pattern.org][Four tests kill processes by command-line pattern]] applied the rule to the
+  tests and is resolved. This call site is product code and was not in its
+  scope.
+
+* Suggested direction
+
+  Find the screen reader's PID by an exact match on the process's executable
+  name, not its command line. On Linux that is =pgrep -x orca= or a read of
+  =/proc/<pid>/comm=; on macOS it is the VoiceOver PID from launchd. Better
+  still, record the PID when the command starts the screen reader, then
+  signal only that PID and only if it is still the same process. Extend the
+  =kill_only_started_pids.rs= guard so it also covers =crates/ah-cli/src=.
+
+* Related
+
+  - [[file:2026-11-13-tests-kill-processes-by-command-line-pattern.org][2026-11-13-tests-kill-processes-by-command-line-pattern.org]]
+  - [[file:2026-11-14-the-macos-fskit-install-recipes-kill-processes-by-name-pattern.org][2026-11-14-the-macos-fskit-install-recipes-kill-processes-by-name-pattern.org]]

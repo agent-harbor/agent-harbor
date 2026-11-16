@@ -346,14 +346,31 @@ async fn visible_candidates(
     Ok(visible)
 }
 
-/// The route [`session_team_scope_middleware`] admits a session without a row
-/// on, for its remote proxy's usage records (LRC-AREQ1).
-const PROXY_USAGE_EVENTS_ROUTE: &str = "/sessions/:id/events";
-
 /// The route of the context breakdown, which the middleware likewise lets
 /// through for a session with no hub row that a remote proxy bound to the
 /// caller (LRC-AREQ4): the handler authorizes it itself.
 const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
+
+/// The routes [`session_team_scope_middleware`] admits a session without a row
+/// on, for its remote proxy's usage records (LRC-AREQ1): the event stream, the
+/// context breakdown, and the usage summary and its stream, which are computed
+/// from those same records (`specs/REST-Service/API.md` § Session Usage
+/// Summary).
+const PROXY_USAGE_ROUTES: [&str; 4] = [
+    "/sessions/:id/events",
+    CONTEXT_BREAKDOWN_ROUTE,
+    "/sessions/:id/usage-summary",
+    "/sessions/:id/usage-summary/stream",
+];
+
+/// Whether `matched_path` is one of [`PROXY_USAGE_ROUTES`]. A function of its
+/// own so the iterator's temporaries stay out of the middleware's future,
+/// whose frame sits on every request's stack (debug builds keep it close to a
+/// test thread's stack size).
+#[inline(never)]
+fn is_proxy_usage_route(matched_path: &str) -> bool {
+    PROXY_USAGE_ROUTES.iter().any(|route| matched_path.ends_with(route))
+}
 
 /// Marks a `GET /api/v1/sessions/{id}/events` request that
 /// [`session_team_scope_middleware`] admitted only for the remote proxy's
@@ -361,7 +378,9 @@ const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ProxyUsageOnlyStream;
 
-fn request_extensions_admit_proxy_usage_only(extensions: &axum::http::Extensions) -> bool {
+pub(crate) fn request_extensions_admit_proxy_usage_only(
+    extensions: &axum::http::Extensions,
+) -> bool {
     extensions.get::<ProxyUsageOnlyStream>().is_some()
 }
 
@@ -435,7 +454,7 @@ pub(crate) async fn session_launcher_in_org(
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a
 /// remote proxy of its organization bound `session_id`'s usage records to.
-fn usage_bound_to_caller(
+pub(crate) fn usage_bound_to_caller(
     state: &AppState,
     tenant_ctx: &TenantContext,
     extensions: &axum::http::Extensions,
@@ -592,10 +611,7 @@ pub(crate) async fn session_team_scope_middleware(
     // appearing later is not served on it. A session with a row is never
     // admitted here: its ordinary team and ownership check above decides.
     let mut req = req;
-    if !authorized
-        && (matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE)
-            || matched_path.as_str().ends_with(CONTEXT_BREAKDOWN_ROUTE))
-    {
+    if !authorized && is_proxy_usage_route(matched_path.as_str()) {
         let bound_to_caller = state
             .proxy_usage
             .owner_of(tenant_ctx.org_id().as_str(), &session_id)
@@ -15344,7 +15360,7 @@ fn session_event_to_sse_inner(
 /// the owner's own timeline sends neither and sees the unredacted stream. The
 /// M6 capability-token resolution will set this scope server-side for a grantee
 /// so it can never be downgraded by the client.
-fn viewer_scope_redacts(query: &HashMap<String, String>) -> RedactionPolicy {
+pub(crate) fn viewer_scope_redacts(query: &HashMap<String, String>) -> RedactionPolicy {
     let view_shared = query.get("view").is_some_and(|v| v.eq_ignore_ascii_case("shared"));
     let redact_secrets = query
         .get("redact")

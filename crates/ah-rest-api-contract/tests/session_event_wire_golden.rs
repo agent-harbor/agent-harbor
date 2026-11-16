@@ -683,6 +683,18 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1006,
             }),
         ),
+        (
+            "SpendWarning",
+            SessionEvent::SpendWarning(SessionSpendWarningEvent {
+                scope: b"scope".to_vec(),
+                window: b"window".to_vec(),
+                unit: b"unit".to_vec(),
+                limit: 1007,
+                spent: 1008,
+                soft_warn_percent: 80,
+                timestamp: 1009,
+            }),
+        ),
     ]
 }
 
@@ -762,6 +774,116 @@ fn this_build_writes_the_pinned_builds_bytes() {
              compatibility of the SSZ union)",
             to_hex(&written),
             to_hex(&bytes)
+        );
+    }
+}
+
+/// The variant names of `SessionEvent` in declaration order, read from the
+/// source: the union selector of a variant is its position here. Reading the
+/// source (rather than a sample) means a variant inserted in the middle is
+/// caught even before anyone has written a sample for it.
+///
+/// rustfmt puts every variant's name at four spaces of indentation and
+/// everything that continues it (the fields of a struct variant, the tuple of
+/// a long one, the closing bracket) deeper or on a bracket, so a variant is a
+/// line of four spaces then a capital letter, whether it is a one-line tuple,
+/// a unit or spans several lines. (Doc comments and attributes start with `/`
+/// and `#`.) `declared_order_agrees_with_the_samples_selectors` checks this
+/// reading against the real selectors, so a shape it missed shifts every later
+/// position and fails there.
+fn declared_variants() -> Vec<String> {
+    let source = include_str!("../src/types.rs");
+    let body = source
+        .split("pub enum SessionEvent {")
+        .nth(1)
+        .expect("the SessionEvent declaration")
+        .split("\n}\n")
+        .next()
+        .expect("the end of the enum");
+    body.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("    ")?;
+            rest.chars().next().filter(char::is_ascii_uppercase)?;
+            let name: String =
+                rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            Some(name)
+        })
+        .collect()
+}
+
+/// The variants every fleet pin up to the last one cut shipped, in union
+/// order (`fixtures/session_event_variant_order.txt`).
+fn shipped_order() -> Vec<String> {
+    include_str!("fixtures/session_event_variant_order.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
+/// The reading of the source above agrees with the selectors this build
+/// writes: for every sample, the position of its variant name in the declared
+/// order is its union selector. A variant shape the reader skips would shift
+/// everything after it and fail here.
+#[test]
+fn declared_order_agrees_with_the_samples_selectors() {
+    let declared = declared_variants();
+    for (name, event) in samples() {
+        assert_eq!(
+            declared.iter().position(|d| *d == name),
+            Some(usize::from(selector(&event))),
+            "{name}: its declared position is not the selector this build writes, so \
+             declared_variants() misreads the enum"
+        );
+    }
+}
+
+/// The golden pins the bytes of the variants it has samples for, which stop at
+/// the oldest pin it was cut from. A variant inserted after the last of those
+/// but before one a later pin shipped moves the later one's selector without
+/// touching the golden, so the order of every shipped variant is pinned in
+/// `fixtures/session_event_variant_order.txt` too, and the declaration must
+/// start with exactly that list.
+#[test]
+fn the_declaration_starts_with_the_order_every_shipped_pin_had() {
+    let declared = declared_variants();
+    for (selector, shipped) in shipped_order().iter().enumerate() {
+        assert_eq!(
+            declared.get(selector),
+            Some(shipped),
+            "selector {selector} was {shipped} in a shipped fleet pin and is now {}: a variant \
+             was inserted before it (or removed or reordered); append new variants after {} \
+             instead (specs/Session-Events.md § Wire compatibility of the SSZ union)",
+            declared.get(selector).map_or("nothing", String::as_str),
+            declared.last().expect("variants")
+        );
+    }
+}
+
+/// A variant inserted anywhere but the end of the union moves the selector of
+/// every variant after it, so a peer of the previous fleet pin decodes those
+/// events as the wrong variant (`specs/Session-Events.md` § Wire compatibility
+/// of the SSZ union, rule 1). This compares the declaration order with the
+/// selectors in the pinned build's fixture, by name, so the failure names the
+/// variant that was displaced and where it now sits. Fleet pin 22's first
+/// candidate failed the infra bump this way (`SpendWarning` declared before
+/// `DispatcherRestarted`).
+#[test]
+fn no_variant_is_declared_before_a_variant_the_pinned_build_shipped() {
+    let declared = declared_variants();
+    for (name, bytes) in golden() {
+        let pinned = usize::from(bytes[0]);
+        let now = declared
+            .iter()
+            .position(|d| *d == name)
+            .unwrap_or_else(|| panic!("{name}: shipped in the pinned build but not declared"));
+        assert_eq!(
+            now,
+            pinned,
+            "{name} has union selector {now}, the pinned build wrote {pinned}: {} now sits at \
+             {pinned}, so a variant was inserted before {name} instead of being appended after {}",
+            declared.get(pinned).map_or("nothing", String::as_str),
+            declared.last().expect("variants")
         );
     }
 }
