@@ -719,6 +719,86 @@ async fn collect_sse_frames(
     frames
 }
 
+/// `GET /sessions/{id}/conversation?format=json` under a share token holds a
+/// content-category policy, not only secret shapes: the tool output the
+/// external stream hides is hidden from the export; the owner keeps it.
+///
+/// @tag session-sharing redaction security e2e
+#[tokio::test]
+#[serial(m9_sse)]
+async fn json_export_under_a_share_token_applies_the_content_categories() {
+    const HIDDEN: &str = "CATEGORY-HIDDEN-OUTPUT";
+    let sharing = ah_config_types::sharing::SharingConfig {
+        redact_categories: ah_config_types::sharing::RedactCategories {
+            tool_output: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (base, handle, _sock, mock_control, _stub, _store) =
+        spawn_multi_tenant_server_with_sharing(sharing).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(TENANT_A);
+    let token_b = create_jwt_token(TENANT_B);
+    let (session_id, tenant_a_key) =
+        create_owned_session(&mock_control, TENANT_A, "json export redaction");
+    if let Some(mut t) = mock_control.get_tenant_mut(&tenant_a_key) {
+        t.push_event(
+            &session_id,
+            SessionEvent::tool_result(
+                "Read".to_string(),
+                HIDDEN.to_string(),
+                "tool-1".to_string(),
+                ah_rest_api_contract::SessionToolStatus::Completed,
+                Utc::now().timestamp_millis() as u64,
+            ),
+        );
+    }
+    let minted = mint(
+        &client,
+        &base,
+        &token_a,
+        &session_id,
+        json!({ "mode": "view", "scope": "anyone_with_link" }),
+    )
+    .await;
+    let token = minted["token"].as_str().expect("share token");
+
+    let owner = client
+        .get(format!(
+            "{base}/api/v1/sessions/{session_id}/conversation?format=json"
+        ))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner.status(), 200);
+    assert!(
+        owner.text().await.unwrap().contains(HIDDEN),
+        "vacuity guard: the owner sees it"
+    );
+
+    let shared = client
+        .get(format!(
+            "{base}/api/v1/sessions/{session_id}/conversation?format=json&st={token}"
+        ))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared.status(), 200);
+    let body = shared.text().await.unwrap();
+    assert!(
+        !body.contains(HIDDEN),
+        "the shared export leaked the output: {body}"
+    );
+    assert!(
+        body.contains("tool_result"),
+        "vacuity guard: the event is there: {body}"
+    );
+    handle.abort();
+}
+
 /// Redaction milestone **S4** — the operator opt-in `sharing.redact-categories`
 /// extends external-share redaction beyond secrets. With `file_paths = true` an
 /// external permalink stream must replace a `FileEdit` event's `file_path` with

@@ -698,6 +698,19 @@ impl PtyRecorder {
         // interactive session, and never over a value the caller set.
         let mut args = args.to_vec();
         let mut env_vars = config.env_vars.clone();
+        // The PTY child starts with every descriptor above stderr closed, so what
+        // the server handed this recorder reaches it through a one-shot socket
+        // (`ah_proc_contain::launch_secrets`).
+        #[cfg(unix)]
+        if let Some(values) = ah_proc_contain::launch_secrets::held() {
+            match ah_proc_contain::launch_secrets::serve_once(values.clone()) {
+                Ok(socket) => env_vars.push((
+                    ah_proc_contain::launch_secrets::SOCKET_ENV.to_string(),
+                    socket.to_string_lossy().into_owned(),
+                )),
+                Err(error) => tracing::warn!(%error, "could not hand the launch's secrets on"),
+            }
+        }
         crate::non_interactive::apply_non_interactive_launch(
             config.non_interactive,
             cmd,
