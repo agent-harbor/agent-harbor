@@ -2176,6 +2176,9 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             ),
         );
         server.set_limit_reporter(reporter);
+        // LOSS-AREQ1: the unspent-limits-loss counters are computed from the
+        // hub's stored limit history, read with the same service token.
+        server.set_limit_history_source(client.clone());
         tracing::info!("serve-remote reports the limit windows it parses to the server");
         // LRC-AREQ1: the usage record of every request it serves goes to the
         // same server, which forwards it on the session's event stream; the

@@ -82,6 +82,7 @@ pub mod switch_strategy;
 pub mod traffic_redaction;
 pub mod two_factor;
 pub mod types;
+pub mod unspent_loss;
 pub mod validation;
 pub mod vault_account;
 pub mod vault_payload;

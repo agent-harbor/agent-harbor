@@ -379,6 +379,19 @@ Build contract:
   no git-tracked bundle the flake builds the CSR bundle itself and embeds that
   (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
   job, which has no embed step.
+- The amd64 Docker image is built in the Linux packages job, after that job's
+  embed and after its Nix-bundler `agent-harbor` packages, and reaches the
+  Docker amd64 job as the `docker-image-amd64` artifact. That job loads, tags,
+  pushes and verifies the image, and builds nothing with Nix. The image's
+  `ah` (`ah-binary` in `nix/packages.nix`) is then the same derivation as the
+  bundler packages' `ah`, so assembling the image compiles no second CLI. An
+  embed run in another job builds a bundle that is not byte-identical, and so
+  a different `ah` derivation: in v0.6.17 the Docker job's own embed led to an
+  `ah` that its ephemeral runner never finished compiling within the job's
+  time limit. The release workflow holds only the pull credential of the
+  binary cache, so the cache cannot carry the CLI from one job to the other.
+  The arm64 image is still built in its own job, after an embed there,
+  because no aarch64 job builds its `ah`.
 - `crates/ah-rest-server/build.rs` declares `rerun-if-changed` on
   `webui/app/dist/client/`, so incremental builds re-embed a rebuilt bundle.
 - The embed is `#[allow_missing = true]` (a missing bundle does not fail
@@ -2915,6 +2928,95 @@ a package cannot ship without them, whichever recipe produced it.
 A Nix output that a release recipe copies stays rooted until the copy has finished
 (`scripts/lib/nix-gc-roots.sh`). Any Nix command on the host can start an automatic
 garbage collection, and an output with no root does not survive one.
+
+### The AppImage runtime and the electron-builder toolset
+
+> **Status: Approved 2026-11-16 by Zahary Karadjov (operator answer in the bg-packaging driver session).**
+> This is the build half of design D in
+> [Agent-Harbor-GUI.md § Our own AppImage runtime](Agent-Harbor-GUI.md#our-own-appimage-runtime-design-d),
+> which holds the facts (D1 to D10) this rests on. Not yet implemented.
+
+The Linux AppImage is built by electron-builder 26.18.1 with
+`toolsets.appimage: "1.0.3"`. electron-builder takes the whole toolset from
+the directory named by `APPIMAGE_TOOLS_PATH` (D3). That directory is a Nix
+output, so the runtime at the start of every AppImage is one we built from a
+pinned source.
+
+**The runtime** (`nix/appimage-runtime.nix`, flake packages
+`appimage-runtime-x86_64` and `appimage-runtime-aarch64`). The source is the
+commit of our fork of AppImage/type2-runtime that carries the teardown fix,
+fetched with a fixed hash. The derivation follows upstream's
+`scripts/common/install-dependencies.sh`, `src/runtime/Makefile` and
+`scripts/build-runtime.sh` (D7), restated in Nix; upstream's scripts are not
+run, because they download over the network. It builds:
+
+- libfuse 3.15.0 (upstream's tarball and SHA-256
+  `70589cfd…2ca0`), with upstream's `patches/libfuse/mount.c.diff`, as a static
+  library;
+- squashfuse 0.5.2 (SHA-256 `db0238c5…43d3`, as upstream pins it),
+  statically;
+- the runtime against those and nixpkgs' `pkgsStatic` zstd, zlib and
+  mimalloc, with musl, as a static PIE with upstream's `data_sections.ld`. It
+  is then stripped, its debug information is kept as a separate output, and
+  `AI\x02` is written at offset 8.
+
+The `version` file, which `--appimage-version` prints, is the fork's commit
+URL. x86_64 is built natively, and aarch64 natively on an arm64 host or with
+`pkgsCross.aarch64-multiplatform-musl` elsewhere, so either host can build
+both images. Upstream builds with Alpine's packages of zstd, zlib and
+mimalloc, so our binary is not byte-identical to upstream's even without the
+patch; it is reproducible from its own inputs.
+
+**The toolset** (`appimage-toolset`): the layout electron-builder reads for a
+toolset other than `0.0.0` (D3):
+
+| Path                                    | Content                                                                                                         |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `mksquashfs`                            | nixpkgs `squashfsTools` (4.7.5, gzip and zstd), for the build host                                              |
+| `desktop-file-validate`                 | nixpkgs `desktop-file-utils`; electron-builder only checks that it exists                                       |
+| `runtimes/runtime-x64`, `runtime-arm64` | Our runtime, both architectures                                                                                 |
+| `lib/x64`, `lib/arm64`                  | Copied unchanged from electron-builder-binaries `appimage@1.0.3` (fetched with its SHA-256 `84021a78…7665`, D4) |
+| `agent-harbor-toolset.json`             | The manifest: each runtime's SHA-256, the fork commit, the source hashes and the `appimage@1.0.3` asset hash    |
+
+**How electron-builder gets it.** The Linux AppImage recipes
+(`build-electron-linux-*`) set `APPIMAGE_TOOLS_PATH` to the toolset, which
+the Nix dev shell builds and roots. They no longer set
+`USE_SYSTEM_MKSQUASHFS` or `USE_SYSTEM_7ZA`, which electron-builder 26 does
+not read (D5). They keep `USE_SYSTEM_FPM`, and they set
+`ELECTRON_BUILDER_7ZIP_PATH` to nixpkgs' 7-Zip should a Linux target need
+one. `beforePack.cjs` refuses a Linux build without `APPIMAGE_TOOLS_PATH`,
+with a relative one, or with a toolset whose runtime does not match its
+manifest. After electron-builder, the recipe compares the image's first
+bytes with the runtime for its architecture, and a mismatch fails the build.
+
+**Verification.** The flake's `checks` build both runtimes and the toolset.
+For each runtime they check a static PIE with no `PT_INTERP` and no
+`DT_NEEDED`, the right ELF machine, the magic bytes and the four zero-filled
+sections of D7 at their sizes, and the version string. `nix build --rebuild`
+must reproduce each runtime bit for bit. No release signature exists for our
+binary. Its provenance is the fixed-hash fork commit and inputs, recorded in
+the manifest. electron-builder embeds no update information or signature
+into the image (D7). The behavioural tests are the runtime teardown test and
+the Incus run of
+[the GUI spec's design D](Agent-Harbor-GUI.md#our-own-appimage-runtime-design-d).
+
+**Other platforms.** electron-builder 26 is one version for every target, so
+the macOS DMG and pkg and the Windows NSIS and MSI are built by it too (D5).
+On Windows, `scripts/materialize-electron-builder-cache.sh` and the four
+`electron-builder-*` catalog packages in `repro.nim` no longer match the
+cache layout. They move to the variables electron-builder 26 reads instead
+(`ELECTRON_BUILDER_NSIS_DIR`, `ELECTRON_BUILDER_NSIS_RESOURCES_DIR`,
+`ELECTRON_BUILDER_WINDOWS_KITS_PATH`, `SIGNTOOL_PATH`), which name the
+realized prefixes directly. Which variable each package maps to is settled
+when the Windows build is verified, which BPP-M2i does in a release dry
+run (operator decision, 2026-11-16). `nix/macos-app.nix` does not run electron-builder, and the
+lines of `electron-builder.yml` it restates are unchanged.
+
+**Exit.** When upstream releases the fix and our runtime teardown test
+passes against the release binary, `nix/appimage-runtime.nix` is replaced by
+that binary, fetched with a fixed hash and checked against upstream's GPG
+signature (`signing-pubkey.asc`). The toolset, the `beforePack.cjs` check and
+the post-build check stay, so the runtime keeps a known source.
 
 ## Key Source Files
 

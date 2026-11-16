@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (BPP-M2l of milestones/2026-11-02-Background-Process-Packaging.milestones.org: implemented, waiting for a release dry run)
   :recorded: 2026-11-08
   :observed_in: release run 42434308640 (tag v0.6.17 @ e02ab8096), attempts 1 and 2; release dry runs 42074316354 (agents @ 7ee08caec2) and 41948982353 (agents @ c26d46d7a)
   :area: =.github/workflows/release.yml= =build-docker-amd64= (=runs-on: [self-hosted, linux, x64]=, =timeout-minutes: 180=); =just release-docker-image x86_64=; the ephemeral x64 GARM pools
@@ -97,6 +97,52 @@
     (=metacraft-dev-guidelines/policies/recording-issues.md= § Which repo).
     That repository is not part of this workspace, so no record was written
     there.
+
+* Why the two derivations differ (2026-11-15)
+
+  The two jobs evaluate the same attribute. =docker-image= puts =ah-binary=
+  in the image, and the =agent-harbor= package that "Build Linux packages"
+  bundles reaches the same =ah-binary= through =agent-harbor-cli-internal=.
+  In one checkout the two are one derivation (BPP-M2l Verification). They
+  differ between the jobs because each job builds its own WebUI bundle, and
+  =ah-binary='s source (=ah-rust-workspace-src=) contains it:
+  - release run 42434308640: =vwivrqpl…-ah-rust-workspace-src.drv= in
+    build-linux after its embed, =xffa4zbd…= in both Docker attempts;
+  - the two embeds printed different bundles in the same build step, for
+    example =ssr-data-D6In_9iF.js= at 13.90 kB in build-linux against
+    =ssr-data-CTZfAAxd.js= at 13.80 kB in the Docker job, and =ssr.js= at
+    39.00 kB against 38.31 kB.
+  Both Docker attempts evaluated the same derivation (=56gqj…=), so the
+  bundle is stable within one job's environment but not across the two.
+  What in the environment changes it (build-linux runs the root
+  =yarn install= and the Electron build before its embed; the Docker job
+  only runs =webui/app='s) was not traced, and does not need to be: the
+  fix below never compares bundles from two jobs.
+
+  The binary cache cannot carry the CLI either. Every =release.yml= job holds
+  only the pull-only Attic token (=tests/attic_workflow_contract.py= keeps
+  the push token in =nix-ci.yml=), and the persistent GPU-server runners do
+  not publish their builds: four store paths that build-linux built in this
+  run (=agent-harbor-background-0.6.17=, =agent-harbor-background-portable=,
+  =agent-harbor=, =ah-portable-release=) are absent from
+  =cache.metacraft-labs.com/metacraft-private-infrastructure= (checked
+  2026-11-15). Where the =agent-harbor-cli-0.6.16= that dry run 42074316354
+  substituted came from is not known; its narinfo names no deriver.
+
+* Fix (BPP-M2l, 2026-11-15)
+
+  The operator chose on 2026-11-12 that this job reuses the CLI that "Build
+  Linux packages" builds, through the cache or an artifact, with the
+  180-minute limit unchanged. Since the cache is not available, build-linux
+  now builds the amd64 image itself, right after its Nix-bundler packages
+  (so from the =ah-binary= it has just compiled), and uploads it as the
+  =docker-image-amd64= artifact (about 315 MB, estimated from the gzip'd
+  closure of the v0.6.16 CLI). =build-docker-amd64= needs
+  build-linux, downloads that image and loads, tags, pushes and verifies it;
+  it builds nothing with Nix. =build-docker-arm64= is unchanged. Pinned by
+  =docker_amd64_reuses_build_linux_cli= in
+  =tests/electron_linux_release_channels.py=. The issue stays open until a
+  release dry run shows the job complete.
 
 * Related
 

@@ -1197,10 +1197,15 @@ is added when BPP-M2 ships the binary.
 > operator chose on 2026-11-14 to move the daemon out of the unit and then use
 > `KillMode=mixed`, approved in principle on 2026-11-14 by Zahary Karadjov.
 > Designing it showed that choice unsound: Tier 1 also starts tmux servers and
-> agent sessions inside the unit, which hold the mount as the daemon does. No
-> design for the dead mount is approved or in this section; the open options
-> wait for the operator in
-> [the dead-mount issue](../issues/2026-11-13-a-logout-can-leave-the-appimage-runtimes-fuse-mount-dead-in-tmp.org).
+> agent sessions inside the unit, which hold the mount as the daemon does. On
+> 2026-11-15 Zahary Karadjov chose design D from
+> [the dead-mount issue](../issues/2026-11-13-a-logout-can-leave-the-appimage-runtimes-fuse-mount-dead-in-tmp.org):
+> ship our own AppImage runtime with the teardown fixed, through an
+> electron-builder upgrade, and offer the fix upstream. Its spec text is
+> [Our own AppImage runtime](#our-own-appimage-runtime-design-d).
+> **Status: Approved 2026-11-16 by Zahary Karadjov (operator answer in the bg-packaging driver session).** The operator also
+> decided that BPP-M2i verifies the macOS and Windows packages the upgraded
+> electron-builder builds, and that the fork is `agent-harbor/type2-runtime`.
 > This is BPP-M2i in
 > [2026-11-02-Background-Process-Packaging.milestones.org](../milestones/2026-11-02-Background-Process-Packaging.milestones.org),
 > filed as
@@ -1863,6 +1868,280 @@ requires a registered copy that starts after the extraction directory is
 deleted; a main-process test copies, reuses, refuses a tampered copy and
 cleans up; and a Tier 1 test covers the deleted-image rule.
 
+### Our own AppImage runtime (design D)
+
+> **Status: Approved 2026-11-16 by Zahary Karadjov (operator answer in the bg-packaging driver session).**
+> Not yet implemented. The
+> operator's decision of 2026-11-15 (design D of
+> [the dead-mount issue](../issues/2026-11-13-a-logout-can-leave-the-appimage-runtimes-fuse-mount-dead-in-tmp.org)):
+> upgrade electron-builder to the release that builds AppImages with the
+> static type2-runtime, build that runtime ourselves with the teardown fixed,
+> ship it through electron-builder, and offer the fix upstream as a pull
+> request. He asked for this text, the electron-builder upgrade and the
+> runtime build input, before any code, and for the code to be written
+> test-first and verified in Incus. The build side is in
+> [Packaging.md](Packaging.md#the-appimage-runtime-and-the-electron-builder-toolset).
+
+**Verdict on feasibility.** Design D is feasible, with one supported way to
+supply our runtime (D3). It is larger than a toolset switch, for two reasons.
+First, the toolset exists only in electron-builder 26, so this is a major
+upgrade from 25.1.8 that also changes how the macOS and Windows packages are
+built (D5). Second, electron-builder 26 writes a different `AppRun`, which
+passes `--no-sandbox` to the dispatcher before `--background-process` on hosts
+that restrict user namespaces (D6). Without the dispatcher change below, the
+login start would reach Electron there. electron-builder 25.1.8 has no
+supported way to change the runtime: app-builder reads
+`<cache>/appimage-12.0.1/runtime-<arch>` from its download cache
+([`linuxTools/tool.go`](https://github.com/develar/app-builder/blob/master/pkg/linuxTools/tool.go),
+[`appImage.go`](https://github.com/develar/app-builder/blob/master/pkg/package-format/appimage/appImage.go)).
+Replacing a file in that cache would be a workaround, not a fix. Repacking
+the image afterwards is already ruled out above (the blockmap and
+`latest-linux.yml`). So no narrower variant of D exists. The narrowest
+alternative that removes the dead mount is still design C.
+
+#### Facts it rests on (2026-11-15)
+
+Sources were downloaded to the session scratchpad and read, not run. They are
+the npm packages `app-builder-lib@26.18.1` and `builder-util@26.18.1`,
+electron-builder's git tags `electron-builder@26.18.1` and
+`electron-builder@27.0.0-alpha.14`, the release asset of
+electron-builder-binaries `appimage@1.0.3`, AppImage/type2-runtime at `main`
+`fedfad5` and tag `20251108` (`dd6cebe`), and libfuse 3.15.0.
+
+| #   | Fact                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Source                                                                                                                                                                                |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | `toolsets.appimage` first appeared in electron-builder 26.8.0 (2026-02-12, "support for static appimage runtime via new toolset", #9558). The stable line is 26.x: 26.18.1 (2026-10-26) is the newest, under npm's `v26` tag, and npm's `latest` tag is 26.18.0. 27.0.0 is still in alpha (`next`, 27.0.0-alpha.14). In 26.18.1 the option accepts `"0.0.0"` (the legacy FUSE 2 runtime and the default), `"1.0.2"` and `"1.0.3"`. Its documentation calls 1.0.2 and 1.0.3 "Betas", both with type2-runtime 20251108. The toolsets `1.1.0` and `1.2.0`, and a custom toolset given by URL with a checksum (`ToolsetCustom`), exist only in 27.0.0-alpha.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `app-builder-lib/CHANGELOG.md` (26.8.0); `src/configuration.ts` `ToolsetConfig` at both tags; npm registry `dist-tags`                                                                |
+| D2  | With a toolset other than `0.0.0`, `buildStaticRuntimeAppImage` writes `AppRun`, the `.desktop` file and the icons into a stage directory. It copies the toolset's `lib/<arch>` into `usr/lib` and the packed app over the stage. It runs the toolset's `mksquashfs` with `-offset <runtime length>`, writes the runtime file's bytes at the start of the image and appends the blockmap. The default compression is `zstd`; `appImage.compression: gzip` keeps gzip, and `xz` is mapped to `zstd`, because the static runtime reads only zlib and zstd. Without `appImage.executableArgs`, the `.desktop` `Exec=` line is `AppRun %U`, without the `--no-sandbox` that the `0.0.0` toolset adds.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `out/targets/appimage/appImageUtil.js`, `AppImageTarget.js`                                                                                                                           |
+| D3  | `getAppImageTools` takes the toolset from the directory named by the environment variable `APPIMAGE_TOOLS_PATH` instead of downloading it. The value must be an absolute path to a directory. For a toolset other than `0.0.0` it then uses `<dir>/mksquashfs`, `<dir>/desktop-file-validate`, `<dir>/runtimes/runtime-<arch>` and `<dir>/lib/<arch>` (`x64`, `arm64`). Each must exist; nothing else about them is checked, and `desktop-file-validate` is not run. When the variable is unset, the release `appimage@<version>` is downloaded and checked against a SHA-256 built into electron-builder. That is the only way 26.x offers to supply our own runtime.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `out/toolsets/linux.js` `getAppImageTools`; `builder-util` `out/envUtil.js` `resolveEnvToolsetPath`                                                                                   |
+| D4  | The `appimage@1.0.3` asset (`appimage-tools-runtime-20251108.tar.gz`, SHA-256 `84021a78…7665`, the hash in electron-builder) holds type2-runtime 20251108 (`dd6cebe`). `runtime-x64` is a 944,632-byte static PIE without `PT_INTERP`; 25.1.8's `runtime-x64` is 188,392 bytes. The asset has `lib/x64` and `lib/arm64` with `libappindicator3.so.1`, `libindicator3.so.7`, `libnotify.so.4`, `libXss.so.1`, `libXtst.so.6` and `libgconf-2.so.4`. 25.1.8's toolset has the GTK 2 `libappindicator.so.1` and `libindicator.so.7` instead, and only for x64. Its `mksquashfs` is a wrapper script for bundled binaries.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `runtimes/VERSION.txt`, `readelf -lW`, `ls` of the asset and of `~/.cache/electron-builder/appimage/appimage-12.0.1/`                                                                 |
+| D5  | electron-builder 26 drops `app-builder-bin`, the Go app-builder: AppImage support moved to TypeScript in 26.13.0, and `app-builder-bin` was removed after that. `USE_SYSTEM_MKSQUASHFS` and `USE_SYSTEM_7ZA` are no longer read; `USE_SYSTEM_FPM` and `CUSTOM_FPM_PATH` still are, and `ELECTRON_BUILDER_7ZIP_PATH` names a 7-Zip. Downloads are cached as `<cache>/<release>/<file stem>-<URL hash>/`, so the `<cache>/<name>/<name>-<version>/` layout that `scripts/materialize-electron-builder-cache.sh` writes for Windows is no longer read. `ELECTRON_BUILDER_NSIS_DIR`, `ELECTRON_BUILDER_NSIS_RESOURCES_DIR` and `ELECTRON_BUILDER_WINDOWS_KITS_PATH` name those toolsets instead. 26.0.0 made `linux.desktop` an object with an `entry` map, and its schema rejects other keys (`LinuxDesktopFile`, `additionalProperties: false`), so this repository's flat `MimeType`, `Categories`, `Keywords` and `StartupWMClass` keys must move under `desktop.entry`. `msiProjectCreated`, `win.signtoolOptions`, `beforePack`, `afterPack` and the `AfterPackContext` fields `afterPack.cjs` reads (`electronPlatformName`, `arch` with x64 = 1 and arm64 = 3, `appOutDir`, `packager.projectDir`, `packager.appInfo`) are unchanged. | `app-builder-lib/CHANGELOG.md` (26.0.0, 26.13.0 and later); `out/util/electronGet.js` `downloadBuilderToolset`; `scheme.json`; `out/configuration.d.ts`; `builder-util` `out/arch.js` |
+| D6  | 26.x writes `AppRun` itself (`generateAppRunScript`), with any toolset, `0.0.0` included. Its exports are those of A17, with `$APPDIR/usr/sbin` also added to `PATH`. Since 26.9.0, when no argument is `--no-sandbox` and `unshare -Ur true` fails, its `EXIT` trap runs `exec "$BIN" --no-sandbox <arguments>`. That happens wherever unprivileged user namespaces are restricted, as on Ubuntu since 23.10 ([Ubuntu](https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces)). The licence check still reads `${XDG_CONFIG_HOME:-$HOME/.config}/<productFilename>/eulaAccepted` and is skipped with `APPIMAGE_SILENT_INSTALL`. It now sets `isEulaAccepted=0` before zenity, Xdialog and kdialog alike, so under `set -e` a refusal or a dialog that cannot open exits 1 and starts nothing with any of them.                                                                                                                                                                                                                                                                                                                                                                                                    | `out/targets/appimage/appImageUtil.js` `generateAppRunScript`; `CHANGELOG.md` 26.9.0 (#9590)                                                                                          |
+| D7  | type2-runtime (`src/runtime/runtime.c`) is built in an Alpine chroot. It is linked statically with musl, libfuse 3.15.0 (with its `patches/libfuse/mount.c.diff`, which takes the `fusermount` path from `FUSERMOUNT_PROG`), squashfuse 0.5.2, zstd, zlib and mimalloc, as a static PIE built with `-T data_sections.ld`. That linker script reserves the zero-filled sections `.digest_md5` (16 bytes), `.upd_info` (1 KiB), `.sha256_sig` (1 KiB) and `.sig_key` (8 KiB), plus the `.appimage` and `.static` markers. The magic `AI\x02` is written at offset 8 after stripping. Upstream CI signs the release files with GPG; electron-builder fills none of the sections.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `scripts/common/install-dependencies.sh`, `src/runtime/Makefile`, `scripts/build-runtime.sh`, `.github/workflows/build.yaml`, `scripts/sign.sh`                                       |
+| D8  | Compared with A10 and A16, type2-runtime's mount branch mounts at `$TMPDIR/.mount_<first 6 characters of the name><6 random>` (`/tmp` when `TMPDIR` is unset). It needs no libfuse 2: it finds a setuid-root `fusermount*` on `PATH`, runs it with `--version`, and gives it to the FUSE daemon as `FUSERMOUNT_PROG`. The keepalive pipe and the `exec` of `AppRun` work as A10 says. It also keeps a descriptor to the mount directory at fd 1023 in the process that `exec`s `AppRun`, and sets `OWD`. The extract-and-run branch is A10's and A16's: the same argument handling and the three variables, `$TMPDIR/appimage_extracted_<MD5>`, the size check ("File exists and file size matches, skipping"), `NO_CLEANUP`, and the child's exit status or 127. On `main` since `8f39b89` (2026-09-28, after release 20251108), it creates missing directories with mode 0700 instead of 0755.                                                                                                                                                                                                                                                                                                                                          | type2-runtime `runtime.c` `build_mount_point`, `find_fusermount`, `main`, `mkdir_p`; `git log 20251108..main`                                                                         |
+| D9  | A19 is unchanged on `main`. libfuse 3.15's `fuse_set_signal_handlers` installs `exit_handler` for `SIGHUP`, `SIGINT` and `SIGTERM` and `do_nothing` for `SIGPIPE`. `fuse_remove_signal_handlers` sets a signal back to `SIG_DFL` only while its handler is still libfuse's own. `fuse_kern_unmount` closes the `/dev/fuse` descriptor first, then tries `umount2`, then forks `fusermount3 -u -q -z` and waits for it. The daemon dying anywhere between handler removal and that fork leaves the mount dead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | libfuse 3.15.0 `lib/fuse_signals.c`, `lib/mount.c`; `runtime.c` `fusefs_main`                                                                                                         |
+| D10 | Upstream on 2026-11-15: #154 (open, behind `main`) makes `write_pipe_thread` wait until no process uses the mount before it sends `SIGTERM`. It adds functions above `write_pipe_thread` and one line in `main`. #138 (open, behind) makes the runtime fork before `exec`ing `AppRun` and wait for it, so the runtime would stay the main process, as it does when extracting. Neither touches `fusefs_main`. A draft of the change below applies with `git apply --check` to `main`, to `20251108`, to #154's head `9dc5b93` and to #138's head `38a08cc`. #99 (a systemd service leaves mounts behind) and #153 (Electron helpers get `SIGBUS` when the mount goes away at quit) are open.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | GitHub API for AppImage/type2-runtime; the PR diffs                                                                                                                                   |
+
+#### The changes
+
+1. **electron-builder.** `electron-builder` `^25.1.8` becomes `26.18.1`, an
+   exact pin, in `electron-app/package.json`, with Yarn's lockfile; the
+   26.x line is the newest stable one (D1). `electron-builder.yml` gains
+   `toolsets: { appimage: "1.0.3" }`, `appImage.compression: gzip`, which
+   keeps today's compression, so A11's timings and the tools that read the
+   image (A12) stay comparable, and `appImage.executableArgs: ["--no-sandbox"]`,
+   which keeps today's `.desktop` `Exec=` line (D2). The flat `linux.desktop`
+   keys move under `linux.desktop.entry` (D5). The Linux recipes drop
+   `USE_SYSTEM_MKSQUASHFS` and `USE_SYSTEM_7ZA`, which 26 no longer reads,
+   and keep `USE_SYSTEM_FPM`.
+2. **The runtime build input.** Every Linux build of the AppImage sets
+   `APPIMAGE_TOOLS_PATH` to the Nix-built toolset of
+   [Packaging.md](Packaging.md#the-appimage-runtime-and-the-electron-builder-toolset)
+   (D3). Its `runtimes/runtime-x64` and `runtimes/runtime-arm64` are our
+   type2-runtime build. Its `mksquashfs` and `desktop-file-validate` come
+   from nixpkgs, and its `lib/<arch>` is copied unchanged from the pinned
+   `appimage@1.0.3` asset (D4). `beforePack.cjs` refuses a Linux build in
+   which `APPIMAGE_TOOLS_PATH` is unset, or names a directory whose runtime
+   does not match the manifest the toolset carries. Without that check,
+   electron-builder would download the stock runtime without a word. After the
+   build, the Linux recipes check that the image's first bytes are exactly
+   that runtime.
+3. **The patch, and only it.** Our runtime is type2-runtime `main`, or the
+   upstream commit the pull request is based on, plus one change to
+   `src/runtime/runtime.c`. As soon as `fuse_session_loop` returns, and
+   before `fuse_remove_signal_handlers`, the daemon sets `SIGHUP`, `SIGINT`,
+   `SIGTERM` and `SIGPIPE` to `SIG_IGN`. It keeps them ignored until it
+   exits. These must hold:
+   - From the moment the daemon has decided to stop until the unmount has
+     been handed to the kernel or to the forked `fusermount`, no signal the
+     service manager or the daemon's own threads send can kill it. Only
+     `SIGKILL` can (D9).
+   - Ignoring, not blocking: dispositions are process-wide, but a signal mask
+     belongs to one thread. The keepalive thread's `SIGPIPE` is raised in that
+     thread, so masking it in the main thread would not stop it.
+   - Libfuse's handlers are not kept through the unmount instead.
+     `sqfs_ll_unmount` destroys the session, so a later `exit_handler` would
+     call `fuse_session_exit` on freed memory.
+   - `fuse_remove_signal_handlers` leaves a signal alone when its handler is
+     no longer libfuse's, so it keeps the `SIG_IGN` and still clears its
+     session pointer (D9).
+   - The keepalive thread needs no change. Its next write fails with `EPIPE`,
+     and the `SIGTERM` it then sends is ignored.
+   - The forked `fusermount` inherits the ignored signals, so the stop's
+     `SIGTERM` does not interrupt the unmount either.
+   - The session loop, the mount and the error paths are unchanged. A daemon
+     still stops on the first `SIGTERM` or on the keepalive pipe breaking.
+
+   Nothing else is in scope. That excludes `KillMode=`, #154's
+   still-in-use wait, #138's fork, and the window at start-up between the mount
+   and `fuse_set_signal_handlers`. A daemon killed there could leave a mount
+   behind too, but no observation points to it: every traced dead mount
+   came from the teardown. The patch touches only `fusefs_main` and adds one
+   helper just above it, so it applies unchanged on #154 and on #138 (D10).
+
+4. **Where the source lives.** The fix lives upstream; our pin is only a
+   stopgap. Its source is a fork of AppImage/type2-runtime under the
+   `agent-harbor` GitHub organisation, `agent-harbor/type2-runtime` (decided
+   2026-11-16 by Zahary Karadjov). Its branch carries the one
+   commit on an upstream commit, and the pull request is opened from it. The
+   Nix derivation fetches that exact commit with a fixed hash, so the binary we
+   ship is built from the commit we propose, and no patch file can drift from
+   it. Creating the fork is public, so it waits for the operator like the
+   pull request (the plan below).
+5. **The dispatcher.** Option 1's dispatcher also dispatches when its first
+   argument is `--no-sandbox` and its second is `--background-process`. It
+   removes both, because `AppRun` adds `--no-sandbox` itself on hosts that
+   restrict user namespaces (D6). The flag in any other position still goes
+   to Electron, unchanged.
+
+#### What the existing facts and rules become
+
+| Item                  | Becomes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A1, A3, A5, A8, A9    | Unchanged.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| A2                    | Unchanged in substance; the source becomes type2-runtime's `build_mount_point` and keepalive pipe (D8).                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| A4                    | The inheritance is unchanged, and the fd 1023 directory descriptor is added (D8). "home-pc cannot run the type-2 runtime" no longer holds: the runtime is a static PIE (D4), so it runs on NixOS, and NixOS provides a setuid `fusermount3` in `/run/wrappers/bin`. What home-pc cannot run is the Electron executable. The runtime test below therefore runs on home-pc.                                                                                                                                                  |
+| A6                    | `$APPIMAGE` can now mount itself on NixOS, and `AppRun` (`#!/usr/bin/env bash`) runs there. Electron still needs `appimage-run`'s FHS environment, so the GUI still runs through it, and rule 2 is unchanged.                                                                                                                                                                                                                                                                                                              |
+| A7                    | `AppRun` comes from app-builder-lib's `generateAppRunScript` (26.x), not app-builder's template, and there is still no option to replace it (D6). app-builder, its `--template` and `CUSTOM_APP_BUILDER_PATH` no longer exist (D5), so the paragraph after the dispatcher script loses those two alternatives. `AppRun` may add `--no-sandbox` before the arguments (D6, change 5).                                                                                                                                        |
+| A10                   | The runtime is our static type2-runtime build (D7, change 3), not AppImageKit's dynamic one. It needs `/dev/fuse` and a setuid `fusermount3` or `fusermount` on `PATH`, and no `libfuse.so.2` or `libz.so.1`. Everything else A10 states holds (D8). If upstream merges #138, the runtime stays the main process in mount mode too. The paragraph on the unit under systemd would then change, and moving our pin past #138 needs this section updated first.                                                              |
+| A11                   | The figures are for the old runtime. The Incus run re-measures the FUSE daemon's memory and the login time with our runtime, and records the image's size, which grows by the runtime (944,632 bytes against 188,392 for x64, D4).                                                                                                                                                                                                                                                                                         |
+| A12                   | Unchanged: `appimage-run` finds the squashfs offset from the ELF headers and extracts with `unsquashfs`. The image stays gzip (change 1).                                                                                                                                                                                                                                                                                                                                                                                  |
+| A13                   | Unchanged as read. The static runtime carries the `.static` marker AppImageLauncher's binfmt bypass looks for (D7). Not observed: the Incus test installs no AppImageLauncher.                                                                                                                                                                                                                                                                                                                                             |
+| A14, A18              | Unchanged.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| A15                   | With zenity, Xdialog or kdialog, a refusal or a dialog that cannot open exits 1 and starts nothing; kdialog no longer starts the app anyway (D6). `APPIMAGE_SILENT_INSTALL` still skips the check, so the unit is unchanged.                                                                                                                                                                                                                                                                                               |
+| A16                   | Unchanged except that missing directories are created 0700 (D8). The other-user pre-creation stays possible, because an existing directory is accepted, so rule 6's private base stays necessary.                                                                                                                                                                                                                                                                                                                          |
+| A17                   | The same four variables, with `$APPDIR/usr/sbin` also on `PATH`. `$APPDIR/usr/lib` now holds the GTK 3 indicator libraries and the others of D4, for arm64 too. Tier 1 is unaffected, because its launcher loads through its own loader (A8).                                                                                                                                                                                                                                                                              |
+| A19                   | The race stays in upstream's runtime until upstream fixes it. The runtime we ship no longer has it (change 3), which the runtime test proves before the change is used.                                                                                                                                                                                                                                                                                                                                                    |
+| Option 1's dispatcher | Change 5.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Rules 1 to 6          | Unchanged. Rule 6's private base is still needed (A16).                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| The systemd paragraph | Its first half stands. The dead mount it describes stops being possible from our runtime. `KillMode=control-group` stays, so a stop still sends `SIGTERM` to Tier 1 and the FUSE daemon together, and the daemon then unmounts and exits. The daemon, tmux and agent sessions keep their lifetimes. The `KillMode=mixed` alternative and the pointer to the issue are dropped. A daemon killed with `SIGKILL`, at the end of a stop timeout, can still leave a dead mount; nothing in this design sends `SIGKILL` on time. |
+| The comparison table  | The row "Needs at login" of Option 1 becomes "`/dev/fuse` and a setuid `fusermount3` or `fusermount`, as the GUI does when it starts from the image".                                                                                                                                                                                                                                                                                                                                                                      |
+
+#### Tests (test-first)
+
+Each test is written and run before the code it covers, and fails on the
+code before it. The failures are recorded in BPP-M2i's Verification.
+
+- **Runtime teardown test** (`tests/appimage_runtime_teardown_test.py`,
+  `just test-appimage-runtime-teardown`, on home-pc, which can run the static
+  runtime). It reuses the issue's reproduction (`--appimage-mount` and
+  `SIGTERM` to the client and the FUSE daemon together; the issue's
+  `repro.sh`). It finds the daemon by its `/dev/fuse` descriptor rather than
+  by its parent process. It builds a minimal image with the toolset's own
+  `mksquashfs` and runtime: an `AppRun` that sleeps, no Electron. It runs
+  three kinds of round. In the first, `SIGTERM` goes to the client and the
+  daemon together. In the second, the daemon also gets `SIGTERM` every
+  millisecond until it exits, at most for 2 s, which covers the window
+  whenever it opens. In the third, the client exits on its own while the
+  daemon gets that storm, the `SIGPIPE` path. After each round, a dead mount
+  (in `/proc/self/mountinfo`, `stat` failing with `ENOTCONN`) is counted and
+  removed with `fusermount3 -u -z`. With our runtime: 0 dead mounts in 200
+  rounds of each kind. The negative control is the same derivation built
+  without the patch, and it must leave at least one dead mount; a control
+  without one makes the run inconclusive, not passing. It signals only the
+  processes it started. The test file's header justifies the stand-in
+  `AppRun`.
+- **Toolset check** (Nix `checks`, and `tests/appimage_toolset_test.py`).
+  Each runtime is a static PIE with no `PT_INTERP` and no `DT_NEEDED`, of the
+  right architecture. It has `AI\x02` at offset 8 and the four zero-filled
+  sections of D7 at their sizes, and `--appimage-version` prints the fork
+  commit. `nix build --rebuild` reproduces it bit for bit. The manifest names
+  the runtime's SHA-256, the fork commit and the `appimage@1.0.3` asset hash.
+  `beforePack.cjs` refuses an unset `APPIMAGE_TOOLS_PATH`, a relative one,
+  and a toolset whose runtime does not match its manifest. The post-build
+  check refuses an image built with the stock runtime.
+- **Dispatcher test** (the existing file). New cases: `--no-sandbox
+--background-process <args>` reaches the helper with `<args>` and no
+  `--no-sandbox`. `--no-sandbox` followed by anything else, and
+  `--background-process` in a third position, reach Electron unchanged. They
+  fail on today's dispatcher.
+- **Packaging check and AppImage smoke** (the existing files), re-run on an
+  image built by 26.18.1 with our toolset. The packaging check also requires
+  `linux.desktop.entry` to produce today's `.desktop` keys, `MimeType`
+  included, because the protocol handler depends on it.
+- **Real runtime** (`tests/linux_appimage_runtime_incus.py`), changed as
+  follows. The container no longer installs `libfuse2t64`. The image must
+  start, mount and run Tier 1 without libfuse 2, and its runtime must be
+  our toolset's, compared byte for byte. The closing part grows to at
+  least 10 cycles, and every cycle must leave zero dead `/tmp/.mount_*`
+  mounts. The cycles are at least 4 logouts (`loginctl terminate-user`), at
+  least 3 `systemctl --user stop` of a healthy unit, and at least 3 rounds of
+  `systemctl --user kill --kill-whom=all --signal=SIGTERM`. Those rounds send
+  `SIGTERM` to Tier 1 and the FUSE daemon at once, the race of A19, and the
+  unit's restart brings Tier 1 back. A dead mount left by any logout of the
+  run, the GUI's own mounts in Ubuntu's sway session included, now fails
+  the run. The `known_open_defects` path for the dead-mount issue is
+  removed. The same cycles against an image built with the unpatched
+  runtime are the negative control and must leave at least one dead mount.
+  The run also records A11's measurements and the image size.
+
+#### The upstream pull request
+
+Opening it is public, so nothing is created on GitHub until the operator
+has seen and approved these:
+
+1. The owner and name of the fork (`agent-harbor/type2-runtime`, decided
+   2026-11-16 by Zahary Karadjov), and the account that opens the pull
+   request.
+2. The commit: the diff of change 3 on upstream `main`, with its message.
+   The message is user-facing: it describes the race and the fix in
+   AppImage terms and says nothing of Agent Harbor's design.
+3. The pull request's title and body, from the upstream-facing issue: the
+   symptom, the minimal reproduction, the cause with source lines, the fix,
+   why ignoring rather than blocking or reordering, and the results of the
+   runtime teardown test with and without the change (rounds and dead
+   mounts per kind). It notes that the change applies on #154 and #138 and
+   that #99 may be the same race. Whether to file the issue separately
+   first is the operator's call.
+4. The test evidence it cites, for the operator to check against the logs.
+
+#### Risks and rollback
+
+- **The upgrade touches every platform** (D5). The packaged `node_modules`
+  of 26's TypeScript collector, macOS signing and the DMG, and the Windows
+  NSIS, MSI and `msiProjectCreated` path are all rebuilt by new code. The
+  Windows cache materialisation (`scripts/materialize-electron-builder-cache.sh`,
+  `repro.nim`) no longer matches 26's layout and moves to the
+  `ELECTRON_BUILDER_NSIS_DIR` family of variables. So before `agents` is
+  promoted, each platform's package must build and pass its existing checks,
+  which needs a release dry run. The operator decided on 2026-11-16 that
+  this verification is part of BPP-M2i: a release dry run must build the
+  macOS and Windows packages with electron-builder 26.18.1 and pass their
+  existing checks before BPP-M2i closes.
+- **The toolset is labelled Beta in 26.18.1** (D1), but we supply the whole
+  toolset ourselves, so only the stage layout and the `mksquashfs` arguments
+  come from it. Both are covered by the smoke and the Incus run.
+- **A silent fallback to the stock runtime** is closed by `beforePack.cjs`
+  and the post-build check (change 2).
+- **Maintenance.** Until the exit criterion, we own the runtime's
+  dependencies (libfuse 3.15.0, squashfuse 0.5.2, zstd, zlib, mimalloc) and
+  move the pin when upstream moves.
+- **Behaviour that changes for users**: no libfuse 2 needed, and `fusermount3`
+  or `fusermount` with `/dev/fuse` needed instead (A10). The image is about
+  0.75 MiB larger (A11). The licence refusal now behaves the same with every
+  dialog (A15). The bundled indicator libraries change (A17). Extraction
+  directories are 0700 (A16). The runtime itself, though not Electron, now
+  runs on NixOS (A4, A6). AppImageLauncher with a static runtime is not tested
+  (A13). #153's `SIGBUS` at quit is not addressed.
+- **Rollback.** Revert the commits: electron-builder 25.1.8 and the previous
+  `electron-builder.yml`. Images are self-contained and the registration
+  (`$APPIMAGE --background-process`) is the same, so no user state needs
+  migrating. A partial rollback keeps 26.18.1 with `toolsets.appimage:
+"0.0.0"`, the legacy runtime. The dispatcher change is safe either way.
+
+#### Exit criterion for our runtime
+
+We stop building the runtime once both of these hold. First, upstream
+type2-runtime has merged a fix for the teardown race, ours or an equivalent,
+and published a release that contains it. Second, our runtime teardown test
+passes against that release's binary, with the negative control still
+failing on an older one. The toolset's runtime then becomes that release's
+binary, fetched with a fixed hash and checked against upstream's GPG
+signature, until an electron-builder stable release ships a toolset that
+carries it. The fork's branch is then archived, and the teardown test stays
+as a regression test on whatever runtime we ship. Until upstream merges, a
+move of our pin to a newer upstream commit re-runs the runtime teardown test
+and the Incus run.
+
 ### Open questions for AppImage login start
 
 > **Decided (2026-11-08, Zahary Karadjov, operator, relayed by voice-mgr):
@@ -1882,6 +2161,14 @@ cleans up; and a Tier 1 test covers the deleted-image rule.
 > text):** the GUI's own start through `$APPIMAGE --background-process`
 > is now a fallback, made only when `install` does not report the unit
 > running (rule 3), and an image the runtime extracts follows rule 6.
+>
+> **Dead FUSE mount (2026-11-15, Zahary Karadjov, operator): design D.**
+> Ship our own type2-runtime with the teardown fixed, through an
+> electron-builder upgrade, and submit the fix upstream. The spec text,
+> [Our own AppImage runtime](#our-own-appimage-runtime-design-d),
+> was approved 2026-11-16 by Zahary Karadjov (operator answer in the
+> bg-packaging driver session), with the macOS and Windows verification in
+> BPP-M2i and the fork at `agent-harbor/type2-runtime`.
 
 ## CLI Tool Integration
 

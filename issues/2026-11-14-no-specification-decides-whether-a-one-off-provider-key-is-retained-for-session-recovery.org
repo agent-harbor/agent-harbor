@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (needs an operator decision; M1 ships option (a), see Suggested direction)
+  :status: open (the specification states option (a); sealed retention is out of scope until a human approves a credential-retention requirement)
   :recorded: 2026-11-14
   :observed_in: agent-harbor @ 16b3e8f7dd6 (agents)
   :area: specs/Agent-Session-Supervision.md (§3.1 rule 3, SS-3), crates/ah-session-supervision (=redact_launch_arguments=), crates/ah-local-db/src/session_obligations.rs (capsule validator), crates/ah-credentials/src/references.rs
@@ -34,17 +34,21 @@
 
 * Expected
 
-  Not specified. §3.1 rule 3 of =specs/Agent-Session-Supervision.md= says so
-  itself: "Whether and how AH retains such a credential so that recovery can reuse
-  it is not decided here: it is an open requirement of M1. Until it is decided
-  nothing is retained, and a recovery that needs the credential finds none, which
-  is the missing-credential case of SS-3." SS-3 settles only that the blocked
-  recovery is non-terminal. The behaviour above is that stated default, made
-  explicit; it is not a product decision.
+  The specification now states option (a) (updated 2026-11-15, at the operator's
+  decision relayed by the manager). §3.1 rule 3 of
+  =specs/Agent-Session-Supervision.md= says that the launch capsule records only
+  the variable name of a one-off credential, never its value, and that recovery of
+  a session whose one-off key is gone reports the missing-credential cause of SS-3
+  without guessing a value or reusing another key. Sealed retention of a one-off
+  key is out of scope of the specification until a human approves a
+  credential-retention requirement. Options (b) and (c) below stay named only in
+  this issue; the specification does not name them.
 
-  Proposed: keep the behaviour until the credential work decides the policy, and
-  then state the chosen option in rule 3 and replace "an open requirement of M1"
-  there, because milestone M1 closes without the decision.
+  The behaviour in Observed is therefore the specified behaviour, and M1 ships it.
+  The recovery that reports the missing credential does not exist yet; it is the
+  pending M5 entry =test_session_supervision_one_off_key_recovery_reports_missing_credential=.
+  This issue stays open for the credential-retention requirement, which needs a
+  human's approval before options (b) or (c) can be specified.
 
 * Evidence
 
@@ -60,13 +64,16 @@
     =milestones/Agent-Session-Supervision.milestones.org=).
 
   That a recovery reports =CredentialUnavailable= is read from the specification
-  and the blocked-recovery type; no recovery pass exists yet to run it (M5).
+  and the blocked-recovery type; no recovery pass exists yet to run it (M5, pending
+  entry =test_session_supervision_one_off_key_recovery_reports_missing_credential=).
 
 * Suggested direction
 
-  The options, for the operator to choose when the credential work takes this up:
+  The specification states (a). The options below remain named only here, for the
+  operator to choose from if a credential-retention requirement is approved:
 
-  - (a) Record the variable name only and report a missing credential (today).
+  - (a) Record the variable name only and report a missing credential (stated by
+    the specification; shipped by M1).
     Nothing sensitive is ever stored; the cost is that a session started with a
     one-off key cannot recover unattended and waits in =recovery_blocked= until
     the owner supplies the key again.
@@ -83,6 +90,24 @@
   Whatever is chosen must not persist plaintext in the capsule, create shadow
   accounts, impose a vault unlock or bypass enterprise permits unless the decision
   says so explicitly.
+
+* Agent-authored amendments awaiting operator review
+
+  These amendments and the migration pair were authored by agents while
+  implementing M1 of =milestones/Agent-Session-Supervision.milestones.org=. They
+  have no named human approver and are not approved. The manager relayed this on
+  2026-11-15: M1 is completed on its code and tests without waiting for an
+  approver. The plan's subsection "Agent-authored amendments awaiting operator
+  review" is the list of record; it says what the specification now says and why.
+
+  - SS-6 (=4e2c2600844=); §3.1 rules 1 to 6 (=c8c607caf6c=, =2248712b71e=).
+  - SS-1 workspace-first paragraph, §3.1 rule 4, rule 7 and rule 8, the §3 payload
+    sentence, and the =specs/REST-Service/API.md= Stop / Cancel paragraph
+    (=1ab2b2ebe3a=).
+  - §3.1 rule 7 ledger lookup of the allocator (=53e7bade102=, code =4a5c5402ebb=).
+  - §3.1 rule 3 rewrite to option (a) (2026-11-15).
+  - Migration pair =20261114001000_session_obligation_provisional_capsule=, SQLite
+    and PostgreSQL (=730e4951737=, plan commit =16b3e8f7dd6=).
 
 * Related
 

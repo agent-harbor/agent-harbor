@@ -131,6 +131,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # On a persistent runner the workspace may be reused from a job that
+      # checked the submodules out at other commits, and checkout without
+      # `submodules:` resets only the superproject. Remove those worktrees,
+      # so the clean-tree check below sees this commit's checkout and not
+      # the previous job's (dry run 43763516415, ` M platform`).
+      - name: Drop submodule worktrees left by earlier jobs
+        run: scripts/deinit-unrequested-submodules.sh
+
       - name: Check release ref ancestry and a clean checkout
         run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
 
@@ -333,6 +341,42 @@ jobs:
 
       - name: Build agent-harbor AppImage (Nix bundler)
         run: just bundle-appimage
+
+      # The amd64 Docker image is built here and handed to build-docker-amd64
+      # as an artifact (BPP-M2l). Its `ah` is `ah-binary` (nix/packages.nix
+      # `docker-image`), the same derivation as the `ah` of the `agent-harbor`
+      # package the Nix-bundler steps above just built from this tree, after
+      # this job's WebUI embed, so this step compiles no CLI: it only
+      # assembles the image (tests/electron_linux_release_channels.py,
+      # `docker_amd64_reuses_build_linux_cli`). Built in the Docker job, the
+      # image needed its own WebUI embed, whose bundle is not byte-identical to
+      # this job's, so its `ah` was a different derivation that an ephemeral
+      # guest never finished compiling within that job's 180 minutes
+      # (v0.6.17, release run 42434308640). The release workflows hold only
+      # the pull-only Attic token, so the binary cache cannot carry it
+      # (tests/attic_workflow_contract.py).
+      - name: Build Docker image (amd64) from this job's CLI
+        run: just build-docker-image x86_64
+
+      # Its own artifact, never part of `linux-packages` (dist/), which the
+      # package verifiers and the publish job download whole. `result-docker`
+      # is a store symlink; the copy makes the artifact the gzip'd image
+      # tarball itself (not compressed a second time), under the name the
+      # Docker job's scripts read.
+      - name: Stage Docker image (amd64) for upload
+        run: |
+          mkdir -p "${RUNNER_TEMP}/docker-image-amd64"
+          cp --dereference result-docker "${RUNNER_TEMP}/docker-image-amd64/result-docker"
+          ls -l "${RUNNER_TEMP}/docker-image-amd64/result-docker"
+
+      - name: Upload Docker image (amd64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image-amd64
+          path: ${{ runner.temp }}/docker-image-amd64/result-docker
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
@@ -851,7 +895,14 @@ jobs:
   # --------------------------------------------------------------------------
   build-docker-amd64:
     name: Build Docker image (amd64)
-    needs: release-ref-check
+    # The image is built by build-linux, from the CLI that job already
+    # compiled, and arrives here as the `docker-image-amd64` artifact
+    # (BPP-M2l; see the "Build Docker image (amd64) from this job's CLI" step
+    # there). This job builds nothing with Nix: it loads, tags, pushes and
+    # verifies that image, so it starts only when build-linux has finished.
+    # Pinned by tests/electron_linux_release_channels.py
+    # (`docker_amd64_reuses_build_linux_cli`).
+    needs: [release-ref-check, build-linux]
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
     # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
     # buildx build/save/load, --privileged --network host with /dev/fuse).
@@ -861,13 +912,11 @@ jobs:
       contents: read
       packages: write
 
-    # The release channel, only after release-ref-check passed (see there).
-    env:
-      AH_BUILD_CHANNEL: release
+    # No AH_BUILD_CHANNEL: this job builds nothing (see release-ref-check).
     steps:
-      # The WebUI build runs `yarn install`, which needs the internal `platform`
-      # submodule workspace; mint a CI Token Provider app token so checkout can
-      # clone it (default token cannot).
+      # The `just` recipes below run in the flake's dev shell, whose
+      # evaluation reads the internal `platform` submodule; mint a CI Token
+      # Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
         id: submodule-token
         uses: actions/create-github-app-token@v1
@@ -898,14 +947,13 @@ jobs:
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
-      # Build the webui CSR static assets AND the Docker image as one ordered
-      # step. The Nix flake conditionally includes webui/app/dist/client/ in the
-      # Rust source when it exists; since flakes only see git-tracked files, the
-      # embed step `git add --force`s the build output (it's in .gitignore) and
-      # self-verifies the bundle. Using the combined `release-docker-image` target
-      # makes it impossible to build the image without first embedding the WebUI.
-      - name: Build WebUI CSR assets + Docker image
-        run: just release-docker-image x86_64
+      # build-linux built this image after its WebUI embed; it lands here as
+      # ./result-docker, the tarball the scripts below read.
+      - name: Download the Docker image built by build-linux
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image-amd64
+          path: .
 
       - name: Load and tag Docker image
         run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
@@ -992,8 +1040,14 @@ jobs:
           echo "=== Disk space before build ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
-      # Build the webui CSR static assets + Docker image as one ordered step so
-      # the embed can never be skipped. See the x64 Docker job for detail.
+      # Build the webui CSR static assets AND the Docker image as one ordered
+      # step. The Nix flake conditionally includes webui/app/dist/client/ in the
+      # Rust source when it exists; since flakes only see git-tracked files, the
+      # embed step `git add --force`s the build output (it's in .gitignore) and
+      # self-verifies the bundle. Using the combined `release-docker-image` target
+      # makes it impossible to build the image without first embedding the WebUI.
+      # Unlike amd64, this image is built here: no aarch64 job builds its `ah`
+      # (build-portable-linux-aarch64 builds the static portable binaries).
       # `id: arm64-yarn` names this step for the temporary diagnostic below,
       # which therefore also runs when the Docker build half of it fails.
       - name: Build WebUI CSR assets + Docker image

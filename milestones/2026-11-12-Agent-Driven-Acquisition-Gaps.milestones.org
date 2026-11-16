@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1-AQ5 completed (the product pieces AQ1-AQ5 are on agents). Running: AQ6 then AQ7 (m3). AQ8 completed 2026-11-15 (home-pc). Next: AQ9 (APR-AREQ6, must land before any payment capability is granted).
-:last_updated: 2026-11-15
+:next_steps: AQ1-AQ5 and AQ8 completed. AQ9 moves to home-pc (2026-11-16): nixos-ci-bare-004 was dedicated to the landing-queue gate by the operator on 2026-11-15; AQ9's untested work is on origin/aq9-person-credential with notes/2026-11-15-aq9-handoff.md and must be compiled, tested and reviewed before it lands. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration).
+:last_updated: 2026-11-16
 :current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
@@ -24,8 +24,8 @@ with the milestones that implement them.
 
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
-| nixos-ci-bare-004 | AQ1, AQ3, AQ5, AQ9 | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8   | Approval chain; Linux                            |
+| nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
+| home-pc           | AQ2, AQ4, AQ8, AQ9 | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=

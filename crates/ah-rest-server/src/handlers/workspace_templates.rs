@@ -14,15 +14,21 @@
 //! override. Nothing is written and no workspace is touched; applying a
 //! template is `ah workspace init --template`, which works on a checkout.
 //!
-//! Only the `workspace-template` category is served here. The wider
-//! `GET /api/v1/extensions` listing of `specs/REST-Service/API.md` (enablement
-//! state across scopes) is a separate surface that does not exist yet; asking
-//! for it, or for another category, is a `400` that says so rather than an
-//! empty list that would read as "no extensions".
+//! The same endpoint serves the Department Connector catalog
+//! (`category=saas-connector` and `category=department-preset`, projected by
+//! [`super::connector_catalog`]). The wider `GET /api/v1/extensions` listing
+//! of `specs/REST-Service/API.md` (enablement state across scopes) is a
+//! separate surface that does not exist yet; asking for it, or for another
+//! category, is a `400` that says so rather than an empty list that would read
+//! as "no extensions".
 
 use ah_extensions::builtin::{CategorizedExtension, ExtensionSource, InstalledWithBuiltins};
-use ah_extensions::schema::{ExtraManifest, ExtraOption, OptionValue, WORKSPACE_TEMPLATE_CATEGORY};
+use ah_extensions::schema::{
+    DEPARTMENT_PRESET_CATEGORY, ExtraManifest, ExtraOption, OptionValue, SAAS_CONNECTOR_CATEGORY,
+    WORKSPACE_TEMPLATE_CATEGORY,
+};
 use ah_org_context::AutonomyMode;
+use ah_rest_api_contract::connector_catalog::ExtensionCategoryCatalogResponse;
 use ah_rest_api_contract::org::{
     ExtensionCatalogSource, OrgAutonomyMode, TemplateDirectoryNode, TemplateEscalationNode,
     TemplateOptionNode, TemplateRoleNode, TemplateScheduleNode, TemplateTriggerNode,
@@ -37,7 +43,8 @@ use crate::error::{ServerError, ServerResult};
 /// Query of `GET /api/v1/extensions`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ExtensionsQuery {
-    /// The Extension category to list. Only `workspace-template` is served.
+    /// The Extension category to list: `workspace-template`,
+    /// `saas-connector` or `department-preset`.
     pub category: Option<String>,
 }
 
@@ -161,44 +168,55 @@ pub fn template_catalog(store: &InstalledWithBuiltins) -> WorkspaceTemplateCatal
     }
 }
 
-/// List the Extensions of one category. Only `category=workspace-template` is
-/// served; see the module documentation.
+/// The categories `GET /api/v1/extensions` serves, for its `400` answers.
+const SERVED_CATEGORIES: &str = "workspace-template, saas-connector or department-preset";
+
+/// List the Extensions of one category: the Workspace Templates, or the
+/// Department Connector catalog; see the module documentation.
 #[utoipa::path(
     get,
     path = "/api/v1/extensions",
-    params(("category" = String, Query, description = "The Extension category; only `workspace-template` is served")),
+    params(("category" = String, Query, description = "The Extension category: `workspace-template`, `saas-connector` or `department-preset`")),
     responses(
-        (status = 200, description = "The installed and built-in Workspace Templates", body = WorkspaceTemplateCatalogResponse),
-        (status = 400, description = "No category, or a category other than `workspace-template`")
+        (status = 200, description = "The installed and built-in Extensions of the category: a WorkspaceTemplateCatalogResponse for `workspace-template`, a ConnectorCatalogResponse for `saas-connector` and `department-preset`", body = ExtensionCategoryCatalogResponse),
+        (status = 400, description = "No category, or a category that is not served")
     ),
     tag = "extras"
 )]
 pub async fn list_extensions(
     Query(query): Query<ExtensionsQuery>,
-) -> ServerResult<Json<WorkspaceTemplateCatalogResponse>> {
-    match query.category.as_deref() {
-        Some(WORKSPACE_TEMPLATE_CATEGORY) => {}
+) -> ServerResult<Json<ExtensionCategoryCatalogResponse>> {
+    let category = match query.category.as_deref() {
+        Some(
+            category @ (WORKSPACE_TEMPLATE_CATEGORY
+            | SAAS_CONNECTOR_CATEGORY
+            | DEPARTMENT_PRESET_CATEGORY),
+        ) => category.to_string(),
         Some(other) => {
             return Err(ServerError::BadRequest(format!(
-                "category '{other}' is not served: only category={WORKSPACE_TEMPLATE_CATEGORY} is implemented"
+                "category '{other}' is not served: the served categories are {SERVED_CATEGORIES}"
             )));
         }
         None => {
             return Err(ServerError::BadRequest(format!(
-                "the category query parameter is required: only category={WORKSPACE_TEMPLATE_CATEGORY} is implemented"
+                "the category query parameter is required: the served categories are {SERVED_CATEGORIES}"
             )));
         }
-    }
+    };
     // Discovering the built-ins reads the ah-lib chain: blocking work.
-    let catalog = tokio::task::spawn_blocking(|| {
+    let catalog = tokio::task::spawn_blocking(move || {
         let store = InstalledWithBuiltins::with_default_ah_lib(
             crate::ah_extras::store::extras_store_roots(),
         );
-        template_catalog(&store)
+        if category == WORKSPACE_TEMPLATE_CATEGORY {
+            ExtensionCategoryCatalogResponse::WorkspaceTemplates(template_catalog(&store))
+        } else {
+            ExtensionCategoryCatalogResponse::Connectors(
+                super::connector_catalog::connector_catalog(&store, &category),
+            )
+        }
     })
     .await
-    .map_err(|error| {
-        ServerError::Internal(format!("listing workspace templates failed: {error}"))
-    })?;
+    .map_err(|error| ServerError::Internal(format!("listing extensions failed: {error}")))?;
     Ok(Json(catalog))
 }
