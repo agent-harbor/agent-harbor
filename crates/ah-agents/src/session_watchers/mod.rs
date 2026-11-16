@@ -379,10 +379,7 @@ impl SessionEntryType {
             } => Some(ObservedEventKind::ToolExecution {
                 tool_name: tool_name.clone(),
                 args: args.clone(),
-                result: ObservedToolResult {
-                    content: String::new(),
-                    is_error: false,
-                },
+                result: ObservedToolResult::success(String::new()),
                 duration_ms: 0,
             }),
             SessionEntryType::ToolResult { .. } => {
