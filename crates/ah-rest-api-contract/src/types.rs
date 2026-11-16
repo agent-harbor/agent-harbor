@@ -273,6 +273,21 @@ pub enum SessionStatus {
     /// SSZ tag enum, so a variant's position is its wire tag and the existing
     /// variants must keep theirs.
     Interrupted,
+    /// **A hard spend circuit-breaker paused the session.**
+    ///
+    /// A resumable parked state (`specs/Spend-Circuit-Breakers.md`
+    /// § "`SessionStatus::PausedByBudget`"): like an agent waiting for input it
+    /// holds no LLM request and keeps its working tree, snapshots and
+    /// conversation, and unlike `Failed` it is resumed by a budget approval.
+    /// Its structured pause metadata is the [`BudgetPauseState`] carried by the
+    /// session's latest [`SessionEvent::BudgetCircuitBreakerTripped`].
+    ///
+    /// Not terminal: the session's events continue after an approval. Spelled
+    /// `paused_by_budget` on the wire (the enum's `lowercase` rule would give
+    /// `pausedbybudget`). Appended after [`SessionStatus::Interrupted`] so the
+    /// SSZ tags of the existing variants are unchanged.
+    #[serde(rename = "paused_by_budget")]
+    PausedByBudget,
 }
 
 impl std::fmt::Display for SessionStatus {
@@ -292,6 +307,7 @@ impl std::fmt::Display for SessionStatus {
             SessionStatus::Finished => "finished",
             SessionStatus::Reclaimed => "reclaimed",
             SessionStatus::Interrupted => "interrupted",
+            SessionStatus::PausedByBudget => "paused_by_budget",
         };
         write!(f, "{}", status_str)
     }
@@ -324,7 +340,8 @@ impl SessionStatus {
             | SessionStatus::Cancelled
             | SessionStatus::Finished
             | SessionStatus::Reclaimed
-            | SessionStatus::Interrupted => SessionLiveness::Dormant,
+            | SessionStatus::Interrupted
+            | SessionStatus::PausedByBudget => SessionLiveness::Dormant,
         }
     }
 
@@ -402,6 +419,7 @@ impl SessionStatus {
             "finished" => SessionStatus::Finished,
             "reclaimed" => SessionStatus::Reclaimed,
             "interrupted" => SessionStatus::Interrupted,
+            "paused_by_budget" => SessionStatus::PausedByBudget,
             _ => return None,
         })
     }
@@ -426,6 +444,7 @@ impl SessionStatus {
             SessionStatus::Finished,
             SessionStatus::Reclaimed,
             SessionStatus::Interrupted,
+            SessionStatus::PausedByBudget,
         ]
     }
 }
@@ -494,6 +513,9 @@ impl From<SessionStatus> for ah_domain_types::TaskState {
             // while it was written as `stopped`; giving the parent task a
             // meaning of its own is not part of NI-OD5.
             SessionStatus::Interrupted => TaskState::Stopped,
+            // A budget pause is a pause: the task resumes when the budget is
+            // approved.
+            SessionStatus::PausedByBudget => TaskState::Paused,
         }
     }
 }
@@ -3556,6 +3578,37 @@ pub enum InboxItemKind {
     ApprovalRequest,
     /// The agent asked for feedback and keeps working.
     AsyncFeedback,
+    /// A hard spend circuit-breaker paused the session (or a campaign's
+    /// sessions) and a person with `spend.approve` authority must top the
+    /// budget up (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox
+    /// Escalation & Notification Routing"). Its details are
+    /// [`InboxItem::budget`].
+    BudgetApprovalRequired,
+}
+
+/// The budget approval an [`InboxItemKind::BudgetApprovalRequired`] item waits
+/// on (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox Escalation &
+/// Notification Routing"). One item stands for every session paused on the
+/// same tripped cap: a campaign's (or a higher scope's) pause is approved
+/// once, not once per sub-session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxBudgetApproval {
+    /// The tripped cap, as the earliest paused session recorded it.
+    pub pause: BudgetPauseState,
+    /// The campaign (task) the paused sessions belong to, when the item is
+    /// one campaign's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_id: Option<String>,
+    /// Every session paused on this cap, earliest first; the item's
+    /// `session` is the first.
+    pub paused_sessions: Vec<String>,
+    /// Seconds left, at the response's `generatedAt`, before the item
+    /// session's prompt cache is expected to expire; absent when no warm
+    /// cache is known. Resuming before then avoids re-writing the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_in_secs: Option<u64>,
 }
 
 /// Why an inbox item is boosted one priority level
@@ -3679,6 +3732,9 @@ pub struct InboxItem {
     /// The session's warmth estimate, as on the session list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warmth: Option<SessionCacheWarmth>,
+    /// The budget approval, for a `budget_approval_required` item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<InboxBudgetApproval>,
     /// The connected server the item lives on, on a daemon that merges its
     /// fleet's inboxes into its own (the `[servers.<name>]` name); absent for
     /// the daemon's own items. The pair (`server`, `id`) identifies an item.
@@ -6482,6 +6538,196 @@ pub struct SessionSpendWarningEvent {
     pub timestamp: u64,
 }
 
+/// The structured pause metadata of a session in
+/// [`SessionStatus::PausedByBudget`] (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`"): which cap tripped, by how much, and
+/// the top-up the approval surfaces offer first.
+///
+/// Amounts are the unit's integer, as in the ledger: microdollars for `usd`,
+/// tokens for `tokens`, basis points of the window for
+/// `subscription_window_percent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetPauseState {
+    /// When the cap tripped (ms since the Unix epoch).
+    pub tripped_at_ms: u64,
+    /// `branch`, `campaign`, `role:<id>`, `department:<id>` or `org`.
+    pub scope: String,
+    /// `per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`.
+    pub window: String,
+    /// `usd`, `tokens` or `subscription_window_percent`.
+    pub unit: String,
+    /// The cap in force when it tripped, approved top-ups in the window
+    /// included.
+    pub limit_value: u64,
+    /// The spend in the window that tripped it.
+    pub spent_value: u64,
+    /// The top-up offered first ([`BudgetPauseState::suggested_top_up_for`]).
+    pub suggested_top_up: u64,
+}
+
+impl BudgetPauseState {
+    /// The default top-up for a cap of `limit` that tripped at `spent`: a
+    /// quarter of the cap (rounded up, at least one unit) above what has been
+    /// spent, so that approving it leaves the window a quarter of its cap of
+    /// headroom rather than re-tripping on the next turn
+    /// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`").
+    #[must_use]
+    pub fn suggested_top_up_for(limit: u64, spent: u64) -> u64 {
+        let quarter = limit.div_ceil(4).max(1);
+        spent.saturating_sub(limit).saturating_add(quarter)
+    }
+}
+
+/// Spend circuit-breaker: a hard cap of the session's hierarchy tripped and the
+/// session is paused (`specs/Spend-Circuit-Breakers.md` § "Boundary 1" and
+/// § "Graceful Pause, Smart Inbox Escalation, and Resumption Flow").
+///
+/// The session's recorder writes it from the proxy's breaker signal: when a
+/// settled turn takes a limit to its hard threshold, and when the turn gate
+/// refuses a turn because a limit already stands there (the sibling of a
+/// campaign whose cap another session tripped). The server answers it by
+/// moving the session to [`SessionStatus::PausedByBudget`]. Its fields are the
+/// session's [`BudgetPauseState`] ([`Self::budget_pause`]).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionBudgetCircuitBreakerTrippedEvent {
+    /// The scope the limit belongs to: `branch`, `campaign`, `role:<id>`,
+    /// `department:<id>` or `org`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window: `per_branch`, `per_campaign`, `daily`, `weekly` or
+    /// `monthly`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that tripped: `usd`, `tokens` or
+    /// `subscription_window_percent`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// The cap: microdollars for `usd`, tokens for `tokens`.
+    pub limit: u64,
+    /// The spend in the window, in the same unit.
+    pub spent: u64,
+    /// The limit's hard threshold, 0-100.
+    pub hard_limit_percent: u8,
+    /// [`BudgetPauseState::suggested_top_up`].
+    pub suggested_top_up: u64,
+    /// When the cap tripped (ms since the Unix epoch).
+    pub tripped_at_ms: u64,
+    /// Unix timestamp (seconds).
+    pub timestamp: u64,
+}
+
+impl SessionBudgetCircuitBreakerTrippedEvent {
+    /// The trip of `limit` in `unit` on `scope`'s `window` at `spent`, at
+    /// `tripped_at_ms`; the suggested top-up is
+    /// [`BudgetPauseState::suggested_top_up_for`].
+    #[must_use]
+    pub fn new(
+        scope: &str,
+        window: &str,
+        unit: &str,
+        limit: u64,
+        spent: u64,
+        hard_limit_percent: u8,
+        tripped_at_ms: u64,
+    ) -> Self {
+        Self {
+            scope: scope.as_bytes().to_vec(),
+            window: window.as_bytes().to_vec(),
+            unit: unit.as_bytes().to_vec(),
+            limit,
+            spent,
+            hard_limit_percent,
+            suggested_top_up: BudgetPauseState::suggested_top_up_for(limit, spent),
+            tripped_at_ms,
+            timestamp: tripped_at_ms / 1_000,
+        }
+    }
+
+    /// The pause metadata this trip gives the session.
+    #[must_use]
+    pub fn budget_pause(&self) -> BudgetPauseState {
+        BudgetPauseState {
+            tripped_at_ms: self.tripped_at_ms,
+            scope: String::from_utf8_lossy(&self.scope).into_owned(),
+            window: String::from_utf8_lossy(&self.window).into_owned(),
+            unit: String::from_utf8_lossy(&self.unit).into_owned(),
+            limit_value: self.limit,
+            spent_value: self.spent,
+            suggested_top_up: self.suggested_top_up,
+        }
+    }
+}
+
+/// Spend circuit-breaker: a person with `spend.approve` authority raised the
+/// tripped ceiling, and the session is resumed
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+/// The audit row is the `spend_budget_overrides` row named by
+/// `override_id`.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionBudgetOverrideApprovedEvent {
+    /// The `spend_budget_overrides` row. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub override_id: Vec<u8>,
+    /// The scope whose ceiling was raised, spelled as in
+    /// [`SessionBudgetCircuitBreakerTrippedEvent::scope`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window of the raised ceiling. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit of the top-up. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// The top-up, in the unit's integer.
+    pub delta: u64,
+    /// The effective ceiling after the top-up, in the unit's integer.
+    pub new_limit: u64,
+    /// The approving person (`[[org.people]]` id), or the approving account
+    /// when the workspace has no organization context. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub approved_by: Vec<u8>,
+    /// The approver's note, empty when none was given. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub reason: Vec<u8>,
+    /// Unix timestamp (seconds).
+    pub timestamp: u64,
+}
+
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
 /// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
@@ -7568,6 +7814,14 @@ pub enum SessionEvent {
     /// `DispatcherRestarted`, which moved the selector of every variant from
     /// `DispatcherRestarted` on by one against the fleet's pin.
     SpendWarning(SessionSpendWarningEvent),
+    /// Spend circuit-breaker: a hard cap tripped and the session is paused
+    /// (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause"). Appended last
+    /// so every earlier SSZ union index is unchanged.
+    BudgetCircuitBreakerTripped(SessionBudgetCircuitBreakerTrippedEvent),
+    /// Spend circuit-breaker: a budget approval raised the tripped ceiling
+    /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit
+    /// Trail"). Appended last so every earlier SSZ union index is unchanged.
+    BudgetOverrideApproved(SessionBudgetOverrideApprovedEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -7756,6 +8010,8 @@ impl SessionEvent {
             SessionEvent::ProxyCredentialRotated(event) => event.timestamp,
             SessionEvent::ProxyRateLimitAbsorbed(event) => event.timestamp,
             SessionEvent::SpendWarning(event) => event.timestamp,
+            SessionEvent::BudgetCircuitBreakerTripped(event) => event.timestamp,
+            SessionEvent::BudgetOverrideApproved(event) => event.timestamp,
             SessionEvent::DispatcherRestarted(event) => event.timestamp,
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,

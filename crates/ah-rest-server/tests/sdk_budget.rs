@@ -62,6 +62,8 @@ struct RunningServer {
     sdk_issuer: Arc<SdkTokenIssuer>,
     session_store: Arc<dyn SessionStore>,
     reads: Arc<EventReadCounts>,
+    /// The server's own cache-warmth tracker, to wait for its estimates.
+    cache_warmth: ah_rest_server::cache_warmth::CacheWarmthTracker,
     handle: JoinHandle<()>,
 }
 
@@ -439,6 +441,7 @@ async fn start_server(temp: &Path) -> anyhow::Result<RunningServer> {
 
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
     let session_store = Arc::clone(&state.session_store);
+    let cache_warmth = state.cache_warmth.clone();
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let base_url = format!("http://{}", bound.local_addr());
@@ -467,6 +470,7 @@ async fn start_server(temp: &Path) -> anyhow::Result<RunningServer> {
         sdk_issuer,
         session_store,
         reads,
+        cache_warmth,
         handle,
     })
 }
@@ -3017,6 +3021,394 @@ async fn a_hierarchical_trip_defers_pending_graph_nodes_while_running_siblings_f
             "{kind}: nothing new started after the pause: {graph}"
         );
     }
+
+    stop(server).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M5: the graceful pause (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause,
+// Smart Inbox Escalation, and Resumption Flow").
+//
+// Mocks: none. A session's trip reaches the server as the event its recorder
+// writes from the proxy's breaker signal (`BudgetCircuitBreakerTripped`, built
+// with the constructor the recorder uses), pushed through the session store as
+// the executor stores every recorder event; this is the seam the M4 tests drive
+// status and usage through. The organization context is the org configuration
+// layer's `[org]` sections, written where `PUT /api/v1/config` stores them
+// (`install_org_caps`), and an approval already made this month is a
+// `spend_budget_overrides` row written as the approval path writes it. The
+// pages are read from the notification store the server's router writes.
+// ---------------------------------------------------------------------------
+
+/// The accounts of the organization's people.
+const FOUNDER_ACCOUNT: &str = "11111111-1111-4111-8111-111111111111";
+const PRODUCT_OWNER_ACCOUNT: &str = "22222222-2222-4222-8222-222222222222";
+const CONTRIBUTOR_ACCOUNT: &str = "33333333-3333-4333-8333-333333333333";
+
+/// The organization: a founder (unlimited envelope) and a product owner ($500)
+/// form the `spend.approve` chain, product owner first; a contributor ($1,000)
+/// is only in the `default` chain, so a page that reached the contributor was
+/// routed by the default chain and not by `spend.approve`.
+fn m5_org() -> Value {
+    json!({ "org": {
+        "roles": [
+            { "id": "founder", "grants": ["*"] },
+            { "id": "product-owner", "grants": ["spend.approve", "task.create"] },
+            { "id": "contributor", "grants": ["task.create", "task.steer"] }
+        ],
+        "people": [
+            { "id": "zahary", "roles": ["founder"], "ah-user-ids": [FOUNDER_ACCOUNT] },
+            { "id": "maria", "roles": ["product-owner"], "ah-user-ids": [PRODUCT_OWNER_ACCOUNT] },
+            { "id": "sam", "roles": ["contributor"], "ah-user-ids": [CONTRIBUTOR_ACCOUNT] }
+        ],
+        "escalation": {
+            "spend.approve": ["product-owner", "founder"],
+            "default": ["contributor"]
+        },
+        "spend": {
+            "founder": { "monthly-usd": "unlimited" },
+            "product-owner": { "monthly-usd": 500 },
+            "contributor": { "monthly-usd": 1000 }
+        }
+    } })
+}
+
+/// Record that `person` approved a `usd_microdollars` top-up now, as the
+/// approval path writes its audit row.
+async fn record_approval(
+    db_path: &Path,
+    person: &str,
+    usd_microdollars: i64,
+) -> anyhow::Result<()> {
+    let db = open_server_db(db_path).await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    sqlx::query(
+        "INSERT INTO spend_budget_overrides (override_id, org_id, scope_kind, scope_id, \
+         window_kind, window_id, window_start_ms, unit, delta_microdollars, \
+         approved_by_person_id, created_at_ms) \
+         VALUES (?, ?, 'org', ?, 'monthly', '', 0, 'usd', ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&org)
+    .bind(&org)
+    .bind(usd_microdollars)
+    .bind(person)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(db.pool())
+    .await?;
+    Ok(())
+}
+
+/// The budget-approval pages the server's router wrote for `account`.
+async fn budget_pages(
+    db_path: &Path,
+    account: &str,
+) -> anyhow::Result<Vec<ah_notification_routing::Notification>> {
+    use ah_notification_routing::{
+        ListNotificationsFilters, NotificationKindMatcher, NotificationRecipient, NotificationStore,
+    };
+    let store =
+        NotificationStore::open_at_url(&format!("sqlite:{}", db_path.to_string_lossy())).await?;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let pages = store
+        .list_notifications(
+            &org,
+            &NotificationRecipient::User(account.to_string()),
+            &ListNotificationsFilters {
+                kind: Some(NotificationKindMatcher::AnyOf(vec![
+                    ah_rest_server::budget_pause::BUDGET_APPROVAL_NOTIFICATION_KIND,
+                ])),
+                ..ListNotificationsFilters::default()
+            },
+        )
+        .await?;
+    Ok(pages
+        .into_iter()
+        .filter(|page| {
+            page.payload.extras["type"] == ah_rest_server::budget_pause::BUDGET_APPROVAL_EXTRAS_TYPE
+        })
+        .collect())
+}
+
+/// `GET /api/v1/sessions/{id}`'s `status`.
+async fn rest_status(server: &RunningServer, session_id: &str) -> anyhow::Result<String> {
+    let session: Value = Client::new()
+        .get(server.api_url(&format!("/sessions/{session_id}")))
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(session["status"].as_str().unwrap_or_default().to_string())
+}
+
+/// Wait (bounded) until `session_id` is `paused_by_budget` on both the
+/// session resource and its timeline.
+async fn wait_paused(server: &RunningServer, session_id: &str) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let rest = rest_status(server, session_id).await?;
+        let timeline = server.session_status(session_id).await;
+        if rest == "paused_by_budget" && timeline == "paused_by_budget" {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "session {session_id} was not paused by budget: GET says {rest}, the timeline {timeline}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A session-tied request to the Claude API that wrote a 150,000-token
+/// prefix with the 5-minute default, now: its cache is warm and worth a boost.
+fn warm_cache_request() -> SessionEvent {
+    SessionEvent::LlmRequest(SessionLlmRequestEvent {
+        model: b"claude-sonnet-4-5".to_vec(),
+        message_count: 3,
+        response_summary: b"done".to_vec(),
+        has_tool_calls: false,
+        usage: Some(Arc::new(TokenUsage {
+            source: TokenUsageSource::ProxyResponse,
+            input_tokens: Some(20),
+            output_tokens: Some(400),
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: Some(150_000),
+            ..TokenUsage::default()
+        })),
+        serving_credential_account: None,
+        is_session_tied: true,
+        timestamp: chrono::Utc::now().timestamp_millis() as u64,
+        capture: Some(Arc::new(SessionLlmRequestCapture {
+            session_id: None,
+            task_id: None,
+            provider_host: Some(b"api.anthropic.com".to_vec()),
+            cache_observation: None,
+            exchange_id: None,
+        })),
+    })
+}
+
+/// The trip a session's recorder writes when the campaign's `$10.00`
+/// `per_campaign_usd` cap trips at `$10.04`.
+fn campaign_trip() -> SessionEvent {
+    SessionEvent::BudgetCircuitBreakerTripped(
+        ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+            "campaign",
+            "per_campaign",
+            "usd",
+            10_000_000,
+            10_040_000,
+            100,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ),
+    )
+}
+
+/// A campaign whose sub-sessions run OpenCode on the Claude API (a priced,
+/// token-billed cache surface), at `priority`, with two running
+/// implementation sub-sessions.
+async fn m5_campaign(
+    server: &RunningServer,
+    workspace: &Path,
+    priority: ah_domain_types::SessionPriority,
+) -> anyhow::Result<(String, Vec<String>)> {
+    std::fs::create_dir_all(workspace)?;
+    let mut request = task_request(workspace, None);
+    request.agents[0].agent.software = AgentSoftware::Opencode;
+    request.agents[0].model = "claude-sonnet-4-5".to_string();
+    request.priority = Some(priority);
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let created: CreateTaskResponse = client.create_task(&request).await?;
+    settle_startup_sessions(server, &created.task_id).await?;
+    let task_id = created.task_id;
+    let token = server.manager_token(&task_id);
+    let http = Client::new();
+    let mut sessions = Vec::new();
+    for part in ["A", "B"] {
+        let (status, body) = spawn_session(
+            &http,
+            server,
+            &token,
+            &task_id,
+            json!({ "role": "implementation", "prompt": format!("Implement part {part}.") }),
+        )
+        .await?;
+        anyhow::ensure!(
+            status == StatusCode::CREATED,
+            "spawn {part}: {status} {body}"
+        );
+        let id = body["sessionId"]
+            .as_str()
+            .or_else(|| body["id"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("a spawned session carries its id: {body}"))?
+            .to_string();
+        server.end_session(&id, SessionStatus::Running).await;
+        sessions.push(id);
+    }
+    Ok((task_id, sessions))
+}
+
+/// The inbox's `budget_approval_required` items.
+async fn budget_items(server: &RunningServer) -> anyhow::Result<Vec<Value>> {
+    server.cache_warmth.settled().await;
+    let inbox: Value = Client::new().get(server.api_url("/inbox")).send().await?.json().await?;
+    Ok(inbox["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| item["kind"] == "budget_approval_required")
+        .collect())
+}
+
+/// A campaign cap trips while two sibling sub-sessions run. The one whose turn
+/// tripped it is paused, and so is the sibling once its next turn is refused;
+/// both are `paused_by_budget` with the pause metadata in their timelines.
+/// They are ONE high-priority `budget_approval_required` item, boosted while
+/// the first session's prompt cache is warm, with the seconds left before it
+/// expires. The primary approver of the `spend.approve` chain with room in
+/// their monthly envelope is paged once: the product owner's envelope is all
+/// but used this month, so the founder is. The contributor, who is only in
+/// the `default` chain, is never paged. A second, urgent campaign's pause is
+/// its own item, `urgent`, and its own page.
+#[tokio::test]
+async fn test_paused_by_budget_creates_smart_inbox_item_and_routes_escalation() -> anyhow::Result<()>
+{
+    use ah_domain_types::SessionPriority;
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let db_path = temp.path().join("rest.sqlite");
+    install_org_caps(&db_path, m5_org()).await?;
+    // $499 of the product owner's $500 is used this month: $1 is left, short
+    // of the suggested top-up below ($2.54).
+    record_approval(&db_path, "maria", 499_000_000).await?;
+
+    let (task_id, sessions) =
+        m5_campaign(&server, &temp.path().join("w1"), SessionPriority::Normal).await?;
+    let (first, sibling) = (sessions[0].clone(), sessions[1].clone());
+
+    // Negative control: before any trip, nothing is paused, nothing waits for
+    // a budget and nobody is paged.
+    assert_eq!(rest_status(&server, &first).await?, "running");
+    assert!(budget_items(&server).await?.is_empty());
+
+    server.session_store.add_session_event(&first, warm_cache_request()).await?;
+    server.session_store.add_session_event(&first, campaign_trip()).await?;
+    wait_paused(&server, &first).await?;
+    // The sibling finished its turn; its next one is refused by the gate,
+    // which its recorder reports the same way.
+    assert_eq!(rest_status(&server, &sibling).await?, "running");
+    server.session_store.add_session_event(&sibling, campaign_trip()).await?;
+    wait_paused(&server, &sibling).await?;
+
+    // A second campaign, urgent, pauses on its own cap.
+    let (urgent_task, urgent_sessions) =
+        m5_campaign(&server, &temp.path().join("w2"), SessionPriority::Urgent).await?;
+    server
+        .session_store
+        .add_session_event(&urgent_sessions[0], campaign_trip())
+        .await?;
+    wait_paused(&server, &urgent_sessions[0]).await?;
+
+    // The pause metadata is in the timeline.
+    let events = server.session_store.get_session_events(&first).await?;
+    let pause = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::BudgetCircuitBreakerTripped(trip) => Some(trip.budget_pause()),
+            _ => None,
+        })
+        .expect("the trip is in the paused session's timeline");
+    assert_eq!(
+        (
+            pause.scope.as_str(),
+            pause.window.as_str(),
+            pause.unit.as_str()
+        ),
+        ("campaign", "per_campaign", "usd")
+    );
+    assert_eq!(
+        (pause.limit_value, pause.spent_value),
+        (10_000_000, 10_040_000)
+    );
+    assert_eq!(pause.suggested_top_up, 40_000 + 2_500_000);
+
+    // One item for the campaign, both sessions in it, high, cache-boosted.
+    let items = budget_items(&server).await?;
+    assert_eq!(items.len(), 2, "one item per paused campaign: {items:#?}");
+    let item = items
+        .iter()
+        .find(|item| item["budget"]["campaignId"] == task_id.as_str())
+        .expect("the first campaign's item");
+    assert_eq!(item["session"]["id"], first.as_str(), "{item}");
+    assert_eq!(item["session"]["status"], "paused_by_budget", "{item}");
+    assert_eq!(
+        item["budget"]["pausedSessions"],
+        json!([first, sibling]),
+        "{item}"
+    );
+    assert_eq!(item["priority"], "high", "{item}");
+    assert_eq!(item["budget"]["pause"]["scope"], "campaign", "{item}");
+    assert_eq!(item["budget"]["pause"]["limitValue"], 10_000_000, "{item}");
+    assert_eq!(item["budget"]["pause"]["spentValue"], 10_040_000, "{item}");
+    assert_eq!(
+        item["budget"]["pause"]["suggestedTopUp"], 2_540_000,
+        "{item}"
+    );
+    assert_eq!(item["cacheWarmth"]["state"], "warm", "{item}");
+    assert!(
+        item["boost"]["reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.contains(&json!("cache_warm"))),
+        "the warm cache boosts the item: {item}"
+    );
+    let left = item["budget"]["cacheExpiresInSecs"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the item says how long the cache stays warm: {item}"));
+    assert!(left > 0 && left <= 300, "within the 5-minute cache: {item}");
+    let urgent = items
+        .iter()
+        .find(|item| item["budget"]["campaignId"] == urgent_task.as_str())
+        .expect("the urgent campaign's item");
+    assert_eq!(urgent["priority"], "urgent", "{urgent}");
+    assert_eq!(
+        urgent["budget"]["pausedSessions"],
+        json!([urgent_sessions[0]])
+    );
+
+    // The founder is paged once per campaign pause; the product owner (no
+    // room left) and the contributor (not in the chain) are not.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let founder = loop {
+        let pages = budget_pages(&db_path, FOUNDER_ACCOUNT).await?;
+        if pages.len() >= 2 || tokio::time::Instant::now() >= deadline {
+            break pages;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        founder.len(),
+        2,
+        "one page per paused campaign: {founder:#?}"
+    );
+    let campaigns: HashSet<String> = founder
+        .iter()
+        .map(|page| page.payload.extras["campaignId"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        campaigns,
+        HashSet::from([task_id.clone(), urgent_task.clone()])
+    );
+    for page in &founder {
+        assert_eq!(page.payload.extras["person"], "zahary");
+        assert_eq!(page.payload.extras["pause"]["suggestedTopUp"], 2_540_000);
+    }
+    assert!(budget_pages(&db_path, PRODUCT_OWNER_ACCOUNT).await?.is_empty());
+    assert!(
+        budget_pages(&db_path, CONTRIBUTOR_ACCOUNT).await?.is_empty(),
+        "a contributor outside the spend.approve chain is not paged"
+    );
 
     stop(server).await;
     Ok(())

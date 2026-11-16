@@ -98,6 +98,7 @@ export type {
   AppendContextFileRequest,
   // Session types
   SessionStatus,
+  BudgetPauseState,
   StartingPointBuildMetadata,
   StartingPointBuildStatus,
   StartingPointSelection,
