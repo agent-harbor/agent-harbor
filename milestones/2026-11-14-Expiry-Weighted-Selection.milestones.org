@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :manager: @expiry-weighted-selection
+  :manager: @selection-and-accounts
   :next_steps: Running since 2026-11-14. Manager: the window `management:expiry-weighted-selection` on m4 (session m4:claude:06bd36cf). Drivers: `ews-a@expiry-weighted-selection` on nixos-ci-bare-004 (EWS3, then EWS4, EWS5) and `ews-b@expiry-weighted-selection` on nixos-ci-bare-002 (EWS2, then EWS6 once EWS4 is completed on agents). EWS2 first reads the Prometheus snapshot the manager copied to ~/.local/state/ews-b/prom-export/ on nixos-ci-bare-002 and re-exports fresh data too, before the proxy's 15-day Prometheus retention ages out the earliest of it (2026-11-17). Both drivers stop after EWS6; EWS7 is the manager's and needs the operator's approval. 2026-11-15: EWS6 is blocked. The shipped defaults miss MAS-AREQ7 (a), (b) and (d) because the fixed cap of 2 hands about 95% of the bindings to the load fallback. The verification test is on the branch ews6-areq7-verification. The manager and the operator decide between the admission stage (MAS-AREQ2, OD-10), changed measures or a reordered campaign (EWS6 Notes, review of 2026-11-15).
-  :last_updated: 2026-11-15
+  :last_updated: 2026-11-16
   :current_milestone: EWS8
   :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
   :END:
@@ -938,32 +938,46 @@
       hours or less (=OD-5=). An account with no 5-hour limit gets no invented one: the
       gate reads the window that binds (=AL48-SEL=). — Step 1 (2026-11-15): the library
       is done (=crates/ah-credentials/src/admission.rs=, =admit=); the filter is not yet
-      wired into selection (step 2).
-    - [-] Availability and the cap (=OD-10=, =MAS-INV4=): with the gate unavailable (no
+      wired into selection (step 2). — Step 2 (2026-11-15): wired as stage 2 at both
+      sites. Remaining: both sites feed only the account-wide =rolling_5h= row, because the
+      account-limits telemetry holds no other window of 24 hours or less, so an account
+      bound by a daily or per-minute window is =Unavailable { NoBindingWindow }= and keeps
+      the shipped cap (Notes, review of 2026-11-16).
+    - [X] Availability and the cap (=OD-10=, =MAS-INV4=): with the gate unavailable (no
       capacity, a reading older than =telemetry-max-age=, no estimator level) the shipped
       per-account cap applies as today; with it available the fixed cap is replaced by
       the admission decision, bounded only by a very conservative fail-safe hard cap (the
       fleet's configured cap, 25). — Step 1 (2026-11-15): the availability test and the
       cap-or-fail-safe choice are library functions (=concurrency_bound=,
       =within_concurrency_bound=); which configuration feeds the fail-safe, and
-      replacing the cap in =score_account=, are step 2.
-    - [ ] The gate runs before the scores and the overdue boost, which rank only what it
+      replacing the cap in =score_account=, are step 2. — Step 2 (2026-11-15): wired; the
+      configured =max-concurrent-per-account= is the fail-safe while the gate decides; while it
+      is unavailable both sites apply =min(configured, 2)= (the manager's decision of
+      2026-11-15; Notes, step 2, reading 1). § Availability of the spec says so since the
+      review of 2026-11-16.
+    - [X] The gate runs before the scores and the overdue boost, which rank only what it
       admits (=MAS-INV28=); named, affinity, restored and load-fallback bindings are not
       gated but join the live set (=MAS-INV5=); several slots are placed one at a time.
-    - [ ] When no account passes: an interactive launch is never refused (the lowest-load
+      — Step 2 (2026-11-15): =run_selection= in =crates/ah-credentials/src/selection.rs=.
+    - [X] When no account passes: an interactive launch is never refused (the lowest-load
       account, reason =five_hour_override=, with the warning of =#mas-admission=); other
       launch classes get =Wait= locally and =409 remote_proxy_admission_deferred= with
       =retry_after_ms= at the proxy. The queue's ordering and backfill rules
       (=MAS-AREQ4=, =OD-12=) stay with the scheduler and are not part of this entry.
-    - [ ] One library at both sites (=MAS-INV7=, =MAS-CON1=): the proxy's step 4 and the
+      — Step 2 (2026-11-15): done in the library and at both sites; no local caller
+      passes a non-interactive class yet (Notes, step 2, reading 5).
+    - [X] One library at both sites (=MAS-INV7=, =MAS-CON1=): the proxy's step 4 and the
       local launcher call the same admission entry point; the admission outcome
       (=Admitted=, =Denied=, =Unavailable=, =Overridden=) is in the decision reason and
-      logged.
+      logged. — Step 2 (2026-11-15): =select_assignments_admitted= (proxy) and
+      =select_assignments_admitted_with_repo_policy= (launcher), one pipeline.
     - [-] Burn inputs from the estimator of =#mas-burn= at the rungs available today; any
       rung the code cannot yet supply is named in the Notes with the value used instead.
       — Step 1 (2026-11-15): rung 4 (=default_forecast=) and the live-session refinement
       (=refine_live_session=) are library functions, and the missing rungs are named in
-      the Notes; feeding them to the gate at both sites is step 2.
+      the Notes; feeding them to the gate at both sites is step 2. — Step 2 (2026-11-15):
+      both sites feed rung 4 to the candidate and to every live session; no per-session
+      burn exists to feed yet.
 
 *** Verification
     - test_name: test_admission_gate_worked_examples_and_soundness
@@ -975,7 +989,7 @@
     - test_name: test_admission_filters_before_the_boost_at_both_sites
       file: crates/llm-api-proxy/tests/remote_account_selection_admission.rs
       description: SEL-P-S10 and SEL-P-S13: the chosen account passed admission for every weight setting, including an overdue weight tending to infinity, and the proxy and the local launcher give the same ranking, admission outcome and reason on one fixture; a non-interactive opening that nothing admits gets 409 remote_proxy_admission_deferred.
-      status: pending
+      status: passed 2026-11-15 (step 2, the wiring)
       allowed_mocks: none (the real proxy selection over a recorded registry and limit book)
       falsifying_mutation: MUT-20 (the boost or the scores before admission) turns it red.
 
@@ -1071,7 +1085,9 @@
          gate as specified is =Unavailable= and the cap applies: step 2 alone does not make
          the boost decide. Rung 4 is unit-free (=b_def= scales with Ĉ), so with rung-4 burns
          a window read in percent with Ĉ = 100 is self-consistent; whether step 2 may do that
-         before calibration needs the manager's or the operator's decision.
+         before calibration needs the manager's or the operator's decision. — Resolved
+         2026-11-15 by the operator's ruling (via the campaign manager): Ĉ = 100, in points;
+         the spec is amended (step-2 Notes).
       4. Availability of a closed window. The spec requires the newest reading to be no
          older than =telemetry-max-age= even when the window has closed and =R_eff= comes
          from Agent Harbor's own served count. Readings arrive with served responses, so an
@@ -1109,6 +1125,324 @@
       converse of S01 as well (a usable state that fits with a 10^-6 margin is not
       denied); a mutant that squares =(1 - μ)= in the load turns SEL-T-102 alone red
       through that check. The proptest seed files the mutants left were deleted.
+    - 2026-11-15, operator ruling via the campaign manager: a percent-only window (a
+      subscription window that reports only a used percentage) counts as capacity
+      =C-hat = 100=: one percentage point is one unit, and the burns, spends, rung-4 default
+      and drain on it are in points, so the gate is available for such accounts under the
+      other availability rules (staleness, binding window, estimate). An account whose
+      gate is unavailable for any reason stays at =min(configured, 2)=; the cap is not
+      widened without admission. Step-1 gap 3 ("percent-only windows") is resolved by it.
+      Spec amendments in this change (implementation agent):
+      - =specs/Credentials-Management.md= =MAS-AREQ2=: a dated sentence (before: silent;
+        now: a percent-only window is gated with =C-hat = 100= in points and does not wait
+        for a calibration).
+      - § Five-hour admission, "Inputs for account a": =C-hat= (before: =limit_value=,
+        else calibrated from served units; now: =limit_value=, for a percent-only window
+        100 unless a calibration exists).
+      - § Five-hour admission, "Availability and the concurrency cap": "=C-hat= is known"
+        now notes that a percent-only window's is 100 (before: known only once
+        calibrated).
+      - Register E9, research note, and row C4 of the research table: until a class is
+        calibrated a percent-only window is gated at 100, in points (before:
+        =Unavailable=, the cap).
+      - =specs/Account-Selection-Test-Strategy.md=: SEL-T-124 =percent_window_equivalence=
+        (unit and property) and MUT-105 (capacity 1 instead of 100, or the percentage as
+        a 0..1 fraction).
+      Not amended: the "applies exactly as today" sentence of § Availability, which the
+      cap decision (reading 1) now contradicts; it needs the manager's wording.
+    - 2026-11-15 (implementation agent, step 2: the wiring at both sites). The gate is
+      stage 2 of =MAS-INV1= inside the one selection pipeline, =run_selection= in
+      =crates/ah-credentials/src/selection.rs=, which every =select_assignments_*= entry
+      point goes through; without admission inputs it is the shipped pipeline exactly (no
+      gate, the configured cap), so the ungated entry points and their tests are
+      unchanged. With =AdmissionInputs= (new module
+      =crates/ah-credentials/src/selection_admission.rs=):
+      1. Stage 1: the hard exclusions of =score_account= (split into the cap check and
+         =score_without_cap=), the concurrency bound of the account's gate outcome, then the
+         held-limit rule (FC10), as before.
+      2. Stage 2, per slot: =admit= on every eligible account against its current live set
+         and closed-state row, before any score is read; a =Denied= account is not ranked
+         for that slot. The bound is =concurrency_bound= with =fail_safe_cap= = the
+         configured =max-concurrent-per-account= and =no_telemetry_cap= =
+         =AdmissionInputs::no_telemetry_cap= (=Some(n)=: =min(configured, n)=; =None=: the
+         configured cap); =AdmissionInputs::new= and both sites use =Some(2)=.
+      3./4. The ranking of what is left, unchanged: fewest slots of this call, tier, score
+         with the overdue boost.
+      Each placed slot (admitted, unavailable-under-cap or overridden) joins its account's
+      live set (=join_live_set=) before the next slot is tested. When nothing passes and
+      the gate denied at least one account: an interactive launch is placed on the lowest
+      load (ties: fewest live, then score) as =SlotAdmission::Overridden { load, overshoot,
+      live_sessions, eta_ms }= with a warning; any other class gets
+      =AdmittedSelection::deferred= (=AdmissionWait { retry_after_ms }=, the earliest
+      =admission_eta= of the denied accounts, taken on the closed state the denial left).
+      When every account is only at its cap, nothing waits: the shipped fallbacks apply.
+      Entry points: =select_assignments_admitted= (tiers),
+      =select_assignments_admitted_with_repo_policy= (the launcher),
+      =reset_ordering_decided_admitted= (the =MAS-AREQ7= reason among the admitted). Inputs:
+      =gate_input_from_limits= reads the account-wide =rolling_5h= row of the
+      account-limits telemetry both sites already hold (counts give =C-hat= and the used
+      share; a percent-only row has =C-hat = 100=, points, or a caller's calibrated
+      capacity; an =absent= 5-hour limit has no gated window, =AL48-SEL=), the live count
+      at the rung-4 burn of the configured cap, and the clock is the selection's own =now=
+      (=MAS-INV7=).
+    - Proxy site (=crates/llm-api-proxy/src/remote/selection.rs=, =injection.rs=,
+      =capture.rs=, =server.rs=): =candidate_order_admitted= runs the scored step through
+      =select_assignments_admitted=; =RegistryCredentialSource::select= uses it (the
+      wait-out's =permitted= list keeps the ungated order). Accounts the gate denied are
+      never ranked and never reached by the step-5 load fallback; affinity and hint
+      bindings (steps 2 and 3) and the load fallback are not gated and reach the gate as
+      live load through the session table at the next opening. A runtime re-bind
+      (=alternates_only=) fails open as interactive (SEL-T-114). New wire reason
+      =five_hour_override=; =RankedAccount::admission= carries the outcome and its
+      warning (logged). The closed-state rows live in the =LimitBook= (in memory).
+      =CaptureSessionRequest= accepts =launch_class= (=interactive=, =scheduled=,
+      =automated=; anything else is =400=) and =deferral_age_ms= (accepted, not read). A
+      non-interactive opening nothing admits and no hint binds is
+      =InjectionError::AdmissionDeferred=: =409 remote_proxy_admission_deferred= with
+      =retry_after_ms= and =cause= (=five_hour_admission=) in the body and a
+      =Retry-After=. =RegistryCredentialSource::with_five_hour_capacity= can thread a
+      calibrated =C-hat=; production passes none, so the unified headers are gated in
+      points.
+    - Local site (=crates/ah-cli/src/agent/credential_selection.rs=): =select_via_policy=
+      calls =select_assignments_admitted_with_repo_policy=; =select_credential_with_load=
+      is =select_credential_with_admission(.., LaunchClass::Interactive)=. Reasons:
+      =Policy { .., admission }= (admitted or unavailable, in the =Display=),
+      =FiveHourOverride { admission }= with the warning; a non-interactive class gets
+      =AdmissionDeferredError { eta, eta_account, cause }= (the scheduler's =Wait=). No
+      closed-state row is kept locally (an absent row is open).
+    - Tests (no test double in any of them):
+      - =crates/llm-api-proxy/tests/remote_account_selection_admission.rs=,
+        =test_admission_filters_before_the_boost_at_both_sites= (the plan's verification
+        test), over a real =LimitBook= that read the unified 5-hour and weekly headers, with
+        no calibration (points): (a) SEL-P-S10/SEL-T-601: the account with the largest
+        overdue boost and a denied gate is never chosen at either site for =w_overdue= 0,
+        2 500, 1e12 and =f64::MAX=, the proxy never ranks it (not as a load fallback
+        either), and the shipped order without the stage picks it; (b) SEL-P-S13: both
+        sites give the same account and the same =SlotAdmission= (load to the bit), the
+        same override and the same wait; (c) OD-10: a stale reading →
+        =Unavailable { StaleReading }= and the shipped cap of 2 although 25 is configured
+        (1 live placed; 2, 3 and 24 live: proxy load fallback, local nothing, no wait); a
+        fresh percent-only window → 24 live admits the 25th, 25 live is the fail-safe cap;
+        (d) SEL-T-110: all denied → interactive =five_hour_override= on the lowest load at
+        both sites, a scheduled opening deferred with equal =retry_after_ms= at both; (e)
+        SEL-T-113: an affinity binding leads ungated; 11 bound sessions in the proxy's own
+        session table (=live_counts=) admit, 12 deny, identically at the local site; (f)
+        SEL-T-108: 40 slots of one local launch and 40 serialized proxy openings both place
+        12/12/12 on three half-spent accounts, then wait; (g) SEL-T-112 through
+        =RegistryCredentialSource::select= over a real temporary registry: scheduled →
+        =409=, code, =retry_after_ms= and =cause= in the body, =Retry-After= rounded up;
+        interactive → =five_hour_override= on the lowest load; =launch_class= parsing.
+      - =crates/ah-credentials/tests/admission_selection.rs=: SEL-T-601 (S10 over weights,
+        and the stage order changes the result); the OD-10 cap (2 for a stale reading and
+        for no 5-hour window with 25 configured, 25 only with =no_telemetry_cap: None=; a
+        fresh percent-only window admits 25; 25 admitted on a fresh counted window, 24 and
+        a wait with 1 % spent, the fail-safe stopping a tiny burn at 25); SEL-T-108 (W16:
+        5/5/5 at 3 000 u/h, 1/1/1 at 10 000, cap-only 6); SEL-T-110 (override with
+        warning and eta; the wait equal to the earliest =admission_eta=; closed rows
+        returned); SEL-T-113; SEL-T-124 (new): =sel_t_124_percent_window_equivalence_table=
+        (6 states x 4 scale factors) and =sel_t_124_percent_window_equivalence_property=
+        (proptest, 512 cases over the used share, time left, live sessions, candidate
+        burn, closed or open, and a factor of 1 to 100 000): a percent-only window gives
+        the same outcome, load (1e-9 relative), =θ=, eta (±1 ms) and closing as the counted
+        window with readings, capacity and burns scaled by the factor.
+      - =selection_admission::tests=: the telemetry adapter (counts, points, calibration,
+        absent limit, no reading) and the warning.
+      - =ah-cli= =credential_selection::tests=:
+        =the_launcher_never_picks_an_account_the_gate_denies=,
+        =with_no_admitted_account_interactive_overrides_and_scheduled_waits=.
+      - Amended existing tests (reading 1): three of
+        =crates/llm-api-proxy/tests/remote_account_selection.rs=.
+      Not done in this step: SEL-T-111 (the scheduled queue is the scheduler's), SEL-T-115
+      to SEL-T-119 (simulations, with EWS6's rerun), SEL-T-606's serialized fixture format
+      (the parity checks above share one in-process fixture), SEL-T-708 (no =burn_hint= is
+      read).
+    - Mutations, each applied alone, the focused tests run, the file restored and checked
+      by sha256 (identical every time):
+      MUT-20a (score before admission: a denied account is ranked like an admitted one):
+      =admission_selection= 5/5 red (exit 100) and the verification test red (exit 100).
+      MUT-20b (the score picks first, admission checks only the winner and falls to the
+      no-pass rule): =sel_t_601= red (exit 100) and the verification test red (exit 100).
+      MUT-20c (the proxy's load fallback adds the denied accounts back, =MAS-INV2=): the
+      verification test red (exit 100: the proxy ranked ["fresh", "overdue"]).
+      MUT-105 (new): capacity 1 instead of 100 for a percent-only window: red (exit 100:
+      both SEL-T-124 tests and the adapter's unit test); the used percentage read as a
+      0..1 fraction: red (exit 100: the same three). The proptest seed file the mutants
+      left was deleted.
+      MUT-20a to 20c were run before the ruling's changes, which touch neither the stage
+      order nor the load-fallback filter.
+    - Readings and gaps (for the manager):
+      1. The cap (answers step-1 gap 5; the manager's decision of 2026-11-15, restated
+         with the ruling): gate available → the configured =max-concurrent-per-account=
+         (25 on the fleet) is the fail-safe; gate unavailable for any reason →
+         =min(configured, 2)=. Three existing end-to-end tests of
+         =crates/llm-api-proxy/tests/remote_account_selection.rs= encoded the configured
+         cap applying without telemetry and failed under it (observed, exit 100); each is
+         amended with a comment naming the decision:
+         =twelve_sessions_spread_over_three_accounts_within_the_cap= (the first six are
+         =policy=, two per account, now checked; the next six =load_fallback=; still four
+         per account, and a served thirteenth);
+         =concurrent_requests_do_not_hammer_limited_accounts= (the third session binds the
+         next preferred account, =con-2=; the hinted session still lands on =zz-free=, not
+         the hinted limited account, but by =load_fallback=, since the three switched
+         sessions put =zz-free=, which has no 5-hour reading, above the shipped cap); =a_401_moves_sessions_only_when_it_persists=
+         (=health-2= and =health-3= are opened with the =main= hint, an ungated binding, so
+         that the healed account still binds =health-2= and only =main='s health, not the
+         cap, keeps =health-3= off it).
+      2. On the fleet: every proxy account with a unified 5-hour reading no older than 15
+         minutes is gated in points; an account with no reading, an older one or no 5-hour
+         window is held to 2 sessions. A session opened before any response of its account
+         was seen (a fresh proxy, an idle account) therefore meets the cap of 2 until the
+         first response refreshes the book.
+      3. Rung-4 =n_cap= is the configured cap (25 at the proxy, 2 locally), "the sessions
+         the concurrency cap allows today", so on a fresh window the gate admits exactly
+         the fail-safe; it binds below that only on a partly spent window.
+      4. Live sessions carry no burn of their own: each counts at the rung-4 default, at
+         both sites. A caller forecast (=AdmissionInputs::candidate=) is joined at its
+         burn within one call but is seen at rung 4 by the next opening; with a
+         =burn_hint= (not read yet) the sites would diverge until per-session burns exist.
+      5. The local launcher's configured cap is the shipped 2 (=PolicyWeights::default=;
+         its =CredentialsConfig= does not read =[credentials.selection]=); no local caller
+         passes a non-interactive class yet (the scheduler's queue, =MAS-AREQ4=, is not in
+         this entry), so =AdmissionDeferredError= is reachable only through
+         =select_credential_with_admission=. =ah review codebase=, the session forker and
+         =select_permitted_fallback= keep the ungated entry points.
+      6. Wire reasons: only =five_hour_override= was added to the proxy's
+         =selection_reason=; an admitted or unavailable pick keeps =policy= /
+         =only_account= (existing clients and tests read them) and carries the outcome in
+         =RankedAccount::admission= and the log. =selection_warning= is not on the
+         capture-session answer yet (the device does not read it); the warning is logged.
+      7. No-pass trigger: the no-pass rule applies only when the gate denied an account;
+         accounts that are only at their cap keep the shipped fallbacks (local
+         most-recently-used, proxy load fallback), since the cap is not the gate.
+      8. A hint (affinity, associated account) that applies wins over a deferral: the
+         =409= is answered only when no hint binds and nothing is admitted.
+      9. Proxy re-ranking: alternates after an admitted account are admitted ones only;
+         overrides appear only when nothing was admitted.
+    - Evidence (host nixos-ci-bare-002, =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4=):
+      - =just test-rust-package-focused ah-credentials= over the admission, selection and
+        EWS6 binaries (=admission_selection=, =selection_admission::=, =selection::=,
+        =admission::=, =expiry_backtest=, =expiry_simulation_properties=): 63 run, 63
+        passed, exit 0.
+      - =just test-rust-package llm-api-proxy -E= (=remote_account_selection=,
+        =remote_account_selection_admission=, =remote_account_selection_expiry=,
+        =remote_account_selection_expiry_sim=, =remote::selection::=,
+        =remote::injection::=, =remote::capture::=): 69 run, 69 passed after the amendments
+        (exit 0; =remote_account_selection= alone: 22 of 22).
+      - =just test-rust-package ah-credentials=: 801 run, 795 passed, 6 failed (exit 100):
+        exactly the six known =enrollment_m17= Chromium tests.
+      - =just test-rust-package llm-api-proxy=: 1424 run, 1423 passed, 1 failed (exit 100):
+        the known =t_m20_credential_broker_process=. (An earlier full run under a load
+        average above 400 also failed =metrics::tests::test_otel_exporter_backpressure_...=
+        and =remote_claude::a_held_claude_login_is_refreshed_...=; both passed on a focused
+        rerun, exit 0, and in this run.)
+      - =just test-rust-package ah-cli=: 6616 run, 6496 passed, 119 failed, 1 timed out
+        (exit 100, 7 049 s, load average about 60). The failures are in browser, sandbox,
+        daemon, VM, recorder, enrollment and hub binaries that the change does not touch;
+        the selection tests (=credential_selection::=, =account_selection_integration=,
+        =account_resolution::=) passed. Three are near selection and failed again on a
+        focused rerun (exit 100): =remote_llm_proxy_e2e=
+        =e2e_remote_proxy_account_resolved_on_proxy_host= (the device log has no "bound the
+        launch" line at all; the proxy's own selection in the same log is right),
+        =e2e_remote_proxy_launch_rides_out_a_proxy_restart= and =access_point_account_selection=
+        =each_account_gets_its_own_adapter_and_a_session_joins_its_accounts=.
+        All three fail identically on a clean detached worktree of =8f30b99d7b= (this
+        branch's base; =just test-rust-package ah-cli -E= the three tests: 3 run, 3
+        failed, exit 100, same lines and messages), so they predate this change; they
+        are recorded as
+        =issues/2026-11-16-two-remote-proxy-e2e-tests-find-no-device-log-lines-on-a-clean-tree.org=
+        and
+        =issues/2026-11-16-the-access-point-account-selection-test-sees-no-adapter-start-on-a-clean-tree.org=
+        (the manager's decision of 2026-11-16). The other 116 failures and the timeout
+        were not reproduced on the clean tree (the manager's decision: no further long
+        runs).
+      - =cargo fmt --all -- --check=: the only diff is
+        =crates/ah-cli/tests/daemon_installed_version_activation.rs=, unchanged by this
+        change (identical to =origin/agents=). =cargo clippy --locked -p ah-credentials -p
+        llm-api-proxy -p ah-cli --all-targets --all-features -- -D warnings=: exit 0.
+        =prek run --files= every changed and untracked file: the first run's prettier
+        hook re-aligned the tables of the two amended specs (whitespace only) and exited
+        1; the rerun passed every hook, exit 0.
+    - 2026-11-16 (review agent, step 2). Read the whole diff. The gate sits in
+      =run_selection= before the ranking: in each slot an account the gate denies is set
+      aside before its tier, score or boost is read, and the only way back onto it is the
+      reasoned override (=MAS-INV2=, =MAS-INV28=). The proxy's step-5 load fallback
+      filters out the first pass's denied set, and both sites go through
+      =select_assignments_admitted=. The bound is =min(configured, 2)= while the gate is
+      unavailable and the configured cap while it decides. The override, the local
+      =AdmissionDeferredError= (=Wait=) and the =409 remote_proxy_admission_deferred=
+      (=retry_after_ms= and =cause= in the body, =Retry-After= rounded up) are all in place.
+      Fixes in review:
+      - =concurrent_requests_do_not_hammer_limited_accounts=: the amendment had let the
+        third burst session bind =con-2=, so the three concurrent requests no longer all
+        started on one limited account. All three are now opened with the =con-1= hint (an
+        ungated binding, Q98; =con-1= is not yet known limited) and the original check is
+        restored: each is bound to =con-1=. The other two amended tests keep their intent.
+        In =twelve_sessions_...= there are still four per account, and the shipped cap
+        now places two per account first. In =a_401_...= the hint path is held back by
+        health exactly as the scored path is; its stale "cap of 4" comment is updated.
+      - =sel_t_124_percent_window_equivalence_table=: each row now asserts the outcome
+        both forms reach (admitted, admitted, denied, denied, admitted, denied). Before,
+        two forms that agreed on a wrong answer would pass.
+      - =specs/Credentials-Management.md= § Five-hour admission, "Availability and the
+        concurrency cap": "the per-account cap =max-concurrent-per-account= applies
+        exactly as today" now reads "the per-account cap applies, bounded by the shipped
+        cap of 2: the smaller of =max-concurrent-per-account= and 2, so a larger configured
+        cap is never reached without admission (=MAS-INV4=, =OD-10=; manager decision
+        2026-11-15)". This supersedes the "Not amended" line of the ruling's note above.
+        The next sentence, which replaces the cap with =concurrency-ceiling= (default 8)
+        while the gate is available, still contradicts =OD-10= and the code, which uses
+        the configured cap as the fail-safe. It is left for the manager's wording.
+      Mutations, each applied alone, the file restored and checked by sha256 after each:
+      MUT-20a (the =Denied= arm ranked as =Admitted=): =admission_selection= 5 of 7 red and
+      =test_admission_filters_before_the_boost_at_both_sites= red (both exit 100).
+      MUT-105 (=PERCENT_WINDOW_CAPACITY= 1): both SEL-T-124 tests and the adapter's unit
+      test red (exit 100). MUT-105, fraction form (=usage_percent= / 100): the same three
+      red (exit 100). The proptest seed file was deleted.
+      Rebase onto =origin/agents= (EWS5 and the per-account overdue targets): the
+      conflicts in the proxy's =capture.rs=, =injection.rs= and =selection.rs= were
+      resolved by keeping both sides. =RankedAccount= now carries both =weekly_expiry= and
+      =admission=, and the gated order feeds =BindingDecision::of=. Upstream had added
+      =AccountCandidate::overdue_target_seconds=, an account's own target, and
+      =reset_ordering_decided_with_tiers= now clears it in its neutral run.
+      =reset_ordering_decided_admitted= did not, so with an account's own target the
+      reason said the boost had not decided when it had. It now clears it the same way.
+      The regression test
+      =the_reset_ordering_reason_neutralises_per_account_targets=
+      (=crates/ah-credentials/tests/admission_selection.rs=) is red without the fix
+      (the neutral run on the original candidates, exit 100) and green with it.
+      Remaining for EWS8 (it stays =in_progress=): the hard-filter deliverable's windows of
+      24 hours or less other than =rolling_5h= (above). The step-2 "Not done" items are
+      outside EWS8's deliverables and verification:
+      - SEL-T-111 (the scheduled queue, MUT-35/36): the deliverable leaves the queue to the
+        scheduler (=MAS-AREQ4=, =OD-12=, =OD-25=), so it belongs to the later
+        MAS-AREQ4 campaign (Decisions that shape later campaigns).
+      - SEL-T-115 to SEL-T-119 (the gate simulations, X4 and E20): in no milestone of this
+        file. Their nearest home is EWS6's rerun with admission, but EWS6 lists only
+        SEL-T-522/X14, so the manager places them.
+      - SEL-T-606's serialized fixture: EWS8's verification asks for one fixture and is met
+        in process. The serialized form is not in this campaign.
+      - SEL-T-708 (the =burn_hint= clamp, MUT-37): goes with the request fields (=OD-17=) and
+        the estimator of =#mas-burn=, in the later admission campaign.
+      Evidence (nixos-ci-bare-002, =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4=, after the
+      fixes):
+      - =just test-rust-package-focused ah-credentials= over the admission, selection and
+        EWS6 binaries: 63 passed, exit 0.
+      - =just test-rust-package ah-credentials=: 801 run, 795 passed, 6 failed (exit 100).
+        The six are the known =enrollment_m17= Chromium tests.
+      - =just test-rust-package llm-api-proxy=: 1424 run, 1423 passed, 1 failed (exit
+        100). The one is the known =t_m20_credential_broker_process=. The three amended
+        tests and the verification test passed.
+      - =just test-rust-package ah-cli -E= the selection tests, the three recorded ones and
+        =access_point_adapter_session_ids=: 61 run, 57 passed, 4 failed (exit 100).
+        =credential_selection::= (19), =account_resolution::= (20) and
+        =account_selection_integration= (18) passed. The three recorded tests failed with
+        their recorded messages. =an_adapter_cannot_reach_a_session_of_another_adapter=
+        selects no account and failed on an empty server log, the symptom of the
+        access-point issue, where it is now noted. None of the 113 failing tests of the
+        implementer's full =ah-cli= run references a changed function (grep of their sources).
+      - =cargo fmt --all -- --check=: exit 1, only on the unchanged
+        =daemon_installed_version_activation.rs=. =cargo clippy --locked -p ah-credentials
+        -p llm-api-proxy -p ah-cli --all-targets --all-features -- -D warnings=: exit 0.
 
 * Decisions that shape later campaigns
 

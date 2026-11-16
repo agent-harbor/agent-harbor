@@ -1443,6 +1443,29 @@
       description: Option E and G for Codex on the HTTP Responses provider. Real Codex through the feature MITM to the scenario mock: every feed is answered by the proxy and none reaches the mock, the forks carry the synthesized replies, and with G (on a Codex that keeps the parent's cache key) both forks reproduce the proxy-fed baseline and the second reaches the first. Needs LLM_API_PROXY_BIN naming a manager-feed-poc build; Codex 0.167.1 is put on PATH ahead of the dev shell's.
       status: passing 2026-11-14 (Codex 0.167.1 and 0.154.0)
 
+** M14: Forked sub-agents in the session viewers
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+   Operator decision, 2026-11-16 (specs/Manager-Agent.md § The long-lived
+   ACP agent host, "The Manager session and its forks are sessions"): the
+   Manager's evaluation forks are shown as regular forked sub-agents of the
+   Manager session, "for which we should have suitable UI". The viewers
+   render sub-agents (the WebUI task details page's SubAgentActivityCard,
+   the TUI's sub-agent rows), but nothing marks one as a fork. This item
+   serves every session's forks, not only the Manager's.
+
+*** Deliverables
+    - [ ] A live sub-session carries its relation to its parent (sub_agent or fork), as an imported one does (parent_relation, Fleet-Session-Archive.md §3), and the REST session view returns it.
+    - [ ] The WebUI task details page: a fork's sub-agent card says it is a fork and links to the fork's own session; the fork's page names its parent and the point it was forked at.
+    - [ ] The session viewer TUI: the same, in its sub-agent rows and the fork's own view.
+    - [ ] The session list's tree (FM-AREQ20) shows forks under their parent, marked as forks.
+
+*** Verification
+    - Story and view-model tests for the card and the tree; a TUI snapshot of a session with one fork sub-agent; a REST test that a fork sub-session's relation round-trips.
+
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index
   - docs/contributors/Designing-Automated-Tests.md - test layering and mocking rules

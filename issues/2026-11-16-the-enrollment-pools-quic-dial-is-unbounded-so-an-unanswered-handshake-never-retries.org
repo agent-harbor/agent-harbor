@@ -1,0 +1,116 @@
+#+TITLE: The enrollment pool's QUIC dial is unbounded, so an unanswered handshake never retries
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: ah 0.6.14-dev on both machines of the Fleet-Connect M13 two-machine walk (crates/ah-cli/tests/fleet_connect_acceptance_walk_m13.rs), host A macOS 26 aarch64, host B gpu-server-001 x86_64 Linux
+  :area: crates/ah-cli/src/server/enrollment_pool.rs (the dial at 1380 and its two log arms at 1403 and 1540); crates/ah-cli/src/agent/access_point.rs (3377, 3476)
+  :upstream: n/a
+  :END:
+
+* Observed
+
+  Host B signs in, enrolls, mints its own executor id, redeems its bootstrap
+  JWT, loads its TLS material -- and then its enrollment pool goes silent
+  for good. No gateway row for B ever reaches =executor_gateways=, so the
+  walk fails at "the fleet never settled at 2 gateways" with only host A's
+  row present.
+
+  B's own daemon log ends the sequence here and never adds to it:
+
+  #+begin_example
+  11:49:51.565  attempting QUIC connect  enrollment=192.168.100.162  attempt=1
+  11:49:51.676  LR4: redeemed bootstrap JWT and persisted SVID
+  11:49:51.684  loading TLS materials from disk
+  11:49:51.686  TLS materials loaded successfully  cert_count=1 ca_count=1
+                (nothing further, for the remaining 180 s)
+  #+end_example
+
+  The daemon stays alive throughout: its unrelated reconcilers keep logging
+  every 60 s. The server's log records exactly one =Hello=, host A's.
+
+* Cause, in the source
+
+  The dial is =config.connector.connect(&entry).await= at
+  enrollment_pool.rs:1380, and *both* of its arms log:
+
+  - =Ok(conn)= logs "QUIC connection up; entering heartbeat loop" (1403),
+  - =Err(err)= logs "connect attempt failed; will back off" (1540).
+
+  Host B logged neither. A call whose every outcome is logged, that logs
+  nothing, did not return: =ProductionConnector::connect= (wired in at
+  daemon/runtime.rs:2930) is awaiting a QUIC handshake that is never
+  answered, with no bound on the wait.
+
+  That single fact explains both halves of the symptom. There is no
+  =attempt=2= because the backoff, the =Lost= state, the recorded error and
+  the whole §6.7.1 retry ladder all live *after* the await -- an unbounded
+  dial can never reach them. And there is no error because nothing has
+  failed yet; it is still waiting.
+
+  The same operation is bounded on the other path into the fleet: =ah
+  enroll= takes =connect_timeout= (agent/enroll.rs:139, default 60 s) and
+  hands it to =RealQuicBridge::new= (395). The pool path has no equivalent
+  around its dial.
+
+* Expected
+
+  A dial that is not answered within a bounded time returns =Err=, logs
+  "connect attempt failed; will back off", and enters the existing backoff
+  schedule. The retry machinery is already written and appears correct; it
+  is simply unreachable from this state.
+
+* Consequences here
+
+  - A host that cannot complete the handshake joins no fleet and says
+    nothing about why, on either machine. The only signal is an absence.
+  - =ah login status= shows the row as =Connecting= forever rather than
+    =Lost= with a reason, because the status write that would change it is
+    also after the await.
+  - Fleet-Connect M13's two-machine acceptance gate cannot pass. It reaches
+    step 5 of 14 and stops; the steps that assert restart and logout
+    behaviour have still never executed against a live second host.
+
+* Not done, and why
+
+  No fix is proposed in code here. The timeout's value is a policy decision
+  (the pool's schedule, the hub's own handshake budget, and =ah enroll='s
+  60 s default all bear on it), and =enrollment_pool.rs= is being actively
+  worked. The first fix is nonetheless clear and small: bound the await at
+  1380 so an unanswered dial becomes =Err= and falls into the backoff that
+  is already there.
+
+  *Why the handshake goes unanswered is a separate, still-open question.*
+  Bounding the dial does not answer it -- it makes it diagnosable from a log
+  instead of from a silence. The leading candidate is an address mismatch:
+  the fleet service listens on =0.0.0.0:52773= (access_point.rs:3377) but
+  publishes =fleet_host=127.0.0.1= into the daemon PID file
+  (access_point.rs:3476). B's own mint did carry the correct
+  =https://192.168.100.162:52773=, so it was never confirmed that B dialled
+  the loopback address; that is the next thing to establish, and a bounded
+  dial that reports its target would establish it.
+
+* Ruled out
+
+  Each by test, not by inference:
+
+  - *Network and firewall.* A UDP datagram sent from host B to host A's LAN
+    address arrived (=nc -u=, confirmed received). macOS's application
+    firewall is off; =pf= is enabled but is not dropping it.
+  - *TLS SANs.* The harness sets =AH_FLEET_SERVER_EXTRA_SANS= to the
+    advertise host (fleet_connect_harness.rs:447), and no SAN error appears
+    in either log.
+  - *Version skew.* Both machines ran =ah 0.6.14-dev=; the walk's own
+    "both machines run the same ah" step passed.
+  - *The listener.* It binds =0.0.0.0=, not loopback.
+
+* Evidence
+
+  - Walk log: =crates/ah-cli/target/test-logs/ah-cli/fleet-connect-m13/
+    acceptance_walk-95e5474f-8efc-44bb-b992-61de33435bc5.log= (5 steps ok,
+    then "the fleet never settled at 2 gateways").
+  - Server tracing log of the same run, =*.server-tracing.log=: one
+    =Hello=, host A's, and the two access_point lines above.
+  - Host B's daemon log on gpu-server-001:
+    =/tmp/ah-fleet-connect-walk/home/.local/share/agent-harbor/daemon.log=.

@@ -1192,9 +1192,18 @@ warm call carries what a forwarded request would.
 
 - **Enabling.** The stage is off unless the launcher hands the session's
   interception a feed spec (`ah_domain_types::manager_feed::ManagerFeedSpec`).
-  The proxy accepts one on both paths below; ☐ the launcher that sets it (the
-  Manager host's launch of a baseline or a fork) is pending, and until it
-  lands no session has the stage. In local mode the spec is the wrapper
+  The proxy accepts one on both paths below, and the launcher sets it from
+  `ah <agent> --manager-feed <json>` (Claude Code only), which the Manager
+  host's executor renders from a launch's `managerFeed` setting. A launch that
+  names one and would run without the stage (no capture proxy, an agent other
+  than Claude Code, a devcontainer or VM, a server) is refused before the
+  agent starts. Shown in local mode with the real Claude Code, through
+  `ah claude` against the scenario mock
+  (`tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs`,
+  `e2e_claude_code_manager_feed_through_ah_claude_keeps_the_fed_prefix`,
+  `e2e_claude_code_fork_reproduces_the_warmed_feed_request_through_ah_claude`,
+  `e2e_ah_refuses_a_manager_feed_launch_without_its_feed_stage`); ☐ not yet
+  shown end to end in fleet mode. In local mode the spec is the wrapper
   option `--manager-feed <json>`, next to
   `--monitor-bootstrap`; in fleet mode it is the capture-session request's
   `manager_feed` field, and the fleet proxy ignores the spec's `state_dir`, a
@@ -1317,7 +1326,10 @@ warm call carries what a forwarded request would.
   `warm_skipped: "thinking budget"` once per stage: once each time the
   session's stage is built, so again after a fleet proxy reloads the capture
   session. Adaptive thinking has no
-  budget and is warmed. Warming is Anthropic-only: OpenAI caches every
+  budget and is warmed: Claude Code 2.1.322 sends `claude-sonnet-5-5`
+  requests with adaptive thinking (measured 2026-11-16), so its Manager
+  baselines are warmed; with `claude-sonnet-4-5` it sends a budget
+  (`budget_tokens: 31999`), and such a baseline is not. Warming is Anthropic-only: OpenAI caches every
   request's prefix itself and charges no cache write.
 
 ### Prefix normalization (Manager forks)
