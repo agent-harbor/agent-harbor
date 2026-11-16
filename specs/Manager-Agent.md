@@ -1025,11 +1025,16 @@ through the multi-session ACP client `ah_agents::agent_fork::acp_host::AcpForkHo
 (`session/new`, `session/prompt`, `session/fork`, `session/load`), which tests
 already drive against both agents' mocks.
 
-- **Start.** The process is started once, when the first spawn needs it, under
-  the capture wrapper (`llm-api-proxy raw-tls-mitm-launch`), in the Manager's
-  fixed directory, on the account `manager.account` names (projected into its
-  environment as an `ah agent start --account` launch projects it; one process
-  holds one account, so the account is pinned for its life), and with its MCP
+- **Start.** The process is started once, when the first spawn needs it, by
+  `ah agent start` in a long-lived ACP mode (agent-upgrades, 2026-11-16, Q4
+  (a)): one launch path, so the launcher's account projection, capture wrapper
+  (`llm-api-proxy raw-tls-mitm-launch`) and refusals are the ones every launch
+  has. In that mode `ah agent start` runs the agent in the Manager's fixed
+  directory, `in_place`, and hands the agent's ACP stdio to the server, which
+  is its only ACP client; it sends no prompt and serves no terminal. The
+  account is the one `manager.account` names (one process holds one account,
+  so the account is pinned for its life). ☐ The mode's flag and its contract
+  with the server are specified with its implementation. It starts with its MCP
   servers fixed: `session/new` and `session/fork` name the Manager's servers
   (none by default) and, for claude-code-acp, carry
   `_meta.claudeCode.options.strictMcpConfig = true`; agy's equivalent is ☐ to be

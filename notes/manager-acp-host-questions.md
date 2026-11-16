@@ -85,3 +85,8 @@ The credential projection for `--account` lives in ah-cli today
   server spawn the wrapper directly.
 
 Blocks: the process start (the ACP side is built first, against the mocks).
+
+**Answered (agent-upgrades, 2026-11-16): (a).** The server runs `ah agent start`
+in a new long-lived ACP mode: one launch path, with its account projection,
+capture wrapper and refusals. Recorded in `specs/Manager-Agent.md` § "The
+long-lived ACP agent host", "Start".
