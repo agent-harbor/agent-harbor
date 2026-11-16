@@ -193,10 +193,17 @@
         outputHashes = gitDepHashes;
       };
 
+      # The aarch64 release guests cannot compile the big crates (ah-rest-server)
+      # with the release profile's codegen-units = 1; see
+      # workspace-rust-platform.nix. x86_64 keeps the profile's value.
+      releaseCodegenUnits =
+        if pkgs.stdenv.hostPlatform.isAarch64 && pkgs.stdenv.hostPlatform.isLinux then 16 else null;
+
       workspaceRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs) rustPlatform fetchurl;
         inherit (pkgs.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };
 
       # The `oq` CLI (https://github.com/agent-harbor/oq), which the TypeScript
@@ -286,6 +293,7 @@
         inherit (pkgs.pkgsStatic) rustPlatform;
         inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
         inherit (pkgs.pkgsStatic.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };
 
       # The upstream claude-agent-acp npm package, as nix/package-sets/tools.nix
