@@ -15,6 +15,7 @@
 #   ingestion service module (units, logins, front proxy, refusals)
 # - checks.ah-observability-test: NixOS VM test for observability services
 # - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
+# - checks.ah-fleet-hub-alone-eval-test: evaluation test of the hub module imported alone
 # - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
 # - checks.ah-fleet-hub-volume-test: NixOS VM test of the hub's appliance mode (separate data volume)
 
@@ -124,6 +125,13 @@
           # address-free ingest log and route set, the internal operator
           # origin, and the evaluation-time refusals (BI7).
           ah-breakage-ingest-eval-test = import ./nixos-modules/tests/ah-breakage-ingest-eval-test.nix {
+            inherit pkgs system;
+          };
+
+          # Evaluation test (no VM, a stub binary): the fleet hub module is the
+          # only Agent Harbor module imported, as infra and the dotfiles import
+          # it, and it also imports cleanly beside ah-postgresql.nix.
+          ah-fleet-hub-alone-eval-test = import ./nixos-modules/tests/ah-fleet-hub-alone-eval-test.nix {
             inherit pkgs system;
           };
 
