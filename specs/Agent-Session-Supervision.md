@@ -400,12 +400,15 @@ so no adapter invents its own:
    prompt snapshot, not the launch argv.
 3. **Environment.** Variable names only, sorted and de-duplicated; values are
    never read into the capsule. A credential with no registered reference (an
-   explicit one-off key, a key supplied in the environment) is recorded by name
-   alone, because §3 allows a secret to be stored only as a reference. Whether
-   and how AH retains such a credential so that recovery can reuse it is not
-   decided here: it is an open requirement of M1. Until it is decided nothing
-   is retained, and a recovery that needs the credential finds none, which is
-   the missing-credential case of SS-3.
+   explicit one-off key, a key supplied in the environment) is recorded by
+   variable name alone, never by value, because §3 allows a secret to be stored
+   only as a reference. AH retains no such key. Recovery of a session whose
+   one-off key is gone reports the missing-credential cause of SS-3: it does
+   not guess a value, and it does not reuse another key, such as the
+   credential of a different account. The obligation stays open, and the owner
+   can supply the key again. Sealed retention of a one-off key is out of scope
+   of this specification until a human approves a credential-retention
+   requirement.
 4. **Order.** The adapter commits the obligation and capsule (for a launch that
    allocates its own workspace, the obligation first and the final capsule once
    the workspace exists: rule 7) and pins the runtime payload; commits the

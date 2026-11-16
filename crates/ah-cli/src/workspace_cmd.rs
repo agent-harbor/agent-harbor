@@ -2987,14 +2987,28 @@ mod tests {
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         )
         .unwrap();
+        // Every connector a built-in template recommends is built in since
+        // M6, so an installed template recommends one no store holds
+        // (`acme-clm-legal`).
+        let template = store_root.path().join("acme-legal-desk");
+        std::fs::create_dir_all(&template).unwrap();
+        std::fs::write(
+            template.join("extension.toml"),
+            "name = \"acme-legal-desk\"\nversion = \"1.0.0\"\ndescription = \"legal desk\"\n\
+             categories = [\"workspace-template\"]\n\n[workspace_template]\n\
+             autonomy_mode = \"department-owner\"\n\
+             recommended_connectors = [\"stripe-finance\", \"acme-clm-legal\"]\n\n\
+             [[workspace_template.roles]]\nid = \"legal_owner\"\ntitle = \"Legal owner\"\n\
+             department = \"legal\"\ngrants = [\"legal.approve\"]\n\n\
+             [workspace_template.escalation]\ndefault = [\"legal_owner\"]\n\
+             \"legal.approve\" = [\"legal_owner\"]\n",
+        )
+        .unwrap();
         let store = template_store(vec![store_root.path().to_path_buf()]);
 
         let dir = tempfile::tempdir().unwrap();
-        let args = init_args("solo-full-company", |a| {
-            // The template recommends `docusign-pandadoc-legal`, which no store
-            // holds until M6 packages it (the M4 finance and M5 marketing
-            // connectors are built in).
-            a.with = vec!["stripe-finance".into(), "docusign-pandadoc-legal".into()];
+        let args = init_args("acme-legal-desk", |a| {
+            a.with = vec!["stripe-finance".into(), "acme-clm-legal".into()];
         });
         let output =
             run_init_with(&args, dir.path(), &store, &Provenance::default()).expect("init");
@@ -3004,7 +3018,7 @@ mod tests {
             Some(true)
         );
         assert!(
-            config["extensions"].get("docusign-pandadoc-legal").is_none(),
+            config["extensions"].get("acme-clm-legal").is_none(),
             "an uninstalled connector is not enabled"
         );
         let recorded: Vec<&str> = at(&config, &["workspace_template", "connectors"])
@@ -3013,13 +3027,13 @@ mod tests {
             .iter()
             .filter_map(toml::Value::as_str)
             .collect();
-        assert_eq!(recorded, ["docusign-pandadoc-legal", "stripe-finance"]);
+        assert_eq!(recorded, ["acme-clm-legal", "stripe-finance"]);
         assert!(
             output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
         assert!(
-            output.contains("connector 'docusign-pandadoc-legal' is not installed"),
+            output.contains("connector 'acme-clm-legal' is not installed"),
             "{output}"
         );
 

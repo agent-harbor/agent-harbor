@@ -1758,8 +1758,8 @@ leader_suffix = ""      # optional word required after the name; default empty
   `NoManagerName` (MN-Q14, decided 2026-11-04 by Zahary Karadjov). It is written
   by the onboarding step, by Settings → Voice, by hand, or, in the user scope,
   by `ah onboard --manager-name <NAME>` for a script (MN-Q15, decided
-  2026-11-04 by Zahary Karadjov; that it writes the user scope awaits the
-  operator's review).
+  2026-11-04 by Zahary Karadjov; that it writes the user scope was
+  approved 2026-11-15 by Zahary Karadjov).
   No built-in value takes its place: `Harbor` is not a default, and the
   naming step's default selection (MN-Q18, decided 2026-11-03 and 2026-11-06
   by Zahary Karadjov;

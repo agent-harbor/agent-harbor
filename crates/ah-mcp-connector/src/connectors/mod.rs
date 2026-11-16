@@ -24,6 +24,22 @@
 //! | [`google_analytics`] | `google-analytics` | `google-analytics-search-console` | GA4 Data API and Search Console (two bases)           |
 //! | [`cms_social`]       | `cms-social`       | `cms-social-publisher`            | WordPress.com, Webflow, X, LinkedIn (four bases)      |
 //!
+//! and the Legal, Ops & Knowledge connectors (M6, § Legal and knowledge
+//! connector handlers):
+//!
+//! | Module                | Served as           | Extension                 | API base                                               |
+//! | --------------------- | ------------------- | ------------------------- | ------------------------------------------------------ |
+//! | [`google_workspace`]  | `google-workspace`  | `google-workspace-docs`   | Drive, Docs and Sheets (three bases)                   |
+//! | [`notion`]            | `notion`            | `notion-knowledge`        | `https://api.notion.com`                               |
+//! | [`docusign_pandadoc`] | `docusign-pandadoc` | `docusign-pandadoc-legal` | `https://api.pandadoc.com`; DocuSign none yet (tenant) |
+//!
+//! The legal and knowledge connectors render documents as Markdown
+//! ([`markdown`]) and diff contracts against a playbook
+//! ([`contract_clauses`]). They have no write tier: every write tool the
+//! catalog lists for them has a conditional or two-category approval
+//! category (or none stated), so each is in no tier until operator decision
+//! O.
+//!
 //! The marketing and CRM connectors follow the finance rules below, except
 //! that their write tools route to `publication.approve` and move no money,
 //! and that their providers take no idempotency key (the key is returned with
@@ -60,10 +76,15 @@
 //!   or checks it first, and refuses anything else.
 
 pub mod cms_social;
+pub mod contract_clauses;
+pub mod docusign_pandadoc;
 pub mod google_analytics;
+pub mod google_workspace;
 pub mod hubspot;
+pub(crate) mod markdown;
 pub mod mercury_brex;
 pub mod normalize;
+pub mod notion;
 pub mod quickbooks;
 pub mod salesforce;
 pub mod stripe;

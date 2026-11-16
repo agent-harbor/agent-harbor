@@ -83,6 +83,17 @@ use ah_core::task_manager_wire::{PromptDeliveryAckPayload, PromptOperationPayloa
 const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cleanup_completed";
+/// How long a stop made while a session's recorder control connection was not
+/// attached is kept for that recorder (`TaskExecutor::send_stop_to_recorder`).
+/// A running recorder reconnects at least every 5 s and waits at most 10 s
+/// for its verdict (`RECONNECT_MAX`, `VERDICT_TIMEOUT` in
+/// `crates/ah-tui/src/recorder_control_link.rs`), so one that is still alive
+/// attaches well within this. The bound keeps the kept stops few, and narrows
+/// to this interval the case where a recorder that never attached is
+/// followed by a resume whose new recorder attaches while the row still
+/// reads `stopped`.
+#[cfg(unix)]
+const UNDELIVERED_RECORDER_STOP_TTL: Duration = Duration::from_secs(60);
 
 /// Request cooperative retirement and join it.
 ///
@@ -375,6 +386,27 @@ enum WorkspaceProvisioningOutcome {
         target_rest_url: String,
         target_workspace_identity: String,
     },
+    /// The session ran as a child VM session in a cloud VM launched from its
+    /// image ([`ProviderNativeImageLaunchHandoff::DelegatedVmSession`]).
+    DelegatedVmSession(DelegatedVmSessionOutcome),
+}
+
+/// What a cloud VM image launch reports about the child VM session that ran
+/// the agent ([`ProviderNativeImageLaunchHandoff::DelegatedVmSession`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DelegatedVmSessionOutcome {
+    child_session_id: String,
+    executor_id: String,
+    status: String,
+    exit_code: Option<i32>,
+    detail: String,
+}
+
+impl DelegatedVmSessionOutcome {
+    /// The child ran the agent to a zero exit.
+    fn succeeded(&self) -> bool {
+        self.status == "agent_exited" && self.exit_code == Some(0)
+    }
 }
 
 impl ProvisionedWorkspaceCleanup {
@@ -448,6 +480,10 @@ impl WorkspaceProvisioningOutcome {
                  with workspace identity '{}'",
                 target_rest_url,
                 target_workspace_identity
+            ),
+            Self::DelegatedVmSession(outcome) => anyhow::bail!(
+                "expected local workspace provisioning outcome, got delegated VM session '{}'",
+                outcome.child_session_id
             ),
         }
     }
@@ -1132,6 +1168,49 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
         anyhow::bail!("an account choice is not supported for an agent launched over ACP");
     }
     Ok(args)
+}
+
+/// Claude Code's own arguments for a process of the Manager's proxy-fed
+/// baseline conversation, from the agent entry's `managerFeed` setting
+/// (`specs/Manager-Agent.md` § "the proxy-fed baseline host"): `--session-id
+/// S` to start it, `--resume S` to feed it, `--resume S --fork-session` to
+/// fork it, after the launcher's `--`. Empty for every other launch. They go
+/// last on the launcher's command line, since everything after `--` is the
+/// agent's.
+///
+/// `launched_by_manager` is whether the execution contract the session
+/// launches under was admitted for the launch caller `manager`. This is the
+/// check that holds whatever route stored the setting: task creation refuses
+/// it from other callers (`handlers::tasks::validate_manager_feed`), but a
+/// session created without a contract (`POST /api/v1/sessions`) or one whose
+/// agent was copied from another session's (an SDK sub-session) would
+/// otherwise start, resume or fork the Manager's conversation by its id.
+///
+/// So the setting on any other launch, on an agent other than Claude Code, a
+/// stored setting that does not parse, or one on a session that also resumes
+/// a branch (which ends the launcher's options itself) is an error: the agent
+/// is not started as some other conversation than the one named.
+fn manager_feed_cli_args(
+    session: &Session,
+    launched_by_manager: bool,
+    resumes_branch: bool,
+) -> anyhow::Result<Vec<String>> {
+    let Some(launch) = ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(
+        &session.agent.settings,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    if !launched_by_manager {
+        anyhow::bail!("settings.managerFeed is honoured only on the Manager's own launches");
+    }
+    if session.agent.agent.software != AgentSoftware::Claude {
+        anyhow::bail!("settings.managerFeed names a Claude Code conversation");
+    }
+    if resumes_branch {
+        anyhow::bail!("settings.managerFeed cannot be combined with a branch resume");
+    }
+    Ok(launch.cli_args())
 }
 
 /// The largest prompt the executor passes as an argv element. Linux refuses a
@@ -2144,6 +2223,16 @@ pub struct TaskExecutor {
     /// live registration is only replaced by its own owner and
     /// [`Self::detach_recorder_control`] undoes exactly what was added.
     recorder_control_attachments: Arc<Mutex<HashMap<String, RecorderControlAttachment>>>,
+    /// Sessions an operator stopped or cancelled while no recorder control
+    /// connection was attached ([`Self::send_stop_to_recorder`]), with when
+    /// the stop was made: the stop is delivered to the session's recorder
+    /// when its connection attaches ([`Self::attach_recorder_control`])
+    /// within [`UNDELIVERED_RECORDER_STOP_TTL`]. Written under the
+    /// `recorder_senders` lock, so a stop and an attach that race cannot both
+    /// miss each other. In memory only: a daemon restart forgets these, which
+    /// leaves such a stop undelivered (as it was before stops were kept) and
+    /// never stops a run nobody asked to stop.
+    undelivered_recorder_stops: Arc<Mutex<HashMap<String, tokio::time::Instant>>>,
     /// Whether command tracing is enabled for spawned agents.
     /// When enabled, a CommandTraceBridge is started for each task to capture
     /// command execution events from the shim and forward them to SSE clients.
@@ -2706,6 +2795,7 @@ impl TaskExecutor {
             socket_dir: None,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
+            undelivered_recorder_stops: Arc::new(Mutex::new(HashMap::new())),
             enable_command_tracing,
             command_trace_bridges: Arc::new(Mutex::new(HashMap::new())),
             shim_event_adapters: Arc::new(Mutex::new(HashMap::new())),
@@ -3114,6 +3204,7 @@ impl TaskExecutor {
             socket_dir: self.socket_dir.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
+            undelivered_recorder_stops: Arc::clone(&self.undelivered_recorder_stops),
             enable_command_tracing: self.enable_command_tracing,
             command_trace_bridges: Arc::clone(&self.command_trace_bridges),
             shim_event_adapters: Arc::clone(&self.shim_event_adapters),
@@ -3931,16 +4022,90 @@ impl TaskExecutor {
         Ok(true)
     }
 
-    /// Ask `session_id`'s recorder, if one is connected, to stop its agent
+    /// Ask `session_id`'s recorder to stop its agent
     /// (`TaskManagerMessage::Signal(SIGTERM)`), which it reads as a stop
-    /// request whatever the number. Best effort: a recorder whose connection
-    /// has just closed is retired by its process group's signal instead, and
-    /// the row's `stopping` keeps the stop then.
+    /// request whatever the number.
+    ///
+    /// A recorder whose control connection is not attached yet (a recorder
+    /// that started the daemon itself is still connecting, with backoff, when
+    /// its agent already runs) or has just closed (it is reconnecting) is
+    /// still asked: the stop is kept and delivered when its connection
+    /// attaches ([`Self::attach_recorder_control`]). Without that, the stop
+    /// settled the row and nothing stopped the agent on a host where the
+    /// daemon cannot signal the launch's process group itself
+    /// (`specs/Session-Activity-States.md` § How an execution ends, decision
+    /// 1: the stop reaches the recorder over its task-manager connection).
     #[cfg(unix)]
     async fn send_stop_to_recorder(&self, session_id: &str) {
-        if let Err(error) = self.send_runtime_signal(session_id, libc::SIGTERM as u32).await {
-            warn!(%session_id, %error, "could not ask the session's recorder to stop");
+        let senders = self.recorder_senders.lock().await;
+        let delivered = senders.get(session_id).is_some_and(|sender| {
+            sender.send(TaskManagerMessage::Signal(libc::SIGTERM as u32)).is_ok()
+        });
+        if !delivered {
+            // Under the senders lock: an attach either registered its sender
+            // before this (and was sent the stop above) or reads this entry
+            // after registering.
+            self.keep_undelivered_stop(session_id).await;
+            debug!(
+                %session_id,
+                "no recorder control connection is attached; the stop is delivered when it attaches"
+            );
         }
+        drop(senders);
+    }
+
+    /// Deliver a stop [`Self::send_stop_to_recorder`] kept for `session_id`
+    /// to the recorder control connection `sender` that just attached, if the
+    /// row still holds that stop (`stopping`, `stopped` or `cancelled`). A row
+    /// that reads anything else was resumed since, and the connection belongs
+    /// to the new execution, which nobody asked to stop.
+    #[cfg(unix)]
+    async fn deliver_undelivered_stop(
+        &self,
+        session_id: &str,
+        sender: &mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        let Some(made_at) = self.undelivered_recorder_stops.lock().await.remove(session_id) else {
+            return;
+        };
+        if made_at.elapsed() > UNDELIVERED_RECORDER_STOP_TTL {
+            debug!(%session_id, "a kept stop outlived its bound; it is dropped");
+            return;
+        }
+        let status = match self.session_store.get_session(session_id).await {
+            Ok(Some(session)) => session.session.status,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(%session_id, %error, "could not read the row of a stop kept for its recorder");
+                return;
+            }
+        };
+        if !matches!(
+            status,
+            SessionStatus::Stopping | SessionStatus::Stopped | SessionStatus::Cancelled
+        ) {
+            debug!(%session_id, ?status, "the session was resumed; its kept stop is dropped");
+            return;
+        }
+        if sender.send(TaskManagerMessage::Signal(libc::SIGTERM as u32)).is_err() {
+            // Closed again already: keep the stop, with its original time,
+            // for its next attach.
+            self.undelivered_recorder_stops
+                .lock()
+                .await
+                .insert(session_id.to_string(), made_at);
+        }
+    }
+
+    /// Keep a stop [`Self::send_stop_to_recorder`] could not deliver, and
+    /// drop every kept stop older than [`UNDELIVERED_RECORDER_STOP_TTL`], so
+    /// the map holds at most the stops of one such interval however many
+    /// recorders never attach.
+    #[cfg(unix)]
+    async fn keep_undelivered_stop(&self, session_id: &str) {
+        let mut kept = self.undelivered_recorder_stops.lock().await;
+        kept.retain(|_, made_at| made_at.elapsed() <= UNDELIVERED_RECORDER_STOP_TTL);
+        kept.insert(session_id.to_string(), tokio::time::Instant::now());
     }
 
     async fn transition_session_status(
@@ -4525,7 +4690,13 @@ impl TaskExecutor {
         sender: mpsc::UnboundedSender<TaskManagerMessage>,
         session_socket: Option<PathBuf>,
     ) -> Result<(), ah_core::recorder_control::Refusal> {
-        self.recorder_routes().attach(claim, sender, session_socket).await
+        #[cfg(unix)]
+        let stop_route = sender.clone();
+        self.recorder_routes().attach(claim, sender, session_socket).await?;
+        // After the verdict, which `attach` queued first.
+        #[cfg(unix)]
+        self.deliver_undelivered_stop(claim.session_id(), &stop_route).await;
+        Ok(())
     }
 
     /// Undo [`Self::attach_recorder_control`]; see [`RecorderRoutes::detach`].
@@ -5419,6 +5590,9 @@ impl TaskExecutor {
         // From the claim until the agent process is registered, a stop or
         // cancel records itself on the launch's fence (`crate::launch_fence`).
         let fence = self.launch_fences.open(session_id);
+        // This launch is a new execution: a stop kept for an earlier
+        // execution's recorder that never attached is not for it.
+        self.undelivered_recorder_stops.lock().await.remove(session_id);
         self.launch_reached(session_id, crate::launch_fence::LaunchStage::Claimed).await;
 
         let Some(mut internal_session) = self.session_store.get_session(session_id).await? else {
@@ -5573,6 +5747,11 @@ impl TaskExecutor {
                         launch_context.plan.is_some(),
                     )
                     .await?;
+                    return Ok(());
+                }
+                Ok(WorkspaceProvisioningOutcome::DelegatedVmSession(outcome)) => {
+                    self.record_delegated_vm_session(session_id, &mut internal_session, &outcome)
+                        .await?;
                     return Ok(());
                 }
                 Err(e) => {
@@ -6289,6 +6468,21 @@ impl TaskExecutor {
             );
         }
 
+        // The Manager's baseline conversation (`manager_feed_cli_args`):
+        // after every other launcher argument, since it ends them with `--`.
+        let launched_by_manager = launch_context.contract.as_ref().is_some_and(|contract| {
+            contract.stored.caller_kind
+                == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+        });
+        extra_cli_args.extend(
+            manager_feed_cli_args(
+                &internal_session.session,
+                launched_by_manager,
+                branch_resume.is_some(),
+            )
+            .with_context(|| format!("refusing to launch session {session_id}"))?,
+        );
+
         // A session launched under its task's launch envelope gets its OWN
         // agent's credentials and no others (`envelope_launch`); no session
         // inherits the daemon's own telemetry variables (`session_telemetry_env`).
@@ -6750,6 +6944,91 @@ impl TaskExecutor {
                 ),
             )
             .await
+    }
+
+    /// Finish a session that ran as a child VM session in a cloud VM launched
+    /// from its image: the session completes when the child's agent exited
+    /// with 0 and fails otherwise, and records the child it handed off to in
+    /// a delegation event (the child's own record holds the run).
+    async fn record_delegated_vm_session(
+        &self,
+        session_id: &str,
+        internal_session: &mut InternalSession,
+        outcome: &DelegatedVmSessionOutcome,
+    ) -> Result<()> {
+        let status = if outcome.succeeded() {
+            SessionStatus::Completed
+        } else {
+            SessionStatus::Failed
+        };
+        let ended_at = chrono::Utc::now();
+        let ts = ended_at.timestamp_millis() as u64;
+        internal_session.session.status = status.clone();
+        internal_session.session.ended_at = Some(ended_at);
+        self.session_store.update_session(session_id, internal_session).await?;
+        let payload = serde_json::json!({
+            "childSessionId": outcome.child_session_id,
+            "executorId": outcome.executor_id,
+            "status": outcome.status,
+            "exitCode": outcome.exit_code,
+            "detail": outcome.detail,
+        });
+        self.session_store
+            .add_session_event(session_id, SessionEvent::status(status.clone(), ts))
+            .await?;
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::delegation(
+                    if outcome.succeeded() {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                    .to_string(),
+                    Some("Ran the session in a cloud VM launched from its image".to_string()),
+                    0,
+                    1,
+                    Some(payload.to_string()),
+                    ts,
+                ),
+            )
+            .await?;
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::log(
+                    if outcome.succeeded() {
+                        SessionLogLevel::Info
+                    } else {
+                        SessionLogLevel::Error
+                    },
+                    format!(
+                        "Ran in cloud VM executor {} as session {}: {} (exit code {:?}){}",
+                        outcome.executor_id,
+                        outcome.child_session_id,
+                        outcome.status,
+                        outcome.exit_code,
+                        if outcome.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", outcome.detail)
+                        }
+                    ),
+                    None,
+                    ts,
+                ),
+            )
+            .await?;
+        info!(
+            session_id = %session_id,
+            child_session_id = %outcome.child_session_id,
+            executor_id = %outcome.executor_id,
+            status = %outcome.status,
+            exit_code = ?outcome.exit_code,
+            "Session ran as a child VM session in a cloud VM launched from its image"
+        );
+        Ok(())
     }
 
     async fn fail_task_start_after_workspace_error(
@@ -7322,6 +7601,23 @@ impl TaskExecutor {
                                 )
                             });
                         }
+                        ProviderNativeImageLaunchHandoff::DelegatedVmSession {
+                            child_session_id,
+                            executor_id,
+                            status,
+                            exit_code,
+                            detail,
+                        } => {
+                            return Ok(WorkspaceProvisioningOutcome::DelegatedVmSession(
+                                DelegatedVmSessionOutcome {
+                                    child_session_id,
+                                    executor_id,
+                                    status,
+                                    exit_code,
+                                    detail,
+                                },
+                            ));
+                        }
                     };
                     if workspace_path.as_os_str().is_empty() {
                         anyhow::bail!(
@@ -7473,6 +7769,19 @@ impl TaskExecutor {
                 ) = match handoff {
                     ProviderNativeImageLaunchHandoff::LocalWorkspace { workspace_path } => {
                         (workspace_path, delta_apply_rest_url, None, None)
+                    }
+                    ProviderNativeImageLaunchHandoff::DelegatedVmSession {
+                        child_session_id,
+                        ..
+                    } => {
+                        anyhow::bail!(
+                            "the provider-native launch of clean starting point '{}' selected \
+                             artifact '{}' ran the session in a cloud VM (child session '{}'), \
+                             which cannot apply a dirty source-only delta first",
+                            selected_clean_starting_point_id,
+                            selected_clean_artifact_id,
+                            child_session_id
+                        );
                     }
                     ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
                         target_rest_url,
@@ -8570,12 +8879,12 @@ impl TaskExecutor {
             .withdraw(session_id, crate::launch_fence::Withdrawal::Cancelled)
             .await;
 
+        // As in `stop_task`: the recorder is asked over its task-manager
+        // connection, now or when that connection attaches.
         #[cfg(unix)]
-        let _runtime_signalled = if terminal {
-            false
-        } else {
-            self.send_runtime_signal(session_id, libc::SIGTERM as u32).await?
-        };
+        if !terminal {
+            self.send_stop_to_recorder(session_id).await;
+        }
 
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;
@@ -11630,12 +11939,24 @@ fn validate_exact_launch_image_record(
     );
 }
 
+/// The artifact shapes a session may name exactly (`from_snapshot` = a
+/// starting-point id). A local-runtime session may name a local VM image, and
+/// (NSP10) a cloud VM image, which the `cloud-vm-image` route launches in the
+/// cloud (`specs/Cloud-VM-Adapters.md` § "Cloud VM image starting points").
+/// Only an exact selection reaches a cloud image: automatic selection maps
+/// no runtime to one. Whether it ever should (a cloud launch costs money) is
+/// pending a manager decision (`specs/Cloud-VM-Adapters.md` § "Cloud VM image
+/// starting points").
 fn exact_launch_runtime_selectors(session: &Session) -> Vec<StartingPointRuntimeSelector> {
     let mut selectors = session_runtime_selector(session).into_iter().collect::<Vec<_>>();
     if session.runtime.runtime_type == RuntimeType::Local {
         selectors.push(StartingPointRuntimeSelector::new(
             StartingPointArtifactKind::LocalVmImage,
             StartingPointExecutionEnvironmentKind::LocalVm,
+        ));
+        selectors.push(StartingPointRuntimeSelector::new(
+            StartingPointArtifactKind::CloudVmImage,
+            StartingPointExecutionEnvironmentKind::CloudVm,
         ));
     }
     selectors

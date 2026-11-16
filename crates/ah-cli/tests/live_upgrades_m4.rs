@@ -75,7 +75,7 @@ const SUITE: &str = "live-upgrades-m4";
 const PLACEHOLDER: &str = "Upgrading the viewer to";
 
 /// The viewer's own status caption, which every attach viewer draws.
-const STATUS_CAPTION: &str = "Ctrl+^ to execute AH commands";
+const STATUS_CAPTION: &str = "Ctrl+6 to execute AH commands";
 
 /// The stand-in agent: it echoes each line it reads, so keys typed into a
 /// viewer are seen to reach it.

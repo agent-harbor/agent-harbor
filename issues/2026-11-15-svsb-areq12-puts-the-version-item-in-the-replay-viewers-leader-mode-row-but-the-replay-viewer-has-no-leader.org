@@ -1,0 +1,71 @@
+#+TITLE: SVSB-AREQ12 puts the version item in the replay viewer's leader-mode row, but the replay viewer has no leader
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 7b5c06395e (status-bar)
+  :area: specs/Session-Viewer-Status-Bar.md (SVSB-AREQ12, § Leader mode), specs/ah-agent-record.md §6.0.5, crates/ah-tui/src/viewer.rs (ViewerContextBreakdown)
+  :END:
+
+* Observed
+
+  The operator's requirement of 2026-11-15, written into
+  Session-Viewer-Status-Bar.md as SVSB-AREQ12, says the Agent Harbor version
+  is the rightmost item of the row the leader opens (the leader-mode row), and
+  that this holds "in both the session viewer and the replay viewer, and the
+  leader key opens the same footer either way".
+
+  The replay viewer has no leader and no leader-mode row:
+
+  - ah-agent-record.md §6.0.5 limits the leader to the live recorder: "the
+    post-record viewer and =.ahr= replay have no agent to type to and keep
+    their bare keys".
+  - Session-Viewer-Status-Bar.md § Click targets and mouse: "The post-record
+    and replay viewers have no leader; their popups open from the segments."
+  - In the code the leader, leader mode and the leader-mode row exist only in
+    the live recorder: =SwitchableSession::handle_live_key= and
+    =refresh_live_status= (=crates/ah-tui/src/switchable.rs=), drawn by
+    =render_leader_followers= (=crates/ah-tui/src/view/session_viewer.rs=)
+    from =LiveStatusRow::leader_followers=. The replay viewer's key handler,
+    =ViewerContextBreakdown::handle_key= (=crates/ah-tui/src/viewer.rs=),
+    takes keys only while a popup is open, and its row has no leader caption
+    (the =leader= widget "means nothing" outside the native live recorder,
+    § Configuration).
+
+  So the replay viewer has no row in which to place the version item, and no
+  key that opens one.
+
+* Expected
+
+  Not specified. SVSB-AREQ12 (approved by the operator 2026-11-15) requires
+  the version item in the replay viewer, reached through the leader as in the
+  session viewer; ah-agent-record.md §6.0.5 (approved) says the replay viewer
+  has no leader. Settling it needs the operator to decide one of:
+
+  1. The replay viewer gets a leader and a leader-mode row. Then: which
+     followers it lists (it has no command palette, no switch to the AH TUI,
+     no close-session command, no account popup; it has the context
+     breakdown and the cost popup), whether its row shows the leader caption,
+     and whether its bare keys stay bare beside the leader (LRK-AREQ1 does not
+     apply there: it has no agent to type to).
+  2. The replay viewer shows the version item in its ordinary row instead
+     (a template widget, at the right end), opening the same popup.
+  3. The version item is the live recorder's only, and SVSB-AREQ12's
+     replay-viewer clause is dropped.
+
+* Evidence
+
+  - =specs/Session-Viewer-Status-Bar.md=, SVSB-AREQ12 and § Open questions
+    (question 3).
+  - =specs/ah-agent-record.md= §6.0.5, the opening paragraph.
+  - =crates/ah-tui/src/viewer.rs=, =ViewerContextBreakdown::handle_key=; no
+    reference to the leader in that file outside a doc comment.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, M15 (its
+    replay-viewer deliverable is blocked on this issue).
+  - issues/2026-11-14-the-attach-viewer-reads-its-leader-only-as-the-raw-byte-and-lists-popups-it-cannot-open.org
+    (the attach viewer shares the palette rows, so it will also list the
+    version popup it cannot open).

@@ -38,6 +38,7 @@ ah-lib/
 ├── workflows/                             # Ephemeral task prompt templates (Tier 2) & CLI step definitions
 │   ├── milestone-execution/               # implementation.md, coordination.md, supervision.md, program-authoring.md
 │   ├── iterative-planning/                # Step definitions for plan refinement
+│   ├── issue-hunting/                     # Hunt, check, confirm and campaign prompts for issue hunting
 │   ├── refinement-domains/                # Domain-specific refinement prompts (spec, plan, research)
 │   ├── spec-refinement/                   # Multi-stage external-design-review prompts
 │   ├── design/                            # Visual design exploration, review, and finalization prompts
@@ -59,6 +60,7 @@ ah-lib/
 │   ├── Testing-Architecture.md            # Integration test infrastructure and mock exceptions
 │   ├── Iterative-Planning-Pattern.md      # Milestone decomposition and dependency mapping
 │   ├── Recording-Issues.md                # Standardized bug reporting format in issues/
+│   ├── Provisional-Issues.md              # Suspected defect → adversarial test → regression test
 │   ├── Visual-Design-Iteration.md         # Visual frontend and design review workflow
 │   └── Commercialization-And-Marketing-Playbook.md # Commercial positioning and pricing playbooks
 │

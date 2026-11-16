@@ -457,6 +457,44 @@ cache lookback. Observed (☐ not yet): through the production proxy, a baseline
 fed and forked as § Results (2026-11-14, part 4) measured it reads and writes
 the cache within run-to-run noise of that table's proxy-fed row.
 
+### FM-AREQ37: claude-code-acp and agy have decided Manager mechanisms
+
+Operator decisions (2026-11-15), as relayed by the Manager's upgrade agent, from
+§ Results (2026-11-15): "claude-code-acp uses the PROXY-FED BASELINE, the same
+model as Claude Code. agy uses the IN-PROCESS FORK with prefix normalization
+(rule 4), which allows concurrent forks. [...] Codex and OpenCode are measured
+after pin 22 deploys (the hub needs listed Codex accounts and Q119)."
+
+Stated as an outcome: a Manager whose agent is claude-code-acp makes its sessions
+as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, each
+event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
+agy instance holding the journal, and each event is a `ForkConversation` fork of
+it whose requests the proxy normalizes with rule 4 (§ Prefix normalization), so
+several events can be evaluated at once. Codex and OpenCode keep their
+provisional order until they are measured against a hub that can pin their
+accounts. Observed (☐ not yet): through the production proxy, each decided
+mechanism reads and writes the cache within run-to-run noise of its row in
+§ Results (2026-11-15).
+
+### FM-AREQ38: Every Manager session starts with its MCP servers fixed
+
+Operator decision (2026-11-15), as relayed by the Manager's upgrade agent:
+"Every Manager session starts with its MCP servers fixed (strictMcpConfig / the
+agent's equivalent), because a server joining later rewrites the whole cache."
+
+Stated as an outcome: every session a `ManagerSessionHost` launches, whatever
+the agent and mechanism (baselines, feeds, forks and fresh spawns alike), has
+exactly the MCP servers the Manager configures for it from its first request,
+and none that the operator's user-level or project configuration would add. A
+server that connects a few turns in puts its tools at the head of the prompt, and
+the next request rewrites the whole cache (§ Results, 2026-11-15: a
+continue-forward feed read 0 and wrote 43,897 tokens). For Claude Code that is
+`--strict-mcp-config` with the Manager's own `--mcp-config`; for claude-code-acp,
+the Agent SDK option `strictMcpConfig`; every other agent uses its equivalent,
+and an agent with none cannot run the Manager until one is found. Observed (☐ not
+yet): in a Manager session on a host whose user configuration lists MCP servers,
+no request after the first adds a tool.
+
 ## Manager Roles
 
 ☐ Open, for the operator (2026-11-13): this section gives a manager role to a
@@ -764,8 +802,10 @@ the Manager's agent decides which mechanism makes its sessions. Every mechanism 
 reach the same caching results, so the choice is not made on cost. The candidates and their measurements are in [How a Manager
 Session Is Made: Candidates Under
 Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation), where the
-mechanism each agent gets is to be recorded. For Claude Code it is decided: the
-proxy-fed baseline (`FM-AREQ36`). The order and
+mechanism each agent gets is to be recorded. For Claude Code and claude-code-acp it
+is decided: the proxy-fed baseline (`FM-AREQ36`, `FM-AREQ37`); for agy, the agy
+in-process fork with prefix normalization (`FM-AREQ37`). Whatever the mechanism,
+every session starts with its MCP servers fixed (`FM-AREQ38`). The order and
 the append-only rule below hold for every mechanism: they define the prefix each must
 produce.
 
@@ -790,27 +830,35 @@ made after the cache-parity measurements report. **Claude Code's is decided** (o
 Its baseline runs through the proxy, which answers the journal-feed turns, and each
 event is a fork of the baseline on one pinned account. Claude Code then declares a
 fresh spawn and nothing else, because native fork and session-file seeding will not be
-built for it. Until the other agents' measurements report, their order is provisional:
-the order of the latest per-agent table in [How a Manager Session Is
+built for it. **claude-code-acp's and agy's are decided** (operator, 2026-11-15,
+`FM-AREQ37`, from § Results, 2026-11-15). claude-code-acp uses the proxy-fed baseline,
+the same model as Claude Code, with its forks made over ACP; it declares a fresh spawn after it,
+and its native fork will not be built. agy uses its in-process fork with prefix
+normalization (rule 4), which allows concurrent forks where a rewind serves one event
+at a time; it declares a fresh spawn after it, and agy rewind will not be built. agy's
+Gemini and Claude rows reach parity with the same mechanism, so agy is one agent here.
+Until the other agents' measurements report, their order is provisional: the order of
+the latest per-agent table in [How a Manager Session Is
 Made](#how-a-manager-session-is-made-candidates-under-evaluation) (2026-11-14, part 2),
 then a **fresh spawn** as the last resort for every agent (operator, 2026-11-14: "the
-fallback for everyone"), since any agent that takes a prompt can run it. An agent the
-table does not list declares a fresh spawn alone. agy's in-process fork comes before
-its rewind because it allows concurrent forks, and a rewind serves one event at a
-time. agy's Gemini and Claude rows declare the same order, so agy is one agent here. A
+fallback for everyone"), since any agent that takes a prompt can run it. Codex and
+OpenCode are measured once pin 22 deploys on the hub, which must list Codex accounts
+under names `--account` takes and keep a continuation on its conversation's account
+(Q119). An agent the table does not list declares a fresh spawn alone. A
 declaration names mechanisms, not their implementations: a native fork is a process
 fork for one agent and an ACP `session/fork` for another, each built and registered for
 its own agent. An agent is the one its launch names; an ACP launch (claude-code-acp,
 `opencode acp`) is the agent its command bridges.
 
-| Agent           | Declared order (provisional except Claude Code's)                      |
-| --------------- | ---------------------------------------------------------------------- |
-| Claude Code     | proxy-fed baseline (decided), fresh spawn                              |
-| claude-code-acp | proxy-fed baseline, native fork, fresh spawn                           |
-| Codex           | native fork, fresh spawn                                               |
-| agy             | agy in-process fork with prefix normalization, agy rewind, fresh spawn |
-| goose, opencode | native fork, fresh spawn                                               |
-| any other agent | fresh spawn                                                            |
+| Agent           | Declared order                                                      | Status                                           |
+| --------------- | ------------------------------------------------------------------- | ------------------------------------------------ |
+| Claude Code     | proxy-fed baseline, fresh spawn                                     | decided (operator, 2026-11-14)                   |
+| claude-code-acp | proxy-fed baseline, fresh spawn                                     | decided (operator, 2026-11-15)                   |
+| agy             | agy in-process fork with prefix normalization (rule 4), fresh spawn | decided (operator, 2026-11-15)                   |
+| Codex           | native fork, fresh spawn                                            | provisional; measured after pin 22 deploys       |
+| opencode        | native fork, fresh spawn                                            | provisional; measured after pin 22 deploys       |
+| goose           | native fork, fresh spawn                                            | provisional; goose ACP issue open                |
+| any other agent | fresh spawn                                                         | the fallback for everyone (operator, 2026-11-14) |
 
 ☐ Proposed: **the fresh spawn host** (`crates/ah-rest-server/src/manager_fresh_spawn.rs`).
 A fresh spawn is built for every agent. Each evaluation launches an ordinary task in
@@ -848,6 +896,75 @@ no single organization for it to serve, or for an ACP agent, since `manager.agen
 names no ACP command to launch one with. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
 its seed from, since one machine may enroll several. Until that is decided, the daemon
 names none and starts no Manager.
+
+☐ Proposed: **the proxy-fed baseline host** (`FM-AREQ36`; the proxy's side is
+[Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
+It is built on the fresh spawn host: the same in-process task launch under the caller
+`manager`, the same fixed directory and its checks, the same end, sweep and status.
+What differs is that every Claude Code process it starts belongs to one baseline
+conversation S, which the host chooses (a new UUID) when it starts a baseline:
+
+- **Baseline:** one launch whose prompt is the seed's journal-free start (parts 2 and 3),
+  started as conversation S (`claude --session-id S`).
+- **Feed:** one launch per journal entry, in journal order, whose prompt is the entry as
+  the seed renders it, resuming S in place (`claude --resume S`). Feeds run one at a time,
+  since two processes resuming one conversation would interleave its file. The proxy
+  answers each feed turn itself. An entry counts as fed only when the session's
+  synthesized-turn ledger records the answer, and the process's exit code does not
+  count. A feed whose turn was forwarded or refused leaves the entry unfed and the
+  baseline unusable: the host starts a new one.
+- **Fork:** one launch per event, whose prompt is the event part (part 7), forking S
+  (`claude --resume S --fork-session`). It is the evaluation session, labelled
+  `ah.manager.role = evaluation`, so the scheduler sees it like a fresh spawn's.
+- Baseline and feed sessions carry `ah.manager.role = feed`. They are never inbox items
+  and never evaluations, and each is ended once its turn is answered.
+- Every launch names the same account: `settings.account` from `manager.account` when it
+  is set. Otherwise it relies on the conversation record that binds the baseline's
+  account when the capture session is issued (Active Proxy, "One account").
+- A rolling restart (the seed's plan names a new baseline) starts a new conversation and
+  feeds it. Forks keep using the old baseline until the new one has every entry.
+
+The host asks for these launches through the agent entry's `managerFeed` setting, which
+only the `manager` launch caller may set:
+`{ "conversation": S, "launch": "start" | "resume" | "fork", "stateDir": <path> }`. The
+executor renders it as the agent's own arguments (`-- --session-id S`, `-- --resume S`,
+`-- --resume S --fork-session`). The launcher hands the capture proxy the feed spec it
+describes: role `baseline` for a start or a resume, role `fork` for a fork. A passthrough
+`--session-id <uuid>` is the conversation the launcher pins. The launcher does not pin a
+second id over it.
+
+Task creation refuses the setting from any other caller. The launch itself also
+refuses it unless the session's execution contract was admitted for the caller
+`manager`. That second check holds for a session created with no contract
+(`POST /api/v1/sessions`). A sub-session never inherits the setting: the SDK
+removes it from an agent it copies.
+
+Every launch of one baseline uses the same fixed directory, `in_place`, the
+same account and the same MCP servers (`FM-AREQ38`): the executor adds
+`--strict-mcp-config` after the setting's arguments, with the Manager's own
+`--mcp-config` when it configures servers, so no user-level or project server
+joins the conversation partway through. Claude Code keeps a conversation under its working directory, so
+a resume or a fork launched anywhere else would not find it. A start, feed or
+fork that fails, or a server restart in the middle of a feed, ends that
+baseline. The host starts a new conversation rather than retrying
+`--session-id S`, which Claude Code refuses once S exists. A dormant
+continuation of a baseline or feed session does not carry the setting (☐ Open:
+whether to refuse it). The host ends those sessions once their turn is
+answered, so none should go dormant.
+
+☐ Pending feed-stage's side (agreed through the Manager's upgrade agent,
+2026-11-15). Until this lands, the setting is accepted but feeding does not
+work: a feed turn is forwarded to the provider. Nothing sets the setting before
+the host is built. The parts still to land:
+
+- the launcher handing the capture proxy the feed spec
+  (`ah_domain_types::manager_feed::ManagerFeedSpec`, through a hidden
+  `--manager-feed` flag the executor renders from this setting, with
+  `stateDir` as its `state_dir`);
+- the fleet proxy recording the baseline's account from that spec's
+  `baseline_conversation` (Active Proxy, "One account"). This is proposed
+  instead of the launcher sending `continues_native_session` for a
+  `--session-id` launch, which keeps that field meaning a continuation.
 
 ☐ Proposed, for the operator: **the order.**
 
@@ -3437,6 +3554,24 @@ is still open, and the host has no provider login goose can use.
 | Codex           | not measurable                                                   | hub: Codex accounts cannot be named, and Q119 does not hold                           |
 | OpenCode        | not measurable                                                   | hub refuses every OpenCode account (fix on `agents`, not on the hub)                  |
 | goose           | not measured                                                     | goose ACP issue open; no provider login                                               |
+
+### Operator decisions (2026-11-15)
+
+From the results above, as relayed by the Manager's upgrade agent:
+
+- **claude-code-acp uses the proxy-fed baseline**, the same model as Claude
+  Code (`FM-AREQ37`).
+- **agy uses its in-process fork with prefix normalization** (rule 4), which
+  allows concurrent forks (`FM-AREQ37`).
+- **Every Manager session starts with its MCP servers fixed**
+  (`strictMcpConfig` or the agent's equivalent), because a server that joins
+  later rewrites the whole cache (`FM-AREQ38`).
+- **Codex and OpenCode are measured after pin 22 deploys:** the hub must list
+  Codex accounts under names `--account` takes, and hold Q119.
+
+These are recorded in the declared-order table of [The seed: fixed order,
+append-only](#the-seed-fixed-order-append-only-fm-areq22). They are built behind the
+per-agent seam after the Claude Code host.
 
 ## Comparison with OpenClaw
 

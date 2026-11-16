@@ -655,7 +655,7 @@ this section on 2026-11-03 with the answers recorded under
 [Decisions](#manager-name-decisions) (drafted for VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
 Three subsections were written on 2026-11-04 to carry out those answers and
-are the implementing agent's wording, not yet reviewed by the operator:
+are the implementing agent's wording, approved 2026-11-15 by Zahary Karadjov:
 [Before a name is chosen](#before-a-name-is-chosen) (MN-Q10),
 [The suggestion pool](#the-suggestion-pool) (the suggestion-pool answer and
 MN-Q3) and
@@ -702,7 +702,7 @@ the suffix.
 
 ### Before a name is chosen
 
-_Written 2026-11-04 to carry out MN-Q10; awaiting the operator's review. The
+_Written 2026-11-04 to carry out MN-Q10; approved 2026-11-15 by Zahary Karadjov. The
 first and last items below (the `NoManagerName` reason and the tray item,
 and onboarding without a person to answer) were decided 2026-11-04 by Zahary
 Karadjov (MN-Q14, MN-Q15)._
@@ -815,8 +815,8 @@ with the keyword spotter of stage 1.
 
 _The bar and the re-ranking duty were approved 2026-11-03 by Zahary Karadjov
 (MN-Q3, and the operator's answer that onboarding offers a large set of
-names). The description of the method below was written 2026-11-04 and awaits
-the operator's review. Which names are suggested now and what must happen
+names). The description of the method below was written 2026-11-04 and was
+approved 2026-11-15 by Zahary Karadjov. Which names are suggested now and what must happen
 before onboarding ships, and the treatment of a name the user types, were
 decided 2026-11-04 by Zahary Karadjov (MN-Q17, MN-Q16). The table of admitted
 names by category and the list of names kept out were added with MN-Q18,
@@ -1051,7 +1051,7 @@ rule 5. Two workspaces may not share a name (MN-Q8).
 
 #### How the listener learns every name
 
-_Written 2026-11-04 to carry out MN-Q8; awaiting the operator's review._
+_Written 2026-11-04 to carry out MN-Q8; approved 2026-11-15 by Zahary Karadjov._
 
 - **A workspace's name** is `voice.desktop.leader` resolved for that
   workspace: the configuration layers, with the repo and repo-user scopes of

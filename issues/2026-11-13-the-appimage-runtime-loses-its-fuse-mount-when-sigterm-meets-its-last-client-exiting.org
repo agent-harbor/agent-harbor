@@ -6,7 +6,7 @@
   :recorded: 2026-11-13
   :observed_in: the runtime electron-builder 25.1.8 puts in the x64 AppImage 0.6.17 (AppImageKit type-2 runtime, libfuse2 2.9.9 through dlopen, fusermount from fuse3 3.14), Ubuntu 24.04 in an unprivileged Incus container on home-pc
   :area: upstream: AppImageKit and AppImage/type2-runtime (=src/runtime/runtime.c=), through electron-builder's AppImage target; ours: the consequences in specs/Agent-Harbor-GUI.md fact A19
-  :upstream: not filed (the operator has not chosen whether to); this file is written to be filed as is
+  :upstream: not filed; the operator chose on 2026-11-15 to submit a fix as a pull request (design D), after he has seen the fork, the commit and the PR text
   :END:
 
 * Summary (for upstream)
@@ -98,6 +98,26 @@
     =auto_unmount= change, #93, was merged and then reverted in #134. #138
     and #154 are open; #154 reworks the keepalive thread's EPIPE path, the
     path of cause 1 above.
+
+* Next steps (2026-11-15)
+
+  The operator (Zahary Karadjov) chose on 2026-11-15 to fix the runtime
+  ourselves, ship it, and submit the fix upstream as a pull request (design D).
+  Proposed fix, for type2-runtime =main= (=fedfad5=): in =fusefs_main=, as soon
+  as =fuse_session_loop= returns and before =fuse_remove_signal_handlers=, set
+  SIGHUP, SIGINT, SIGTERM and SIGPIPE to SIG_IGN, and keep them ignored until
+  the daemon exits. They are ignored rather than blocked, because SIGPIPE from
+  the keepalive thread is delivered to that thread. Libfuse's handlers are not
+  kept through the unmount, because =sqfs_ll_unmount= destroys the session they
+  refer to. A draft applies unchanged to =main=, =20251108=, #154 (=9dc5b93=)
+  and #138 (=38a08cc=), whose changes are outside =fusefs_main=. The pull
+  request will carry this file's reproduction and the before/after counts of
+  a runtime teardown test that sends SIGTERM storms. #99 may be the same race.
+  Nothing is created on GitHub before the operator approves the fork, the
+  commit and the PR text (specs/Agent-Harbor-GUI.md, "Our own AppImage
+  runtime (design D)", "The upstream pull request"; the spec was approved
+  2026-11-16 by Zahary Karadjov, with the fork at
+  agent-harbor/type2-runtime, but not the pull request itself).
 
 * What remains on our side
 
