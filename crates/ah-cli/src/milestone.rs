@@ -361,6 +361,8 @@ async fn check_milestone(
         check_paths: false,
         status_gate: false,
         format: crate::lint::LintOutputFormat::Text,
+        // Gate 4 judges Spec Changes records; the lint warning would repeat it.
+        suppressed_rules: vec![crate::lint::SPEC_CHANGES_RECORD_RULE.to_string()],
     };
     match crate::lint::run(&lint_args, repo_root).await {
         Ok(()) => println!("PASS"),
@@ -485,6 +487,8 @@ pub async fn complete_milestone(
         check_paths: false,
         status_gate: false,
         format: crate::lint::LintOutputFormat::Text,
+        // Gate 4 judges Spec Changes records; the lint warning would repeat it.
+        suppressed_rules: vec![crate::lint::SPEC_CHANGES_RECORD_RULE.to_string()],
     };
     match crate::lint::run(&lint_args, repo_root).await {
         Ok(()) => println!("PASS"),
@@ -2905,6 +2909,289 @@ mod tests {
         assert!(
             unmet.is_empty(),
             "check_milestone gate must accept 'done' status"
+        );
+    }
+
+    /// FM1: the schema's `spec-changes.record` rule mirrors the per-entry
+    /// approval gate. Differential, no mocks: every variant of M1's first
+    /// record is judged by the production gate (`spec_approval_gate`, advisory
+    /// mode so `pending` passes) and by the shipped schema through `oq_core`;
+    /// a gate refusal must be exactly one warning with the gate's own message,
+    /// and a gate pass must be no diagnostic.
+    #[test]
+    fn test_spec_changes_schema_rule_agrees_with_the_approval_gate() {
+        let approved = include_str!("../tests/fixtures/per-entry-spec-approval.milestones.org");
+        let approval = "approval: approved 2026-11-04 by operator (relayed by fm-mgr)";
+        let record = "    - spec: specs/Fixture.md
+      sections: Review: [[file:Fixture.md][links]]; =markup=
+      summary: Preserve [[file:Fixture.md][links]], =markup= and \"quotes\": exactly.
+      commits: pending
+      approval: approved 2026-11-04 by operator (relayed by fm-mgr)";
+        assert!(approved.contains(record));
+        let mut variants: Vec<String> = [
+            "pending",
+            "editorial",
+            "'editorial'",
+            "\"pending\"",
+            "approved 2026-11-04 by operator (feedback fb-81c2)",
+            "approved 2026-11-04 by operator (relayed by Morgan (manager))",
+            "'approved 2026-11-04 by operator (relayed by fm-mgr)'",
+            "approved 2028-02-29 by operator (feedback fb-1)",
+            "approved 2000-02-29 by operator (feedback fb-1)",
+            "approved 0000-02-29 by operator (feedback fb-1)",
+            "approved 2026-11-04 by a by b (feedback x (y))",
+            "approved",
+            "approved 2026-02-30 by operator (feedback fb-1)",
+            "approved 2025-02-29 by operator (feedback fb-1)",
+            "approved 1900-02-29 by operator (feedback fb-1)",
+            "approved 2026-13-01 by operator (feedback fb-1)",
+            "approved 2026-00-10 by operator (feedback fb-1)",
+            "approved 2026-11-00 by operator (feedback fb-1)",
+            "approved +2026-11-04 by operator (feedback fb-1)",
+            "approved 20261-11-04 by operator (feedback fb-1)",
+            "approved 2026-11-4 by operator (feedback fb-1)",
+            "approved 2026-11-04 by  (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback )",
+            "approved 2026-11-04 by operator (relayed by )",
+            "approved 2026-11-04 by operator (relayed by fm-mgr) later",
+            "approved 2026-11-04 by operator, relayed by fm-mgr",
+            "requirements approved 2026-11-04 by operator (feedback fb-1)",
+            "=editorial=",
+            "[editorial]",
+            "\"'editorial'\"",
+            "'editorial\"",
+            "Editorial",
+            "unknown",
+            "",
+        ]
+        .iter()
+        .map(|value| approved.replacen(approval, &format!("approval: {value}"), 1))
+        .collect();
+        for (from, to) in [
+            // Missing and blank fields, in the gate's field order.
+            ("    - spec: specs/Fixture.md\n", "    - sections: x\n"),
+            ("      summary: Preserve", "      summery: Preserve"),
+            (
+                "      commits: pending\n      approval: approved",
+                "      commits:\n      approval: approved",
+            ),
+            (approval, ""),
+            // Names are case-insensitive; a repeated name is a duplicate.
+            ("      commits: pending", "      Commits: pending"),
+            (
+                "      commits: pending",
+                "      commits: pending\n      Summary: twice",
+            ),
+            (
+                "      commits: pending",
+                "      commits: pending\n      commits: twice\n      commits: thrice",
+            ),
+            // A deeper-indented field line is still a field line.
+            ("      commits: pending", "         commits: pending"),
+            // A ` :: ` inside a value does not hide the field.
+            ("      commits: pending", "      commits: pending :: later"),
+            // Nested lists and literal blocks hold no fields.
+            (approval, "- note\n        approval: editorial"),
+            (
+                approval,
+                "#+begin_src text\n      approval: editorial\n      #+end_src",
+            ),
+            (
+                approval,
+                "approval: pending\n      #+begin_example\n      approval: unknown\n      #+end_example",
+            ),
+            // An unstructured entry and a description-tag first line.
+            (record, "    - =specs/Fixture.md= (links)"),
+            (
+                "    - spec: specs/Fixture.md",
+                "    - spec :: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    1. spec: specs/Fixture.md",
+            ),
+        ] {
+            assert!(approved.contains(from), "{from}");
+            variants.push(approved.replacen(from, to, 1));
+        }
+        // Vacuity guard: both verdicts are exercised many times.
+        assert_eq!(spec_changes_rule_agrees_with_the_gate(&variants), (16, 33));
+    }
+
+    /// Judge each source's M1 with the production gate (advisory mode, so
+    /// `pending` passes) and with the shipped schema's `spec-changes.record`
+    /// rule through `oq_core`; a gate refusal must be exactly one warning with
+    /// the gate's own message, and a gate pass must be no diagnostic. Returns
+    /// `(passed, refused)`.
+    fn spec_changes_rule_agrees_with_the_gate(variants: &[String]) -> (usize, usize) {
+        let schema = oq_core::Schema::from_toml(
+            &ah_lib_loader::AhLib::embedded()
+                .load_path("specs/milestones-file.schema.toml")
+                .unwrap(),
+        )
+        .unwrap();
+        let (mut refused, mut passed) = (0, 0);
+        for source in variants {
+            let milestones = parse_milestones(source);
+            let target = milestones.iter().find(|ms| ms.id == "M1").unwrap();
+            let gate = spec_approval_gate(target, SpecApprovalMode::Advisory)
+                .err()
+                .map(|error| error.to_string());
+            let warnings: Vec<_> = schema
+                .validate(source)
+                .unwrap()
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.rule_id == crate::lint::SPEC_CHANGES_RECORD_RULE)
+                .inspect(|d| assert_eq!(d.severity, oq_core::Severity::Warning))
+                .map(|d| d.message)
+                .collect();
+            assert_eq!(
+                warnings,
+                gate.iter().cloned().collect::<Vec<_>>(),
+                "{source:?}"
+            );
+            if gate.is_some() {
+                refused += 1;
+            } else {
+                passed += 1;
+            }
+        }
+        (passed, refused)
+    }
+
+    /// FM1 review: `spec-changes.record` agrees with the gate on layouts and
+    /// characters the first differential does not reach: Unicode and tab
+    /// whitespace, CRLF, approval casing, calendar extremes (years 0000 and
+    /// 9999, Feb 29 in 1900/2000), a lower-case checkbox, case-different
+    /// duplicate names, non-paragraph elements inside a record (drawer,
+    /// table, fixed-width, keyword, comment), deeper nested lists and a second
+    /// `Spec Changes` subsection. No mocks: production gate and shipped schema.
+    #[test]
+    fn test_spec_changes_schema_rule_agrees_with_the_gate_on_edge_layouts() {
+        let approved = include_str!("../tests/fixtures/per-entry-spec-approval.milestones.org");
+        let approval = "approval: approved 2026-11-04 by operator (relayed by fm-mgr)";
+        let mut variants: Vec<String> = [
+            "Pending",
+            "EDITORIAL",
+            "pending ",
+            "approved 0000-01-01 by operator (feedback fb-1)",
+            "approved 9999-12-31 by operator (feedback fb-1)",
+            "approved 2000-02-29 by operator (feedback fb-1)",
+            "approved 1900-02-29 by operator (feedback fb-1)",
+            "approved 2400-02-29 by operator (feedback fb-1)",
+            "approved 2100-02-29 by operator (feedback fb-1)",
+            "approved 2026-04-31 by operator (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback fb-1)\u{a0}",
+            "approved\u{a0}2026-11-04 by operator (feedback fb-1)",
+            "approved 2026-11-04 by \u{3000} (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback \u{2003})",
+            "approved 2026-11-04\tby operator (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback fb-1)\u{200b}",
+            "approved 2026-11-04 by operator (feedback fb-1\u{ad})",
+            "approved \u{ff12}026-11-04 by operator (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback \\ \"q\")",
+            "approved 2026-11-04 by ope\u{301}rator (feedback \u{1b}\u{7f}\u{85}\u{feff})",
+            "approved 2026-11-04 by operator (feedback fb-1) \u{2060}x\u{e0001}",
+        ]
+        .iter()
+        .map(|value| approved.replacen(approval, &format!("approval: {value}"), 1))
+        .collect();
+        for (from, to) in [
+            (
+                "    - spec: specs/Fixture.md",
+                "    - [x] spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    - [X] spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    - [-] spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    + spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    1) spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    -\tspec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    - spec\u{a0}: specs/Fixture.md",
+            ),
+            ("      commits: pending\n", "      commits:\u{a0}\u{3000}\n"),
+            ("      commits: pending\n", "\tcommits: pending\n"),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      COMMITS: again\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      - nested\n        - deeper\n          approval: editorial\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      :LOGBOOK:\n      - a: b\n      :END:\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      | a: b | c |\n      | a: b | c |\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      : x: y\n      : x: y\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      #+caption: a\n      #+caption: b\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      # a: b\n      # a: b\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n\n      note: after a blank line\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n\n\n      approval: editorial\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n  stray: less indented\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      a\u{ad}b: 1\n      a\u{ad}b: 2\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      \n      \n      approval: editorial\n",
+            ),
+            (
+                "    - spec: specs/Editorial.md\n",
+                "\n*** Spec Changes (second)\n    - spec: specs/Second.md\n      summary: s\n      commits: c\n      approval: unknown\n    - spec: specs/Editorial.md\n",
+            ),
+        ] {
+            assert!(approved.contains(from), "{from}");
+            variants.push(approved.replacen(from, to, 1));
+        }
+        // The whole set again with CRLF line endings.
+        let crlf: Vec<String> = variants.iter().map(|v| v.replace('\n', "\r\n")).collect();
+        variants.extend(crlf);
+        let (passed, refused) = spec_changes_rule_agrees_with_the_gate(&variants);
+        // Vacuity guard: both verdicts are exercised.
+        assert!(
+            passed >= 10 && refused >= 10,
+            "{passed} passed, {refused} refused"
         );
     }
 }
