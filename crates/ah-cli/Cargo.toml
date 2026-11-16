@@ -783,6 +783,10 @@ ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 # Department SaaS Connectors M3: the gateway and proposal tests drive a local
 # stub MCP server and the connector manifests (`ah_extensions::test_support`).
 ah-extensions = { workspace = true, features = ["test-support"] }
+# `validate_sqlite_cookie_store`'s test drives the importer's source-store check
+# over a WAL-mode store in every side-file state and asserts the profile
+# directory is left untouched.
+ah-foreign-sqlite = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }

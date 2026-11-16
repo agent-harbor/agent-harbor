@@ -24,7 +24,11 @@
 //! agent's, so a widening request is refused (`400`); a session has no way
 //! to give its browser more than its stored request. A recorded narrowing is
 //! kept for the session's lifetime, also across a restart of the daemon
-//! (a ledger beside the database, [`NarrowedNetworks::persist_at`]).
+//! (a ledger beside the database, [`NarrowedNetworks::persist_at`]). The
+//! instances the session kept from an earlier turn (a resumed session) were
+//! started with the public network, so they are stopped before the route
+//! answers (`crate::browser_hosts::stop_kept_instances`); a route that cannot
+//! stop them fails, and the launch does not start its agent.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -199,6 +203,12 @@ pub async fn narrow(
         session_id = %session_id,
         "a session's launch narrowed its browser network to none"
     );
+    // An instance the session kept from an earlier turn was started with
+    // the public network and keeps it for its life: it is stopped before
+    // the narrowing is answered. When it cannot be, the report fails, so the
+    // launch does not start its agent; the narrowing stays recorded and the
+    // reaper keeps stopping the instance.
+    crate::browser_hosts::stop_kept_instances(&state, &session_id).await?;
     Ok(Json(json!({ "network": "none" })))
 }
 

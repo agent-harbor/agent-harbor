@@ -240,7 +240,14 @@ pub fn verify_profile_cookies(
     // The store is written by Chromium, not by Agent Harbor, so it is opened
     // with the untrusted-database hardening (read-only, so a running browser is
     // not disturbed, plus quick_check and the rest; see `ah-foreign-sqlite`).
-    let conn = match open_foreign_sqlite(&cookie_db_path, ForeignOpenOptions::new()) {
+    // The check creates and writes no file in the profile: a plain read-only
+    // open of a WAL-mode store would create its missing `-wal`/`-shm` files
+    // and write the WAL index into an existing `-shm`
+    // (<https://www.sqlite.org/wal.html#readonly>).
+    let conn = match open_foreign_sqlite(
+        &cookie_db_path,
+        ForeignOpenOptions::new().without_side_files(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             let err = CookieVerification::CookieDbError(e.to_string());
@@ -464,5 +471,37 @@ mod tests {
         assert_eq!(results[0].1, CookieVerification::Verified);
         assert_eq!(results[1].1, CookieVerification::Verified);
         assert_eq!(results[2].1, CookieVerification::Verified);
+    }
+
+    /// The check creates and writes no file in the profile: it is driven over
+    /// a WAL-mode `Cookies` store with no side files, with stray empty ones,
+    /// and with a crashed writer's `-wal` and `-shm`, and the profile tree
+    /// must be byte for byte, size and mtime what it was. A plain read-only
+    /// open creates the missing `-wal`/`-shm` and writes the WAL index into
+    /// an existing `-shm` (<https://www.sqlite.org/wal.html#readonly>).
+    #[test]
+    fn test_verification_leaves_wal_cookie_store_untouched() {
+        use ah_foreign_sqlite::test_support::{TestLog, assert_reads_leave_store_untouched};
+
+        let mut log = TestLog::new("cookie_check_leaves_wal_store_untouched");
+        let root = TempDir::new().unwrap();
+        assert_reads_leave_store_untouched(
+            root.path(),
+            Path::new("browsers/chromium/Default/Cookies"),
+            "CREATE TABLE cookies (
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO cookies (host_key, name)
+            VALUES ('.chatgpt.com', '__Secure-next-auth.session-token');",
+            &mut log,
+            |profile| {
+                // `Verified` proves the store was opened and queried, so the
+                // check cannot pass by failing before the open.
+                let results = verify_profile_cookies(profile, &["ChatGPT"]);
+                assert_eq!(results[0].1, CookieVerification::Verified, "{profile:?}");
+            },
+        );
     }
 }

@@ -504,8 +504,14 @@ fn classify_chromium_store(
     keyring_probe: &dyn KeyringProbe,
 ) -> Result<(CookieStoreScheme, ImportCapability), DetectError> {
     // A browser's store is a foreign file: open it with the untrusted-database
-    // hardening (see `ah-foreign-sqlite`).
-    let conn = open_foreign_sqlite(cookie_db_path, ForeignOpenOptions::new())?;
+    // hardening (see `ah-foreign-sqlite`), creating and writing no file in the
+    // profile (a plain read-only open of a WAL-mode store would create its
+    // missing `-wal`/`-shm` files and write the WAL index into an existing
+    // `-shm`, <https://www.sqlite.org/wal.html#readonly>).
+    let conn = open_foreign_sqlite(
+        cookie_db_path,
+        ForeignOpenOptions::new().without_side_files(),
+    )?;
     let mut stmt = conn.prepare(
         "SELECT encrypted_value FROM cookies WHERE length(encrypted_value) > 0 LIMIT 32",
     )?;
@@ -834,6 +840,42 @@ mod tests {
                 )
             ),
             "{error}"
+        );
+    }
+
+    /// The classifier creates and writes no file in the profile: it is
+    /// driven over a WAL-mode `Cookies` store with no side files, with stray
+    /// empty ones, and with a crashed writer's `-wal` and `-shm`, and the
+    /// profile tree must be byte for byte, size and mtime what it was. A plain
+    /// read-only open creates the missing `-wal`/`-shm` and writes the WAL
+    /// index into an existing `-shm` (<https://www.sqlite.org/wal.html#readonly>).
+    #[test]
+    fn test_classify_leaves_wal_cookie_store_untouched() {
+        use ah_foreign_sqlite::test_support::{TestLog, assert_reads_leave_store_untouched};
+
+        let mut log = TestLog::new("classify_chromium_store_leaves_wal_store_untouched");
+        let root = tempfile::TempDir::new().expect("temp dir");
+        assert_reads_leave_store_untouched(
+            root.path(),
+            Path::new("Default/Cookies"),
+            "CREATE TABLE cookies (host_key TEXT NOT NULL, encrypted_value BLOB NOT NULL);
+             INSERT INTO cookies VALUES ('.example.test', x'7631300000');",
+            &mut log,
+            |profile| {
+                // An invented `v10` value: classified as the basic scheme,
+                // which proves the store was opened and queried.
+                let (scheme, _) = classify_chromium_store(
+                    BrowserId::Chrome,
+                    &profile.join("Default/Cookies"),
+                    "chrome",
+                    &StaticKeyringProbe::default(),
+                )
+                .expect("classify the store");
+                assert!(
+                    matches!(scheme, CookieStoreScheme::ChromiumBasic),
+                    "{scheme:?}"
+                );
+            },
         );
     }
 }
