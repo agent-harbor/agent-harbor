@@ -432,6 +432,23 @@ declare const ah: {
    * handoff (`completed`), with an optional short note.
    */
   reportHandoffOutcome(completed: boolean, detail?: string): void;
+
+  /**
+   * Have the page's captcha solved: by the configured solver provider when
+   * the session may use one (see Solving a captcha), else by the person, to
+   * whom the page is handed as `requestHumanAttention` with kind `captcha`
+   * hands it. Resolves `{ via: 'solver', solution }` (the script puts the
+   * solution where the page expects it) or, once the person is done,
+   * `{ via: 'person', reason }`; rejects as `requestHumanAttention` does.
+   */
+  solveCaptcha(opts: {
+    type?: 'token' | 'image'; // default 'token'
+    site_key?: string; // the widget's site key (token captchas; required, 8 to 512 characters, must be on the page)
+    action?: string; // the widget's action, if it names one
+    image_selector?: string; // the <img> or <canvas> of an image captcha (required for 'image'); the host reads it
+    title?: string; // the handoff's title, if it goes to the person
+    expires_in_secs?: number; // the handoff's expiry, if it goes to the person
+  }): Promise<{ via: 'solver'; solution: string } | { via: 'person'; reason: string }>;
 };
 ```
 
@@ -799,6 +816,8 @@ for such an agent and for the script:
 | `browser.setInputFiles` in a run of the daemon's host                  | Refused (`FILE_INPUT_REFUSED`), per-run page and durable instance alike: the host reads outside the session's sandbox                                                                |
 | `ah browser instance info\|attach\|shell` inside a session             | Refused before reading anything: they read the host's instance registry and would hand out a host shell                                                                              |
 | Flooding the person's inbox with handoffs                              | At most four open and twelve an hour per session; past that `HANDOFF_RATE_LIMITED`, nothing raised, audited                                                                          |
+| Claiming the captcha capability, or spending past the solver's cap     | The daemon's browser host reads the session's own grant from the daemon's database, by the session id the daemon gave it; the cap is checked and reserved under a lock               |
+| Having another site's captcha solved under a site's grant              | The page URL is the host's; the site key must be on the page and the image is read from it by the host; no solution is handed back once the page left its site                       |
 | Its browser reaching a network its launch's sandbox does not           | The launch reports a narrowed network before the agent starts; the route never widens                                                                                                |
 | The notification library from any `ah` process (`record_response`)     | Refused (`PersonAnswerRequired`); the request stays open                                                                                                                             |
 | A row written into the store around the library, without the view URL  | Not the person's answer: the handoff ends `failed`                                                                                                                                   |
@@ -842,6 +861,106 @@ are refused (a session's instances are named by profile and listed with
 `instance list`). The daemon's proxy of the view admits the hosts listed
 above; a deployment reached under another name lists it in
 `AH_DAEMON_ALLOWED_HOSTS`.
+
+### Solving a captcha
+
+How the captcha half of BRW-AREQ3 is met. A script calls
+`ah.solveCaptcha(opts)` where it would call `ah.requestHumanAttention` with
+kind `captcha`. The Electron host sends the `ah browser` that runs the
+browser a `solveCaptcha` host request (the stdio link the handoff uses; the
+host is told it may, `hostRequests`, and an `ah` that does not list it gets
+none: the page goes to the person). That `ah browser` runs outside every
+sandbox; for an agent session it is the daemon's browser host (`ah browser
+internal-run`), which the daemon starts with the session's id, so a session
+cannot claim anyone's grant, its own included, by what it sends. It decides,
+in this order, and the first check that fails sends the page to the person
+(the answer's `reason`), audited (`ah_audit` event `captcha_solve_refused`):
+
+1. **The site's mode** (`site_mode`). Only a site in mode `agent` is given to
+   a solver. An `operator-only` site's page is never loaded in the first
+   place; a `read-only` site is not solved either, because a solve is an
+   outward step taken to act on the site.
+2. **An agent session** (`no_session`). A person's `ah browser` at the
+   terminal has no session and so no grant: the person solves it.
+3. **A provider** (`no_provider`, `provider_unavailable`). `[captcha-solver]`
+   of the user's or organization's configuration
+   ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section));
+   none is configured by default. Its secret is a vault service credential
+   (`credential = "vault:<name>"`), read with the daemon's vault, never from
+   the repository or the configuration file.
+4. **The captcha capability** (`no_capability`, `cancel_window`). The
+   session's own `solve_captcha` grant in force (a workspace default the
+   session has not been given yet becomes one first, as for any granted step)
+   ([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)),
+   whose `sites` limit, if any, names the page's host, read from the daemon's
+   database (`ah_rest_server::handlers::session_capabilities::reserve_captcha_cover`).
+   The attempt is recorded as a use of the grant, with an entry in its audit
+   trail, and each outcome (solved and its cost, failed, the cap reached) is
+   added to that trail. A grant with a cancel window does not cover a solve:
+   a captcha expires in minutes and the page waits on it, so it cannot wait
+   out a window; a grant meant for captchas sets `cancelWindowSeconds: 0`
+   (the solve is then not announced in the inbox, and still audited). A
+   grant with amount caps does not cover a solve either: a captcha states no
+   amount before the provider answers; the provider's monthly cap bounds the
+   spend.
+5. **The monthly cap** (`cap_reached`). The provider's spend this calendar
+   month (UTC) plus `max-cost-per-solve-minor` must not pass
+   `monthly-cap-minor`. The check and the reservation of that amount are one
+   step under an exclusive lock on the spend ledger beside the daemon's
+   database (`browser-captcha-spend.json`, owner-only, per provider and
+   currency, per month), so concurrent runs cannot overshoot; a ledger that
+   cannot be read refuses rather than starts empty. A refusal is audited as
+   `captcha_spend_cap_reached`.
+
+**What goes to the provider is the page's.** The Electron host, not the
+script, gives the page URL (the top-level page's). A token captcha's
+`site_key` must be on the page: in the URL of the page or of one of its
+frames (the widget frames of the common services carry their key), or the
+whole value of an attribute of an element of the top-level document
+(a `data-site-key` attribute and the like); otherwise the page goes to the person
+(`site_key_not_on_page`) and the provider is not asked. An image captcha's
+image is read by the host from the `<img>` or `<canvas>` the script names
+(`image_selector`; a script cannot pass an image), and one it cannot read
+(missing, not loaded, cross-origin) goes to the person
+(`image_not_on_page`). The probes run in an isolated world, so no page
+script, the run's own `browser.evaluate` included, can replace the DOM
+methods they call; the DOM itself is shared, so they bind the request to
+what the page holds, not to who put it there. A token is bound to its site
+by the captcha service itself, which serves a key only on the domains its
+owner listed, for the page URL the provider is given. A solution comes back
+only while the top-level page is still on the site it was asked for; a page
+that left it meanwhile goes to the person (`page_changed`), and the cost
+stays counted. Each attempt's audit names the site key.
+
+Then the provider is called once (`captcha_solve_attempted`); the cost it
+reports replaces the reservation (`captcha_solved`, with the cost). A
+provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
+sends the page to the person; the cost it reports is counted, and when it
+reports none (a timeout, a broken connection) the whole reservation stays
+counted, as it does when the run ends mid-solve: the ledger errs on the side
+of spending less. The secret and the solution are never logged; the script
+receives the solution, nothing else does.
+
+**The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
+Harbor ships; a service with another API sits behind a small bridge that
+speaks this one). One request per solve, never redirected (the secret goes
+to the configured URL only):
+
+```http
+POST <url>
+Authorization: Bearer <secret>          (when `credential` is set)
+Content-Type: application/json
+
+{ "type": "token" | "image", "site": "<page host>", "page_url": "<origin and path>",
+  "site_key": "…", "action": "…", "image_base64": "…" }
+```
+
+A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
+(`cost_minor` in the configured currency); any other is a failure,
+`{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
+1 MiB, or without both fields, is a failure. The code is
+`crates/ah-cli/src/browser_captcha.rs` (the provider interface
+`CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
 
 ### Profile resolution semantics
 

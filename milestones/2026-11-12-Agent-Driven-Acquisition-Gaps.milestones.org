@@ -483,7 +483,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   resuming on the same page.
 - [X] Handoff measurements per site: challenge to takeover, person's minutes,
   completion; visible in the request and exportable.
-- [ ] A pluggable captcha-solver provider interface with a monthly spend cap
+- [X] A pluggable captcha-solver provider interface with a monthly spend cap
   and audit, used only when the session holds the captcha capability (AQ2);
   no provider configured by default, and no real provider account in tests.
 - [X] Per-site modes in the profile configuration: agent, read-only,
@@ -500,7 +500,8 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   status: passing 2026-11-13; same run
 - test_name: captcha_solver_used_only_with_capability
   description: On a fixture captcha page, a session without the capability hands off to the person; with it, a fake solver provider is called once and its cost counted against the cap; past the cap it hands off.
-  status: pending
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-16 (review rerun); just test-rust-package-focused ah-cli --lib --test browser_handoff --test browser_durable_instance --test browser_instance --test browser_profile_email_names_e2e --test browser_script_sandbox --test browser_site_modes: 4150 run, 4145 passed, 7 skipped (pre-existing ignores), the captcha test then fixed and rerun alone, 1 passed; the other failures are in code this change does not touch: native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path (issues/2026-11-13-the-in-vm-grok-replay-test-finds-only-a-session-header-and-loses-the-assistant-record.org), integration_test_codex_sandbox (issues/2026-10-18-integration-test-codex-sandbox-cannot-exec-a-homebrew-codex-on-macos.org) and the_launched_host_is_told_about_the_sessions_display_or_about_no_display fail on origin/agents c102b44f27 too; integration_test_codex_git_isolation timed out under load and passes alone; after the rebase the ah-rest-server executor tests cancelling_/stopping_a_session_does_not_wait_for_its_version_probe failed once under load (the known version-probe load flake) and pass alone (real daemon, real ah browser internal-run helpers, real Electron host, loopback fixture site and fixture solver); mutations shown, each failing a test and restored: the cap check in SpendLedger::reserve off (this test and two browser_captcha unit tests), the site-mode check in decide off (site_modes_session_and_provider_are_checked_before_any_spend), the daemon-hosted check of HandoffContext::from_env off (this test: the terminal run reaches the solver), the grant check in reserve_captcha_cover off and its materialized defaults off (captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window), the site-key check and the page-changed check of ah.solveCaptcha off (the binding case of automation-rpc.test.ts)
 - test_name: operator_only_site_refused
   file: crates/ah-cli/tests/browser_site_modes.rs
   description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
@@ -704,6 +705,56 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   2026-11-16). Mutations shown, each failing a test and restored: the stop of
   the kept instances in =browser_network::narrow= off (the first), the
   reaper's stop of a session whose network is none off (the third).
+
+- Part 3 (2026-11-15): the captcha solver. A script calls
+  =ah.solveCaptcha(opts)=; the Electron host asks the =ah browser= that runs
+  the browser (=solveCaptcha= host request), which for a session is the
+  daemon's browser host, started with the session's id. A provider solves it
+  only on an =agent=-mode site, for an agent session, with a provider
+  configured (=[captcha-solver]=, none by default, only from the user's or
+  organization's layers, secret from the vault), under the session's own
+  =solve_captcha= grant with no cancel window
+  (=reserve_captcha_cover=, which records each attempt on the grant), while
+  the provider's monthly cap has room (=browser-captcha-spend.json= beside the
+  daemon's database, checked and reserved under one lock, settled to the
+  cost the provider reports); otherwise the page goes to the person as a
+  =captcha= handoff and the script gets ={ via: 'person', reason }=. Every
+  attempt, refusal and cap hit is audited (=ah_audit= events
+  =captcha_solve_*=, =captcha_spend_cap_reached=, and the grant's trail).
+  The provider interface is =CaptchaSolverProvider=; the only adapter is the
+  generic HTTP wire format (Browser-Command.md § Solving a captcha), tested
+  against a loopback fixture. Tests: the =browser_captcha= unit tests (ah-cli
+  lib), the =captcha_solver= unit tests (ah-config-types),
+  =captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window=
+  (ah-rest-server approval_requests), the =ah.solveCaptcha= case of
+  =automation-rpc.test.ts=; =browser_handoff_is_answered_only_by_the_person=
+  now expects =solveCaptcha= among the =ah= global's methods. Review
+  (2026-11-16): a workspace default =solve_captcha= grant now covers a solve
+  (=reserve_captcha_cover= materializes the defaults as any granted step
+  does); =captcha_solver_used_only_with_capability= also runs a person's
+  terminal =ah browser= that names the granted session (handed to the
+  person, =no_session=) and a script that names another page URL (ignored).
+  What goes to the solver is bound to the page: a token captcha's =site_key=
+  must be on the page (a frame URL or an attribute, read in an isolated
+  world; =site_key_not_on_page=), an image captcha's image is read by the
+  host from the element the script names (=image_selector=; a script can no
+  longer pass =image_base64=; =image_not_on_page=), and a solution is handed
+  back only while the top-level page is on the site it was asked for
+  (=page_changed=); each attempt's audit names the site key. Test: the
+  binding case of =automation-rpc.test.ts=
+  (=ah.solveCaptcha sends the solver only what is on the page, and only for
+  the page asked=).
+
+- Decided (2026-11-15, coordinator default, pending manager review;
+  resolves the three QUESTIONs part 3 raised):
+  - APR-AREQ4: a captcha solve cannot wait out a cancel window, so a
+    =solve_captcha= grant covers a solve only with =cancelWindowSeconds: 0=;
+    a grant with a window hands the captcha to the person (=cancel_window=).
+  - APR-AREQ4: a grant with amount caps does not cover a solve (a captcha
+    states no amount before the provider answers); the provider's monthly
+    cap bounds the spend.
+  - BRW-AREQ3: a =read-only= site gets no solver, as an =operator-only= one
+    (a solve is an outward step taken to act on the site).
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
