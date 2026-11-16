@@ -189,7 +189,9 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
 - **Unregistered branch (direct push, today's flow).** Push to `agents`
   (`git push origin HEAD:agents`). The full pre-push gate runs on your host. A
   push the remote moved past fails in seconds; fetch, rebase or merge, and push
-  again.
+  again. While the landing queue gates, it holds `agents` (at most 30
+  minutes) and a direct push fails in seconds with "the landing queue is
+  landing on agents; retry in N min": wait, and push again.
 
 The queue runs as a service on the gate host (`scripts/land_queue.py run`, unit
 `scripts/land-queue.service`). Its tests are `just test-land-queue`.
