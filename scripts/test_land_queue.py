@@ -110,9 +110,19 @@ for f in files:
         errors.append("error: something broke, no location")
 if "a.flag" in files and "b.flag" in files:
     errors.append("error: interaction\n  --> core.rs:1:1")
+def holds():
+    listed = subprocess.run(["git", "ls-remote", sys.argv[1], "refs/landing/hold/*"], capture_output=True, text=True).stdout
+    return " ".join(sorted(line.split("\t")[1] for line in listed.splitlines() if "\t" in line))
+import os
+with open(CONTROL / "holds.log", "a") as log:
+    log.write(f"start {{time.time():.1f}} {{os.environ.get('AH_LANDING_HOLD_INSTANCE', '-')}} {{holds()}}\n")
 delay = CONTROL / "sleep"
 if delay.exists():
-    time.sleep(float(delay.read_text()))
+    until = time.time() + float(delay.read_text())
+    while time.time() < until:
+        time.sleep(0.25)
+        with open(CONTROL / "holds.log", "a") as log:
+            log.write(f"during {{time.time():.1f}} - {{holds()}}\n")
 with open(CONTROL / "gate.log", "a") as log:
     log.write(f"{{tree}} {{'fail' if errors else 'pass'}}\n")
 print("\n".join(errors))
@@ -124,6 +134,8 @@ sys.exit(1 if errors else 0)
 #: git refuses ref updates inside the push's object quarantine; the commit
 #: moved to is already in the repository, so the update leaves it.
 PRE_RECEIVE = r"""#!/bin/sh
+# Only a push that updates agents loses the race; the queue's hold refs do not.
+grep -q ' refs/heads/agents$' || exit 0
 if [ -e "$GIT_DIR/move-to" ]; then
   env -u GIT_QUARANTINE_PATH git update-ref refs/heads/agents "$(cat "$GIT_DIR/move-to")" || exit 1
   rm -f "$GIT_DIR/move-to"
@@ -563,8 +575,11 @@ class QueueTests(Harness, unittest.TestCase):
         # Only fast-forwards: the first-parent chain from the seed is unbroken.
         self.assertTrue(lq.is_ancestor(self.origin, self.base, self.agents()))
         self.assertEveryTipGated()
-        self.assertGreater(q1.metrics["landing_landed_total"], 0)
-        self.assertGreater(q2.metrics["landing_landed_total"], 0)
+        # Both raced: each gated at least once. Which of them wins a race is
+        # the scheduler's choice (under heavy load one can win them all), and
+        # the guarantees above hold either way.
+        self.assertGreater(q1.metrics["landing_gate_runs_total"], 0)
+        self.assertGreater(q2.metrics["landing_gate_runs_total"], 0)
         for name, sha in expected.items():
             self.assertIsNone(self.bounce(name, sha))
 
@@ -623,6 +638,133 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEveryTipGated()
         self.assertTrue(q.step())
         self.assertEqual(self.landed_snapshots(self.base)[-1], pushed[1], "the second lands in the next round")
+
+    # -- the hold (§3.9) --------------------------------------------------------
+
+    def holds_now(self) -> list[str]:
+        listed = self.out(self.origin, "for-each-ref", "--format=%(refname)", "refs/landing/hold/")
+        return listed.split()
+
+    def hold_samples(self) -> list[tuple[str, float, list[str]]]:
+        path = self.control / "holds.log"
+        rows = []
+        for line in path.read_text().splitlines() if path.exists() else []:
+            kind, at, instance, *refs = line.split()
+            rows.append((kind, float(at), instance, refs))
+        return rows
+
+    def test_the_queue_holds_agents_while_it_gates_and_releases_however_the_push_ends(self) -> None:
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        red = self.push(self.session("red"), ("bad.rs", "LINT\n"))
+        q = self.make_queue(batch_max=1)
+        q.state["seen"] = {"feat": {"sha": sha, "first_seen": 1}, "red": {"sha": red, "first_seen": 2}}
+        before = time.time()
+        q.step()  # lands feat
+        q.step()  # red bounces
+        self.assertEqual(self.holds_now(), [], "released after a landing and after a red")
+        starts = [row for row in self.hold_samples() if row[0] == "start"]
+        self.assertEqual(len(starts), 2)
+        for _, at, instance, refs in starts:
+            self.assertEqual(instance, "q", "the queue's push names its instance, so its own hold passes")
+            self.assertEqual(len(refs), 1, refs)
+            name = refs[0].removeprefix("refs/landing/hold/q/")
+            started, expires = (int(x) for x in name.split("-"))
+            self.assertLessEqual(before - 1, started)
+            self.assertGreater(expires, at, "the hold was live while the gate ran")
+            self.assertLessEqual(expires - at, 180 + 1, "a hold expires within 3 minutes unless renewed")
+        self.assertEqual(q.metrics["landing_holds_total"], 2)
+        self.assertEqual(q.metrics["landing_hold_active"], 0)
+
+    def test_a_hold_is_released_after_a_lost_race(self) -> None:
+        self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        (self.origin / "move-to").write_text(interloper)
+        self.interlopers.add(interloper)
+        q = self.make_queue()
+        q.step()
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        self.assertEqual(self.holds_now(), [])
+        self.assertEqual(q.metrics["landing_holds_total"], 2, "one hold per gate run")
+
+    def test_a_long_gate_renews_its_hold_until_the_cap_then_the_gap_holds_off_the_next(self) -> None:
+        sha = self.push(self.session("slow"), ("slow.rs", "fn slow\n"))
+        (self.control / "sleep").write_text("6.5")
+        q = self.make_queue(hold_ttl_seconds=1, hold_renew_seconds=0.4, hold_cap_seconds=4, hold_gap_seconds=600)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        rows = self.hold_samples()
+        start_at = rows[0][1]
+        names = {ref for _, _, _, refs in rows for ref in refs}
+        self.assertGreater(len(names), 2, f"renewed: each renewal is a new name ({names})")
+        started = {int(n.rsplit("/", 1)[1].split("-")[0]) for n in names}
+        self.assertEqual(len(started), 1, "a renewal keeps the start, so the cap counts from it")
+        late = [refs for kind, at, _, refs in rows if kind == "during" and at > start_at + 5]
+        self.assertTrue(late)
+        self.assertTrue(all(refs == [] for refs in late), f"released at the cap: {late}")
+        self.assertEqual(q.metrics["landing_hold_capped_total"], 1)
+        # The next gate, inside the gap, runs without a hold.
+        (self.control / "sleep").unlink()
+        nxt = self.push(self.session("next"), ("next.rs", "fn next\n"))
+        q.step()
+        self.assertIn(nxt, self.landed_snapshots(self.base))
+        self.assertEqual(self.hold_samples()[-1][3], [], "no hold within the gap after a capped hold")
+        self.assertEqual(q.metrics["landing_holds_total"], 1)
+
+    def test_a_restarted_queue_deletes_its_own_leftover_holds_only(self) -> None:
+        base = self.agents()
+        mine, theirs = "refs/landing/hold/q/100-200", "refs/landing/hold/other/100-200"
+        self.run_git(self.origin, "update-ref", mine, base)
+        self.run_git(self.origin, "update-ref", theirs, base)
+        q = self.make_queue()
+        q.recover()
+        self.assertEqual(len(self.holds_now()), 2, "recovery runs before the lease: it deletes no hold")
+        q.step()  # the lease holder's first round
+        self.assertEqual(self.holds_now(), [theirs])
+
+    def test_back_to_back_gates_share_one_cap(self) -> None:
+        """Holds less than a gap apart are one streak: the cap bounds a busy queue too."""
+
+        # The queue's clock runs with real time plus a jump the test controls,
+        # so a loaded host's overhead between the gates cannot move the result.
+        jump = [0.0]
+        (self.control / "sleep").write_text("1")
+        q = self.make_queue(clock=lambda: time.time() + jump[0], hold_ttl_seconds=1, hold_renew_seconds=0.4,
+                            hold_cap_seconds=30, hold_gap_seconds=600)
+        for name in ("one", "two"):
+            if name == "two":
+                # Released moments ago, within the gap; 20 s into the streak.
+                # Up to 10 s of overhead still takes the hold before the 30 s
+                # cap, and the 12 s gate then runs past it.
+                jump[0] = q.hold_started + 20 - time.time()
+                (self.control / "sleep").write_text("12")
+            self.push(self.session(name), (f"{name}.rs", f"fn {name}\n"))
+            q.step()
+        starts = [row for row in self.hold_samples() if row[0] == "start"]
+        self.assertEqual(len(starts), 2)
+        stamps = [int(refs[0].rsplit("/", 1)[1].split("-")[0]) for _, _, _, refs in starts]
+        self.assertEqual(stamps[0], stamps[1], "the second gate's hold continues the first one's streak")
+        self.assertEqual(q.metrics["landing_hold_capped_total"], 1, "the streak reached its cap during the second gate")
+        self.assertEqual(self.holds_now(), [])
+
+    def test_a_hold_that_cannot_be_pushed_never_stops_the_gate(self) -> None:
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        q = self.make_queue()
+        calls = []
+        push_env = q.push_env
+
+        def fails_after_the_gate_s_own(*args, **kwargs):
+            calls.append(1)
+            if len(calls) > 1:  # the gate's push gets its environment; every hold push fails
+                raise lq.LandQueueError("token mint failed")
+            return push_env(*args, **kwargs)
+
+        q.push_env = fails_after_the_gate_s_own
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(q.metrics["landing_holds_total"], 0)
+        self.assertEqual(self.holds_now(), [])
 
     # -- lease (§4) -----------------------------------------------------------
 
