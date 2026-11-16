@@ -60,6 +60,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -299,6 +300,9 @@ class QueueTests(Harness, unittest.TestCase):
             return []
         pairs = [json.loads(line) for line in path.read_text().splitlines()]
         return [message for to, message in pairs if to == address]
+
+    def store_remote(self) -> Path:
+        return self.records
 
     def gate_log(self) -> list[tuple[str, str]]:
         path = self.control / "gate.log"
@@ -784,6 +788,54 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(q2.metrics["landing_lease_reclaims_total"], 1)
         clock[0] += q1.c.lease_renew_seconds
         self.assertFalse(q1.acquire_lease(), "the old holder lost it")
+
+    def test_a_lease_whose_holder_died_on_this_host_is_taken_over_at_once(self) -> None:
+        """A restart need not wait out the heartbeat: the predecessor's pid is gone (fm-mgr, 2026-11-17)."""
+
+        host = socket.gethostname()
+        finished = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+        dead = int(finished.stdout)
+        clock = [1000.0]
+        for i, (holder, taken) in enumerate((
+            (f"{host}:{dead}", True),  # died: taken over at once
+            (f"{host}:{os.getpid()}", False),  # alive and running land_queue (this test's own process)
+            (f"elsewhere.example:{dead}", False),  # another host: only the heartbeat can tell
+        )):
+            with self.subTest(holder=holder):
+                held = self.make_queue(f"held-{i}", use_lease=True, clock=lambda: clock[0], instance=holder)
+                self.assertTrue(held.acquire_lease())
+                q = self.make_queue(f"new-{i}", use_lease=True, clock=lambda: clock[0], instance=f"{host}:1")
+                clock[0] += 60  # the heartbeat is fresh
+                self.assertEqual(q.acquire_lease(), taken)
+                self.assertEqual(q.metrics["landing_lease_reclaims_total"], int(taken))
+                clock[0] += q.c.lease_stale_seconds + 1  # let the next case start from a stale lease
+
+    def test_a_queue_that_stops_releases_its_lease(self) -> None:
+        """A clean stop (SIGTERM ends ``run``) hands the lease over at once (§4)."""
+
+        q1 = self.make_queue("q1", use_lease=True)
+        q1.run(once=True)
+        self.assertEqual(self.out(self.store_remote(), "for-each-ref", "--format=%(refname)", "refs/landing/"), "",
+                         "the lease ref is gone")
+        q2 = self.make_queue("q2", use_lease=True)
+        self.assertTrue(q2.acquire_lease())
+        self.assertEqual(q2.metrics["landing_lease_reclaims_total"], 0, "nothing to reclaim")
+
+    def test_counters_survive_a_restart(self) -> None:
+        """``*_total`` metrics are cumulative across restarts (§4): they live in the state file."""
+
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue(state_dir=self.tmp / "state")
+        q.step()
+        self.assertEqual(q.metrics["landing_landed_total"], 1)
+        restarted = self.make_queue("q-restarted", state_dir=self.tmp / "state")
+        self.assertEqual(restarted.metrics["landing_landed_total"], 1)
+        self.assertEqual(restarted.metrics["landing_gate_runs_total"], 1)
+        self.assertEqual(restarted.metrics["landing_hold_active"], 0, "a gauge is not carried over")
+        self.push(self.session("two"), ("two.rs", "fn two\n"))
+        restarted.step()
+        self.assertEqual(restarted.metrics["landing_landed_total"], 2)
+        self.assertIn("landing_landed_total 2", (self.tmp / "q-restarted.prom").read_text())
 
     # -- bounces (§2, §3.2, §5) -----------------------------------------------
 
