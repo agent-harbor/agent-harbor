@@ -619,7 +619,16 @@ browser-profile:<name>`), which puts it in the session's capability token.
   session's lifetime, also across its own restart (in
   `browser-session-networks.json` beside its database; a ledger it cannot
   read stops the daemon rather than widen those sessions)
-  (`crates/ah-rest-server/src/browser_network.rs`). The helper's Electron host routes every request of the
+  (`crates/ah-rest-server/src/browser_network.rs`). A browser instance or
+  run keeps the network it started with, so whenever a session's browser
+  network becomes none (a narrowing report, or a record that no longer
+  allows the network, as a resumed session's may), the instances the session
+  kept from an earlier turn are stopped, before the narrowing report is
+  answered (a report whose instances cannot be stopped fails, and the agent
+  does not start), its running runs are stopped by the same watch that stops
+  them at the session's end, and the reaper stops any it finds later
+  (`ah_rest_server::browser_hosts::stop_kept_instances`). No instance of a
+  session has more network than the session has now. The helper's Electron host routes every request of the
   profile (HTTP, HTTPS, WebSockets, `browser.fetch`, page script, service
   workers) through a filtering proxy of its own on loopback
   (`session.setProxy` with `<-loopback>`, so loopback is not bypassed;

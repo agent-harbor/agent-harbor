@@ -690,6 +690,21 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
     session can write; whole-site entries are the granularity (a named site
     on any port but the always-refused ones).
 
+- Item 0 (2026-11-15): a kept instance never has more network than its
+  session now has. A narrowing stops the session's kept instances before it
+  is answered (=503= when they cannot be stopped within 60 s, and the launch
+  does not start its agent), and the run watch and the reaper stop runs and
+  instances of a session whose browser network became none, also when its
+  record no longer allows the network. Tests:
+  =a_narrowed_sessions_kept_instance_and_running_run_are_stopped=,
+  =a_narrowing_whose_instances_cannot_be_stopped_fails=,
+  =a_session_whose_record_loses_the_network_has_its_browser_stopped=
+  (ah-rest-server notification_session_handoff; with the ah-rest-server lib,
+  approval_requests and the notification_* targets: 1836 passed, 0 failed,
+  2026-11-16). Mutations shown, each failing a test and restored: the stop of
+  the kept instances in =browser_network::narrow= off (the first), the
+  reaper's stop of a session whose network is none off (the third).
+
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
 :status: planned
