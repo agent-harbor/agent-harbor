@@ -2012,8 +2012,8 @@ this section on 2026-11-03 with the answers recorded under
 VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
 The scope choice in step 1 was written on 2026-11-04 to carry out the answer
-to MN-Q8 and awaits the operator's review. Suggesting all the admitted names
-now was decided 2026-11-04 by Zahary Karadjov (MN-Q17); there were 20 then,
+to MN-Q8 and was approved 2026-11-15 by Zahary Karadjov. Suggesting all the
+admitted names now was decided 2026-11-04 by Zahary Karadjov (MN-Q17); there were 20 then,
 and 17 since MN-Q19 (decided 2026-11-12 by Zahary Karadjov) removed Hermes,
 Onyx and Marbles. How step 1 offers them, the Category and Name dropdowns
 with a default selection the user confirms, is MN-Q18 (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov);
@@ -2180,8 +2180,8 @@ _Decided 2026-11-04 by Zahary Karadjov (MN-Q15): a run without a person to
 answer finishes every other step and leaves naming to the next interactive run
 (the MN-Q11 offer), a script that knows a name passes `--manager-name <NAME>`,
 and always-on voice stays unavailable until a name is chosen. The rest of this
-section was written 2026-11-05 to carry out that answer and awaits the
-operator's review: that the option is accepted only with `--non-interactive`
+section was written 2026-11-05 to carry out that answer and was approved
+2026-11-15 by Zahary Karadjov: that the option is accepted only with `--non-interactive`
 or `--defaults`, the user scope it saves to, the warning on stderr, the exit
 codes, the pinned value, the `[onboarding].voice` record, and that a scripted
 name counts as a skipped say-it check._
