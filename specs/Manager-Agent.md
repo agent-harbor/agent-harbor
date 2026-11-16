@@ -1046,6 +1046,11 @@ already drive against both agents' mocks.
   (`ah_agents::agent_fork::agy`), then `session/load` of the new conversation,
   `session/set_model` (a loaded conversation starts on agy's default model) and
   `session/prompt`, with prefix normalization rule 4 dropping agy's fork notice.
+  The production stage is the capture wrapper's `--prefix-normalization`
+  with both agy rules (`{"rules": ["agy_conversation_id", "agy_fork_notice"]}`):
+  rule 4 alone leaves the fork's own conversation id in its system
+  instruction, and every measured parity row ran with both
+  ([Active Proxy → Prefix normalization](Active-Proxy.md#prefix-normalization-manager-forks)).
   A fork's reply is the text of its turn (`TurnOutcome`); the fork is closed
   (claude-code-acp `session/close`, agy `DeleteCascadeTrajectory`) once read.
   Forks of agy may run at once; claude-code-acp refuses a fork of a session with
