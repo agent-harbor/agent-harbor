@@ -2847,7 +2847,7 @@ mod tests {
                 )?;
 
                 export_department_shield_patterns(&patterns);
-                let args = crate::agent_launchers::secret_shielding_launch_args();
+                let (args, _secrets_file) = crate::agent_launchers::secret_shielding_launch_args();
                 log.line(format!("proxy shielding args: {args:?}"));
                 let carried: Vec<&str> = args
                     .windows(2)
@@ -2865,7 +2865,7 @@ mod tests {
                 // A later launch without connectors leaves nothing behind.
                 export_department_shield_patterns(&[]);
                 log.ensure(
-                    crate::agent_launchers::secret_shielding_launch_args().is_empty(),
+                    crate::agent_launchers::secret_shielding_launch_args().0.is_empty(),
                     "no patterns, no mode: no proxy shielding flags",
                 )?;
 

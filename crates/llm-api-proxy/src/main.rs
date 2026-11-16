@@ -981,9 +981,17 @@ enum Commands {
         #[arg(long = "secret-shield-mode", value_name = "off|on|strict")]
         secret_shield_mode: Option<String>,
 
-        /// Explicit secret value to shield. Repeatable.
+        /// Explicit secret value to shield. Repeatable. On a command line any
+        /// process of the same user can read it, so `ah` uses
+        /// `--shield-secrets-file` instead.
         #[arg(long = "shield-secret", value_name = "VALUE", action = clap::ArgAction::Append)]
         shield_secret: Vec<String>,
+
+        /// A file of secret values to shield, a JSON array of strings, read once
+        /// at start and removed with its directory: the values never appear on a
+        /// command line or in an environment (`shield_secrets_file`).
+        #[arg(long = "shield-secrets-file", value_name = "PATH")]
+        shield_secrets_file: Option<std::path::PathBuf>,
 
         /// File/glob to extract known secret values from. Repeatable.
         #[arg(long = "shield-from", value_name = "PATH|GLOB", action = clap::ArgAction::Append)]
@@ -1235,9 +1243,9 @@ enum Commands {
             conflicts_with_all = [
                 "origins", "routes", "upstream_ca_cert", "disable_http2",
                 "shim", "node_connect_shim", "native_hide_preload_skip_count",
-                "populate_command_allowlist", "secret_shield_mode", "shield_secret", "shield_from",
-                "shield_env", "shield_department_patterns", "agent", "agent_version",
-                "request_log", "plaintext_artifacts",
+                "populate_command_allowlist", "secret_shield_mode", "shield_secret",
+                "shield_secrets_file", "shield_from", "shield_env", "shield_department_patterns",
+                "agent", "agent_version", "request_log", "plaintext_artifacts",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
@@ -1542,9 +1550,62 @@ enum Commands {
     },
 }
 
+/// The `--shield-secrets-file` path in a command line that did not parse, when
+/// it names a file in a directory `ah` made for one
+/// ([`llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX`]). Only such a
+/// file is removed: a command line that did not parse may not mean what its
+/// words say, and a file the operator named by hand is theirs.
+fn unparsed_shield_secrets_file(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--shield-secrets-file" {
+            found = args.next().map(PathBuf::from);
+        } else if let Some(value) =
+            arg.to_str().and_then(|arg| arg.strip_prefix("--shield-secrets-file="))
+        {
+            found = Some(PathBuf::from(value));
+        }
+    }
+    found.filter(|path| {
+        path.parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with(llm_api_proxy::secret_shielding::SECRETS_FILE_DIR_PREFIX)
+            })
+    })
+}
+
+fn remove_unparsed_shield_secrets_file(args: impl IntoIterator<Item = std::ffi::OsString>) {
+    if let Some(path) = unparsed_shield_secrets_file(args) {
+        if let Err(error) = llm_api_proxy::secret_shielding::remove_secrets_file(&path) {
+            // The command line did not parse, so logging is not set up: the
+            // failure goes to stderr, through `Write` so that a closed stderr is
+            // not a panic (specs/Logging-Guidelines.md).
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {error}");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // `ah` wrote a secrets file for `--shield-secrets-file` that this
+            // process was to take; it exits before taking it, so it removes it
+            // here, or the values would stay on disk.
+            remove_unparsed_shield_secrets_file(std::env::args_os());
+            error.exit();
+        }
+    };
     // Kept alive until the process ends; the launches below drop it before
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
@@ -1644,6 +1705,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             populate_command_allowlist,
             secret_shield_mode,
             shield_secret,
+            shield_secrets_file,
             shield_from,
             shield_env,
             shield_patterns,
@@ -1746,7 +1808,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 populate_command_allowlist,
                 SecretShieldingCliArgs {
                     mode: secret_shield_mode,
-                    secrets: shield_secret,
+                    secrets: {
+                        let mut secrets = shield_secret;
+                        if let Some(path) = shield_secrets_file.as_deref() {
+                            secrets
+                                .extend(llm_api_proxy::secret_shielding::take_secrets_file(path)?);
+                        }
+                        secrets
+                    },
                     from: shield_from,
                     env: shield_env,
                     patterns: shield_patterns,

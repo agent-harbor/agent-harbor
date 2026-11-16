@@ -43,6 +43,7 @@ pub mod mitmproxy_parser;
 pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod onboard;
+pub use ah_proc_contain::server_secrets;
 // Path forms of every OS, read lexically on any host: a transcript's working
 // directory is classified by the form it was written in.
 pub mod path_forms;

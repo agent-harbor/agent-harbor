@@ -1884,6 +1884,13 @@ impl SessionResumer for RestSessionResumer {
         match drain_result {
             Ok(()) => Ok(handle),
             Err(error) => {
+                // The fresh runtime is stopped here, so this is the only record
+                // of why a resume that had already started its process ended.
+                tracing::warn!(
+                    %session_id,
+                    %error,
+                    "draining the resumed session's inbox failed; stopping the resumed runtime"
+                );
                 let stop_error = handle.stop().await.err();
                 let restore_error = async {
                     let Some(mut current) = self.session_store.get_session(session_id).await?

@@ -424,8 +424,7 @@ fn launch_surface_session(request_id: &str, args: &[String]) {
     // A `std` command so the platform launcher in `surface_process` can
     // take it as-is: Unix converts it to a reaped tokio child, Windows hands it
     // to the Job Object launcher, which only accepts `std::process::Command`.
-    let mut command = std::process::Command::new(&exe);
-    command.args(args);
+    let mut command = login_session_command(&exe, args);
     // Force a DEDICATED nested compositor for the login surface. The daemon
     // usually runs inside the operator's graphical session, so it inherits a
     // `WAYLAND_DISPLAY`/`DISPLAY`; if the login-session inherits those too, its
@@ -460,6 +459,16 @@ fn launch_surface_session(request_id: &str, args: &[String]) {
             warn!(login_id = %request_id, error = %err, "auto-provision: failed to spawn `ah desktop login-session`");
         }
     }
+}
+
+/// `ah desktop login-session`: it opens a third party's sign-in page in a browser,
+/// reads no credential of the server's and does not call its API, so it inherits
+/// none of them ([`ah_core::server_secrets`]).
+fn login_session_command(exe: &std::path::Path, args: &[String]) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    ah_core::server_secrets::scrub_std(&mut command);
+    command.args(args);
+    command
 }
 
 /// Durable per-request log path for an auto-provisioned login-session. Under
@@ -1828,5 +1837,21 @@ mod surface_teardown_tests {
         }
         super::reap_login_surface(id).await;
         assert!(!login_session_alive(id));
+    }
+}
+
+#[cfg(test)]
+mod login_session_environment_tests {
+    #[test]
+    fn the_login_session_inherits_no_server_secret() {
+        let command = super::login_session_command(std::path::Path::new("ah"), &[]);
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_os_string())
+            .collect();
+        for name in ah_core::server_secrets::SERVER_SECRET_ENV_VARS {
+            assert!(removed.iter().any(|listed| listed == name), "{name}");
+        }
     }
 }

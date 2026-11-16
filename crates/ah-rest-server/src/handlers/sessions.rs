@@ -5699,11 +5699,38 @@ pub async fn get_session(
             }
         }
     };
-    let view = SessionView::new(internal_session.session);
+    // Read after the reconciliation above: the row may have caught up since,
+    // which is still the truth about the status reported.
+    let stored = state
+        .session_store
+        .get_session_for_tenant(
+            &session_id,
+            &tenant_id_string(&tenant_ctx),
+            allow_unscoped_sessions(&state),
+        )
+        .await?;
+    let persisted = terminal_status_is_persisted(
+        &internal_session.session.status,
+        stored.as_ref().map(|stored| &stored.session.status),
+    );
+    let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
     Ok(Json(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,
     }))
+}
+
+/// Whether the store (`stored`, the status its row holds) already holds the
+/// terminal status the API reports (`reported`, which while a row is not
+/// terminal comes from the latest status event,
+/// [`reconcile_session_with_event_summary`]). The window this closes is the
+/// second between a session's end reaching its event log and the server
+/// writing its row after the teardown (Session-Lifecycle.md).
+pub(crate) fn terminal_status_is_persisted(
+    reported: &SessionStatus,
+    stored: Option<&SessionStatus>,
+) -> bool {
+    session_status_is_terminal(reported) && stored == Some(reported)
 }
 
 /// Why a branch is being created, and therefore what it owes (M35).
@@ -15651,6 +15678,18 @@ fn redact_rendered_export(rendered: String, policy: RedactionPolicy) -> String {
     }
 }
 
+/// A session's events as a JSON array, each in the public form the event
+/// streams serve.
+fn render_events_json(events: &[SessionEvent], policy: RedactionPolicy) -> String {
+    serde_json::Value::Array(
+        events
+            .iter()
+            .map(|event| public_session_event_json_scoped(event, policy))
+            .collect(),
+    )
+    .to_string()
+}
+
 /// Redaction milestone **S2**: policy-aware conversation-export builder. The
 /// public handler passes [`RedactionPolicy::None`] (behavior unchanged this
 /// stage); a later stage wires an external viewer scope to a redacting policy.
@@ -15673,6 +15712,20 @@ async fn export_conversation_scoped(
                 conversation_export::render_markdown(session, &events),
                 policy,
             );
+            Ok(Json(ConversationExportResponse {
+                format,
+                content,
+                session_id,
+            })
+            .into_response())
+        }
+        // The raw event stream (specs/REST-Service/API.md, "Conversation
+        // Export"): what a client keeps as the record of what the agent did.
+        "json" => {
+            // Scoped per event, as the event streams are: a text scrub of the
+            // rendered output narrows a content-category policy to secrets
+            // only, and would hand a shared viewer the tool output it hides.
+            let content = render_events_json(&events, policy);
             Ok(Json(ConversationExportResponse {
                 format,
                 content,
@@ -15714,7 +15767,7 @@ async fn export_conversation_scoped(
             )?)
         }
         other => Err(ServerError::BadRequest(format!(
-            "Unsupported export format: '{}'. Supported formats: markdown, html, pdf.",
+            "Unsupported export format: '{}'. Supported formats: markdown, json, html, pdf.",
             other
         ))),
     }
@@ -21749,6 +21802,52 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
+    fn the_json_export_is_the_event_stream_in_its_public_form() {
+        let events = vec![
+            SessionEvent::status(SessionStatus::Running, 1),
+            SessionEvent::status(SessionStatus::Completed, 2),
+        ];
+        let rendered: serde_json::Value =
+            serde_json::from_str(&render_events_json(&events, RedactionPolicy::None))
+                .expect("a JSON array");
+        let rendered = rendered.as_array().expect("an array");
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[1]["type"], "status");
+        assert_eq!(rendered[1]["status"], "completed");
+        assert_eq!(rendered[1], public_session_event_json(&events[1]));
+    }
+
+    /// A shared viewer's `format=json` export hides what the event streams hide
+    /// from it: a content category, not only secret shapes.
+    #[test]
+    fn the_json_export_applies_a_content_category_policy() {
+        let events = vec![SessionEvent::tool_result(
+            "Read".to_string(),
+            "CATEGORY-HIDDEN-OUTPUT".to_string(),
+            "tool-1".to_string(),
+            SessionToolStatus::Completed,
+            1,
+        )];
+        assert!(
+            render_events_json(&events, RedactionPolicy::None).contains("CATEGORY-HIDDEN-OUTPUT"),
+            "vacuity guard: the owner sees the output"
+        );
+        let shared =
+            RedactionPolicy::ContentCategory(ah_rest_api_contract::redaction::ContentRedaction {
+                tool_output: true,
+                ..Default::default()
+            });
+        let rendered = render_events_json(&events, shared);
+        assert!(!rendered.contains("CATEGORY-HIDDEN-OUTPUT"), "{rendered}");
+        assert_eq!(
+            rendered,
+            serde_json::Value::Array(vec![public_session_event_json_scoped(&events[0], shared)])
+                .to_string(),
+            "the same form the event streams serve this viewer"
+        );
+    }
+
+    #[test]
     fn redact_rendered_export_scrubs_conversation_message_under_secrets_only() {
         let rendered = format!(
             "## Tool Result: Bash (ok)\n\n```\nran deploy using {S2_AWS_KEY}\n```\n\nbenign line\n"
