@@ -1179,6 +1179,16 @@
         --check= and =cargo clippy --locked -p ah-credentials -p llm-api-proxy --all-targets
         --all-features -- -D warnings=: exit 0. The prek pre-commit hooks of each commit
         passed (prettier re-aligned the strategy's tables once; whitespace only).
+        Rerun after the rebase onto =agents= =f9ad72b2e4=: =ah-credentials= exit 100, 832
+        run, 825 passed, 7 failed (the six =enrollment_m17= tests and
+        =cdp_login_m2::cdp_transport_signs_in_by_typing_and_scopes_cookies_to_the_vendor_host=,
+        "Emulation.setUserAgentOverride timed out" at load average about 70; it passed alone,
+        3 of 3, exit 0); =llm-api-proxy= exit 100, 1,518 run, 1,517 passed, 1 skipped, 1
+        failed: =remote::switch_coordinator::tests::unmeasured_claude_code_and_grok_versions_get_no_401=,
+        which fails alone too and on a clean =f9ad72b2e4= worktree (exit 100), so it is not
+        this change's
+        (=issues/2026-11-17-the-proxy-switch-coordinator-test-still-calls-claude-code-2-1-317-unmeasured.org=);
+        =t_m20_credential_broker_process= passed in that run.
 
 ** EWS7: Land, pin, deploy and compare on the fleet
    :PROPERTIES:
