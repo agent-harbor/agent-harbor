@@ -745,8 +745,8 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   (=ah.solveCaptcha sends the solver only what is on the page, and only for
   the page asked=).
 
-- Decided (2026-11-15, coordinator default, pending manager review;
-  resolves the three QUESTIONs part 3 raised):
+- Decided (2026-11-15, coordinator default; confirmed by the manager
+  2026-11-16; resolves the three QUESTIONs part 3 raised):
   - APR-AREQ4: a captcha solve cannot wait out a cancel window, so a
     =solve_captcha= grant covers a solve only with =cancelWindowSeconds: 0=;
     a grant with a window hands the captcha to the person (=cancel_window=).
