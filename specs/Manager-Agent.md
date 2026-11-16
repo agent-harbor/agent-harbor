@@ -453,9 +453,10 @@ answers a turn only of a session launched as a baseline, recognised by that
 launch and the conversation it names, never by the request's content, so a real
 turn is always forwarded; the baseline and all its forks use one account; and a
 feed turn is sent to the provider only to keep the next fork within Anthropic's
-cache lookback. Observed (☐ not yet): through the production proxy, a baseline
-fed and forked as § Results (2026-11-14, part 4) measured it reads and writes
-the cache within run-to-run noise of that table's proxy-fed row.
+cache lookback. Observed (☑ 2026-11-16, § Results (2026-11-16)): through the
+production proxy, a baseline fed and forked as § Results (2026-11-14, part 4)
+measured it reads and writes the cache within run-to-run noise of that table's
+proxy-fed row.
 
 ### FM-AREQ37: claude-code-acp and agy have decided Manager mechanisms
 
@@ -986,12 +987,18 @@ swept on restart the same way. Each conversation's feed state is under the
 `feed_state` directory of the server's Manager configuration. claude-code-acp
 keeps the fresh spawn until its own host is built.
 
-- The launch needs the capture proxy: `ah agent start --manager-feed` refuses
-  a launch with no transparent capture wrapper, a remote server, or a
-  devcontainer or VM sandbox. On a host where Claude Code launches are not
-  captured, every feed fails, so every spawn fails. ☐ Open: no other
-  mechanism stands in for the one an agent declares first, so such a host has
-  no working Manager until capture is on.
+- The launch needs the capture proxy: the executor renders the setting as the
+  launcher's hidden `--manager-feed` flag, which hands the proxy the feed spec
+  (`ah_domain_types::manager_feed::ManagerFeedSpec`, `stateDir` as its
+  `state_dir`; shown in local mode with the real Claude Code through `ah claude`,
+  2026-11-16,
+  [Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline),
+  "Enabling"). `ah agent start --manager-feed` refuses a launch with no
+  transparent capture wrapper, a remote server, or a devcontainer or VM
+  sandbox. On a host where Claude Code launches are not captured, every feed
+  fails, so every spawn fails. ☐ Open: no other mechanism stands in for the one
+  an agent declares first, so such a host has no working Manager until capture
+  is on.
 - ☐ Pending: the fleet proxy recording the baseline's account from the feed
   spec's `baseline_conversation` (Active Proxy, "One account"). This is
   proposed instead of the launcher sending `continues_native_session` for a
@@ -3603,6 +3610,55 @@ From the results above, as relayed by the Manager's upgrade agent:
 These are recorded in the declared-order table of [The seed: fixed order,
 append-only](#the-seed-fixed-order-append-only-fm-areq22). They are built behind the
 per-agent seam after the Claude Code host.
+
+### Results (2026-11-16): the production feed stage at parity
+
+The observation `FM-AREQ36` asks for: the proxy-fed baseline through the
+production feed stage (`crates/llm-api-proxy/src/manager_feed.rs`), measured as
+§ Results (2026-11-14, part 4) measured the test-only one, against a
+continue-forward reference measured the same day on the same account.
+
+**Method.** Claude Code 2.1.322 on `claude-sonnet-5-5`, 12 journal entries,
+four events with two feeds before each later one, on the path
+`scripts/measure_manager_fork_live.py --path fleet-local` with one fleet account
+named by `--account-file` for every run, the runs made one at a time and
+alternating between the two mechanisms. The proxy-fed runs use mechanism
+`proxy-fed-baseline-prod`: a stock `llm-api-proxy` between Claude Code and
+`ah`'s relay, launched with `--manager-feed` and the spec the Manager host
+builds (role `baseline` for the baseline and its feeds, `fork` for each fork,
+one state directory per run, the host's fork margin of 5). Costs are in
+input-token equivalents, priced and split into steady state and total as in
+part 4. Three runs each; a first proxy-fed run on the account, which also wrote
+the system prompt the account had not cached (20,060 tokens on its first
+event), is left out as the account's warm-up.
+
+| Mechanism                              | Events: read share | Per event, steady state | Per event, total | First event written | Later events written |
+| -------------------------------------- | ------------------ | ----------------------- | ---------------- | ------------------- | -------------------- |
+| continue forward (the reference)       | 95.5%              | 4,273                   | 9,993            | 3,629               | 40                   |
+| proxy-fed baseline, production stage   | 87.1%              | 1,949                   | 6,246            | 9,297               | 461                  |
+| proxy-fed baseline, test-only (part 4) | 87%                | 1,951                   | 6,261            | 9,325               | 461                  |
+| continue forward (part 4)              | 96%                | 4,266                   | 9,990            | 3,646               | 40                   |
+
+- **The production stage reproduces the test-only stage's row** to within
+  0.3% per event and 28 tokens on the first event, and the reference reproduces
+  its own part 4 row as closely. The three runs of each mechanism agree to
+  within 16 tokens per event.
+- **So it is at parity with continuing forward** as part 4 found: every
+  journal token is written once (the first fork writes the journal, each later
+  fork the two entries fed since the previous one), and it costs 2.2 times less
+  per event in steady state.
+- **The stage answered all 21 feed turns itself** (the baseline's first turn
+  included) with no model call, and made no warm call: at 12 entries no feed
+  came within the lookback margin. Claude Code sends `claude-sonnet-5-5`
+  requests with adaptive thinking (no budget), so a baseline that does come
+  due is warmed
+  ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
+- **The mechanism itself is shown end to end against the scenario mock**,
+  through `ah claude --manager-feed` as the Manager's executor launches it
+  (`tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs`): each
+  fork carries exactly the fed journal and reproduces the baseline's last fed
+  request, the second fork starts with the first fork's prefix, and a launch
+  that would run without the stage is refused.
 
 ## Comparison with OpenClaw
 

@@ -450,8 +450,8 @@ pub struct ExecutorFacts {
     pub arch: Option<String>,
     /// Logical CPU cores it reported.
     pub cpu_cores: Option<u32>,
-    /// Memory it reported, in GiB.
-    pub memory_gib: Option<u32>,
+    /// Total physical memory it reported, in MiB.
+    pub memory_mib: Option<u64>,
     /// When the organization enrolled the executor: the first SVID it issued
     /// to it, from the issuance store, never from the executor's claim
     /// (`ah_local_db::IssuedSvidStore::first_issued_at_for_tenant_and_vm`).
@@ -460,12 +460,13 @@ pub struct ExecutorFacts {
 }
 
 impl ExecutorFacts {
-    /// The facts of a `Hello`: its `os` and `arch` labels (or the family and
-    /// architecture of its `os.*` feature) and its `cpu` (logical cores) and
-    /// `memory_gib` (or `memory_mb`) resources. What it does not report stays
-    /// unknown, and a line that expects it does not match. The executors of
-    /// today report no cores or memory (see
-    /// `issues/2026-11-14-an-enrolling-executor-reports-no-cpu-or-memory-so-a-compute-order-s-machine-expectation-cannot-match.org`).
+    /// The facts of a `Hello`: its `os` and `arch` labels, or the family and
+    /// architecture of its `os.*` feature; the logical cores and total memory
+    /// of that feature's `cpu_cores` and `memory_mib` attributes (the `os`
+    /// probe, `ah-executor-features/src/probes/os.rs`), or of the `cpu` and
+    /// `memory_mib` (`memory_mb`, `memory_gib`) resources an executor may
+    /// report instead. What it does not report stays unknown, and a line that
+    /// expects it does not match.
     pub fn from_hello(
         executor_id: &str,
         labels: &HashMap<String, String>,
@@ -473,19 +474,26 @@ impl ExecutorFacts {
         features: &[FeatureDescriptor],
         enrolled_at: Option<DateTime<Utc>>,
     ) -> Self {
-        // The `os` probe's feature carries the family and the architecture
-        // (`ah-executor-features/src/probes/os.rs`).
-        let probed = |key: &str| {
-            features.iter().find_map(|feature| {
-                feature.name.as_str().starts_with("os.").then(|| {
-                    feature.attributes.get(key).and_then(|v| v.as_str()).map(str::to_string)
-                })?
+        let os_attribute = |key: &str| {
+            features
+                .iter()
+                .filter(|feature| feature.name.as_str().starts_with("os."))
+                .find_map(|feature| feature.attributes.get(key))
+        };
+        let probed = |key: &str| os_attribute(key).and_then(|v| v.as_str()).map(str::to_string);
+        // A count, from a JSON number or a decimal string; anything else is
+        // not reported.
+        let probed_count = |key: &str| {
+            os_attribute(key).and_then(|v| {
+                v.as_u64().or_else(|| v.as_str().and_then(|text| text.trim().parse().ok()))
             })
         };
         let number = |key: &str| resources.get(key).and_then(|v| v.trim().parse::<u64>().ok());
-        let memory_gib = number("memory_gib")
-            .or_else(|| number("memory_mb").map(|mb| mb / 1024))
-            .and_then(|gib| u32::try_from(gib).ok());
+        let memory_mib = number("memory_mib")
+            .or_else(|| number("memory_mb"))
+            .or_else(|| number("memory_gib").and_then(|gib| gib.checked_mul(1024)))
+            .or_else(|| probed_count("memory_mib"))
+            .filter(|mib| *mib > 0);
         Self {
             executor_id: executor_id.to_string(),
             os: labels
@@ -500,11 +508,31 @@ impl ExecutorFacts {
                 .or_else(|| probed("arch"))
                 .map(|v| v.trim().to_lowercase())
                 .filter(|v| !v.is_empty()),
-            cpu_cores: number("cpu").and_then(|n| u32::try_from(n).ok()),
-            memory_gib,
+            cpu_cores: number("cpu")
+                .or_else(|| probed_count("cpu_cores"))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0),
+            memory_mib,
             enrolled_at,
         }
     }
+}
+
+/// The share of a line's memory a machine may report less of and still match
+/// it, in percent. A line names the memory a machine is sold with; the
+/// operating system reports its total usable memory, less what firmware,
+/// integrated graphics and the kernel reserve at boot (`MemTotal` on Linux,
+/// `ullTotalPhys` on Windows), typically one to five percent. Six percent
+/// admits that and still refuses the next size down (240 GiB is 6.25% short
+/// of 256 GiB).
+pub const MEMORY_RESERVE_ALLOWANCE_PERCENT: u64 = 6;
+
+/// Whether `reported_mib` of total memory satisfies a line wanting
+/// `wanted_gib`, within [`MEMORY_RESERVE_ALLOWANCE_PERCENT`].
+fn memory_satisfies(wanted_gib: u32, reported_mib: u64) -> bool {
+    let wanted_mib = u128::from(wanted_gib) * 1024;
+    u128::from(reported_mib) * 100
+        >= wanted_mib * u128::from(100 - MEMORY_RESERVE_ALLOWANCE_PERCENT)
 }
 
 /// Whether `facts` satisfy every field `expect` sets.
@@ -517,11 +545,15 @@ pub fn expectation_matches(expect: &ExecutorExpectation, facts: &ExecutorFacts) 
         None => true,
         Some(wanted) => got.is_some_and(|got| got >= wanted),
     };
+    let memory = match expect.min_memory_gib {
+        None => true,
+        Some(wanted) => facts.memory_mib.is_some_and(|got| memory_satisfies(wanted, got)),
+    };
     !expect.is_empty()
         && same(&expect.os, &facts.os)
         && same(&expect.arch, &facts.arch)
         && at_least(expect.min_cpu_cores, facts.cpu_cores)
-        && at_least(expect.min_memory_gib, facts.memory_gib)
+        && memory
 }
 
 /// Record `facts` on `order` when its executor matches a machine line that
@@ -529,30 +561,34 @@ pub fn expectation_matches(expect: &ExecutorExpectation, facts: &ExecutorFacts) 
 /// all its executors. `at` is the time of the match. Returns whether the order
 /// changed. An executor already matched to this order is not matched again.
 pub fn apply_enrollment(order: &mut PreparedOrder, facts: &ExecutorFacts, at: &str) -> bool {
+    let Some(index) = matching_line(order, facts) else {
+        return false;
+    };
+    order.verification.matches.push(EnrollmentMatch {
+        executor_id: facts.executor_id.clone(),
+        line: index,
+        at: at.to_string(),
+    });
+    if order_is_fulfilled(order) {
+        order.verification.verified_at = Some(at.to_string());
+    }
+    true
+}
+
+/// The first machine line of `order` that still wants an executor and whose
+/// expectation `facts` satisfy; `None` when the order is verified, already
+/// holds this executor, or has no such line.
+fn matching_line(order: &PreparedOrder, facts: &ExecutorFacts) -> Option<usize> {
     if order.verification.is_verified()
         || order.verification.matches.iter().any(|m| m.executor_id == facts.executor_id)
     {
-        return false;
+        return None;
     }
-    let mut changed = false;
-    for (index, line) in order.lines.iter().enumerate() {
-        let Some(expect) = &line.expect else { continue };
+    order.lines.iter().enumerate().find_map(|(index, line)| {
+        let expect = line.expect.as_ref()?;
         let have = order.verification.matches.iter().filter(|m| m.line == index).count();
-        if have >= line.quantity as usize || !expectation_matches(expect, facts) {
-            continue;
-        }
-        order.verification.matches.push(EnrollmentMatch {
-            executor_id: facts.executor_id.clone(),
-            line: index,
-            at: at.to_string(),
-        });
-        changed = true;
-        break;
-    }
-    if changed && order_is_fulfilled(order) {
-        order.verification.verified_at = Some(at.to_string());
-    }
-    changed
+        (have < line.quantity as usize && expectation_matches(expect, facts)).then_some(index)
+    })
 }
 
 /// Whether every machine line of `order` has all its executors.
@@ -601,6 +637,27 @@ fn order_takes(
     approved_at(record, document).is_some_and(|approved| enrolled_since(facts, approved))
 }
 
+/// What an enrolling executor may count for: `None` when an order already
+/// holds it (one executor is one machine), otherwise the orders, of
+/// `(id, approved_at, order)` listed oldest first, that are approved, not yet
+/// verified and approved no later than the executor enrolled.
+fn open_orders<T>(
+    orders: Vec<(T, Option<DateTime<Utc>>, PreparedOrder)>,
+    facts: &ExecutorFacts,
+) -> Option<Vec<(T, PreparedOrder)>> {
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for (id, approved, order) in orders {
+        taken.extend(order.verification.matches.iter().map(|m| m.executor_id.clone()));
+        if approved.is_some_and(|approved| enrolled_since(facts, approved))
+            && !order.verification.is_verified()
+        {
+            candidates.push((id, order));
+        }
+    }
+    (!taken.contains(&facts.executor_id)).then_some(candidates)
+}
+
 /// An executor connected to `tenant`'s organization: record it on the first
 /// approved order it matches and return the ids of the approval requests that
 /// became verified. Called from the executor gateway on every admitted
@@ -629,33 +686,26 @@ pub async fn verify_orders_on_enrollment(
         })
         .await?;
     rows.reverse(); // oldest first
-
+    let orders = rows
+        .iter()
+        .filter_map(|row| {
+            let document = stored_document(row).ok()?;
+            let approved = approved_at(row, &document);
+            Some((row.id, approved, *document.order?))
+        })
+        .collect();
     // An executor is one machine: when an order already took it, no other does.
-    let mut candidates = Vec::new();
-    let mut taken: BTreeSet<String> = BTreeSet::new();
-    for row in rows {
-        let Ok(document) = stored_document(&row) else {
-            continue;
-        };
-        let Some(order) = &document.order else {
-            continue;
-        };
-        taken.extend(order.verification.matches.iter().map(|m| m.executor_id.clone()));
-        if order_takes(&row, &document, facts) && !order.verification.is_verified() {
-            candidates.push(row);
-        }
-    }
-    if taken.contains(&facts.executor_id) {
+    let Some(candidates) = open_orders(orders, facts) else {
         return Ok(Vec::new());
-    }
+    };
 
     let mut verified = Vec::new();
-    for row in candidates {
+    for (id, _) in candidates {
         let at = timestamp_now();
         let mut changed = false;
         let mut newly_verified = false;
         let updated = store
-            .update_approval(row.id, |current, stored| {
+            .update_approval(id, |current, stored| {
                 let mut document: ApprovalDocument = serde_json::from_value(stored.clone())
                     .map_err(|error| ah_local_db::Error::generic(error.to_string()))?;
                 // Re-read inside the transaction: only an approved order, still
@@ -685,10 +735,70 @@ pub async fn verify_orders_on_enrollment(
     Ok(verified)
 }
 
+/// [`verify_orders_on_enrollment`] on hosted PostgreSQL, where the gateway runs
+/// on its own login: that login holds nothing on `login_requests` and cannot
+/// sign an organization context, so it lists `org_id`'s approved orders and
+/// records a match only through its two SECURITY DEFINER functions
+/// ([`ah_local_db::HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION`],
+/// [`ah_local_db::HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION`]). The
+/// choice of order and line is the same as on SQLite ([`open_orders`],
+/// [`matching_line`]); the recorder re-checks, on the locked row, that the
+/// order is approved and unverified, that the line still wants a machine and
+/// that no order holds the executor, so a lost race records nothing and the
+/// next candidate is tried.
+pub async fn verify_orders_on_enrollment_hosted(
+    db: &Database,
+    org_id: &str,
+    facts: &ExecutorFacts,
+) -> ah_local_db::Result<Vec<String>> {
+    if facts.enrolled_at.is_none() || facts.executor_id.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let listed = ah_local_db::hosted_compute_orders_for_enrollment(db.pool(), org_id).await?;
+    let orders = listed
+        .into_iter()
+        .filter_map(|row| {
+            let order: PreparedOrder = serde_json::from_str(row.order.as_deref()?).ok()?;
+            let approved = row.approved_at.as_deref().and_then(parse_instant);
+            Some((row.request_id, approved, order))
+        })
+        .collect();
+    let Some(candidates) = open_orders(orders, facts) else {
+        return Ok(Vec::new());
+    };
+    for (request_id, order) in candidates {
+        let Some(line) = matching_line(&order, facts) else {
+            continue;
+        };
+        let line = i32::try_from(line)
+            .map_err(|_| ah_local_db::Error::generic("an order line index overflows"))?;
+        let recorded = ah_local_db::hosted_record_compute_order_enrollment(
+            db.pool(),
+            org_id,
+            &facts.executor_id,
+            request_id,
+            line,
+            &timestamp_now(),
+        )
+        .await?;
+        if let Some(verified) = recorded {
+            // One executor is one machine: it does not go on to the next order.
+            return Ok(if verified {
+                vec![request_id.to_string()]
+            } else {
+                Vec::new()
+            });
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// [`verify_orders_on_enrollment`] for the gateway: `org_id` is the
-/// organization the executor's verified identity authorizes. A failure is
-/// logged and never refuses or delays the executor, whose connection does not
-/// depend on whether an order exists.
+/// organization the executor's verified identity authorizes. On hosted
+/// PostgreSQL it goes through the gateway's definers
+/// ([`verify_orders_on_enrollment_hosted`]). A failure is logged and never
+/// refuses or delays the executor, whose connection does not depend on
+/// whether an order exists.
 pub async fn report_enrollment(db: &Database, org_id: &str, facts: &ExecutorFacts) -> Vec<String> {
     let tenant = match ah_local_db::TenantId::new(org_id) {
         Ok(id) => TenantContext::new(id),
@@ -697,7 +807,12 @@ pub async fn report_enrollment(db: &Database, org_id: &str, facts: &ExecutorFact
             return Vec::new();
         }
     };
-    match verify_orders_on_enrollment(db, &tenant, facts).await {
+    let outcome = if db.backend() == ah_local_db::connection::DatabaseBackend::Postgres {
+        verify_orders_on_enrollment_hosted(db, tenant.org_id().as_str(), facts).await
+    } else {
+        verify_orders_on_enrollment(db, &tenant, facts).await
+    };
+    match outcome {
         Ok(verified) => {
             for request in &verified {
                 tracing::info!(
@@ -794,7 +909,7 @@ mod tests {
             os: Some("linux".into()),
             arch: Some("x86_64".into()),
             cpu_cores: Some(cores),
-            memory_gib: Some(memory),
+            memory_mib: Some(u64::from(memory) * 1024),
             enrolled_at: Some(Utc::now()),
         }
     }
@@ -960,10 +1075,10 @@ mod tests {
         let facts = ExecutorFacts::from_hello("exec-1", &labels, &resources, &[], None);
         assert_eq!(facts.os.as_deref(), Some("linux"));
         assert_eq!(facts.cpu_cores, Some(64));
-        assert_eq!(facts.memory_gib, Some(256));
+        assert_eq!(facts.memory_mib, Some(262_144));
         let bare = ExecutorFacts::from_hello("exec-2", &HashMap::new(), &HashMap::new(), &[], None);
         assert_eq!(
-            (bare.os, bare.cpu_cores, bare.memory_gib),
+            (bare.os, bare.cpu_cores, bare.memory_mib),
             (None, None, None)
         );
         // Without an `arch` label the os probe's feature supplies the architecture.
@@ -989,6 +1104,82 @@ mod tests {
             (probed.os.as_deref(), probed.arch.as_deref()),
             (Some("linux"), Some("aarch64"))
         );
+        assert_eq!(
+            (probed.cpu_cores, probed.memory_mib),
+            (None, None),
+            "a feature without the size attributes reports no size"
+        );
+    }
+
+    /// The `os` feature as the `os` probe of `ah-executor-features` reports
+    /// it for a Linux x86_64 machine of `cores` logical cores and `memory_mib`
+    /// of total memory (JSON numbers).
+    fn os_feature(cores: u64, memory_mib: u64) -> FeatureDescriptor {
+        FeatureDescriptor {
+            name: ah_domain_types::executor_features::canonical::OS_LINUX.clone(),
+            version: "1.0.0".into(),
+            attributes: [
+                ("family".to_string(), serde_json::json!("linux")),
+                ("arch".to_string(), serde_json::json!("x86_64")),
+                ("cpu_cores".to_string(), serde_json::json!(cores)),
+                ("memory_mib".to_string(), serde_json::json!(memory_mib)),
+            ]
+            .into(),
+            scope: ah_domain_types::executor_features::FeatureScope::SystemWide,
+            health: ah_domain_types::executor_features::FeatureHealth::Available,
+        }
+    }
+
+    /// A real machine reports its usable memory, a little below what it is
+    /// sold with: a 256 GiB Linux server's `MemTotal` is about 251.6 GiB, a
+    /// 16 GiB laptop with integrated graphics reports about 15.3 GiB. Such an
+    /// executor, reporting through its `os` feature as the probe does,
+    /// matches a line for its size and refuses one for the next size up;
+    /// a machine of the next size down does not match.
+    #[test]
+    fn a_real_shaped_executor_matches_a_cpu_and_memory_line() {
+        let line = |cores: u32, gib: u32| ExecutorExpectation {
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            min_cpu_cores: Some(cores),
+            min_memory_gib: Some(gib),
+        };
+        let reported = |cores: u64, memory_mib: u64| {
+            ExecutorFacts::from_hello(
+                "exec-real",
+                &HashMap::new(),
+                &HashMap::new(),
+                &[os_feature(cores, memory_mib)],
+                Some(Utc::now()),
+            )
+        };
+        let server = reported(64, 257_672);
+        assert_eq!(
+            (server.cpu_cores, server.memory_mib),
+            (Some(64), Some(257_672))
+        );
+        assert!(expectation_matches(&line(64, 256), &server));
+        assert!(!expectation_matches(&line(64, 512), &server), "more memory");
+        assert!(!expectation_matches(&line(96, 256), &server), "more cores");
+        let laptop = reported(8, 15_663);
+        assert!(expectation_matches(&line(8, 16), &laptop));
+        assert!(!expectation_matches(&line(8, 32), &laptop));
+        let smaller = reported(64, 240 * 1024);
+        assert!(
+            !expectation_matches(&line(64, 256), &smaller),
+            "a 240 GiB machine is not a 256 GiB one"
+        );
+        // A resource the executor reports instead takes precedence, and a
+        // zero is not a size.
+        let resources: HashMap<_, _> = [("cpu".to_string(), "128".to_string())].into();
+        let both = ExecutorFacts::from_hello(
+            "exec-both",
+            &HashMap::new(),
+            &resources,
+            &[os_feature(0, 0)],
+            None,
+        );
+        assert_eq!((both.cpu_cores, both.memory_mib), (Some(128), None));
     }
 
     #[test]

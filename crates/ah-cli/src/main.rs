@@ -178,6 +178,12 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
     ah_plugin_host::reaper::main_if_requested();
+    // The group watchdog of an ACP access point's adapter (`specs/ACP.md`
+    // § "Adapter Process Lifetime"): like the reaper above, a private re-exec
+    // of this executable that serves with raw system calls and never returns,
+    // so it too precedes threads, arguments, configuration and the runtime.
+    #[cfg(unix)]
+    ah_agents::agent_process_group::watchdog::main_if_requested();
     // This process ends when a daemon it runs returns: its shutdown watchdog
     // covers the runtime teardown too.
     ah_cli::daemon::this_process_exits_after_the_daemon();

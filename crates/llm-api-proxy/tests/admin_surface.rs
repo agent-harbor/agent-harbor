@@ -270,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 33] = [
+const SERVE_REMOTE_FAMILIES: [&str; 35] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -306,6 +306,9 @@ const SERVE_REMOTE_FAMILIES: [&str; 33] = [
     // LOSS-AREQ1: the unspent limits of the windows that ended.
     "account_unspent_limit_loss_ratio_total",
     "account_windows_ended_total",
+    // LOSS-AREQ2: the at-risk gauges of the windows that still run.
+    "account_unspent_ratio",
+    "account_hours_to_reset",
     "ca_not_after_timestamp_seconds",
 ];
 

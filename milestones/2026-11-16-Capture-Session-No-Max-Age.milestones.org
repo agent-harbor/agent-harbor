@@ -1,0 +1,134 @@
+#+TITLE: Capture Session Without a Maximum Age Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @proxy-age-mgr
+  :next_steps: CSA2 runs in a fresh driver session, capture-age@proxy-age-mgr on nixos-ci-bare-004. The manager then does CSA3 (release, pin bump, proxy restart).
+  :last_updated: 2026-11-16
+  :current_milestone: CSA2
+  :executive_summary: The operator decided on 2026-11-14 that a remote-proxy capture session has no maximum age by default ("the idle limit plus the automatic session renegotiation on the side of the client is enough of a resource protection"). The spec says so (agents 9e3e7b22c3). The code still expires every session seven days after it was issued (CaptureSessionLimits::DEFAULT_MAX_AGE), which on 2026-11-14 to 2026-11-16 stranded 16 sessions on arch, nixos-ci-bare-001, nixos-ci-bare-003 and home-pc whose relays (v0.6.16) predate the relay's own renegotiation (LRC-AREQ5). This plan makes the age limit opt-in and ships it.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: A busy capture session never expires for being old; only the idle TTL, the per-device cap and an operator-configured --capture-session-max-age end a session; the proxy on macbook-2012 runs that build.
+  :related_specs: [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] (§ Capture-session bounds; LRC-AREQ5, approved 2026-11-14), [[file:../specs/Identity-Lifetimes.md][Identity-Lifetimes.md]] (§3.2 the capture-session row; §3.5 the pending bullet "Capture sessions without a maximum age")
+  :END:
+
+  The specs are the authority; this file is the delivery ledger and defines no
+  product behavior. Operator request R53 in
+  [[file:2026-11-05-Operator-Requests-Ledger.milestones.org][the operator-requests ledger]].
+
+  *What exists today (read 2026-11-16 on agents 02ad9e518b).*
+  =crates/llm-api-proxy/src/remote/capture.rs=: =CaptureSessionLimits= has
+  =max_age: Duration= with =DEFAULT_MAX_AGE= of seven days, and the expiry rule
+  (the function documented "idle for =idle_ttl=, or =max_age= old") always
+  applies it. =crates/llm-api-proxy/src/main.rs=: =--capture-session-max-age=
+  defaults to that constant and requires a value of at least 1. The unit test
+  =sessions_expire_after_idle_ttl_and_max_age= (capture.rs) and the integration
+  test =capture_sessions_expire_and_are_capped_per_device=
+  (=tests/remote_injection.rs=) pass an explicit age. The relay half, LRC-AREQ5
+  (a running relay opens a new session when its own is closed), shipped in
+  v0.6.17 (=bda8084e0c=) and is not in scope.
+
+  *Evidence.* macbook-2012's proxy journal, 2026-11-14 and 2026-11-16:
+  =remote_proxy_capture_session_expired= refusals from devices whose relays
+  started on 2026-11-07; arch's =back-office-db= relay started 2026-11-07
+  07:31:41Z and its first refusal came at 2026-11-14 07:31:35Z.
+
+  *Executor.*
+
+  | Executor (window)                                | Milestones | Why |
+  |--------------------------------------------------+------------+-----|
+  | nixos-ci-bare-004 =capture-age@proxy-age-mgr= (fresh) | CSA2       | one crate, platform-neutral Rust; the host had room on 2026-11-16 |
+  | (manager, =m4:management:proxy-age-mgr=)          | CSA1, CSA3 | spec text; release, pin bump and the proxy restart |
+
+* Milestones
+** CSA1: The spec text
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] =specs/LLM-Request-Capture.md= § Capture-session bounds: no maximum age by
+      default; =--capture-session-max-age= sets one; LRC-AREQ5 approved by the operator.
+    - [X] =specs/Identity-Lifetimes.md=: the capture session moves to §3.2 with the
+      decision; §3.5 lists the code change.
+
+*** Verification
+    - test_name: spec review
+      file: specs/LLM-Request-Capture.md
+      description: markdownlint-cli2 and prettier pass; the commit hooks ran (agents 9e3e7b22c3).
+      status: passing 2026-11-14
+      allowed_mocks: none
+
+** CSA2: No maximum age unless one is configured
+   :PROPERTIES:
+   :status: pending
+   :depends_on: CSA1
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] =CaptureSessionLimits::max_age= becomes =Option<Duration>=, =None= by default;
+      =DEFAULT_MAX_AGE= is removed. The expiry rule applies the age only when it is
+      =Some=. The idle TTL, the per-device cap, the close marker and the
+      =remote_proxy_capture_session_expired= answer are unchanged.
+    - [ ] =--capture-session-max-age= is optional (absent: no age limit; present: at least
+      1 second, as today). Its help text says no limit by default.
+    - [ ] A session reloaded after a restart is judged by its idle time only when no age
+      is configured.
+    - [ ] The module docs at the top of capture.rs (§ Bounds) and every comment that says
+      "seven days" or "7 days" for capture sessions match the spec.
+    - [ ] =specs/Identity-Lifetimes.md= §3.5: the bullet "Capture sessions without a
+      maximum age" is deleted (implemented); §4 names the code.
+
+*** Verification
+    - test_name: busy_session_outlives_seven_days_without_a_configured_max_age
+      file: crates/llm-api-proxy/src/remote/capture.rs (unit tests)
+      description: with default limits, a session created eight days before =now= and used one minute before =now= is not expired; the same session with =max_age = Some(7 days)= is expired; a session unused for longer than the idle TTL is expired under both.
+      status: pending
+      allowed_mocks: none (the expiry rule is a pure function of the record, the limits and =now=)
+      falsifying_mutation: restoring a seven-day default (=max_age: Some(7 days)= in =Default=) turns it red.
+      vacuity_guard: the test first asserts that the idle-expired case is expired, so a rule that never expires anything fails.
+    - test_name: a_reloaded_old_session_is_served_when_no_max_age_is_set
+      file: crates/llm-api-proxy/tests/remote_injection.rs
+      description: a real =serve-remote= started without =--capture-session-max-age= reloads a session whose =session.json= =created_at= is eight days old and whose =requests.jsonl= was written a minute ago; a =CONNECT= naming it is answered =200=, not =403 remote_proxy_capture_session_expired=. Restarted with =--capture-session-max-age 604800=, the same session is refused with that code.
+      status: pending
+      allowed_mocks: the upstream provider (the suite's existing fake upstream); the proxy, its state directory and the device token are real
+      falsifying_mutation: ignoring =None= (treating it as seven days) turns the first half red; ignoring a configured age turns the second half red.
+    - test_name: capture_sessions_expire_and_are_capped_per_device
+      file: crates/llm-api-proxy/tests/remote_injection.rs
+      description: the existing test still passes unchanged in meaning (it configures an explicit age).
+      status: pending
+      allowed_mocks: as today
+    - test_name: the crate's test task
+      file: crates/llm-api-proxy
+      description: =just test-rust-package llm-api-proxy= passes, run unpiped with its real exit status.
+      status: pending
+      allowed_mocks: none
+
+** CSA3: Release, pin and the proxy restart
+   :PROPERTIES:
+   :status: pending
+   :depends_on: CSA2
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] A release containing CSA2; the dotfiles =agent-harbor= pin bumped to it (with the
+      =agent-upgrades= manager, who owns pin bumps).
+    - [ ] =home-switch= on macbook-2012 restarts =agent-harbor-llm-proxy= on the new build;
+      its unit passes no =--capture-session-max-age=
+      (=modules/home-manager/services/agent-harbor-llm-proxy.nix=).
+    - [ ] A relaunch pass for sessions the restart leaves failing (old v0.6.16 relays).
+
+*** Verification
+    - test_name: live proxy reports no age limit
+      file: macbook-2012 journal and process command line
+      description: the running =llm-api-proxy serve-remote= carries no =--capture-session-max-age=; =/status= reports the new version; over the following 24 hours the journal shows no =remote_proxy_capture_session_expired= for a session whose relay was used within its idle TTL.
+      status: pending
+      allowed_mocks: none

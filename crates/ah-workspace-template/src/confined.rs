@@ -28,23 +28,100 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 
 /// How many external edits made between our read and our rename are absorbed
 /// (the patch is re-applied on top of the new content) before giving up.
 const MAX_CONFLICTS: usize = 5;
 
-/// Open the workspace root itself. The root is the one path the caller
+/// Whether the apply may create a workspace root that does not exist.
+///
+/// The root is the anchor every handle-relative access hangs from, and the only
+/// thing that is ever created by path. Only `ah workspace init` on the CLI
+/// creates one; the server's hosted-checkout apply says [`Anchor::MustExist`],
+/// so a root that vanished is a refusal and nothing is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    /// Create the root (and its parents) when absent, then open it.
+    CreateIfMissing,
+    /// The root must already exist.
+    MustExist,
+}
+
+/// Open the workspace root itself, once. The root is the one path the caller
 /// chooses (the CLI's argument, the server's canonicalized configured root), so
 /// it is the single ambient lookup; everything below it is handle-relative.
-/// `Ok(None)` when it does not exist.
+///
+/// The path is resolved (canonicalized: this is where a symlink in the
+/// operator-chosen path is followed) and then opened `O_DIRECTORY | O_NOFOLLOW`,
+/// so a root that is not a directory, or that was swapped for a symlink after
+/// it was resolved, is refused rather than followed. `Ok(None)` when it does not
+/// exist.
 pub(crate) fn open_root(root: &Path) -> Result<Option<Dir>> {
-    match Dir::open_ambient_dir(root, ambient_authority()) {
+    let resolved = match std::fs::canonicalize(root) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("cannot open the workspace directory"),
+    };
+    #[cfg(test)]
+    test_hooks::fire(test_hooks::Point::AnchorOpen);
+    match open_directory_no_follow(&resolved) {
         Ok(dir) => Ok(Some(dir)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) if is_not_a_directory(&error) => {
+            bail!("{} exists and is not a directory", root.display())
+        }
         Err(error) => Err(error).context("cannot open the workspace directory"),
     }
+}
+
+/// Open `path` as a directory handle without following a symlink at its final
+/// component (<https://man7.org/linux/man-pages/man2/open.2.html>: `O_NOFOLLOW`,
+/// `O_DIRECTORY`).
+#[cfg(unix)]
+fn open_directory_no_follow(path: &Path) -> std::io::Result<Dir> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    Ok(Dir::from_std_file(file))
+}
+
+/// Windows has no `O_NOFOLLOW`; the path was just canonicalized and the opened
+/// handle is checked to be a plain directory.
+#[cfg(not(unix))]
+fn open_directory_no_follow(path: &Path) -> std::io::Result<Dir> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "the workspace directory is a symlink",
+        ));
+    }
+    Dir::open_ambient_dir(path, cap_std::ambient_authority())
+}
+
+#[cfg(unix)]
+fn is_not_a_directory(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ENOTDIR)
+}
+
+#[cfg(not(unix))]
+fn is_not_a_directory(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::NotADirectory
+}
+
+/// Open the workspace root according to `anchor`: create it by path first when
+/// `anchor` allows and it is absent, then open it once.
+pub(crate) fn anchor_root(root: &Path, anchor: Anchor) -> Result<Dir> {
+    if let Some(dir) = open_root(root)? {
+        return Ok(dir);
+    }
+    if anchor == Anchor::MustExist {
+        bail!("the workspace directory does not exist");
+    }
+    std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
+    open_root(root)?.with_context(|| format!("{} does not exist", root.display()))
 }
 
 /// Translate an I/O error from a confined operation on `rel` into the
@@ -81,6 +158,28 @@ pub(crate) fn ensure_dir(root: &Dir, rel: &str) -> Result<(Dir, bool)> {
 pub(crate) fn read_to_string(root: &Dir, rel: &str) -> Result<Option<String>> {
     match root.read_to_string(rel) {
         Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(refusal(rel, error)),
+    }
+}
+
+/// Metadata of `rel` below `root` without following a symlink at its final
+/// component (intermediate components resolve confined to the root).
+/// `Ok(None)` when it does not exist.
+pub(crate) fn symlink_metadata(root: &Dir, rel: &str) -> Result<Option<cap_std::fs::Metadata>> {
+    match root.symlink_metadata(rel) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(refusal(rel, error)),
+    }
+}
+
+/// Metadata of what `rel` below `root` resolves to, following symlinks inside
+/// the workspace. A link leaving it is refused; `Ok(None)` when absent or
+/// dangling.
+pub(crate) fn metadata(root: &Dir, rel: &str) -> Result<Option<cap_std::fs::Metadata>> {
+    match root.metadata(rel) {
+        Ok(meta) => Ok(Some(meta)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(refusal(rel, error)),
     }
@@ -166,7 +265,7 @@ pub(crate) fn merge_file(
         let temp = stage(&dir, &name, &rendered, mode_source)?;
 
         #[cfg(test)]
-        test_hooks::fire_before_publish();
+        test_hooks::fire(test_hooks::Point::Publish);
 
         // Re-read: an external edit since `patch` ran is merged, not clobbered.
         if read_to_string(&dir, &name)? != base {
@@ -243,53 +342,71 @@ fn stage(
 }
 
 /// Injection seams for the race tests. The window between a path check and a
-/// write cannot be hit reliably by timing, so the tests play the attacker at
-/// the exact points the library marks.
+/// use cannot be hit reliably by timing, so the tests play the attacker at the
+/// exact points the library marks. Each point fires its hook once.
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use std::cell::RefCell;
+    use std::collections::HashMap;
 
     type Hook = Box<dyn FnOnce()>;
 
-    thread_local! {
-        static BEFORE_PUBLISH: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        static BEFORE_WRITES: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    /// A named instant between a check and the use that follows it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(crate) enum Point {
+        /// The merged workspace file is staged, not yet published.
+        Publish,
+        /// `apply_plan` did every check and opened the root, before its first
+        /// write.
+        Writes,
+        /// The plan checked the managed paths, before it reads the workspace
+        /// file.
+        PlanRead,
+        /// The plan checked a template directory, before it probes the
+        /// directory and its README.
+        DirectoryProbe,
+        /// The marker was checked, before it is read and parsed.
+        MarkerRead,
+        /// The root path was resolved, before it is opened.
+        AnchorOpen,
     }
 
-    /// Run `body` with `hook` armed to fire once, after the merged workspace
-    /// file is staged and before it is published.
+    thread_local! {
+        static HOOKS: RefCell<HashMap<Point, Hook>> = RefCell::new(HashMap::new());
+    }
+
+    /// Run `body` with `hook` armed at `point`; it fires once.
+    pub(crate) fn with_hook<R>(
+        point: Point,
+        hook: impl FnOnce() + 'static,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        HOOKS.with(|hooks| hooks.borrow_mut().insert(point, Box::new(hook)));
+        let result = body();
+        HOOKS.with(|hooks| hooks.borrow_mut().remove(&point));
+        result
+    }
+
+    pub(crate) fn fire(point: Point) {
+        if let Some(hook) = HOOKS.with(|hooks| hooks.borrow_mut().remove(&point)) {
+            hook();
+        }
+    }
+
+    /// [`with_hook`] at [`Point::Publish`].
     pub(crate) fn with_before_publish<R>(
         hook: impl FnOnce() + 'static,
         body: impl FnOnce() -> R,
     ) -> R {
-        BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-        let result = body();
-        BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take());
-        result
+        with_hook(Point::Publish, hook, body)
     }
 
-    pub(super) fn fire_before_publish() {
-        if let Some(hook) = BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take()) {
-            hook();
-        }
-    }
-
-    /// Run `body` with `hook` armed to fire once, after `apply_plan` has done
-    /// every path check and opened the workspace root, before its first write:
-    /// the moment a check-then-write implementation is vulnerable.
+    /// [`with_hook`] at [`Point::Writes`]: the moment a check-then-write
+    /// implementation is vulnerable.
     pub(crate) fn with_before_writes<R>(
         hook: impl FnOnce() + 'static,
         body: impl FnOnce() -> R,
     ) -> R {
-        BEFORE_WRITES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-        let result = body();
-        BEFORE_WRITES.with(|slot| slot.borrow_mut().take());
-        result
-    }
-
-    pub(crate) fn fire_before_writes() {
-        if let Some(hook) = BEFORE_WRITES.with(|slot| slot.borrow_mut().take()) {
-            hook();
-        }
+        with_hook(Point::Writes, hook, body)
     }
 }

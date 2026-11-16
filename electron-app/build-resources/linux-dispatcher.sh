@@ -7,7 +7,7 @@
 # it to "<name>.bin" (specs/Agent-Harbor-GUI.md § "Background Process Login
 # Start From an AppImage", Option 1).
 #
-# `<image> --background-process [ARGS...]`, the login registration of an
+# `<image> [--no-sandbox] --background-process [ARGS...]`, the login registration of an
 # AppImage, starts the bundled Background Process from the image without
 # starting Electron. Every other start reaches Electron with its arguments
 # unchanged. The .deb and .rpm ship this script too; nothing registers the
@@ -16,8 +16,21 @@
 # readlink -f: a .deb or .rpm starts this through a symlink in /usr/bin.
 self=$(readlink -f -- "$0") || exit 1
 here=$(dirname -- "$self") || exit 1
+# electron-builder 26's AppRun runs `"$BIN" --no-sandbox "$@"` when no
+# argument is --no-sandbox and `unshare -Ur true` fails, as it does where
+# unprivileged user namespaces are restricted (Ubuntu since 23.10;
+# specs/Agent-Harbor-GUI.md fact D6, change 5). So the login start can arrive
+# as `--no-sandbox --background-process`; both flags are removed. In any other
+# position --no-sandbox, like --background-process, is Electron's.
+background=
 if [ "${1-}" = --background-process ]; then
+  background=1
   shift
+elif [ "${1-}" = --no-sandbox ] && [ "${2-}" = --background-process ]; then
+  background=1
+  shift 2
+fi
+if [ -n "$background" ]; then
   # Only the login start needs these: APPIMAGELAUNCHER_DISABLE keeps
   # AppImageLauncher's dialog away (fact A13) and APPIMAGE_SILENT_INSTALL
   # AppRun's licence dialog (fact A15). The app the Background Process opens

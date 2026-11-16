@@ -1,0 +1,37 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Grok Build's own session beside an imported one (Agent Session Supervision
+# M2, the native resume history matrix's Grok cell). Before the AHR import,
+# the cell has the real grok create a session of its own in the same
+# GROK_HOME and working directory, so the shared search index holds another
+# session's row when the import adds its own. grok 0.2.82 first asks for a
+# session title, then takes the turn; each gets one plain answer.
+
+name: grok_native_other_session
+description: 'Grok native resume - the other session grok creates itself'
+tags:
+  - session
+  - resume
+  - grok
+
+server:
+  mode: mock
+  llmApiStyle: openai
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'GROK-OTHER-SESSION-5d2e: reply with one short sentence.'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Other session'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Noted.'
+
+  - complete: true

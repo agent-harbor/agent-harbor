@@ -57,10 +57,58 @@ pub struct ParsedBidiAppend {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CursorClientMessage {
-    RunRequest { prompt: Option<String> },
+    RunRequest {
+        prompt: Option<String>,
+    },
     WriteResult(CursorWriteResult),
+    /// `AgentClientMessage.kv_client_message` (field 3): the client's answer to
+    /// a blob read or write the server asked for.
+    KvResult(CursorKvResult),
     Heartbeat,
     Other,
+}
+
+/// `agent.v1.KvClientMessage { 1: id, 2: get_blob_result, 3: set_blob_result }`
+/// (descriptor from the `cursor-agent` 2026.09.28 bundle): the client's answer
+/// to the [`encode_kv_get_blob`] / [`encode_kv_set_blob`] request with the same
+/// `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorKvResult {
+    pub id: u32,
+    pub outcome: CursorKvOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorKvOutcome {
+    /// `GetBlobResult { 1: blob_data (optional bytes), 2: error }`. `data` is
+    /// `None` when the client does not hold the blob.
+    GetBlob {
+        data: Option<Vec<u8>>,
+        error: Option<String>,
+    },
+    /// `SetBlobResult { 1: error }`.
+    SetBlob { error: Option<String> },
+    /// A `KvClientMessage` with neither result arm.
+    Unknown,
+}
+
+/// The blobs of one agent turn, in the order the server stores them on the
+/// client (leaves first), and the id of the turn blob a conversation
+/// checkpoint lists. See [`encode_agent_turn_blobs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorTurnBlobs {
+    /// `(blob_id, blob_data)` pairs; every id is [`cursor_blob_id`] of its data.
+    pub blobs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The id of the `ConversationTurnStructure` blob.
+    pub turn_id: Vec<u8>,
+}
+
+/// The references one `agent.v1.AgentConversationTurnStructure` holds: the blob
+/// id of its `UserMessage` and the blob ids of its `ConversationStep`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorAgentTurnRefs {
+    pub user_message: Vec<u8>,
+    pub steps: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +390,279 @@ fn encode_shell_parsing_result(command: &str) -> Vec<u8> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Conversation state: checkpoints and the blob store (KV)
+// ---------------------------------------------------------------------------
+//
+// Cursor keeps a conversation as content-addressed blobs in the client's own
+// chat store (`chats/<md5>/<id>/store.db`), and the server drives both sides of
+// it over the agent stream. Descriptors read from the `cursor-agent`
+// 2026.09.28-64d2043 bundle (`static $()` field lists of the protobuf-es
+// classes in `index.js`):
+//
+// - `AgentServerMessage { 1: interaction_update, 2: exec_server_message,
+//   3: conversation_checkpoint_update (ConversationStateStructure),
+//   4: kv_server_message, … }`
+// - `KvServerMessage { 1: id (uint32), 2: get_blob_args, 3: set_blob_args }`,
+//   `GetBlobArgs { 1: blob_id (bytes) }`,
+//   `SetBlobArgs { 1: blob_id (bytes), 2: blob_data (bytes) }`
+// - `AgentClientMessage { 1: run_request, 2: exec_client_message,
+//   3: kv_client_message, … }`, `KvClientMessage { 1: id, 2: get_blob_result,
+//   3: set_blob_result }`, `GetBlobResult { 1: blob_data, 2: error }`,
+//   `SetBlobResult { 1: error }`
+// - `AgentRunRequest { 1: conversation_state (ConversationStateStructure), … }`
+// - `ConversationStateStructure { 8: turns (repeated bytes: blob ids of
+//   ConversationTurnStructure), … }`
+// - `ConversationTurnStructure { 1: agent_conversation_turn
+//   (AgentConversationTurnStructure), 2: shell_conversation_turn }`
+// - `AgentConversationTurnStructure { 1: user_message (bytes: blob id of
+//   UserMessage), 2: steps (repeated bytes: blob ids of ConversationStep),
+//   3: request_id, … }`
+// - `UserMessage { 1: text, 2: message_id, … }`,
+//   `ConversationStep { 1: assistant_message, 2: tool_call, 3: thinking_message }`,
+//   `AssistantMessage { 1: text, … }`
+//
+// The client's KV handler (`ControlledKvManager`) stores a `setBlobArgs` blob
+// under the id it is given and answers `getBlobArgs` from its store. On a
+// `conversationCheckpointUpdate` it serializes the `ConversationStateStructure`,
+// stores it under its SHA-256 and records that id as the chat's
+// `latestRootBlobId` (which is what makes `meta.json` say `hasConversation`).
+// On `--resume` it reloads that structure and sends it as
+// `AgentRunRequest.conversation_state`. Cursor's own blob ids are the SHA-256
+// of the blob bytes (`agent-kv` `g()`), so the mock uses the same.
+
+/// Cursor's blob id for `data`: its SHA-256, as `cursor-agent`'s `agent-kv`
+/// computes it.
+pub fn cursor_blob_id(data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).to_vec()
+}
+
+/// `AgentServerMessage.kv_server_message` asking the client to store `data`
+/// under `blob_id`.
+pub fn encode_kv_set_blob(id: u32, blob_id: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut set_blob_args = Vec::new();
+    encode_len_field(&mut set_blob_args, 1, blob_id);
+    encode_len_field(&mut set_blob_args, 2, data);
+    encode_kv_server_message(id, 3, &set_blob_args)
+}
+
+/// `AgentServerMessage.kv_server_message` asking the client for the blob
+/// `blob_id`.
+pub fn encode_kv_get_blob(id: u32, blob_id: &[u8]) -> Vec<u8> {
+    let mut get_blob_args = Vec::new();
+    encode_len_field(&mut get_blob_args, 1, blob_id);
+    encode_kv_server_message(id, 2, &get_blob_args)
+}
+
+fn encode_kv_server_message(id: u32, arm: u32, args: &[u8]) -> Vec<u8> {
+    let mut kv_server_message = Vec::new();
+    encode_varint_field(&mut kv_server_message, 1, u64::from(id));
+    encode_len_field(&mut kv_server_message, arm, args);
+
+    let mut server_message = Vec::new();
+    encode_len_field(&mut server_message, 4, &kv_server_message);
+    server_message
+}
+
+/// `AgentServerMessage.conversation_checkpoint_update`: a
+/// `ConversationStateStructure` whose `turns` are `turn_ids`, in order.
+pub fn encode_conversation_checkpoint(turn_ids: &[Vec<u8>]) -> Vec<u8> {
+    let mut state = Vec::new();
+    for turn_id in turn_ids {
+        encode_len_field(&mut state, 8, turn_id);
+    }
+
+    let mut server_message = Vec::new();
+    encode_len_field(&mut server_message, 3, &state);
+    server_message
+}
+
+/// The blobs of one agent turn: the `UserMessage` (`user_text`,
+/// `message_id`), one `ConversationStep` holding the `AssistantMessage`
+/// `assistant_text` (none when it is empty), and the
+/// `ConversationTurnStructure` that references them by id.
+pub fn encode_agent_turn_blobs(
+    user_text: &str,
+    message_id: &str,
+    assistant_text: &str,
+    request_id: &str,
+) -> CursorTurnBlobs {
+    let mut blobs = Vec::new();
+
+    let mut user_message = Vec::new();
+    encode_string_field(&mut user_message, 1, user_text);
+    encode_string_field(&mut user_message, 2, message_id);
+    let user_message_id = cursor_blob_id(&user_message);
+    blobs.push((user_message_id.clone(), user_message));
+
+    let mut step_ids = Vec::new();
+    if !assistant_text.is_empty() {
+        let mut assistant_message = Vec::new();
+        encode_string_field(&mut assistant_message, 1, assistant_text);
+        let mut step = Vec::new();
+        encode_len_field(&mut step, 1, &assistant_message);
+        let step_id = cursor_blob_id(&step);
+        step_ids.push(step_id.clone());
+        blobs.push((step_id, step));
+    }
+
+    let mut agent_turn = Vec::new();
+    encode_len_field(&mut agent_turn, 1, &user_message_id);
+    for step_id in &step_ids {
+        encode_len_field(&mut agent_turn, 2, step_id);
+    }
+    encode_string_field(&mut agent_turn, 3, request_id);
+    let mut turn = Vec::new();
+    encode_len_field(&mut turn, 1, &agent_turn);
+    let turn_id = cursor_blob_id(&turn);
+    blobs.push((turn_id.clone(), turn));
+
+    CursorTurnBlobs { blobs, turn_id }
+}
+
+/// The turn blob ids of the `AgentRunRequest.conversation_state` a
+/// BidiAppend body carries: empty for a new conversation, `None` when the
+/// body is not a run request.
+pub fn parse_bidi_append_conversation_turn_ids(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let payload = first_connect_payload(body).unwrap_or(body);
+    let data_hex = string_field(payload, 1)?;
+    let data = decode_hex(&data_hex).ok()?;
+    let run_request = length_field(&data, 1)?;
+    let Some(state) = length_field(run_request, 1) else {
+        return Some(Vec::new());
+    };
+    Some(repeated_bytes_field(state, 8))
+}
+
+/// The references of a `ConversationTurnStructure` blob that holds an agent
+/// turn; `None` for a shell turn or undecodable bytes.
+pub fn parse_conversation_turn_structure(bytes: &[u8]) -> Option<CursorAgentTurnRefs> {
+    let agent_turn = length_field(bytes, 1)?;
+    let user_message = length_field(agent_turn, 1)?.to_vec();
+    Some(CursorAgentTurnRefs {
+        user_message,
+        steps: repeated_bytes_field(agent_turn, 2),
+    })
+}
+
+/// `UserMessage.text` of a `UserMessage` blob.
+pub fn parse_user_message_text(bytes: &[u8]) -> Option<String> {
+    string_field(bytes, 1)
+}
+
+/// `ConversationStep.assistant_message.text` of a `ConversationStep` blob;
+/// `None` for a tool-call or thinking step.
+pub fn parse_conversation_step_assistant_text(bytes: &[u8]) -> Option<String> {
+    string_field(length_field(bytes, 1)?, 1)
+}
+
+/// A blob request the server sent the client (`KvServerMessage`), as
+/// [`parse_agent_kv_request`] reads it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorKvRequest {
+    GetBlob { blob_id: Vec<u8> },
+    SetBlob { blob_id: Vec<u8>, data: Vec<u8> },
+}
+
+/// The `KvServerMessage` (its id and request) of one `AgentServerMessage`
+/// frame (a Connect frame or its bare payload); `None` for any other frame.
+pub fn parse_agent_kv_request(body: &[u8]) -> Option<(u32, CursorKvRequest)> {
+    let payload = first_connect_payload(body).unwrap_or(body);
+    let kv = length_field(payload, 4)?;
+    let fields = parse_proto_fields(kv).ok()?;
+    let id = fields
+        .iter()
+        .find_map(|field| match (field.number, field.value) {
+            (1, ProtoValue::Varint(value)) => u32::try_from(value).ok(),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if let Some(args) = length_field(kv, 2) {
+        return Some((
+            id,
+            CursorKvRequest::GetBlob {
+                blob_id: length_field(args, 1).unwrap_or_default().to_vec(),
+            },
+        ));
+    }
+    let args = length_field(kv, 3)?;
+    Some((
+        id,
+        CursorKvRequest::SetBlob {
+            blob_id: length_field(args, 1).unwrap_or_default().to_vec(),
+            data: length_field(args, 2).unwrap_or_default().to_vec(),
+        },
+    ))
+}
+
+/// The turn ids of the `conversation_checkpoint_update` one
+/// `AgentServerMessage` frame (a Connect frame or its bare payload) carries;
+/// `None` for any other frame.
+pub fn parse_agent_conversation_checkpoint(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let payload = first_connect_payload(body).unwrap_or(body);
+    let fields = parse_proto_fields(payload).ok()?;
+    let state = fields.iter().find_map(|field| match (field.number, field.value) {
+        (3, ProtoValue::LengthDelimited(state)) => Some(state),
+        _ => None,
+    })?;
+    Some(repeated_bytes_field(state, 8))
+}
+
+fn repeated_bytes_field(bytes: &[u8], number: u32) -> Vec<Vec<u8>> {
+    parse_proto_fields(bytes)
+        .map(|fields| {
+            fields
+                .into_iter()
+                .filter_map(|field| match (field.number, field.value) {
+                    (n, ProtoValue::LengthDelimited(value)) if n == number => Some(value.to_vec()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_kv_client_message(bytes: &[u8]) -> Option<CursorKvResult> {
+    let fields = parse_proto_fields(bytes).ok()?;
+    let id = fields.iter().find_map(|field| match (field.number, field.value) {
+        (1, ProtoValue::Varint(value)) => u32::try_from(value).ok(),
+        _ => None,
+    });
+    // proto3 omits a zero id on the wire.
+    let id = id.unwrap_or(0);
+    for field in &fields {
+        match (field.number, field.value) {
+            (2, ProtoValue::LengthDelimited(result)) => {
+                let data = length_field(result, 1).map(<[u8]>::to_vec);
+                let error = length_field(result, 2).map(kv_error_message);
+                return Some(CursorKvResult {
+                    id,
+                    outcome: CursorKvOutcome::GetBlob { data, error },
+                });
+            }
+            (3, ProtoValue::LengthDelimited(result)) => {
+                let error = length_field(result, 1).map(kv_error_message);
+                return Some(CursorKvResult {
+                    id,
+                    outcome: CursorKvOutcome::SetBlob { error },
+                });
+            }
+            _ => {}
+        }
+    }
+    Some(CursorKvResult {
+        id,
+        outcome: CursorKvOutcome::Unknown,
+    })
+}
+
+/// The text of a KV error message (`{ 1: message }`), or a placeholder when it
+/// carries none, so a present error is never mistaken for success.
+fn kv_error_message(bytes: &[u8]) -> String {
+    string_field(bytes, 1).unwrap_or_else(|| "unspecified kv error".to_string())
+}
+
 pub fn encode_connect_frame(flags: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(flags);
@@ -573,6 +894,13 @@ fn parse_agent_client_message(bytes: &[u8]) -> CursorClientMessage {
                 return CursorClientMessage::WriteResult(result);
             }
             return CursorClientMessage::Other;
+        }
+    }
+
+    for field in &fields {
+        if let (3, ProtoValue::LengthDelimited(kv_client_message)) = (field.number, field.value) {
+            return parse_kv_client_message(kv_client_message)
+                .map_or(CursorClientMessage::Other, CursorClientMessage::KvResult);
         }
     }
 
@@ -1620,5 +1948,282 @@ mod tests {
                 None
             }
         })
+    }
+
+    // --- Conversation state (checkpoint + KV) -------------------------------
+    //
+    // Field numbers below are the `cursor-agent` 2026.09.28 bundle's
+    // descriptors (see the "Conversation state" section above); these tests
+    // check the frames carry them, and that what the mock writes it can read
+    // back the way it reads a resumed conversation.
+
+    /// `AgentClientMessage.run_request` carrying a `conversation_state` whose
+    /// `turns` are `turn_ids`, and the user prompt `prompt`.
+    fn encode_test_run_request(prompt: &str, turn_ids: &[Vec<u8>]) -> Vec<u8> {
+        let mut state = Vec::new();
+        for turn_id in turn_ids {
+            encode_len_field(&mut state, 8, turn_id);
+        }
+        let mut user_message = Vec::new();
+        encode_string_field(&mut user_message, 1, prompt);
+        let mut user_message_action = Vec::new();
+        encode_len_field(&mut user_message_action, 1, &user_message);
+        let mut action = Vec::new();
+        encode_len_field(&mut action, 1, &user_message_action);
+        let mut run_request = Vec::new();
+        encode_len_field(&mut run_request, 1, &state);
+        encode_len_field(&mut run_request, 2, &action);
+        let mut client_message = Vec::new();
+        encode_len_field(&mut client_message, 1, &run_request);
+        client_message
+    }
+
+    fn encode_test_kv_client_message(id: u32, arm: u32, result: &[u8]) -> Vec<u8> {
+        let mut kv = Vec::new();
+        encode_varint_field(&mut kv, 1, u64::from(id));
+        encode_len_field(&mut kv, arm, result);
+        let mut client_message = Vec::new();
+        encode_len_field(&mut client_message, 3, &kv);
+        client_message
+    }
+
+    /// The `KvServerMessage` inside an `AgentServerMessage` frame payload.
+    fn kv_server_message(payload: &[u8]) -> (u64, u32, Vec<u8>) {
+        let fields = parse_proto_fields(payload).expect("AgentServerMessage");
+        let kv = length_delimited_field(&fields, 4).expect("kv_server_message is field 4");
+        let kv_fields = parse_proto_fields(kv).expect("KvServerMessage");
+        let id = varint_field_from_fields(&kv_fields, 1).expect("KvServerMessage.id");
+        let (arm, args) = kv_fields
+            .iter()
+            .find_map(|field| match (field.number, field.value) {
+                (2 | 3, ProtoValue::LengthDelimited(bytes)) => Some((field.number, bytes.to_vec())),
+                _ => None,
+            })
+            .expect("get_blob_args or set_blob_args");
+        (id, arm, args)
+    }
+
+    #[test]
+    fn cursor_blob_id_is_sha256_of_the_bytes() {
+        // SHA-256("abc"), FIPS 180-2 appendix B.1.
+        assert_eq!(
+            hex::encode(cursor_blob_id(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn encodes_kv_set_and_get_blob_server_messages() {
+        let (id, arm, args) = kv_server_message(&encode_kv_set_blob(7, b"blob-id", b"blob-data"));
+        assert_eq!(
+            (id, arm),
+            (7, 3),
+            "set_blob_args is KvServerMessage field 3"
+        );
+        let fields = parse_proto_fields(&args).expect("SetBlobArgs");
+        assert_eq!(length_delimited_field(&fields, 1), Some(&b"blob-id"[..]));
+        assert_eq!(length_delimited_field(&fields, 2), Some(&b"blob-data"[..]));
+
+        let (id, arm, args) = kv_server_message(&encode_kv_get_blob(8, b"blob-id"));
+        assert_eq!(
+            (id, arm),
+            (8, 2),
+            "get_blob_args is KvServerMessage field 2"
+        );
+        let fields = parse_proto_fields(&args).expect("GetBlobArgs");
+        assert_eq!(length_delimited_field(&fields, 1), Some(&b"blob-id"[..]));
+
+        // The read-back parser, from a Connect frame and from a bare payload.
+        assert_eq!(
+            parse_agent_kv_request(&encode_connect_frame(
+                0x00,
+                &encode_kv_set_blob(7, b"blob-id", b"blob-data")
+            )),
+            Some((
+                7,
+                CursorKvRequest::SetBlob {
+                    blob_id: b"blob-id".to_vec(),
+                    data: b"blob-data".to_vec()
+                }
+            ))
+        );
+        assert_eq!(
+            parse_agent_kv_request(&encode_kv_get_blob(8, b"blob-id")),
+            Some((
+                8,
+                CursorKvRequest::GetBlob {
+                    blob_id: b"blob-id".to_vec()
+                }
+            ))
+        );
+        assert_eq!(parse_agent_kv_request(&encode_agent_turn_ended()), None);
+        assert_eq!(
+            parse_agent_kv_request(&encode_conversation_checkpoint(&[])),
+            None
+        );
+    }
+
+    #[test]
+    fn encodes_conversation_checkpoint_with_turns_in_order() {
+        let turns = vec![vec![1u8; 32], vec![2u8; 32]];
+        let payload = encode_conversation_checkpoint(&turns);
+        let fields = parse_proto_fields(&payload).expect("AgentServerMessage");
+        assert_eq!(fields.len(), 1);
+        let state = length_delimited_field(&fields, 3)
+            .expect("conversation_checkpoint_update is AgentServerMessage field 3");
+        assert_eq!(repeated_bytes_field(state, 8), turns, "turns is field 8");
+        // No other ConversationStateStructure field is set.
+        assert_eq!(parse_proto_fields(state).expect("state").len(), 2);
+
+        assert_eq!(
+            parse_agent_conversation_checkpoint(&encode_connect_frame(0x00, &payload)),
+            Some(turns)
+        );
+        assert_eq!(
+            parse_agent_conversation_checkpoint(&encode_conversation_checkpoint(&[])),
+            Some(Vec::new()),
+            "an empty conversation is still a checkpoint"
+        );
+        assert_eq!(
+            parse_agent_conversation_checkpoint(&encode_agent_turn_ended()),
+            None
+        );
+        assert_eq!(
+            parse_agent_conversation_checkpoint(&encode_kv_get_blob(1, b"id")),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_blobs_are_content_addressed_and_read_back() {
+        let turn = encode_agent_turn_blobs("MARKER user turn", "msg-1", "the answer", "req-1");
+        assert_eq!(turn.blobs.len(), 3, "user message, one step, the turn");
+        for (blob_id, data) in &turn.blobs {
+            assert_eq!(blob_id, &cursor_blob_id(data));
+        }
+        let (turn_id, turn_data) = turn.blobs.last().expect("turn blob");
+        assert_eq!(turn_id, &turn.turn_id, "the turn blob is stored last");
+
+        let refs = parse_conversation_turn_structure(turn_data).expect("agent turn");
+        let blob = |id: &[u8]| {
+            turn.blobs
+                .iter()
+                .find(|(blob_id, _)| blob_id == id)
+                .map(|(_, data)| data.clone())
+                .expect("referenced blob is stored")
+        };
+        assert_eq!(
+            parse_user_message_text(&blob(&refs.user_message)).as_deref(),
+            Some("MARKER user turn")
+        );
+        assert_eq!(refs.steps.len(), 1);
+        assert_eq!(
+            parse_conversation_step_assistant_text(&blob(&refs.steps[0])).as_deref(),
+            Some("the answer")
+        );
+        let agent_turn = length_field(turn_data, 1).expect("agent_conversation_turn");
+        assert_eq!(string_field(agent_turn, 3).as_deref(), Some("req-1"));
+        let user_message = blob(&refs.user_message);
+        assert_eq!(string_field(&user_message, 2).as_deref(), Some("msg-1"));
+    }
+
+    #[test]
+    fn turn_without_assistant_text_has_no_step() {
+        let turn = encode_agent_turn_blobs("prompt", "msg", "", "req");
+        assert_eq!(turn.blobs.len(), 2);
+        let refs = parse_conversation_turn_structure(&turn.blobs[1].1).expect("agent turn");
+        assert!(refs.steps.is_empty());
+    }
+
+    #[test]
+    fn shell_turn_and_tool_step_are_not_read_as_messages() {
+        let mut shell_turn = Vec::new();
+        encode_len_field(&mut shell_turn, 2, &[]);
+        assert_eq!(parse_conversation_turn_structure(&shell_turn), None);
+        let mut tool_step = Vec::new();
+        encode_len_field(&mut tool_step, 2, &[]);
+        assert_eq!(parse_conversation_step_assistant_text(&tool_step), None);
+    }
+
+    #[test]
+    fn parses_conversation_turn_ids_from_run_request_append() {
+        let turns = vec![vec![0xaa; 32], vec![0xbb; 32]];
+        let body = encode_test_bidi_append("req", &encode_test_run_request("again", &turns));
+        assert_eq!(parse_bidi_append_conversation_turn_ids(&body), Some(turns));
+        let parsed = parse_bidi_append_request_body(&body).expect("append");
+        assert_eq!(
+            parsed.message,
+            CursorClientMessage::RunRequest {
+                prompt: Some("again".to_string())
+            }
+        );
+
+        let fresh = encode_test_bidi_append("req", &encode_test_run_request("first", &[]));
+        assert_eq!(
+            parse_bidi_append_conversation_turn_ids(&fresh),
+            Some(Vec::new())
+        );
+
+        let not_run = encode_test_bidi_append("req", &encode_test_write_success(1, "/x"));
+        assert_eq!(parse_bidi_append_conversation_turn_ids(&not_run), None);
+    }
+
+    #[test]
+    fn parses_kv_client_results_from_bidi_append() {
+        let mut get_result = Vec::new();
+        encode_len_field(&mut get_result, 1, b"bytes");
+        let body =
+            encode_test_bidi_append("req", &encode_test_kv_client_message(5, 2, &get_result));
+        assert_eq!(
+            parse_bidi_append_request_body(&body).expect("append").message,
+            CursorClientMessage::KvResult(CursorKvResult {
+                id: 5,
+                outcome: CursorKvOutcome::GetBlob {
+                    data: Some(b"bytes".to_vec()),
+                    error: None
+                },
+            })
+        );
+
+        // A blob the client does not hold: no data, an error message.
+        let mut error = Vec::new();
+        encode_string_field(&mut error, 1, "not found");
+        let mut missing = Vec::new();
+        encode_len_field(&mut missing, 2, &error);
+        let body = encode_test_bidi_append("req", &encode_test_kv_client_message(6, 2, &missing));
+        assert_eq!(
+            parse_bidi_append_request_body(&body).expect("append").message,
+            CursorClientMessage::KvResult(CursorKvResult {
+                id: 6,
+                outcome: CursorKvOutcome::GetBlob {
+                    data: None,
+                    error: Some("not found".to_string())
+                },
+            })
+        );
+
+        // A successful set: an empty SetBlobResult.
+        let body = encode_test_bidi_append("req", &encode_test_kv_client_message(9, 3, &[]));
+        assert_eq!(
+            parse_bidi_append_request_body(&body).expect("append").message,
+            CursorClientMessage::KvResult(CursorKvResult {
+                id: 9,
+                outcome: CursorKvOutcome::SetBlob { error: None },
+            })
+        );
+
+        // A failed set carries its error.
+        let mut failed = Vec::new();
+        encode_len_field(&mut failed, 1, &error);
+        let body = encode_test_bidi_append("req", &encode_test_kv_client_message(10, 3, &failed));
+        assert_eq!(
+            parse_bidi_append_request_body(&body).expect("append").message,
+            CursorClientMessage::KvResult(CursorKvResult {
+                id: 10,
+                outcome: CursorKvOutcome::SetBlob {
+                    error: Some("not found".to_string())
+                },
+            })
+        );
     }
 }

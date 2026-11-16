@@ -30,11 +30,22 @@
 //! first) and then by image id, so the choice never depends on the order EC2
 //! lists images in. When nothing matches, the error lists every candidate
 //! `DescribeImages` returned with the reason it was passed over.
+//!
+//! A reference that does not pin a version means the newest NON-deprecated
+//! image (`Cloud-VM-Base-Images.md` §1.1): an image whose `deprecationTime`
+//! is at or before now is passed over, and listed with that reason when
+//! nothing else matches. A pinned `agent-harbor-base-<arch>-<version>` still
+//! launches its image, deprecated or not. EC2 always lists the caller's own
+//! deprecated images for `Owner=self`, whatever `IncludeDeprecated` says
+//! ([DescribeImages](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeImages.html),
+//! [AMI deprecation](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ami-deprecate.html)),
+//! so the decision is made here, on the timestamp, and not by the request.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use ah_vm::VmError;
+use chrono::{DateTime, Utc};
 
 /// The tag naming the base image family, `agent-harbor-base-<arch>`.
 pub const TAG_AH_NAME: &str = "ah-name";
@@ -73,6 +84,9 @@ pub struct Ec2Image {
     pub architecture: Option<String>,
     /// `creationDate` (ISO 8601).
     pub creation_date: Option<String>,
+    /// `deprecationTime` (ISO 8601), when the image has one: the image is
+    /// deprecated from that moment on.
+    pub deprecation_time: Option<String>,
     /// `tagSet`.
     pub tags: BTreeMap<String, String>,
 }
@@ -207,8 +221,8 @@ pub fn parse_version(version: &str) -> Option<Vec<u32>> {
         .collect()
 }
 
-/// Why `image` does not answer `request`, or `None` when it does.
-fn mismatch(request: &BaseImageRequest, image: &Ec2Image) -> Option<String> {
+/// Why `image` does not answer `request` at `now`, or `None` when it does.
+fn mismatch(request: &BaseImageRequest, image: &Ec2Image, now: DateTime<Utc>) -> Option<String> {
     let tag = |key: &str| image.tags.get(key).map(String::as_str);
     let family = request.family_name();
     match tag(TAG_AH_NAME) {
@@ -251,9 +265,31 @@ fn mismatch(request: &BaseImageRequest, image: &Ec2Image) -> Option<String> {
     }
     match &request.version {
         Some(wanted) if wanted != version => {
-            Some(format!("{TAG_AH_VERSION} is `{version}`, not `{wanted}`"))
+            return Some(format!("{TAG_AH_VERSION} is `{version}`, not `{wanted}`"));
         }
-        _ => None,
+        // A pinned version launches its image, deprecated or not.
+        Some(_) => return None,
+        None => {}
+    }
+    deprecated_reason(image, now)
+}
+
+/// Why `image` counts as deprecated at `now`, or `None` when it does not.
+///
+/// EC2 deprecates an image at its `deprecationTime`: from that moment on it is
+/// deprecated, before it the image is current. A `deprecationTime` that does
+/// not parse as an RFC 3339 timestamp is treated as deprecated, so a malformed
+/// answer never puts an image back into the `newest` choice.
+fn deprecated_reason(image: &Ec2Image, now: DateTime<Utc>) -> Option<String> {
+    let raw = image.deprecation_time.as_deref()?.trim();
+    match DateTime::parse_from_rfc3339(raw) {
+        Ok(at) if at.with_timezone(&Utc) <= now => Some(format!(
+            "deprecated since {raw} (only a pinned {TAG_AH_VERSION} launches a deprecated image)"
+        )),
+        Ok(_) => None,
+        Err(_) => Some(format!(
+            "deprecationTime `{raw}` is not a timestamp, so it is treated as deprecated"
+        )),
     }
 }
 
@@ -294,15 +330,25 @@ fn candidate_line(image: &Ec2Image, why: &str) -> String {
 
 /// The image `request` launches from among `images` (a `DescribeImages`
 /// answer), or an error that lists every candidate and why it was passed
-/// over.
+/// over. Deprecation is judged against the current time
+/// ([`select_base_image_at`]).
 pub fn select_base_image(
     request: &BaseImageRequest,
     images: Vec<Ec2Image>,
 ) -> Result<Ec2Image, VmError> {
+    select_base_image_at(request, images, Utc::now())
+}
+
+/// [`select_base_image`], judging deprecation against `now`.
+pub fn select_base_image_at(
+    request: &BaseImageRequest,
+    images: Vec<Ec2Image>,
+    now: DateTime<Utc>,
+) -> Result<Ec2Image, VmError> {
     let mut matching = Vec::new();
     let mut passed_over = Vec::new();
     for image in images {
-        match mismatch(request, &image) {
+        match mismatch(request, &image, now) {
             None => matching.push(image),
             Some(why) => passed_over.push((image, why)),
         }
