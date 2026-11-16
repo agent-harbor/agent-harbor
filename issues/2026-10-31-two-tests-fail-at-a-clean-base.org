@@ -1,0 +1,48 @@
+#+TITLE: Two tests fail at a clean base
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor @ 46df383aae
+  :area: `crates/ah-core/src/user_home.rs`; `crates/ah-rest-server/tests/tenant_isolation.rs`
+  :END:
+
+* Observed
+Each fails without any local change (confirmed by review at a clean base, 2026-10-31):
+
+- =ah-core= =user_home::tests::effective_local_data_dir_stays_inside_the_isolated_home=,
+  panics at =crates/ah-core/src/user_home.rs:735=.
+- =ah-rest-server= =--test tenant_isolation=
+  =test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant=, panics at
+  =crates/ah-rest-server/tests/tenant_isolation.rs:4231=: "tenant A should create an owned
+  AgentHarborFS import", left 500, right 200.
+
+Reproduced at 46df383aae, run through =just test-rust-package-focused= with =/tmp= bound to a
+home directory in a private mount namespace, which may bear on them; the causes were not traced.
+
+* Expected
+Both pass, or say what they need and fail naming it.
+
+* Evidence
+As measured in Observed. A wider run at a clean =3eb1c2dcb8= (HS-M4 U4 round 3), same namespace, on a host with FUSE
+=allow_other= off: every target that failed with the unit also failed without it, 162 tests by
+name, mostly AgentHarborFS, the plugin host, =live_anti_halting_record=, =remote_llm_proxy_e2e= and
+=remote_agent_matrix=. Whether each is the environment or a defect was not traced.
+
+The =build-loop-driver= setup failed in that run at both commits, so the 114 tests of that =ah-cli=
+run group did not run. That was not the environment: =yarn install --immutable= refused because
+=yarn.lock= was out of step with the manifests (the =minimist= entry). =aa61f135eb= updated the
+lockfile; =yarn install --immutable= exits 0 at =4f29a80a23=, which carries it.
+
+That run group, run again at =4f29a80a23= with and without HS-M4 U4 (round 4), 114 tests each: the
+same 4 fail at both, =unsandboxed_native_stop_reaps_agent_tree=,
+=the_deployment_migrates_without_a_sign_in_and_ends_in_the_verified_state= and two of
+=wa2_workspace_materialize_e2e=. Not traced.
+
+* Related
+- Self-Healing-Pipeline HS-M4 unit U4 (=codetracer-pm=).
+
+* Owner
+=ah-core= the first, the AgentHarborFS tenant work the second. Neither is reached by the HS-M4
+dispatcher.

@@ -2532,7 +2532,9 @@ fn handoff_broker_for(
     match crate::browser_handoff::HandoffContext::from_env(&local.instance.id, &local.profile.name)
     {
         Ok(context) => Some(std::sync::Arc::new(
-            crate::browser_handoff::HandoffBroker::new(context),
+            crate::browser_handoff::HandoffBroker::new(
+                context.with_site_policy(local.site_policy.clone()),
+            ),
         )),
         Err(error) => {
             tracing::warn!(%error, "browser handoffs are unavailable for this run");
@@ -3409,8 +3411,7 @@ async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
         std::process::exit(EXIT_TEMPFAIL);
     }
 
-    let uuid = uuid::Uuid::now_v7().simple().to_string();
-    let id = format!("b-{}", &uuid[..12]);
+    let id = new_instance_id();
     let lock_path = profile.path.join(PROFILE_LOCK_FILE);
     let lock = acquire_profile_lock(&lock_path, &id, &profile.name)?;
 
@@ -3609,6 +3610,15 @@ fn ensure_unique_name(name: Option<&str>) -> Result<()> {
         bail!("browser instance name is already in use: {name}");
     }
     Ok(())
+}
+
+/// A new `ah browser` instance id: `b-` and 12 hex digits of randomness. The
+/// digits are the random bits of a v4 UUID, never the leading digits of a v7
+/// one: those are its millisecond timestamp, so two `new` commands started in
+/// the same millisecond got the same id, registered one entity together and
+/// failed each other's write of it.
+fn new_instance_id() -> String {
+    format!("b-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
 }
 
 fn alive_for_profile(registry: &Registry, profile: &str) -> Result<Option<Entity>> {
@@ -4394,6 +4404,28 @@ pub fn format_doctor_health_human(health: &BrowserDoctorHealth) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::new_instance_id;
+
+    /// Instance ids made in the same millisecond differ. They used to be the
+    /// leading digits of a v7 UUID, its timestamp, so a tight loop made the same
+    /// id again and again, as two `new` commands started together did.
+    #[test]
+    fn instance_ids_made_together_differ() {
+        let ids: Vec<String> = (0..2000).map(|_| new_instance_id()).collect();
+        let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            ids.len(),
+            "repeated ids among {} made at once",
+            ids.len()
+        );
+        assert!(
+            ids.iter().all(|id| id.len() == 14 && id.starts_with("b-")),
+            "the id keeps its shape: {}",
+            ids[0]
+        );
+    }
+
     use super::*;
 
     struct TestLog {

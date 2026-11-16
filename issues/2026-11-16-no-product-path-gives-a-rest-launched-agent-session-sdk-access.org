@@ -1,0 +1,83 @@
+#+TITLE: No product path gives a REST-launched agent session SDK access, and AH_SDK_SOCK is not implemented
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor =agents= @ 45a1b0231a; code reading (=git grep=)
+  :area: crates/ah-rest-server/src/handlers/tasks.rs (=executor_launch_sdk_environment=), crates/ah-rest-server/src/sdk_auth.rs, crates/ah-rest-server/src/executor.rs (REST session launch), crates/ah-rest-server/tests/verification.rs (=M5_SDK_ENV=)
+  :related: [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] § "Authentication and scope", [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M5]]
+  :END:
+
+* Observed
+
+  A plain REST agent session (=POST /api/v1/tasks= with an agent, run as
+  =ah <agent>= under =ah agent record --headless --passthrough=) is launched
+  with no way to reach the TaskOrchestrationSDK:
+
+  - The server mints SDK environments for three kinds of launch only. Both
+    calls of =executor_launch_sdk_environment= are on the task executor's
+    loop-driver and manager-harness launches
+    (=crates/ah-rest-server/src/handlers/tasks.rs:512=, called at =:2166= and
+    =:2458=). The other two are the hosted manager-harness dispatch
+    (=hosted_placement::SDK_TOKEN_ENV=) and an operation execution
+    (=operation_execution::execution_sdk_environment=). Each hands a plaintext
+    =AH_SDK_TOKEN= / =AH_SDK_BASE_URL= pair
+    (=crates/ah-rest-server/src/sdk_auth.rs:689-703=).
+  - =AH_SDK_SOCK= is not implemented anywhere: =git grep AH_SDK_SOCK= finds
+    only =specs/Task-Orchestration-SDK.md=. No daemon-brokered SDK socket
+    exists, and no sender-constrained (DPoP/mTLS) SDK token either.
+
+  So a Manager that runs as an ordinary agent session cannot call
+  =spawnSession= through any product path. The OpenTelemetry M5 campaign
+  test has to mint the Manager's token itself, with
+  =sdk_auth::manager_sdk_environment_for_session_launch=, and hand it over in
+  a file the scripted command sources
+  (=crates/ah-rest-server/tests/verification.rs:95-105=, =:415-420=, =:861=,
+  =M5_SDK_ENV=). The milestone file records this in M5's end-to-end
+  verification entry. This issue tracks it.
+
+  The launches that do get SDK access receive a raw bearer in their
+  environment. The spec permits that only "for a fully-trusted,
+  non-third-party local context". Whether the loop driver and the manager
+  harness (an LLM-driven harness, per
+  =crates/ah-cli/src/server/in_vm_local_services.rs:548-584=) count as such a
+  context is not stated anywhere.
+
+* Expected
+
+  =specs/Task-Orchestration-SDK.md= § "Authentication and scope": the
+  credential "is exposed to the agent process *without placing a usable
+  bearer token in the agent's own readable environment*". For "any agent
+  that is prompt-injectable (all third-party-BYOS sessions, and by default
+  all sessions)", the SDK is reached through a UNIX socket brokered by the
+  non-LLM =ah= daemon (=AH_SDK_SOCK=, peer authenticated by =SO_PEERCRED=,
+  task and tenant identity attached server-side), or through a
+  sender-constrained token whose key the supervisor holds. "Language
+  wrappers pick up =AH_SDK_SOCK= (or the supervisor endpoint)
+  automatically." The same section says sub-sessions inherit that socket and
+  that a role check enforces the privilege split between them.
+
+  So the spec requires the =AH_SDK_SOCK= path, and the code does not
+  implement it. What is not specified is which REST-launched sessions get the
+  socket: every session, or only one created as a task's Manager (a role
+  label, or a task executor kind). That needs a decision.
+
+* Evidence
+
+  #+begin_src sh
+  git grep -l AH_SDK_SOCK                        # specs/Task-Orchestration-SDK.md only
+  git grep -n 'executor_launch_sdk_environment(' -- crates/ah-rest-server/src
+  git grep -n M5_SDK_ENV -- crates
+  #+end_src
+
+* Related
+
+  - =issues/2026-11-16-an-sdk-token-cannot-reach-the-team-owned-sub-sessions-of-its-own-task.org=:
+    a separate scope defect of the SDK token, for team-owned tasks.
+  - The manager harness's token was once kept in durable rows. That was
+    fixed by 25b7a8e3eb, which deleted
+    =issues/2026-10-14-the-manager-harness-sdk-token-is-stored-in-plaintext.org=,
+    but it did not move the harness off the raw bearer.
+  - OpenTelemetry-Observability-Export M5's end-to-end verification entry,
+    which links here.

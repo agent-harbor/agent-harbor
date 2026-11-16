@@ -42,3 +42,74 @@
   veto-live and carries no refusal line, whatever environment the test is
   started from. If an outer session's shim is the cause, the harness has to
   build the shimless environment so that no inherited setting loads it.
+
+* Cause, 2026-11-16 (45a1b0231a): the outer session's shim puts itself back into the test
+
+  The cause is the outer agent session's command-trace shim, loaded into the
+  test process and propagated into the canary's shell. The outer session's
+  policy does not refuse anything here: the refusal comes from the test's
+  own server.
+
+  - *The outer shim is in the whole test tree, even under
+    =env -u LD_PRELOAD=.* Measured on 2026-11-16 from a Claude Code session
+    recorded by =ah= 0.6.17 (=AH_SESSION_ID= and =AH_CMDTRACE_SOCKET= set, no
+    =AH_SAFETY_EXEC_VETO=). The run was =env -u LD_PRELOAD nix develop
+    .#default --command just test-rust-package-focused ah-recorder -E
+    'test(=test_enforcement_self_test_reports_veto_live) | ...'=. Every
+    process of it that was checked has the outer shim mapped and in its
+    environment: =run-test-suite.sh=, =with-ephemeral-postgres.sh= and
+    =cargo-nextest=. Each carries
+    =LD_PRELOAD=/nix/store/v35zcz736cp6731bbhvgnyp0f46980dd-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=
+    and the outer =AH_CMDTRACE_SOCKET= (read from =/proc/<pid>/environ= and
+    =/proc/<pid>/maps=). That holds even after =scripts/run-test-suite.sh=
+    unsets =AH_CMDTRACE_SOCKET= (=_session_ah_vars=). This is the
+    propagation of =specs/Command-Execution-Tracing.md= § 8: a hooked
+    =execve=/=posix_spawn= gives the child the shim, and the trace endpoint is
+    restored when a caller removed it
+    (=stackable_hooks::auto_propagation::modify_envp_with_injection=, the
+    =initialize_shim= constructor in
+    =crates/ah-command-trace-shim/src/platform/linux.rs=).
+  - *So the "shimless" canary gets the shim anyway.* The test builds the
+    shimless environment with =veto_env_without_shim=
+    (=tests/safety-harness/src/veto.rs=). It has the test's socket in
+    =AH_CMDTRACE_SOCKET= and =AH_SAFETY_EXEC_VETO_SOCKET=, and
+    =AH_SAFETY_EXEC_VETO=1=, but no =LD_PRELOAD=. The test process spawns the
+    shell with that environment. The outer shim in the test process adds
+    itself to the child's preload list. The child's shim then reads the
+    veto switch and the test's socket from the environment it was given, and
+    asks the test's own policy server.
+  - *That is why the refusal names the self-test canary.* The phrase "the
+    session's enforcement-self-test canary"
+    (=crates/ah-command-trace-server/src/exec_policy.rs=,
+    =SelfTestCanary=) is given only for the canary that the policy declares
+    with =RemovalPolicy::with_canary=. That canary carries the test's own
+    nonce (=veto-canary-<nonce>=, =crates/ah-recorder/src/enforcement_self_test.rs=),
+    which the outer session's policy cannot know. The verdict therefore came
+    from the test's server, reached through the outer shim.
+
+  The outer session above is not veto-armed. In a veto-armed session the
+  veto variables are pinned to the outer values
+  (=EXEC_VETO_PINNED_SET= in =crates/ah-command-trace-proto/src/exec_veto.rs=),
+  so the canary would ask the outer session's server instead. That server
+  would not recognise the test's nonce canary. The test still could not
+  see a shimless shell in either kind of session.
+
+  The cause is the same as that of
+  =issues/2026-11-13-rest-server-tests-that-assert-an-exact-child-environment-see-the-command-trace-shims-variables.org=,
+  where the command-trace shim's environment (=AH_CMDTRACE_SOCKET=,
+  =LD_PRELOAD=, =POSIX_SPAWN_USEVFORK=) reaches test children. This test is one instance of it. It is kept as its own record
+  because its fix may differ: the half that needs a shell without the shim
+  has to start it so that no inherited shim can put itself back.
+
+  Expected, sharpened: § 8 of =specs/Command-Execution-Tracing.md= says
+  "Hooks and tests that run in such a session still see the shim and must
+  tolerate it". Under § 8 an inherited shim cannot be removed with
+  =env -u LD_PRELOAD= or =env -i=. So either the shimless half starts its
+  shell with =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION= (honoured only where no
+  veto is configured), or it detects an inherited shim and says that it cannot
+  measure the shimless case. It must not report a refusal as a product
+  defect.
+
+  Not measured: whether the test passes from a shell that no recorded
+  session started. The 2026-11-13 runs and this one were all inside
+  sessions.

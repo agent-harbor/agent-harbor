@@ -1544,6 +1544,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper-util",
+ "ignore",
  "jsonwebtoken 10.4.0",
  "keyring-core",
  "libc",
@@ -1919,6 +1920,7 @@ dependencies = [
 name = "ah-container-runtime"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "anyhow",
  "async-trait",
@@ -2529,6 +2531,7 @@ dependencies = [
 name = "ah-foreign-sqlite"
 version = "0.6.17"
 dependencies = [
+ "ah-foreign-sqlite",
  "libc",
  "libsqlite3-sys",
  "rusqlite",
@@ -3531,6 +3534,7 @@ dependencies = [
 name = "ah-proc-contain"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ci-skip-tracker",
  "libc",
  "nix 0.30.1",
@@ -11695,6 +11699,22 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "ignore"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
 ]
 
 [[package]]

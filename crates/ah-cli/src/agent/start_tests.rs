@@ -3529,7 +3529,7 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
     // A launch with nothing to keep is otherwise checked interactively, where
     // Codex shows its own login.
     let one_shot = case.expected != ExpectedCodexCaptureAuth::NothingToKeep;
-    let (cmd, wrapped) = prepare(parse(one_shot))
+    let (cmd, wrapped, _shield_secrets_file) = prepare(parse(one_shot))
         .await
         .unwrap_or_else(|error| panic!("{name}: captured launch prepares: {error:#}"));
 
@@ -3824,7 +3824,7 @@ async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
             };
             let agent =
                 local_agent_executor(software).unwrap_or_else(|| panic!("{case}: no executor"));
-            let (cmd, _wrapped) = match wrapper
+            let (cmd, _wrapped, _shield_secrets_file) = match wrapper
                 .args
                 .prepare_agent_command_with_optional_request_capture(
                     agent.as_ref(),
@@ -8201,6 +8201,7 @@ async fn test_mcp_config_tilde_expansion() {
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8349,6 +8350,7 @@ async fn test_mcp_config_absolute_path() {
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -11670,6 +11672,7 @@ fn vm_orch_test_args(
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
+        print_launch_secret_needs: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),

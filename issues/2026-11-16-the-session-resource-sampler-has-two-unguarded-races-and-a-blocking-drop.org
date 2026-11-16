@@ -1,0 +1,108 @@
+#+TITLE: The session resource sampler has two unguarded races and a blocking drop
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 45a1b0231a (agents); read from the source, not measured. All three are theoretical: none has been seen to happen.
+  :area: crates/ah-recorder/src/resource_sampler.rs (Sampling::below_root, ResourceSampler drop), crates/ah-hang-diag/src/progress/linux/tmpfs_writes.rs (TmpfsFileScan::files_of, writable_fd), crates/ah-tui/src/record.rs (execute_with_passthrough_api)
+  :END:
+
+* Observed
+
+  Edge cases in the OpenTelemetry M7 sampler, found by reading it. Each has
+  a small window and a bounded cost, but none is guarded.
+
+  1. *A reused descriptor number between =fdinfo= and =stat=.*
+     =TmpfsFileScan::files_of()=
+     (=crates/ah-hang-diag/src/progress/linux/tmpfs_writes.rs:380-427=)
+     reads =/proc/<pid>/fdinfo/N= (=writable_fd()=, line 246), decides from
+     its =mnt_id= that the descriptor is on tmpfs or ramfs, and only then
+     calls =std::fs::metadata("/proc/<pid>/fd/N")= (line 412), relying on
+     tmpfs answering =stat= from memory ("On tmpfs or ramfs, so the =stat= is
+     answered from memory"). If the process closes N and opens another file
+     on the same number between the two reads, the =stat= follows the magic
+     link to the new file, which may be on any file system, a FUSE mount
+     whose server does not answer included. The mount check is not repeated
+     after the =stat=. Costs: a regular file is a one-tick sighting under the
+     new file's =(dev, ino)= (a first sighting counts nothing and leaves the
+     table next tick, =TmpfsGrowth::update()=,
+     =crates/ah-recorder/src/resource_sampler.rs:557-571=); a =stat= that
+     blocks holds the sampler thread inside that sample. The per-process
+     50 ms deadline and =TMPFS_SAMPLE_BUDGET= are checked only between
+     descriptors (line 386), so they do not bound a =stat= already in
+     progress. =ResourceSampler::stop()= then gives up after =STOP_TIMEOUT=
+     (2 s, line 219) and leaves the thread to finish on its own
+     (=shut_down()=, lines 990-1007), so the recording ends on time, but the
+     thread, and the =/proc= reader it owns, outlive the session for as long
+     as the =stat= blocks. =tmpfs_regular_file()= (line 260) has the same
+     two-read shape.
+
+  2. *A recycled ancestor pid during the parent walk.*
+     =Sampling::below_root()= (=resource_sampler.rs:712-727=) follows
+     parent pids with =LinuxProcessReader::parent_of()=, which reads
+     =/proc/<pid>/stat= and returns its =ppid= without checking the
+     ancestor's start time (lines 1179-1181; =presence()= checks it for the
+     process itself, line 1173). If an ancestor exits and its pid is reused
+     by a process outside the tree between the tracked process's =presence()=
+     read and the walk, the walk continues up the stranger's chain, ends at
+     pid 1, and the process is classified =Departure::LeftAlive= (line 773)
+     although it is still below the root (for example re-parented to a child
+     subreaper inside the tree). =Accumulator::fold()= then adds its last
+     counts to =retired= for good and stops tracking it (line 652). Inferred,
+     not checked by a test: when a later listing reaches the process again it
+     is tracked afresh with its full cumulative counters, so the counts it
+     had at retirement are in the totals twice, and the reported CPU and I/O
+     overstate the session by that much.
+
+  3. *The passthrough recorder's early returns drop the sampler on a runtime
+     thread.* =execute_with_passthrough_api()= starts the sampler at
+     =crates/ah-tui/src/record.rs:9289= and stops it on the normal path off
+     the runtime's threads (=spawn_blocking(move || sampler.stop())=, line
+     9989). The two =?= returns in between, =spawn_passthrough_lifecycle_shutdown(...)?=
+     (line 9906) and =spawn_stand_down_listener(...)?= (line 9932), drop it
+     instead. =impl Drop for ResourceSampler= (=resource_sampler.rs:1010=)
+     calls =shut_down()=, which waits on =recv_timeout(STOP_TIMEOUT)=, so the
+     drop can block a tokio worker thread for up to 2 s inside an =async fn=.
+     The comment at line 9286 says the early-return drop is intended (so the
+     last window is emitted before the session span ends); the blocking is
+     the cost it does not mention.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "The session resource
+  sampler": "Interval and bounds. ... on a thread of the sampler's own —
+  never the PTY or event loop, so it cannot delay the agent, the recorder's
+  output or its shutdown", the per-tick tmpfs "Bounds", and at session end
+  the sampler stops "waiting at most 2 s for a sample in progress". "A
+  consistent snapshot" requires that no process's use is counted twice.
+  Case 3 blocks an event loop's thread; case 1 can leave a =stat= running
+  past every bound the spec lists; case 2 can count a process's use twice.
+  The spec states each property but not these races. Not specified.
+  Proposed:
+
+  1. re-read =fdinfo= after the =stat= and drop the sighting unless the
+     =mnt_id= (and the =pos= order) still matches, and run the reads on a
+     thread whose abandonment is accounted (the stop already does this for
+     the whole sampler);
+  2. walk ancestors by =(pid, starttime)= and treat a start-time change as
+     an unfollowable chain (=None=, counted as below, which the doc already
+     calls safe), or remember retired identities so a re-listed one is not
+     counted twice;
+  3. stop the sampler through =spawn_blocking= on every exit path (a guard
+     whose drop moves the sampler to a blocking thread), or document the
+     up-to-2 s block as accepted.
+
+* Evidence
+
+  Inferred from the source at the commit above; nothing was run and no
+  instance was observed. The early returns: =awk 'NR>9294 && NR<9988 &&
+  /\?;/' crates/ah-tui/src/record.rs= lists lines 9906 and 9932 (9938 is a
+  =?= on an =Option= inside a closure, not a return of the function).
+
+* Related
+
+  - =specs/OpenTelemetry-Observability-Export.md= § "The session resource
+    sampler"
+  - =milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org= M7
+  - =issues/2026-11-16-the-session-resource-sampler-runs-only-on-linux.org=

@@ -201,7 +201,7 @@ fn load_recording_from_path(path: &Path) -> ServerResult<LocalRecording> {
 
 /// Scrollback held while replaying a recording for the follower RPCs: the cap
 /// the live recorder uses (specs/ah-agent-record.md section 7.7).
-const RECORDING_RPC_SCROLLBACK: usize = 1_000_000;
+const RECORDING_RPC_SCROLLBACK: usize = ah_recorder::LIVE_SCROLLBACK_LINES;
 
 /// Path of `session_id`'s held `recording.ahr`, or `None` when this server
 /// does not hold one.
