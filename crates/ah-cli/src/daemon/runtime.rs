@@ -781,8 +781,19 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
         if let Some(parent) = fs_db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let fs_db_url = format!("sqlite:{}", fs_db_path.to_string_lossy());
-        let db = match ah_local_db::Database::open(&fs_db_url, &Default::default()).await {
+        let hub_database = match super::hub_database::HubDatabase::from_process_env(fs_db_path) {
+            Ok(hub_database) => hub_database,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Task-Resource-Management: the hub database selection is invalid; local \
+                     resource reconciler not started"
+                );
+                return;
+            }
+        };
+        let fs_db_url = hub_database.url();
+        let db = match hub_database.open().await {
             Ok(db) => db,
             Err(err) => {
                 warn!(
@@ -925,24 +936,6 @@ fn log_daemon_started(pid_file: &DaemonPidFile, isolated: bool) {
 fn opened_daemon_database() -> std::path::PathBuf {
     let database = ah_server::recorder::default_daemon_db_path();
     std::path::absolute(&database).unwrap_or(database)
-}
-
-/// The connection pool every daemon-side open of the daemon's own database
-/// uses.
-///
-/// The daemon opens its database about ten times, each open with its own
-/// pool, and the library default is ten connections per pool. Each connection
-/// holds a descriptor for the database and one for its WAL, so the default
-/// lets one file reach dozens of descriptors. The daemon's own work is not
-/// that parallel, so four connections per pool bound the total without
-/// starving a request, and the pool's own `connect_timeout` still bounds a
-/// request that waits for a connection. Sharing one pool across the opens is
-/// the further step; this bound applies to the opens as they are.
-fn daemon_database_pool() -> ah_local_db::PoolConfig {
-    ah_local_db::PoolConfig {
-        max_connections: 4,
-        ..Default::default()
-    }
 }
 
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
@@ -1176,15 +1169,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // configured salvage window, only the extra extension is lost.
                 {
                     let drain_interval = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
-                    let upgrade_db_path = ah_server::recorder::default_daemon_db_path()
-                        .to_string_lossy()
-                        .into_owned();
-                    match ah_local_db::Database::open(
-                        &format!("sqlite:{upgrade_db_path}"),
-                        &daemon_database_pool(),
+                    // An invalid selection stops the start (it would stop it
+                    // moments later at the hub database resolution anyway): the
+                    // hub never substitutes SQLite for a PostgreSQL selection.
+                    let upgrade_database = super::hub_database::HubDatabase::from_process_env(
+                        ah_server::recorder::default_daemon_db_path(),
                     )
-                    .await
-                    {
+                    .context("resolving the hub database for the hot-upgrade salvage extension")?;
+                    match upgrade_database.open().await {
                         Ok(db) => {
                             let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
                                 .unwrap_or_else(|_| "ah-local".to_string());
@@ -1483,6 +1475,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
         let lease_db_path = database_path.clone();
+        // One-Click-Cloud-Launchers (single-owner PostgreSQL): the hub's own
+        // database is the daemon's SQLite file unless the hub configuration
+        // explicitly selects PostgreSQL (`AH_HUB_POSTGRES_URL`). A selection
+        // that cannot be honoured stops the start: the hub never falls back to
+        // SQLite after being asked for PostgreSQL.
+        let hub_database =
+            super::hub_database::HubDatabase::from_process_env(daemon_db_path.clone())
+                .context("resolving the hub database")?;
+        if hub_database.is_single_owner_postgres() {
+            info!(
+                database = %hub_database.redacted_url(),
+                "hub state lives in PostgreSQL (single-owner mode)"
+            );
+        }
 
         // Account limits (AL1): import the accounts.toml usage snapshot into
         // the daemon database's limit store, in the background. Idempotent,
@@ -1491,12 +1497,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
         startup.step("marking stale persisted sessions interrupted");
         if let Some(live_runners) = startup_reconciliation.as_ref() {
-            let db_url = format!("sqlite:{database_path}");
-            let db = ah_local_db::Database::open(&db_url, &daemon_database_pool())
-                .await
-                .with_context(|| {
-                    format!("opening daemon DB for session reconciliation at {db_url}")
-                })?;
+            let db_url = hub_database.redacted_url();
+            let db = hub_database.open().await.with_context(|| {
+                format!("opening daemon DB for session reconciliation at {db_url}")
+            })?;
             let ended_at = Utc::now().to_rfc3339();
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
@@ -1697,6 +1701,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                  to requests that reach this server over plain HTTP from another host, in clear \
                  text; only for a network that protects the traffic itself"
             );
+        }
+        // Single-owner PostgreSQL mode: the REST server's own database is the
+        // selected PostgreSQL database, the owner principal replaces JWT
+        // tenancy (`DeploymentMode::SingleUser`), and the database is opened
+        // by `Database::open_single_owner_postgres`.
+        if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
+            server_config = server_config
+                .with_single_owner_postgres(url)
+                .map_err(anyhow::Error::msg)
+                .context("selecting single-owner PostgreSQL mode")?;
         }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
@@ -2072,12 +2086,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let cloud_launcher: Option<
             std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
         > = {
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let identity = crate::agent::cloud_vm_session_launcher::LeaseIdentity {
                         deployment_id: std::env::var("AH_DEPLOYMENT_ID")
@@ -2263,12 +2272,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // stack uses, so the salvage window (>= reattach_window) is honoured.
         {
             let presence = state.executor_presence.clone();
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
                         .unwrap_or_else(|_| "ah-local".to_string());
@@ -2312,12 +2316,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // spawn the slow checkpoint loop, decoupled from the heartbeat cadence,
         // so a heartbeat burst never produces a write.
         {
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let presence = state.executor_presence.clone();
                     let sink = std::sync::Arc::new(
@@ -2367,12 +2366,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // no-op. The shard coordinator (leaderless claim + DB-time renewal)
         // and the worker are leaderless: any replica may run them.
         {
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let pool = db.pool().clone();
                     let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
@@ -2442,12 +2436,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let presence = state.executor_presence.clone();
-                match ah_local_db::Database::open(
-                    &format!("sqlite:{lease_db_path}"),
-                    &daemon_database_pool(),
-                )
-                .await
-                {
+                match hub_database.open().await {
                     Ok(db) => {
                         // The cloned pool is an Arc-backed handle that keeps the
                         // file-backed connections alive after `db` drops — same
@@ -2518,12 +2507,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // whichever gateway owns its connection.
         {
             let presence = state.executor_presence.clone();
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let pool = db.pool().clone();
                     let gateway_node = crate::agent::access_point::gateway_node_id();
@@ -2586,7 +2570,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     "M7: predictive pre-warm disabled via AH_PREWARM_ENABLED; the warm pool loop is not started"
                 );
             } else {
-                let prewarm_db_path = lease_db_path.clone();
+                let prewarm_database = hub_database.clone();
                 let server_url = format!("http://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
@@ -2618,12 +2602,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             return;
                         }
                     };
-                    let db = match ah_local_db::Database::open(
-                        &format!("sqlite:{prewarm_db_path}"),
-                        &daemon_database_pool(),
-                    )
-                    .await
-                    {
+                    let db = match prewarm_database.open().await {
                         Ok(db) => db,
                         Err(err) => {
                             tracing::warn!(
@@ -2681,12 +2660,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // their pollers in this runtime. Any replica may run it (the import is
         // conditional on `operation_id == action_id`).
         if let Some(controller) = safety_controller.clone() {
-            match ah_local_db::Database::open(
-                &format!("sqlite:{lease_db_path}"),
-                &daemon_database_pool(),
-            )
-            .await
-            {
+            match hub_database.open().await {
                 Ok(db) => {
                     let pool = db.pool().clone();
                     let interval_secs = std::env::var("AH_SAFETY_IMPORT_INTERVAL_SECS")

@@ -898,7 +898,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
-        let rows = GatewayRows::for_connection(conn);
+        let rows = GatewayRows::for_connection(conn).await?;
         Ok(Self::query_active_for_team_on(
             conn,
             rows,
@@ -992,7 +992,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         team_id: Option<&str>,
         now_unix: i64,
     ) -> GatewayResult<Vec<ExecutorGateway>> {
-        let rows = GatewayRows::for_connection(conn);
+        let rows = GatewayRows::for_connection(conn).await?;
         Self::query_active_for_team_on(conn, rows, cell_id, org_id, team_id, now_unix, None, false)
             .await
     }
@@ -1137,13 +1137,29 @@ enum GatewayRows {
 }
 
 impl GatewayRows {
-    /// The resolver on PostgreSQL, the relation on SQLite.
-    fn for_connection(conn: &mut sqlx::AnyConnection) -> Self {
-        if conn_is_postgres(conn) {
+    /// The resolver where the database has one, the relation otherwise.
+    ///
+    /// The SECURITY DEFINER resolver exists only in a database prepared for the
+    /// hosted multi-tenant plane (`ah-migrate` with the platform names). A
+    /// PostgreSQL database without it is the single-owner hub's
+    /// (`Database::open_single_owner_postgres` refuses a hosted one), where the
+    /// connection's role owns `executor_gateways` and reads it directly, as on
+    /// SQLite. The probe asks the database rather than the deployment mode so
+    /// the answer can never disagree with what is installed.
+    async fn for_connection(conn: &mut sqlx::AnyConnection) -> GatewayResult<Self> {
+        if !conn_is_postgres(conn) {
+            return Ok(Self::Relation);
+        }
+        let resolver = format!("{HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION}()");
+        let installed: bool = sqlx::query_scalar("SELECT to_regprocedure($1) IS NOT NULL")
+            .bind(resolver)
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(if installed {
             Self::PresenceResolver
         } else {
             Self::Relation
-        }
+        })
     }
 
     /// The FROM item the selection reads, before its `g` alias.

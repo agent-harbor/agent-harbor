@@ -492,6 +492,17 @@ pub struct ServerConfig {
     /// Path to SQLite database
     pub database_path: String,
 
+    /// The hub's own database is a PostgreSQL database served in the
+    /// explicitly selected **single-owner PostgreSQL** mode
+    /// (`specs/One-Click-Cloud-Launchers.md` § Database Profile Selection):
+    /// `database_path` is then a PostgreSQL URL, opened through
+    /// `ah_local_db::Database::open_single_owner_postgres`, and
+    /// [`Self::deployment_mode`] is [`DeploymentMode::SingleUser`] (one owner
+    /// principal, no JWT tenancy). Set only by
+    /// [`Self::with_single_owner_postgres`]; never inferred from a URL, so a
+    /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
+    pub single_owner_postgres: bool,
+
     /// Enable CORS headers for development
     pub enable_cors: bool,
 
@@ -1379,6 +1390,56 @@ impl Default for ExecutionConfig {
     }
 }
 
+impl ServerConfig {
+    /// Select the single-owner PostgreSQL deployment mode on `url`.
+    ///
+    /// This is the only way into the mode. It sets the database to `url`, the
+    /// deployment mode to [`DeploymentMode::SingleUser`] (the owner principal:
+    /// no JWT tenancy, every request scoped to the default tenant) and marks the
+    /// database to be opened by `Database::open_single_owner_postgres`. A URL
+    /// that is not a PostgreSQL URL is refused here, so a typo cannot turn the
+    /// mode into an SQLite hub that silently stores nothing in PostgreSQL.
+    pub fn with_single_owner_postgres(mut self, url: &str) -> Result<Self, String> {
+        let url = url.trim();
+        if !is_postgres(url) {
+            return Err(format!(
+                "single-owner PostgreSQL mode needs a postgres:// or postgresql:// URL, got `{}`",
+                redact_url_credentials(url)
+            ));
+        }
+        self.database_path = url.to_string();
+        self.deployment_mode = DeploymentMode::SingleUser;
+        self.single_owner_postgres = true;
+        Ok(self)
+    }
+}
+
+/// `url` with any password removed, for error messages and logs.
+pub fn redact_url_credentials(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    // The authority ends at the first `/`, `?` or `#`; an `@` after that
+    // belongs to the path or query, not to userinfo.
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |offset| authority_start + offset);
+    let authority = &url[authority_start..authority_end];
+    match authority.rfind('@') {
+        Some(at) => match authority[..at].split_once(':') {
+            Some((user, _password)) => format!(
+                "{}{}:***{}",
+                &url[..authority_start],
+                user,
+                &url[authority_start + at..]
+            ),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         let database_path = ":memory:".to_string();
@@ -1389,6 +1450,7 @@ impl Default for ServerConfig {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
             session_listener_addr: None,
             database_path,
+            single_owner_postgres: false,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,
@@ -3402,6 +3464,65 @@ mod toml_tests {
 
         // Should be MultiTenant despite SQLite default
         assert_eq!(merged.deployment_mode, DeploymentMode::MultiTenant);
+    }
+
+    /// Single-owner PostgreSQL mode is selected only by
+    /// `ServerConfig::with_single_owner_postgres`: a PostgreSQL URL alone keeps
+    /// its multi-tenant meaning, and the explicit selection gets the owner
+    /// principal (single-user semantics) and refuses a non-PostgreSQL URL.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn single_owner_postgres_is_selected_explicitly_never_from_a_url() {
+        let url = "postgresql://hub@127.0.0.1:5432/hub";
+        // The inference is unchanged.
+        assert_eq!(
+            DeploymentMode::from_database_url(url),
+            DeploymentMode::MultiTenant
+        );
+        let by_url = ServerConfig {
+            database_path: url.to_string(),
+            ..ServerConfig::default()
+        };
+        assert!(
+            !by_url.single_owner_postgres,
+            "a URL in database_path never selects the mode"
+        );
+
+        let selected = ServerConfig::default().with_single_owner_postgres(url).expect("selected");
+        assert!(selected.single_owner_postgres);
+        assert_eq!(selected.database_path, url);
+        assert_eq!(selected.deployment_mode, DeploymentMode::SingleUser);
+        assert!(!selected.deployment_mode.requires_jwt());
+
+        let refused = ServerConfig::default()
+            .with_single_owner_postgres("mysql://u:hunter2@h/db")
+            .expect_err("not a PostgreSQL URL");
+        assert!(
+            !refused.contains("hunter2"),
+            "no password in the refusal: {refused}"
+        );
+        assert!(ServerConfig::default().with_single_owner_postgres("sqlite:/x.db").is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn redact_url_credentials_masks_only_the_password() {
+        assert_eq!(
+            redact_url_credentials("postgres://u:pw@h:5/db"),
+            "postgres://u:***@h:5/db"
+        );
+        assert_eq!(
+            redact_url_credentials("postgres://u@h/db"),
+            "postgres://u@h/db"
+        );
+        assert_eq!(
+            redact_url_credentials("postgres://u:pw@h/db?user=a@b"),
+            "postgres://u:***@h/db?user=a@b"
+        );
+        assert_eq!(
+            redact_url_credentials("postgresql:///ah?host=/run/postgresql&user=ah"),
+            "postgresql:///ah?host=/run/postgresql&user=ah"
+        );
     }
 
     #[test]

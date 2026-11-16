@@ -704,6 +704,7 @@ shell-words = "1.1"
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
+  "postgres",
   "any",
 ] }
 syn = { workspace = true }
