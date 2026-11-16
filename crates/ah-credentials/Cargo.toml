@@ -130,6 +130,12 @@ zeroize = { version = "1.6", features = ["zeroize_derive"] }
 ah-cred-test-server = { path = "../ah-cred-test-server" }
 # The crate's own integration tests use the in-memory test support.
 ah-credentials = { path = ".", features = ["test-support"] }
+# `tests/account_standing_record.rs` (ASC-T-5): the standing record carried
+# between two real devices of one vault by the real sync client, through an
+# in-process `axum` hub (the only fake: the hub's transport).
+ah-vault = { workspace = true }
+ah-vault-sync-client = { workspace = true }
+axum = { version = "0.7", features = ["tokio", "macros"] }
 config-core = { path = "../config-core" }
 # The replay reader's unit tests (`src/replay.rs`) build without `test-support`.
 flate2 = { workspace = true }

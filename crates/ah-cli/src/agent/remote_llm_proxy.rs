@@ -100,6 +100,9 @@ pub struct RemoteLlmProxyLaunch {
     /// keeps the conversation on the account that holds its prompt cache
     /// (RAR-AREQ6, decision Q119).
     continues_native_session: Option<String>,
+    /// The Manager's feed stage for this launch (`ah agent start
+    /// --manager-feed`), sent as `manager_feed`.
+    manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
     /// The account the proxy bound the capture session this launch opened
     /// to, with why (`selection_reason`).
     selected: Option<(String, Option<String>)>,
@@ -135,6 +138,15 @@ impl RemoteLlmProxyLaunch {
     /// ([`continued_native_session`]).
     pub fn with_continued_native_session(mut self, conversation: Option<String>) -> Self {
         self.continues_native_session = conversation;
+        self
+    }
+
+    /// Name the Manager feed stage the session's proxy runs (FM-AREQ36).
+    pub fn with_manager_feed(
+        mut self,
+        spec: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+    ) -> Self {
+        self.manager_feed = spec;
         self
     }
 
@@ -712,6 +724,7 @@ pub fn resolve_for_launch(
         llm_policy: None,
         associated_account: None,
         continues_native_session: None,
+        manager_feed: None,
         selected: None,
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
@@ -773,6 +786,22 @@ pub async fn open_capture_session(
             .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4())),
         account,
     );
+    // FM-AREQ36: a launch that joins its recorder's capture session needs the
+    // Manager's feed stage in that session's request; one opened without it
+    // would run the baseline with no stage.
+    let unfed_join = match (launch.manager_feed.as_ref(), joined_capture_session()) {
+        (Some(spec), Some(joined)) => {
+            joined.url == launch.proxy.url.origin()
+                && !joined_session_carries_manager_feed(&joined, spec)
+        }
+        _ => false,
+    };
+    if unfed_join {
+        anyhow::bail!(
+            "--manager-feed: the capture session this launch joins was opened without the \
+             Manager's feed stage, and a baseline without its stage would make model turns"
+        );
+    }
     if launch.opened.is_some()
         || joined_capture_session().is_some_and(|joined| joined.url == launch.proxy.url.origin())
     {
@@ -787,8 +816,9 @@ pub async fn open_capture_session(
     // refuses it as an unknown field, and opened nothing. The continuation
     // is then opened without it, on whatever account that proxy selects:
     // the launch loses the conversation's prompt cache, not its start.
-    if params.continues_native_session.is_some()
-        && prepared.as_ref().is_err_and(refused_as_invalid_request)
+    if prepared
+        .as_ref()
+        .is_err_and(|error| retries_without_continuation(&params, error))
     {
         tracing::warn!(
             component = "ah-cli",
@@ -1463,6 +1493,7 @@ fn capture_params(
 ) -> CaptureSessionParams {
     CaptureSessionParams {
         continues_native_session: launch.continues_native_session.clone(),
+        manager_feed: launch.manager_feed.clone(),
         ..session_params(
             agent,
             session_id,
@@ -1497,6 +1528,38 @@ fn refused_as_invalid_request(error: &crate::llm_proxy_client::RemoteProxyClient
     )
 }
 
+/// Whether the capture session a recorder opened (and this launch joins) was
+/// opened with exactly the Manager feed spec `spec`.
+fn joined_session_carries_manager_feed(
+    joined: &RecordedLlmProxy,
+    spec: &ah_domain_types::manager_feed::ManagerFeedSpec,
+) -> bool {
+    joined
+        .capture_request
+        .as_ref()
+        .and_then(|request| request.get("manager_feed"))
+        .and_then(|feed| {
+            serde_json::from_value::<ah_domain_types::manager_feed::ManagerFeedSpec>(feed.clone())
+                .ok()
+        })
+        .is_some_and(|carried| &carried == spec)
+}
+
+/// Whether the capture-session request is sent once more without the
+/// conversation it continues, after the proxy refused it as invalid
+/// (decision Q119). Never for a launch that carries the Manager's feed spec:
+/// a fork opened on another account than its baseline's loses the cache the
+/// stage keeps, and a proxy that does not take the spec must fail the launch,
+/// not run a baseline that makes model turns.
+fn retries_without_continuation(
+    params: &CaptureSessionParams,
+    error: &crate::llm_proxy_client::RemoteProxyClientError,
+) -> bool {
+    params.continues_native_session.is_some()
+        && params.manager_feed.is_none()
+        && refused_as_invalid_request(error)
+}
+
 /// The proxy's refusal code for a capture-session request it cannot read
 /// (`llm_api_proxy::remote::CaptureSessionError::InvalidRequest`).
 const INVALID_CAPTURE_SESSION_REQUEST_CODE: &str = "remote_proxy_invalid_capture_session_request";
@@ -1527,6 +1590,7 @@ fn session_params(
         llm_policy: llm_policy.filter(|policy| policy.restricts()).cloned(),
         // Set by [`capture_params`] from the launch's arguments.
         continues_native_session: None,
+        manager_feed: None,
     }
 }
 
@@ -1537,6 +1601,17 @@ fn joined_capture_session() -> Option<RecordedLlmProxy> {
         .ok()
         .as_deref()
         .and_then(RecordedLlmProxy::parse)
+}
+
+/// What a recorded launch's capture session carries about the conversation the
+/// launch belongs to.
+#[derive(Debug, Default)]
+pub struct RecordedContinuation {
+    /// The agent conversation the passthrough arguments continue
+    /// ([`continued_native_session`]; decision Q119).
+    pub continues_native_session: Option<String>,
+    /// The Manager's feed stage for the launch (FM-AREQ36).
+    pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
 }
 
 /// For a recorded launch: when remote mode applies, open the capture session
@@ -1552,7 +1627,7 @@ pub async fn prepare_recorded_launch(
     guest: Option<&guest::GuestNetwork>,
     session_id: &str,
     account: Option<&str>,
-    continues_native_session: Option<String>,
+    continuation: RecordedContinuation,
 ) -> anyhow::Result<Option<RecordedRemoteLaunch>> {
     // The launch the recorder runs makes the same decisions and prints the
     // Q31 lines, so they are not printed here. The recorded launchers are
@@ -1578,7 +1653,10 @@ pub async fn prepare_recorded_launch(
     // joins, so the joined session is bound to that conversation's account.
     let launch = launch
         .with_session_context(llm_policy, None)
-        .with_continued_native_session(continues_native_session);
+        .with_continued_native_session(continuation.continues_native_session)
+        // FM-AREQ36: the inner launch joins this session, so the Manager's
+        // feed stage is named here or nowhere.
+        .with_manager_feed(continuation.manager_feed);
     let Some(launch) = open_capture_session(launch, Some(session_id), account, false).await? else {
         return Ok(None);
     };
@@ -4378,5 +4456,79 @@ mod tests {
             );
             assert!(shim_login(AgentSoftware::Goose, None, Some(&home), None).is_none());
         }
+    }
+
+    /// The Manager feed spec rides the capture-session request, and the Q119
+    /// retry without the conversation is never taken for a launch that carries
+    /// it: a fork on another account than its baseline's would lose the cache
+    /// the feed stage exists to keep, and a proxy that refuses the spec fails
+    /// the launch.
+    #[test]
+    fn a_manager_feed_is_sent_and_never_retried_away() {
+        let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(
+            r#"{"role":"fork","baseline_conversation":"4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11","state_dir":"/var/lib/ah/feed/c"}"#,
+        )
+        .expect("spec");
+        let params = CaptureSessionParams {
+            manager_feed: Some(spec.clone()),
+            continues_native_session: Some("4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11".into()),
+            ..session_params(AgentSoftware::Claude, "s", None, None, None)
+        };
+        let body = serde_json::to_value(&params).expect("json");
+        assert_eq!(body["manager_feed"]["role"], "fork");
+        assert!(
+            serde_json::to_value(session_params(AgentSoftware::Claude, "s", None, None, None))
+                .expect("json")
+                .get("manager_feed")
+                .is_none()
+        );
+        let refused = crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused {
+            status: 400,
+            code: INVALID_CAPTURE_SESSION_REQUEST_CODE.to_string(),
+            message: None,
+        };
+        assert!(!retries_without_continuation(&params, &refused));
+        let plain = CaptureSessionParams {
+            manager_feed: None,
+            ..params
+        };
+        assert!(retries_without_continuation(&plain, &refused));
+    }
+
+    /// A launch that joins a capture session its recorder opened must find the
+    /// Manager's feed spec in that session's request: a session opened
+    /// without it would run the baseline with no stage.
+    #[test]
+    fn a_joined_capture_session_must_carry_the_manager_feed() {
+        let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(
+            r#"{"role":"baseline","baseline_conversation":"4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11","state_dir":"/var/lib/ah/feed/c"}"#,
+        )
+        .expect("spec");
+        let other = ah_domain_types::manager_feed::ManagerFeedSpec {
+            role: ah_domain_types::manager_feed::ManagerFeedRole::Fork,
+            ..spec.clone()
+        };
+        let joined = |request: Option<serde_json::Value>| RecordedLlmProxy {
+            url: "https://proxy.example".into(),
+            capture_session_id: "cs_1".into(),
+            placeholder: None,
+            capture_request: request,
+        };
+        let with = |feed: &ah_domain_types::manager_feed::ManagerFeedSpec| {
+            Some(serde_json::json!({ "agent": "claude", "manager_feed": feed }))
+        };
+        assert!(joined_session_carries_manager_feed(
+            &joined(with(&spec)),
+            &spec
+        ));
+        assert!(!joined_session_carries_manager_feed(
+            &joined(with(&other)),
+            &spec
+        ));
+        assert!(!joined_session_carries_manager_feed(
+            &joined(Some(serde_json::json!({ "agent": "claude" }))),
+            &spec
+        ));
+        assert!(!joined_session_carries_manager_feed(&joined(None), &spec));
     }
 }

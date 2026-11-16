@@ -495,6 +495,11 @@ pub fn project(
         };
 
         let account = &mut registry.accounts[index];
+        // The account's standing record is shared through its entry
+        // (`specs/Account-Onboarding.md` § Synchronised): the registry takes
+        // the merge of its own record and the vault's, metadata entry or
+        // not, so a record set on any device is read here.
+        crate::standing::apply_vault_standing(account, payload.account.standing.as_ref());
         let metadata_only = account.is_metadata_entry();
         let meta = payload.entry.as_ref();
         account.vault = Some(AccountVaultView {

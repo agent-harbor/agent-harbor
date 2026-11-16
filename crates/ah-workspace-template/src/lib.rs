@@ -54,9 +54,12 @@ use ah_extensions::schema::{
     WorkspaceTemplateSpec,
 };
 use anyhow::{Context as _, Result, bail};
+use cap_std::fs::Dir;
 use config_core::provenance::{Provenance, Scope};
 use config_core::workspace_file::WORKSPACE_FILE_PATH;
 use serde::Serialize;
+
+pub use confined::Anchor;
 
 /// The Extension category of a practice (`specs/Enabled-Practices.md`).
 const PRACTICE_CATEGORY: &str = "practice";
@@ -688,16 +691,20 @@ pub fn plan_workspace_template(
     // Read the current state of the workspace.
     let root = std::path::absolute(root)
         .with_context(|| format!("cannot resolve the workspace path {}", root.display()))?;
-    let root_exists = root.exists();
-    if root_exists && !root.is_dir() {
-        bail!("{} exists and is not a directory", root.display());
+    // The root is opened once; every probe and read below goes through this
+    // handle ("Write confinement"), so a symlink swapped in after a check cannot
+    // make the plan look at, or echo, a file from outside the workspace. A root
+    // that does not exist plans as an empty workspace.
+    let handle = confined::open_root(&root)?;
+    let root_exists = handle.is_some();
+    if let Some(handle) = &handle {
+        check_managed_paths(handle)?;
     }
-    check_managed_paths(&root)?;
+    #[cfg(test)]
+    confined::test_hooks::fire(confined::test_hooks::Point::PlanRead);
     let config_path = root.join(WORKSPACE_FILE_PATH);
-    // Read through a directory handle, so a symlink swapped in after the check
-    // above cannot make the plan echo a file from outside the workspace.
-    let base_text = match confined::open_root(&root)? {
-        Some(handle) => confined::read_to_string(&handle, WORKSPACE_FILE_PATH)?,
+    let base_text = match &handle {
+        Some(handle) => confined::read_to_string(handle, WORKSPACE_FILE_PATH)?,
         None => None,
     }
     .unwrap_or_default();
@@ -962,10 +969,15 @@ pub fn plan_workspace_template(
     let changes = diff_assignments(&base_table, &assignments);
 
     // Directories and starter READMEs.
-    let directories = plan_directories(&root, &resolved)?;
+    let directories = plan_directories(handle.as_ref(), &resolved)?;
 
     // `.ah-workspace`.
-    let marker = plan_marker(&root, request.name.as_deref())?;
+    let marker = match &handle {
+        Some(handle) => plan_marker_in(handle, request.name.as_deref())?,
+        None => MarkerPlan::Create {
+            name: request.name.clone(),
+        },
+    };
 
     Ok(WorkspaceTemplatePlan {
         root,
@@ -1129,34 +1141,31 @@ fn plan_connectors(
 
 /// Refuse `rel` when an existing component of it is a symlink leaving `root`,
 /// or a non-directory where a directory is needed.
-fn check_directory_path(root: &Path, rel: &str) -> Result<()> {
-    let mut current = root.to_path_buf();
+///
+/// Every look is through the held `root` handle (`confined`), so it resolves
+/// exactly as the write that follows will: a link leaving the workspace is
+/// refused by the operating system at this look as well.
+fn check_directory_path(root: &Dir, rel: &str) -> Result<()> {
+    let mut current = String::new();
     for component in rel.split('/') {
-        current.push(component);
-        match current.symlink_metadata() {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                let target = current
-                    .canonicalize()
-                    .with_context(|| format!("{} is a broken symlink", current.display()))?;
-                let canonical_root = root.canonicalize()?;
-                if !target.starts_with(&canonical_root) {
-                    bail!(
-                        "{} is a symlink that leaves the workspace; refusing to write through it",
-                        current.display()
-                    );
-                }
-                if !target.is_dir() {
-                    bail!("{} exists and is not a directory", current.display());
-                }
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(component);
+        let Some(metadata) = confined::symlink_metadata(root, &current)? else {
+            break;
+        };
+        if metadata.file_type().is_symlink() {
+            // The confined look refuses a link leaving the workspace; a link
+            // that resolves to nothing dangles.
+            let Some(target) = confined::metadata(root, &current)? else {
+                bail!("{current} is a broken symlink");
+            };
+            if !target.is_dir() {
+                bail!("{current} exists and is not a directory");
             }
-            Ok(metadata) if !metadata.is_dir() => {
-                bail!("{} exists and is not a directory", current.display());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot inspect {}", current.display()));
-            }
+        } else if !metadata.is_dir() {
+            bail!("{current} exists and is not a directory");
         }
     }
     Ok(())
@@ -1166,30 +1175,22 @@ fn check_directory_path(root: &Path, rel: &str) -> Result<()> {
 /// `root` or dangles. A symlink that stays inside the workspace is accepted,
 /// exactly as [`check_directory_path`] accepts one for a directory; a symlink
 /// to a directory where a file is needed is refused.
-fn check_file_path(root: &Path, rel: &str) -> Result<()> {
-    let path = root.join(rel);
-    match path.symlink_metadata() {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            let target = path
-                .canonicalize()
-                .with_context(|| format!("{} is a broken symlink", path.display()))?;
-            if !target.starts_with(root.canonicalize()?) {
-                bail!(
-                    "{} is a symlink that leaves the workspace; refusing to write through it",
-                    path.display()
-                );
-            }
-            if target.is_dir() {
-                bail!("{} exists and is a directory, not a file", path.display());
-            }
-            Ok(())
+fn check_file_path(root: &Dir, rel: &str) -> Result<()> {
+    let Some(metadata) = confined::symlink_metadata(root, rel)? else {
+        return Ok(());
+    };
+    if metadata.file_type().is_symlink() {
+        let Some(target) = confined::metadata(root, rel)? else {
+            bail!("{rel} is a broken symlink");
+        };
+        if target.is_dir() {
+            bail!("{rel} exists and is a directory, not a file");
         }
-        Ok(metadata) if metadata.is_dir() => {
-            bail!("{} exists and is a directory, not a file", path.display())
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+        Ok(())
+    } else if metadata.is_dir() {
+        bail!("{rel} exists and is a directory, not a file")
+    } else {
+        Ok(())
     }
 }
 
@@ -1197,26 +1198,48 @@ fn check_file_path(root: &Path, rel: &str) -> Result<()> {
 /// `.agents` directory, `.agents/workspace.toml` and `.ah-workspace`. Pure
 /// validation; it runs before anything is read through, or written to, them,
 /// at plan time and again at apply time.
-fn check_managed_paths(root: &Path) -> Result<()> {
+fn check_managed_paths(root: &Dir) -> Result<()> {
     check_directory_path(root, ".agents")?;
     check_file_path(root, WORKSPACE_FILE_PATH)?;
     check_file_path(root, workspace::WORKSPACE_MARKER)
 }
 
-fn plan_directories(root: &Path, spec: &WorkspaceTemplateSpec) -> Result<Vec<DirectoryPlan>> {
+/// Plan every template directory and starter README. `root` is `None` when the
+/// workspace root does not exist yet, in which case nothing below it does.
+fn plan_directories(
+    root: Option<&Dir>,
+    spec: &WorkspaceTemplateSpec,
+) -> Result<Vec<DirectoryPlan>> {
     spec.directories
         .iter()
         .map(|directory| {
-            check_directory_path(root, &directory.path)?;
-            let dir = root.join(&directory.path);
+            let (exists, readme_exists) = match root {
+                None => (false, false),
+                Some(root) => {
+                    check_directory_path(root, &directory.path)?;
+                    #[cfg(test)]
+                    confined::test_hooks::fire(confined::test_hooks::Point::DirectoryProbe);
+                    let exists = confined::metadata(root, &directory.path)?
+                        .is_some_and(|meta| meta.is_dir());
+                    // A dangling README link counts as present (it is not ours
+                    // to replace), as the path-based probe did.
+                    let readme_exists = directory.readme.is_some()
+                        && confined::symlink_metadata(
+                            root,
+                            &format!("{}/README.md", directory.path),
+                        )?
+                        .is_some();
+                    (exists, readme_exists)
+                }
+            };
             let readme = match &directory.readme {
                 None => ReadmeAction::None,
-                Some(_) if dir.join("README.md").symlink_metadata().is_ok() => ReadmeAction::Keep,
+                Some(_) if readme_exists => ReadmeAction::Keep,
                 Some(_) => ReadmeAction::Create,
             };
             Ok(DirectoryPlan {
                 path: directory.path.clone(),
-                directory: if dir.is_dir() {
+                directory: if exists {
                     DirectoryState::Exists
                 } else {
                     DirectoryState::Create
@@ -1229,27 +1252,55 @@ fn plan_directories(root: &Path, spec: &WorkspaceTemplateSpec) -> Result<Vec<Dir
 }
 
 /// What happens to `.ah-workspace` at `root`: it is created when absent, and an
-/// existing one (identity included) is kept untouched.
+/// existing one (identity included) is kept untouched. The root is opened once
+/// and the marker is read through that handle.
 pub fn plan_marker(root: &Path, name: Option<&str>) -> Result<MarkerPlan> {
-    let marker = root.join(workspace::WORKSPACE_MARKER);
-    if marker.symlink_metadata().is_err() {
+    match confined::open_root(root)? {
+        Some(handle) => plan_marker_in(&handle, name),
+        None => Ok(MarkerPlan::Create {
+            name: name.map(str::to_string),
+        }),
+    }
+}
+
+/// [`plan_marker`] through an already-open workspace root handle.
+///
+/// The marker is read the way every other command reads it (a file, or a
+/// directory holding `config.toml`; the same parser) and one that does not parse
+/// is refused: leaving it alone is safe, but reporting an identity we could not
+/// read would not be.
+fn plan_marker_in(root: &Dir, name: Option<&str>) -> Result<MarkerPlan> {
+    let marker = workspace::WORKSPACE_MARKER;
+    if confined::symlink_metadata(root, marker)?.is_none() {
         return Ok(MarkerPlan::Create {
             name: name.map(str::to_string),
         });
     }
-    // Read it the way every other command does, and refuse one that does not
-    // parse: leaving it alone is safe, but reporting an identity we could not
-    // read would not be.
-    let detected = workspace::detect_workspace(root)
-        .filter(|detected| detected.root.canonicalize().ok() == root.canonicalize().ok())
-        .with_context(|| format!("{} is not readable as a workspace marker", marker.display()))?;
-    if let Some(error) = &detected.config_error {
-        bail!(".ah-workspace is invalid; fix it first: {error}");
-    }
-    let config: Option<&WorkspaceConfig> = detected.config.as_ref();
+    #[cfg(test)]
+    confined::test_hooks::fire(confined::test_hooks::Point::MarkerRead);
+    // `metadata` follows a link that stays inside the workspace and refuses one
+    // that leaves it, at the moment of use.
+    let target = confined::metadata(root, marker)?
+        .with_context(|| format!("{marker} is a broken symlink"))?;
+    let (text, label) = if target.is_dir() {
+        // A marker directory without `config.toml` declares a root and nothing
+        // else.
+        let inner = format!("{marker}/config.toml");
+        (
+            confined::read_to_string(root, &inner)?.unwrap_or_default(),
+            inner,
+        )
+    } else {
+        let text = confined::read_to_string(root, marker)?
+            .with_context(|| format!("{marker} is not readable as a workspace marker"))?;
+        (text, marker.to_string())
+    };
+    let config: WorkspaceConfig = workspace::parse_workspace_config(&text).map_err(|error| {
+        anyhow::anyhow!("{marker} is invalid; fix it first: {label} is invalid: {error}")
+    })?;
     Ok(MarkerPlan::Keep {
-        id: config.and_then(|c| c.id.as_ref()).map(|id| id.to_string()),
-        name: config.and_then(|c| c.name.clone()),
+        id: config.id.as_ref().map(|id| id.to_string()),
+        name: config.name.clone(),
     })
 }
 
@@ -1483,28 +1534,34 @@ pub struct ApplyReport {
 /// layer, a concurrent conflict) changes nothing; `.ah-workspace` is written
 /// last.
 ///
-/// Every write is descriptor-relative (`specs/Workspace-Templates.md` "Write
-/// confinement"): the workspace root is opened once and each managed path is
+/// Every access is descriptor-relative (`specs/Workspace-Templates.md` "Write
+/// confinement"): the workspace root is opened once (`anchor` says whether a
+/// missing root is created; the server's hosted-checkout apply passes
+/// [`Anchor::MustExist`]) and each managed path is
 /// resolved from that handle by [`confined`], which refuses a symlink leaving
 /// the workspace at the moment it opens the path. The path checks that run first
 /// are only there to refuse a whole plan before its first write and to give the
 /// reviewed error text; they are not what keeps a write inside the workspace,
 /// so a symlink swapped in after them cannot redirect it.
-pub fn apply_plan(plan: &WorkspaceTemplatePlan, pins: &Provenance) -> Result<ApplyReport> {
+pub fn apply_plan(
+    plan: &WorkspaceTemplatePlan,
+    pins: &Provenance,
+    anchor: Anchor,
+) -> Result<ApplyReport> {
     let mut report = ApplyReport::default();
+    // The anchor: the root is the only thing created by path (and only when the
+    // caller allows it), then opened once; everything else is relative to the
+    // handle.
+    let root = confined::anchor_root(&plan.root, anchor)?;
     // Validate everything before the first write (planning may have been a
     // while ago: a `--dry-run` reviewed, then run).
-    check_managed_paths(&plan.root)?;
+    check_managed_paths(&root)?;
     for directory in &plan.directories {
-        check_directory_path(&plan.root, &directory.path)?;
+        check_directory_path(&root, &directory.path)?;
     }
-    std::fs::create_dir_all(&plan.root)
-        .with_context(|| format!("cannot create {}", plan.root.display()))?;
-    let root = confined::open_root(&plan.root)?
-        .with_context(|| format!("{} does not exist", plan.root.display()))?;
 
     #[cfg(test)]
-    confined::test_hooks::fire_before_writes();
+    confined::test_hooks::fire(confined::test_hooks::Point::Writes);
 
     let patch = |base: &str| -> Result<String> {
         for assignment in &plan.assignments {
@@ -1551,19 +1608,22 @@ pub fn apply_plan(plan: &WorkspaceTemplatePlan, pins: &Provenance) -> Result<App
 ///
 /// The plan is fully validated before the first byte is written, so a refused
 /// `--set`, an unknown template, a pinned key, a symlinked managed path or an
-/// invalid merged organization leaves the disk as it was. A dry run returns the
+/// invalid merged organization leaves the disk as it was. `anchor` says whether
+/// a missing workspace root may be created (the CLI) or must already exist (the
+/// server). A dry run returns the
 /// same plan the real run would act on and no report.
 pub fn plan_and_apply(
     context: &PlanContext<'_>,
     root: &Path,
     request: &TemplateRequest,
     dry_run: bool,
+    anchor: Anchor,
 ) -> Result<(WorkspaceTemplatePlan, Option<ApplyReport>)> {
     let plan = plan_workspace_template(context, root, request)?;
     let report = if dry_run {
         None
     } else {
-        Some(apply_plan(&plan, context.pins)?)
+        Some(apply_plan(&plan, context.pins, anchor)?)
     };
     Ok((plan, report))
 }
@@ -1576,8 +1636,11 @@ pub fn plan_and_apply(
 /// `.ah-workspace`, so a link cannot make a checkout claim another workspace's
 /// identity. A marker that does not parse is an error rather than "no identity".
 pub fn read_marker_identity(root: &Path) -> Result<Option<String>> {
-    check_file_path(root, workspace::WORKSPACE_MARKER)?;
-    Ok(match plan_marker(root, None)? {
+    let Some(handle) = confined::open_root(root)? else {
+        return Ok(None);
+    };
+    check_file_path(&handle, workspace::WORKSPACE_MARKER)?;
+    Ok(match plan_marker_in(&handle, None)? {
         MarkerPlan::Create { .. } => None,
         MarkerPlan::Keep { id, .. } => id,
     })
@@ -1601,13 +1664,11 @@ impl CredentialProbe for UnavailableCredentialProbe {
 /// and the workspace still has none. Returns whether a file was written. A
 /// marker that appeared since planning is not ours to replace, so an existing
 /// one is never overwritten, whatever the plan said.
-pub fn write_marker(root: &Path, plan: &MarkerPlan) -> Result<bool> {
+pub fn write_marker(root: &Path, plan: &MarkerPlan, anchor: Anchor) -> Result<bool> {
     if matches!(plan, MarkerPlan::Keep { .. }) {
         return Ok(false);
     }
-    std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
-    let handle =
-        confined::open_root(root)?.with_context(|| format!("{} does not exist", root.display()))?;
+    let handle = confined::anchor_root(root, anchor)?;
     write_marker_in(&handle, plan)
 }
 
@@ -1997,13 +2058,25 @@ mod tests {
             credentials: &UnavailableCredentialProbe,
             pins: &pins,
         };
-        let (dry_plan, dry_report) =
-            plan_and_apply(&context, dir.path(), &request("solo-full-company"), true).unwrap();
+        let (dry_plan, dry_report) = plan_and_apply(
+            &context,
+            dir.path(),
+            &request("solo-full-company"),
+            true,
+            Anchor::CreateIfMissing,
+        )
+        .unwrap();
         assert!(dry_report.is_none());
         assert!(tree(dir.path()).is_empty(), "a dry run writes nothing");
 
-        let (plan, report) =
-            plan_and_apply(&context, dir.path(), &request("solo-full-company"), false).unwrap();
+        let (plan, report) = plan_and_apply(
+            &context,
+            dir.path(),
+            &request("solo-full-company"),
+            false,
+            Anchor::CreateIfMissing,
+        )
+        .unwrap();
         assert_eq!(
             serde_json::to_value(&dry_plan).unwrap(),
             serde_json::to_value(&plan).unwrap()
@@ -2011,8 +2084,14 @@ mod tests {
         assert!(report.unwrap().configuration_changed);
 
         // Re-running converges: nothing changes the second time.
-        let (_, again) =
-            plan_and_apply(&context, dir.path(), &request("solo-full-company"), false).unwrap();
+        let (_, again) = plan_and_apply(
+            &context,
+            dir.path(),
+            &request("solo-full-company"),
+            false,
+            Anchor::CreateIfMissing,
+        )
+        .unwrap();
         let again = again.unwrap();
         assert!(!again.configuration_changed && again.directories_created.is_empty());
     }
@@ -2021,7 +2100,12 @@ mod tests {
     fn the_marker_identity_is_read_and_a_missing_or_unenrolled_marker_has_none() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_marker_identity(dir.path()).unwrap(), None);
-        write_marker(dir.path(), &MarkerPlan::Create { name: None }).unwrap();
+        write_marker(
+            dir.path(),
+            &MarkerPlan::Create { name: None },
+            Anchor::MustExist,
+        )
+        .unwrap();
         assert_eq!(
             read_marker_identity(dir.path()).unwrap(),
             None,
@@ -2125,7 +2209,7 @@ mod tests {
         let (root, outside) = (race.root.clone(), race.outside.clone());
         let error = confined::test_hooks::with_before_writes(
             move || std::os::unix::fs::symlink(&outside, root.join(".agents")).unwrap(),
-            || apply_plan(&race.plan, &Provenance::default()),
+            || apply_plan(&race.plan, &Provenance::default(), Anchor::MustExist),
         )
         .expect_err("the swapped link is refused");
         let text = format!("{error:#}");
@@ -2152,7 +2236,7 @@ mod tests {
                 std::fs::remove_dir_all(&dir).unwrap();
                 std::os::unix::fs::symlink(&outside, &dir).unwrap();
             },
-            || apply_plan(&race.plan, &Provenance::default()),
+            || apply_plan(&race.plan, &Provenance::default(), Anchor::MustExist),
         )
         .expect_err("the swapped link is refused");
         assert!(
@@ -2177,7 +2261,7 @@ mod tests {
                 )
                 .unwrap()
             },
-            || apply_plan(&race.plan, &Provenance::default()),
+            || apply_plan(&race.plan, &Provenance::default(), Anchor::MustExist),
         )
         .expect("the rest of the plan applies");
         assert!(!report.marker_written);
@@ -2200,7 +2284,7 @@ mod tests {
                     .unwrap();
                 std::os::unix::fs::symlink(&outside, swap_root.join(".agents")).unwrap();
             },
-            || apply_plan(&race.plan, &Provenance::default()),
+            || apply_plan(&race.plan, &Provenance::default(), Anchor::MustExist),
         )
         .expect("applies into the directory it opened");
         assert!(report.configuration_changed);
@@ -2231,7 +2315,7 @@ mod tests {
         let edited = file.clone();
         confined::test_hooks::with_before_publish(
             move || std::fs::write(&edited, "# mine\n# edited in an editor\n").unwrap(),
-            || apply_plan(&plan, &pins),
+            || apply_plan(&plan, &pins, Anchor::MustExist),
         )
         .unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
@@ -2241,6 +2325,277 @@ mod tests {
             tree(dir.path()).iter().all(|entry| !entry.contains(".tmp-")),
             "no temporary file is left behind: {:?}",
             tree(dir.path())
+        );
+    }
+
+    // ---- Handle-relative reads, probes and the anchor -------------------------
+    //
+    // The tests below play the same attacker (a `confined::test_hooks` hook that
+    // swaps a path for a symlink out of the workspace) at the instant between a
+    // plan-time check and the read or probe that follows it, and at the instant
+    // between resolving the root and opening it. Each asserts the refusal and that
+    // nothing was read from, or written to, the outside directory.
+
+    /// A workspace file that is a real file when checked is swapped, with its
+    /// `.agents` directory, for a link to an outside directory holding a file of
+    /// the same name: the plan must refuse, not echo the outside file.
+    #[cfg(unix)]
+    #[test]
+    fn swapping_agents_after_the_checks_cannot_make_a_plan_read_outside() {
+        let race = race_setup();
+        std::fs::create_dir_all(race.root.join(".agents")).unwrap();
+        std::fs::write(race.root.join(".agents/workspace.toml"), "# inside\n").unwrap();
+        std::fs::write(race.outside.join("workspace.toml"), "leaked = true\n").unwrap();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let store = store();
+        let pins = Provenance::default();
+        let context = PlanContext {
+            store: &store,
+            credentials: &UnavailableCredentialProbe,
+            pins: &pins,
+        };
+        let error = confined::test_hooks::with_hook(
+            confined::test_hooks::Point::PlanRead,
+            move || {
+                std::fs::remove_dir_all(root.join(".agents")).unwrap();
+                std::os::unix::fs::symlink(&outside, root.join(".agents")).unwrap();
+            },
+            || plan_workspace_template(&context, &race.root, &request("solo-full-company")),
+        )
+        .expect_err("the swapped link is refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("leaves the workspace"), "{text}");
+        assert!(!text.contains("leaked"), "{text}");
+        assert!(!text.contains(race.root.to_str().unwrap()), "{text}");
+    }
+
+    /// A template directory that exists when checked is swapped for a link to an
+    /// outside directory that holds a `README.md`: the probe must refuse rather
+    /// than report the starter README as already present.
+    #[cfg(unix)]
+    #[test]
+    fn swapping_a_template_directory_after_the_check_cannot_steer_the_probes() {
+        let race = race_setup();
+        let with_readme = race
+            .plan
+            .directories
+            .iter()
+            .find(|directory| directory.readme_text.is_some())
+            .expect("the template has a directory with a README")
+            .path
+            .clone();
+        std::fs::create_dir_all(race.root.join(&with_readme)).unwrap();
+        std::fs::write(race.outside.join("README.md"), "outside").unwrap();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let store = store();
+        let pins = Provenance::default();
+        let context = PlanContext {
+            store: &store,
+            credentials: &UnavailableCredentialProbe,
+            pins: &pins,
+        };
+        let swapped = with_readme.clone();
+        let error = confined::test_hooks::with_hook(
+            confined::test_hooks::Point::DirectoryProbe,
+            move || {
+                let dir = root.join(&swapped);
+                std::fs::remove_dir_all(&dir).unwrap();
+                std::os::unix::fs::symlink(&outside, &dir).unwrap();
+            },
+            || plan_workspace_template(&context, &race.root, &request("solo-full-company")),
+        )
+        .expect_err("the swapped link is refused");
+        assert!(
+            format!("{error:#}").contains("leaves the workspace"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(race.outside.join("README.md")).unwrap(),
+            "outside"
+        );
+    }
+
+    /// `.ah-workspace` is a plain file when the identity read checks it and is
+    /// swapped for a link to an outside marker that carries another identity: the
+    /// read is refused, so a checkout cannot claim the outside identity.
+    #[cfg(unix)]
+    #[test]
+    fn swapping_the_marker_after_the_check_cannot_make_the_identity_read_outside() {
+        let race = race_setup();
+        let own = workspace::WorkspaceUid::generate();
+        workspace::write_workspace_config(
+            &race.root,
+            &WorkspaceConfig {
+                id: Some(own),
+                ..WorkspaceConfig::default()
+            },
+        )
+        .unwrap();
+        let foreign = workspace::WorkspaceUid::generate();
+        workspace::write_workspace_config(
+            &race.outside,
+            &WorkspaceConfig {
+                id: Some(foreign.clone()),
+                ..WorkspaceConfig::default()
+            },
+        )
+        .unwrap();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let result = confined::test_hooks::with_hook(
+            confined::test_hooks::Point::MarkerRead,
+            move || {
+                std::fs::remove_file(root.join(workspace::WORKSPACE_MARKER)).unwrap();
+                std::os::unix::fs::symlink(
+                    outside.join(workspace::WORKSPACE_MARKER),
+                    root.join(workspace::WORKSPACE_MARKER),
+                )
+                .unwrap();
+            },
+            || read_marker_identity(&race.root),
+        );
+        let error = result.expect_err("the swapped link is refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("leaves the workspace"), "{text}");
+        assert!(!text.contains(foreign.as_str()), "{text}");
+    }
+
+    /// The same swap for `plan_marker`, which a bare `ah workspace init` uses.
+    #[cfg(unix)]
+    #[test]
+    fn swapping_the_marker_after_the_check_cannot_steer_plan_marker() {
+        let race = race_setup();
+        workspace::write_workspace_config(&race.root, &WorkspaceConfig::default()).unwrap();
+        workspace::write_workspace_config(&race.outside, &WorkspaceConfig::default()).unwrap();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let error = confined::test_hooks::with_hook(
+            confined::test_hooks::Point::MarkerRead,
+            move || {
+                std::fs::remove_file(root.join(workspace::WORKSPACE_MARKER)).unwrap();
+                std::os::unix::fs::symlink(
+                    outside.join(workspace::WORKSPACE_MARKER),
+                    root.join(workspace::WORKSPACE_MARKER),
+                )
+                .unwrap();
+            },
+            || plan_marker(&race.root, None),
+        )
+        .expect_err("the swapped link is refused");
+        assert!(
+            format!("{error:#}").contains("leaves the workspace"),
+            "{error:#}"
+        );
+    }
+
+    /// The root is swapped for a symlink to an outside directory between being
+    /// resolved and being opened: `O_NOFOLLOW` refuses it, and nothing is written
+    /// through the link.
+    #[cfg(unix)]
+    #[test]
+    fn swapping_the_root_between_resolving_and_opening_it_is_refused() {
+        let race = race_setup();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let moved = race.root.with_file_name("root-moved");
+        let error = confined::test_hooks::with_hook(
+            confined::test_hooks::Point::AnchorOpen,
+            move || {
+                std::fs::rename(&root, &moved).unwrap();
+                std::os::unix::fs::symlink(&outside, &root).unwrap();
+            },
+            || apply_plan(&race.plan, &Provenance::default(), Anchor::MustExist),
+        )
+        .expect_err("the swapped root is refused");
+        let text = format!("{error:#}");
+        // `O_DIRECTORY | O_NOFOLLOW` reports a symlink as "not a directory".
+        assert!(text.contains("is not a directory"), "{text}");
+        assert_outside_untouched(&race);
+    }
+
+    #[test]
+    fn a_root_that_is_a_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-directory");
+        std::fs::write(&file, "").unwrap();
+        let store = store();
+        let pins = Provenance::default();
+        let context = PlanContext {
+            store: &store,
+            credentials: &UnavailableCredentialProbe,
+            pins: &pins,
+        };
+        let error = plan_workspace_template(&context, &file, &request("solo-full-company"))
+            .expect_err("a file is not a workspace");
+        assert!(
+            format!("{error:#}").contains("is not a directory"),
+            "{error:#}"
+        );
+    }
+
+    /// The hosted-checkout apply passes `MustExist`: a root that has vanished is
+    /// refused and nothing is created. The CLI's `CreateIfMissing` creates it.
+    #[test]
+    fn only_the_cli_anchor_creates_a_missing_root() {
+        let cell = tempfile::tempdir().unwrap();
+        let root = cell.path().join("new").join("workspace");
+        let store = store();
+        let pins = Provenance::default();
+        let context = PlanContext {
+            store: &store,
+            credentials: &UnavailableCredentialProbe,
+            pins: &pins,
+        };
+        let plan = plan_workspace_template(&context, &root, &request("solo-full-company")).unwrap();
+        assert!(!plan.root_exists);
+
+        let error = apply_plan(&plan, &pins, Anchor::MustExist).expect_err("must exist");
+        assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
+        assert!(!cell.path().join("new").exists(), "nothing was created");
+        assert!(write_marker(&root, &plan.marker, Anchor::MustExist).is_err());
+        assert!(!cell.path().join("new").exists(), "nothing was created");
+
+        apply_plan(&plan, &pins, Anchor::CreateIfMissing).unwrap();
+        assert!(root.join(".agents/workspace.toml").is_file());
+        assert_eq!(
+            read_marker_identity(&root).unwrap(),
+            None,
+            "the marker exists and is unenrolled"
+        );
+    }
+
+    /// A root named through a symlink is resolved once and then opened: the CLI
+    /// accepts the path the operator typed.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_named_through_a_symlink_is_resolved_then_opened() {
+        let cell = tempfile::tempdir().unwrap();
+        let real = cell.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = cell.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_marker(&link, &MarkerPlan::Create { name: None }, Anchor::MustExist).unwrap();
+        assert!(real.join(workspace::WORKSPACE_MARKER).is_file());
+    }
+
+    /// An absolute symlink that points back inside the workspace is refused at
+    /// plan time, as it is at write time (the spec's consequence note).
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_symlink_inside_the_workspace_is_refused_at_plan_time() {
+        let race = race_setup();
+        std::fs::create_dir_all(race.root.join("real-agents")).unwrap();
+        std::os::unix::fs::symlink(race.root.join("real-agents"), race.root.join(".agents"))
+            .unwrap();
+        let store = store();
+        let pins = Provenance::default();
+        let context = PlanContext {
+            store: &store,
+            credentials: &UnavailableCredentialProbe,
+            pins: &pins,
+        };
+        let error = plan_workspace_template(&context, &race.root, &request("solo-full-company"))
+            .expect_err("refused");
+        assert!(
+            format!("{error:#}").contains("leaves the workspace"),
+            "{error:#}"
         );
     }
 
