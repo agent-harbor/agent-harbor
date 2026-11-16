@@ -156,3 +156,9 @@ wiremock = "0.6"
 [[example]]
 name = "ews_baseline"
 required-features = ["test-support"]
+
+# The ULL backtest report over the recorded fixture (milestone LSM5, LOSS-X1):
+# `cargo run -p ah-credentials --features test-support --example ull_backtest`.
+[[example]]
+name = "ull_backtest"
+required-features = ["test-support"]

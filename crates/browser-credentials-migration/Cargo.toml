@@ -45,6 +45,9 @@ tracing = { workspace = true }
 # re-login when live secrets are present; tokio drives the async orchestrator.
 ah-authenticator = { workspace = true }
 ah-cred-test-server = { path = "../ah-cred-test-server" }
+# The cookie-store readers' tests drive each reader over a WAL-mode store in
+# every side-file state and assert the profile directory is left untouched.
+ah-foreign-sqlite = { workspace = true, features = ["test-support"] }
 ci-skip-tracker = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

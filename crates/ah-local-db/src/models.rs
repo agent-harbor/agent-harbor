@@ -3347,6 +3347,9 @@ impl SessionStore {
               AND status IN (
                   'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
                   'stopping',
+                  -- `paused_by_budget` holds its working tree until a budget
+                  -- approval resumes it (`specs/Spend-Circuit-Breakers.md`).
+                  'paused_by_budget',
                   -- `stopped` and `interrupted` are dormant and resumable: a
                   -- deliberate stop or a lost execution neither ends the
                   -- session nor releases its resources
@@ -3390,6 +3393,9 @@ impl SessionStore {
               AND status IN (
                   'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
                   'stopping',
+                  -- `paused_by_budget` holds its working tree until a budget
+                  -- approval resumes it (`specs/Spend-Circuit-Breakers.md`).
+                  'paused_by_budget',
                   -- `stopped` and `interrupted` are dormant and resumable: a
                   -- deliberate stop or a lost execution neither ends the
                   -- session nor releases its resources
@@ -14491,7 +14497,7 @@ impl StartingPointStore {
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
                         'paused', 'resuming', 'stopping', 'stopped',
-                        'interrupted', 'finished'
+                        'interrupted', 'finished', 'paused_by_budget'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -15120,7 +15126,7 @@ impl StartingPointStore {
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
                         'paused', 'resuming', 'stopping', 'stopped',
-                        'interrupted', 'finished'
+                        'interrupted', 'finished', 'paused_by_budget'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id

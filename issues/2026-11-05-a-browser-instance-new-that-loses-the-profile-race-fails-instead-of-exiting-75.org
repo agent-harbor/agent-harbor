@@ -1,0 +1,73 @@
+#+TITLE: A browser instance new that loses the profile race fails instead of exiting 75
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (in the working tree, pending review and landing)
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ b36c163fd3 and @ 2d49e82746, Linux
+  :area: =crates/ah-cli/src/browser.rs= =create_instance=; =crates/ah-cli/src/browser_profile_lock.rs=
+  :owner: agent-harbor (ah browser instance lifecycle)
+  :END:
+
+* Observed
+=ah-cli --test browser_instance e2e_browser_concurrent_profile_lock_rejected= starts two
+=ah browser instance new --profile chatgpt-main --idle-timeout 0= at once. It fails
+intermittently at =crates/ah-cli/tests/browser_instance.rs:469= ("exactly one new should exit
+75", left 0, right 1): one =new= wins and prints its id, and the other exits 1 instead of 75,
+with
+
+#+begin_example
+Error: I/O error at <runtime>/browser-entities/<id>.json: No such file or directory (os error 2)
+#+end_example
+
+where =<id>= is the id the winner printed (the test's own log,
+=crates/ah-cli/target/test-logs/browser-instance/=).
+
+Measured with =just test-rust-package ah-cli --test browser_instance -E
+'test(=e2e_browser_concurrent_profile_lock_rejected)' --stress-count 20=, in a clean
+environment (=env -i=):
+
+- at =b36c163fd3=: 9 of 20 failed at the clean commit and 8 of 20 with an unrelated uncommitted
+  change (the HS-M4 U4 review, round 6);
+- at =2d49e82746=: 0 of 80 failed at the clean commit (four runs of 20) and 20 of 80 with the
+  HS-M4 U4 change (5, 8, 1 and 6). Outside the test harness, the same two concurrent commands
+  with that change's =ah= failed 12 of 40 and with the clean commit's 0 of 40.
+
+The rate moves with the build. That change touches nothing on this path (=browser.rs=,
+=browser_profile_lock.rs= and =ah-automation-sessions= are unchanged by it, and its only
+addition to =ah='s start is two environment reads); what it changes is how often the two
+processes run in step. Under =strace -f= the failure did not occur (0 of 15).
+
+* Cause
+Two defects, both needed for the failure:
+
+1. *Ids collide.* The id was =b-= and the first 12 hex digits of a v7 UUID, which are its
+   48-bit millisecond timestamp. Two =new= commands that reach that line in the same
+   millisecond made the same id.
+2. *The lock is visible empty.* =try_acquire_profile_lock= created =.ah-browser.lock= with
+   =O_CREAT | O_EXCL= and wrote it afterwards. A peer that read it in between could not parse
+   it, took it for stale, removed it and created its own, so both commands went on past the
+   lock.
+
+With both, the two commands register one entity id. =Registry::write_atomic= writes it through
+the one temporary name =.<id>.tmp=, so the second =rename= finds the temporary file gone and
+fails with ENOENT, reported at =<id>.json=.
+
+* Fix
+- =new_instance_id= (=browser.rs=) takes the 12 hex digits from a v4 UUID's random bits.
+  =instance_ids_made_together_differ= makes 2000 ids in a tight loop and requires them distinct;
+  with the v7 prefix restored it fails.
+- =try_acquire_profile_lock= publishes the lock complete: the content is written to a private
+  temporary file, which is hard-linked to the lock's name (link(2) fails when the name exists),
+  with =O_EXCL= and a write as the fallback where hard links are unsupported.
+  =a_lock_is_never_visible_without_its_holder= reads the lock whenever it exists while another
+  thread takes and releases it 3000 times, and requires every read to parse; with the
+  create-then-write restored it fails. =publishing_over_an_existing_lock_fails_and_leaves_it=
+  covers the refusal.
+
+* Evidence after the fix
+At =2d49e82746= with the HS-M4 U4 change and this fix, three stress runs of 20 alternating with
+the clean commit: 0 of 60 failed with the change and fix, and 0 of 60 at the clean commit. Each
+of the two new tests goes red with its defect restored (the v7 prefix once, the create-then-write
+lock 3 of 3 runs). =ah-cli --lib= with the fix fails only the two tests that also fail at the
+clean commit.

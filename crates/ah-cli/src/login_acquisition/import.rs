@@ -603,8 +603,12 @@ fn validate_cookie_store_format(path: &Path, scheme: &CookieStoreScheme) -> Resu
 fn validate_sqlite_cookie_store(path: &Path, table_name: &str, label: &str) -> Result<()> {
     // A browser's store is a foreign file: open it with the untrusted-database
     // hardening, whose `quick_check` rejects a malformed file before the
-    // importer reads anything from it (see `ah-foreign-sqlite`).
-    let connection = open_foreign_sqlite(path, ForeignOpenOptions::new())
+    // importer reads anything from it (see `ah-foreign-sqlite`). The check
+    // creates and writes no file in the source profile: a plain read-only
+    // open of a WAL-mode store would create its missing `-wal`/`-shm` files
+    // and write the WAL index into an existing `-shm`
+    // (<https://www.sqlite.org/wal.html#readonly>).
+    let connection = open_foreign_sqlite(path, ForeignOpenOptions::new().without_side_files())
         .with_context(|| format!("failed to open {label} cookie store {}", path.display()))?;
     let exists: i64 = connection
         .query_row(
@@ -1741,5 +1745,47 @@ mod tests {
             message.contains("before decryption") && message.contains("quick_check"),
             "unexpected error: {message}"
         );
+    }
+
+    /// The importer's check of a source store creates and writes no file in
+    /// the source profile: it is driven over a WAL-mode Chromium `Cookies`
+    /// and Firefox `cookies.sqlite` with no side files, with stray empty
+    /// ones, and with a crashed writer's `-wal` and `-shm`, and the profile
+    /// tree must be byte for byte, size and mtime what it was. A plain
+    /// read-only open creates the missing `-wal`/`-shm` and writes the WAL
+    /// index into an existing `-shm` (<https://www.sqlite.org/wal.html#readonly>).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn source_store_check_leaves_wal_cookie_stores_untouched() {
+        use ah_foreign_sqlite::test_support::{TestLog, assert_reads_leave_store_untouched};
+
+        let cases = [
+            (
+                "Cookies",
+                "CREATE TABLE cookies (host_key TEXT NOT NULL, name TEXT NOT NULL);
+                 INSERT INTO cookies VALUES ('.example.test', 'invented-session');",
+                CookieStoreScheme::ChromiumBasic,
+            ),
+            (
+                "cookies.sqlite",
+                "CREATE TABLE moz_cookies (host TEXT, name TEXT);
+                 INSERT INTO moz_cookies VALUES ('.example.test', 'invented-session');",
+                CookieStoreScheme::FirefoxSqlitePlaintext,
+            ),
+        ];
+        let mut log = TestLog::new("import_source_store_check_leaves_wal_store_untouched");
+        let root = TempDir::new().expect("temp dir");
+        for (store, sql, scheme) in cases {
+            assert_reads_leave_store_untouched(
+                &root.path().join(store),
+                Path::new(store),
+                sql,
+                &mut log,
+                |profile| {
+                    validate_cookie_store_format(&profile.join(store), &scheme)
+                        .expect("the source store passes the check");
+                },
+            );
+        }
     }
 }

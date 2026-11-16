@@ -4498,6 +4498,29 @@ impl DefaultServerDependencies {
                         signer,
                     })),
             )
+        } else if config.single_owner_postgres {
+            // The explicitly selected single-owner PostgreSQL mode (the OSS hub
+            // with `database.backend = "postgresql"`): the hub's own state in
+            // one PostgreSQL database, one owner principal, no org context and
+            // no row-level security. It migrates the schema like the SQLite
+            // open does, and refuses a database carrying the hosted security
+            // layer. The selection is `ServerConfig::single_owner_postgres`,
+            // set only by `with_single_owner_postgres`; this branch is never
+            // reached from a PostgreSQL URL alone.
+            anyhow::ensure!(
+                crate::config::is_postgres(&config.database_path),
+                "single-owner PostgreSQL mode is selected but the database is not a PostgreSQL URL"
+            );
+            Arc::new(
+                Database::open_single_owner_postgres(&config.database_path, &Default::default())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "opening the hub's single-owner PostgreSQL database {}",
+                            crate::config::redact_url_credentials(&config.database_path)
+                        )
+                    })?,
+            )
         } else if config.database_path == ":memory:" {
             Arc::new(Database::open_in_memory().await?)
         } else if crate::config::is_postgres(&config.database_path)

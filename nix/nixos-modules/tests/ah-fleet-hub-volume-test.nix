@@ -7,7 +7,7 @@
 # checks how the module renders; this one boots it on a real systemd with the
 # real `ah` binary and checks what the units do.
 #
-# Two machines:
+# Three machines:
 #
 # * `hub` has `dataVolume.enable` with `dataVolume.device = "/dev/vdb"`, a
 #   second virtual disk the NixOS test driver attaches (emptyDiskImages) and
@@ -24,6 +24,15 @@
 #       redemption unlinks the plaintext and the verifier;
 #     - the SQLite snapshot service writes a zstd snapshot that decompresses
 #       to a database passing `PRAGMA integrity_check`.
+# * `pghub` is the `postgresql` database profile on its own blank volume
+#   (`database.backend = "postgresql"`): PostgreSQL 16 stores its cluster under
+#   /var/lib/ah/postgresql/16, the hub runs in the explicitly selected
+#   single-owner PostgreSQL mode (`AH_HUB_POSTGRES_URL`, the local socket with
+#   peer authentication as the hub's own `ah` role), and the test checks that
+#   the hub's state is in that PostgreSQL: the migrated schema is there as
+#   seen over the same peer connection, a REST write lands in it, the bootstrap
+#   token redeems once (200, then 410, wrong 401) and the owner key
+#   authenticates, and all of it survives a hub restart.
 # * `rootvol` has `dataVolume.enable` but no volume: /var/lib/ah is a plain
 #   directory of the root file system. The hub must refuse to start and must
 #   leave no state there.
@@ -163,6 +172,39 @@ pkgs.testers.runNixOSTest {
         };
       };
 
+    pghub =
+      { config, lib, ... }:
+      {
+        imports = [ hubModule ];
+        virtualisation.memorySize = lib.mkForce 3072;
+        virtualisation.emptyDiskImages = [ 1024 ];
+        environment.systemPackages = [ config.services.postgresql.package ];
+        # The profile's defaults are sized for the specified >= 8 GiB hosts
+        # (4 GB shared_buffers); this VM has 3 GiB, so only the memory sizing is
+        # lowered. Everything else is the shipped configuration.
+        services.agent-harbor.postgresql.database = {
+          sharedBuffers = "128MB";
+          effectiveCacheSize = "512MB";
+          maxConnections = 100;
+        };
+        services.agent-harbor.fleet-hub = {
+          dataVolume = {
+            enable = true;
+            device = "/dev/vdb";
+          };
+          database.backend = "postgresql";
+        };
+        virtualisation.fileSystems.${volume} = {
+          device = "/dev/vdb";
+          fsType = "ext4";
+          options = [
+            "nosuid"
+            "nodev"
+          ];
+          autoFormat = true;
+        };
+      };
+
     rootvol =
       { ... }:
       {
@@ -279,6 +321,105 @@ pkgs.testers.runNixOSTest {
         hub.succeed(f"test -s {VOL}/api-keys/owner.hash")
         hub.succeed(f"test -f {VOL}/db/daemon.sqlite")
         status, body = redeem(hub, token)
+        assert status == 410, (status, body)
+
+    # ---- the postgresql profile: the hub's state in PostgreSQL --------------
+    PGVOL = VOL + "/postgresql"
+
+    def psql(sql):
+        """Run `sql` as the hub's own account over the local socket (peer auth)."""
+        return pghub.succeed(
+            f"sudo -u ah psql -h /run/postgresql -d ah -tA -c \"{sql}\""
+        ).strip()
+
+    with subtest("postgresql profile: PostgreSQL's cluster is on the volume, the hub is up"):
+        pghub.wait_for_unit("multi-user.target")
+        pghub.wait_for_unit("postgresql.service")
+        pghub.wait_for_unit("ah-fleet-hub.service")
+        pghub.wait_until_succeeds(f"curl -fsS {REST}/api/v1/healthz", timeout=600)
+        pghub.succeed(f"findmnt -no SOURCE {VOL} | grep -qx /dev/vdb")
+        pghub.succeed(f"test -f {PGVOL}/16/PG_VERSION")
+        # The volume's root keeps its 0700 ah:ah mode; PostgreSQL reaches its
+        # directory through the bind mount in its unit's namespace.
+        assert pghub.succeed(f"stat -c '%a %U:%G' {VOL}").strip() == "700 ah:ah"
+        assert pghub.succeed(f"stat -c '%a %U' {PGVOL}/16").strip() == "700 postgres"
+        required = pghub.succeed(
+            "systemctl show -p RequiresMountsFor --value postgresql.service"
+        ).split()
+        assert VOL in required, required
+
+    with subtest("postgresql profile: the mode is selected through the unit's environment only"):
+        env = pghub.succeed("systemctl show -p Environment --value ah-fleet-hub.service")
+        assert "AH_HUB_POSTGRES_URL=postgresql:///ah?host=/run/postgresql" in env, env
+        assert "user=ah" in env, env
+        # The URL carries no password: peer authentication needs none.
+        # `systemctl show` quotes a value that holds shell-special characters
+        # (the URL's `&`), so match the assignment wherever its quote starts.
+        import re
+        match = re.search(r"AH_HUB_POSTGRES_URL=([^\"\s]+)", env)
+        assert match, env
+        assert "@" not in match.group(1), match.group(1)
+        # Only the unit's own environment selects the mode: the daemon's
+        # database path is still the SQLite file.
+        assert "AH_DAEMON_DB_PATH=/var/lib/ah/db/daemon.sqlite" in env, env
+
+    with subtest("postgresql profile: the hub's own role owns a database holding the hub schema"):
+        assert psql("SELECT current_user") == "ah"
+        assert psql("SELECT datname FROM pg_database WHERE datname = 'ah'") == "ah"
+        assert psql("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'ah'") == "ah"
+        assert psql("SELECT rolsuper FROM pg_roles WHERE rolname = 'ah'") == "f"
+        tables = psql(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' "
+            "AND tablename IN ('sessions', 'executor_gateways', 'issued_svids', 'drafts')"
+        )
+        assert tables == "4", tables
+        assert psql("SELECT count(*) FROM pg_policies") == "0"
+        # Another local role is not let in without a password.
+        # `-w` never prompts: without it psql waits for a password on the
+        # terminal, which is what refusing scram-sha-256 looks like here.
+        pghub.fail("sudo -u nobody psql -w -h /run/postgresql -d ah -tA -c 'SELECT 1' < /dev/null")
+
+    with subtest("postgresql profile: the token redeems once and the owner key works"):
+        token = pghub.succeed(f"cat {TOKEN_FILE}").strip()
+        secret = token[len("bootstrap_v1_"):]
+        status, _ = redeem(pghub, "bootstrap_v1_" + "x" * len(secret))
+        assert status == 401, status
+        status, body = redeem(pghub, token)
+        assert status == 200, (status, body)
+        pg_key = json.loads(body)["api_key"]
+        assert pg_key.startswith("ahk_")
+        status, body = redeem(pghub, token)
+        assert status == 410, (status, body)
+        pghub.fail(f"test -e {HASH_FILE}")
+        code = pghub.succeed(
+            f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Authorization: ApiKey {pg_key}' {REST}/api/v1/executors"
+        )
+        assert code == "200", code
+        code = pghub.succeed(f"curl -sS -o /dev/null -w '%{{http_code}}' {REST}/api/v1/executors")
+        assert code == "401", code
+
+    with subtest("postgresql profile: a REST write lands in PostgreSQL and survives a restart"):
+        draft = json.dumps({
+            "prompt": "state in postgres",
+            "repo": {"mode": "none"},
+            "agents": [],
+            "runtime": {"type": "local"},
+            "delivery": {"mode": "patch"},
+        })
+        reply = pghub.succeed(
+            "curl -sS -X POST -H 'Content-Type: application/json' "
+            f"-H 'Authorization: ApiKey {pg_key}' -d '{draft}' {REST}/api/v1/drafts"
+        )
+        draft_id = json.loads(reply)["id"]
+        assert psql(f"SELECT count(*) FROM drafts WHERE id = '{draft_id}'") == "1"
+        pghub.succeed("systemctl restart ah-fleet-hub.service")
+        pghub.wait_until_succeeds(f"curl -fsS {REST}/api/v1/healthz", timeout=600)
+        assert psql(f"SELECT count(*) FROM drafts WHERE id = '{draft_id}'") == "1"
+        code = pghub.succeed(
+            f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Authorization: ApiKey {pg_key}' {REST}/api/v1/drafts/{draft_id}"
+        )
+        assert code == "200", code
+        status, body = redeem(pghub, token)
         assert status == 410, (status, body)
 
     with subtest("the hub refuses to start when /var/lib/ah is not a mountpoint"):

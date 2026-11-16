@@ -271,9 +271,10 @@ pub fn create_branch_points<P: AsRef<Path>>(
     ))
 }
 
-/// Scrollback held while replaying a recording for branch points: the cap the
-/// live recorder uses (specs/ah-agent-record.md section 7.7).
-const BRANCH_POINTS_SCROLLBACK: usize = 1_000_000;
+/// Scrollback held while replaying a recording for branch points: the replay
+/// cap, so every moment of a long session is printed next to its own line
+/// (specs/ah-agent-record.md section 7.7).
+const BRANCH_POINTS_SCROLLBACK: usize = crate::REPLAY_SCROLLBACK_LINES;
 
 /// Replay `replay_result` through a `TerminalState` that holds `scrollback`
 /// lines above the screen, and interleave its lines with the recorded moments.
@@ -376,7 +377,8 @@ pub struct TerminalMoment {
 /// exchange").
 pub fn terminal_state_at(replay: &ReplayResult, until_ts_ns: Option<u64>) -> TerminalMoment {
     let (mut cols, mut rows) = (replay.initial_cols, replay.initial_rows);
-    let mut state = crate::TerminalState::new(rows, cols);
+    let mut state =
+        crate::TerminalState::new_with_scrollback(rows, cols, crate::REPLAY_SCROLLBACK_LINES);
     let past = |ts_ns: u64| until_ts_ns.is_some_and(|until| ts_ns > until);
     for event in &replay.events {
         // The replay stops at the first record later than the moment, as the

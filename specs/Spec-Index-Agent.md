@@ -44,23 +44,57 @@ may still use its own materialization; bootstrapping the Workspace Index does no
 create or contact an oracle or server.
 
 The bootstrap generator reads the workspace root repository and repositories nested
-beneath it. A repository is a directory containing a `.git` directory or Git
-worktree/submodule `.git` file; the explicitly selected workspace root is included
-even when it lacks Git metadata. Repository discovery walks real directories, skips
-symlinks and `.git`, `.repo`, `.repro`, `.direnv`, `.yarn`, `node_modules`,
-`target`, `vendor`, and cache/build-output directories, and never descends into an
-object store. Each discovered repository owns its root `README*` files plus Markdown
-files recursively under its `specs/` and `ah-lib/specs/` directories. A nested
-repository's files belong only to that nested repository. Readable Markdown
-specifications are indexed once by workspace-relative path; unrelated filesystem
-content is never indexed.
+beneath it. A repository is a directory containing a `.git` directory, a Git
+worktree/submodule `.git` file, or a `.git` symlink (the layout of the retired
+`repo` tool), which is recognised as a marker without being followed; the
+explicitly selected workspace root is included even when it lacks Git metadata.
+Repository discovery walks real directories and never follows or traverses a
+symlinked directory. It always skips `.git`, `.repo`, `.repro`, `.direnv`, `.yarn`,
+`node_modules`, `target` and `vendor`, and never descends into an object store: a
+directory with Git's bare repository layout (a `HEAD` entry that is not a
+directory, plus `objects/` and `refs/` directories) is not traversed. Other cache
+and build-output directories are skipped through each repository's Git ignore
+rules, read with Git's `gitignore` semantics and precedence: the `.gitignore` files
+from the repository root down to the directory (a deeper file, and a later `!`
+pattern, overriding), then `$GIT_DIR/info/exclude` (for a `.git` file, under its
+`gitdir:`, and for a linked worktree under its `commondir`; for a `.git` symlink,
+through the symlink, as Git reads it, although the marker itself is never followed
+for discovery), then the user's global
+excludes file (`core.excludesFile`, by default `$XDG_CONFIG_HOME/git/ignore`). The
+selected workspace root counts as a repository for this, so its `.gitignore` files
+apply even without Git metadata. A symlinked `.gitignore` is not read, as in Git;
+a pattern that cannot be compiled is skipped, as Git never rejects an ignore file;
+an ignore file that is neither a regular file nor a directory (a FIFO, or `/dev/null`
+as `core.excludesFile`) holds no rules and is never read, as in Git; an ignore file
+that exists but cannot be read fails the run naming it. An ignored
+file is not discovered, and an ignored directory is not entered, so no README,
+specification or nested repository beneath it is discovered. Whether a nested
+repository is entered follows the enclosing repository's rules; the files inside it
+follow only its own. Because the global excludes file belongs to the user, two users
+with different global excludes can index the same checkout differently, exactly as
+`git status` differs for them.
+
+Each discovered repository owns its root `README*` files (the `README` prefix is
+case-sensitive, so `Readme.md` is not one) plus Markdown files recursively under its
+`specs/` and `ah-lib/specs/` directories. A Markdown file has the extension `.md`
+or `.markdown`, compared ASCII case-insensitively (`.MD` and `.Markdown` count;
+`.mdx` does not). A nested repository's files belong only to that nested
+repository. Readable Markdown specifications are indexed once by workspace-relative
+path; unrelated filesystem content is never indexed. The index output file itself
+is never discovered, so an index written under a spec directory (or as a README) is
+not indexed by the next run.
 
 Output is deterministic UTF-8 Markdown, grouped by repository and ordered by
 workspace-relative path, with no generated timestamp, absolute host path, model
 call, or server dependency. Part 1 begins with
 `# Part 1 — Workspace & Project Overview`, describes each repository using its
 README title and first prose paragraph when available, and links its README
-sources. Part 2 begins with `# Part 2 — Specification Index`, links every
+sources. Only a README named exactly `README`, or `README` with the `.md`
+extension in any ASCII case (`README.md`, `README.MD`), is read and summarised by
+the Markdown rules. Every other root `README*` file (`README.org`,
+`README.markdown`, `README.pdf`, …) is linked in Part 1 but never read, so its
+content (or a failure to read it, or non-UTF-8 content) neither contributes a
+summary nor fails the run; its file name must still be UTF-8 to be linked. Part 2 begins with `# Part 2 — Specification Index`, links every
 discovered specification once, and summarizes it from its heading and first prose
 paragraph when available. Markdown destinations are escaped for spaces and
 punctuation and are relative to the actual index output directory. A repository
@@ -92,6 +126,17 @@ relevant path; a failure never replaces an existing index with partial output.
 Symlinks are not followed during discovery. An existing index output symlink is
 rejected.
 
+The index's coordinate is its path relative to the workspace root with `/`
+separators; for an output outside the workspace it climbs out with `../`
+components (for example `../elsewhere/index.md`). Because the Manager Journal reads
+`:REFS:` as a comma-separated list, an output (explicit `--output` or the
+configured `workspace-index-path`) whose coordinate would contain a comma is
+refused with a nonzero result naming the path, before anything is written, whether
+or not the standing state already exists. A comma in a directory the workspace and
+the output share is not part of the coordinate and is accepted. A coordinate
+containing a line break (a newline or carriage return), which would end the
+standing state's `:REFS:` property line, is refused the same way.
+
 The standing-state location is
 `<manager_agent.context.manager-journal-dir>/standing-state.org`, resolved from the
 workspace root. If absent, the command creates it exclusively with a single
@@ -103,7 +148,11 @@ existing standing-state file, timestamped entry, or manual journal state. If
 initial standing-state creation fails, the command reports failure rather than
 claiming successful initialization. Existing standing state is retained byte for
 byte on refresh. Both outputs are validated and prepared before either is
-published, with no transaction guarantee across the two filesystem writes.
+published, with no transaction guarantee across the two filesystem writes. They are
+published in a fixed order: the standing state is created first, then the index is
+renamed into place. A failure to create the standing state therefore leaves any
+previous index unchanged; a failure of the rename after the standing state was
+created fails the run, and a rerun retains that standing state.
 
 ## The Index
 

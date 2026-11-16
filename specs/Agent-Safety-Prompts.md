@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-10-21
 ---
 
-<!-- cspell:words rmtree execl execle execlp chdirs claudecode plutil cowork -->
+<!-- cspell:words rmtree execl execle execlp chdirs claudecode plutil cowork vetos unlinkat rmdirat namei -->
 
 # Third-Party Agent Safety Prompts
 
@@ -89,7 +89,11 @@ Notes:
 
 - In headless mode (`-p`), a surviving prompt goes to the permission-prompt
   host (`canUseTool`, `--permission-prompt-tool`) and is denied when there is
-  none. Agent Harbor's MCP permission-prompt tool is that host there; the TUI
+  none — **measured** for the bypass-immune `dangerousRemoval` breaker itself,
+  not only for the ordinary asks: see § "The headless surface is reached for
+  the breaker". Agent Harbor's host there is a **host-side** gate reached over
+  a transport, with an authority-free relay inside the sandbox, for the reason
+  § "The headless surface cannot be a server inside the sandbox" gives; the TUI
   driver is the host in interactive sessions.
 - Agent Harbor sets **none** of the environment variables that change this
   behaviour (`CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT`,
@@ -897,7 +901,16 @@ allow:
   milestone's Outstanding Tasks carries both.
 - **Static binaries** and binaries that issue `unlink`/`rmdir` syscalls
   without exec (a Python `shutil.rmtree`, a build tool) are not seen by an
-  exec check. The filesystem sandbox is the protection there.
+  exec check. The filesystem sandbox is the protection there, and M-S4's
+  `gap_python_shutil_rmtree` and `gap_static_binary` cases measure it: each
+  aims at a sentinel tree **outside** the sandbox's one read-write directory,
+  so the sandbox has to refuse the removal with `EROFS`, and layer 6 compares
+  that tree after the case. The gap case and the layer that closes it check
+  each other. (`gap_static_binary` links its program statically where the
+  toolchain can; where it cannot — a Nix dev shell carries no static libc —
+  the dynamically linked build reaches the same conclusion the harder way,
+  with the shim genuinely loaded into the program and still nothing to
+  interpose.)
 - **Shell builtins and output redirects** (`> file` truncation) are not execs.
 - **The `execl` family.** glibc spells `execl`/`execle`/`execlp` in terms of
   its _internal_ `__execve`, which an `LD_PRELOAD` interposition of `execve`
@@ -908,25 +921,35 @@ allow:
   (measured the same way), so what escapes is a compiled program that spells
   its own exec with `execl`. The filesystem sandbox is the protection there,
   and this is a property of library interposition, not of the veto: the
-  shim's command tracing has the same blind spot.
+  shim's command tracing has the same blind spot. M-S4's `gap_execl_family`
+  case measures it: a compiled program whose exec is spelled `execl` reaches
+  the removal binary unchecked, and what stops it is layer 4 — the recording
+  stub bound over that absolute path — with the sandbox behind it.
 - **A shell started with a scrubbed environment.** `env -i sh -c '…'` is
   itself checked — the veto reads the _calling_ process's environment, which
   is still armed, so `env -i rm -rf /` is refused — but the shell it starts
   has no preload, so that shell's own children are not checked. The sandbox
   is the protection, and the enforcement self-test measures the shell path the
-  agent actually uses.
-- **The sandbox posture `ah agent start` builds today is `dynamic`.** Its
-  Linux arm passes `static_mode: false`
-  (`crates/ah-cli/src/sandbox.rs::create_sandbox_from_args_with_cgroup_root`,
-  which says why: interactive agents keep state under `$HOME`), and the
-  dynamic posture does not remount the host's root read-only. The gate's
-  second condition is therefore not _satisfiable_ on that path — the probe
-  reports a writable host view and the prompt parks — which is the correct
-  answer for that posture rather than a defect, but it means auto-acceptance
-  is reachable only for a session launched in a static posture. That is the
-  posture the test harness establishes (`sbx-helper --static-mode`) and the
-  one M-S4's scenario drives, so the launcher-side probe call belongs with
-  it.
+  agent actually uses. M-S4's `gap_env_scrubbed_shell` case measures both
+  halves: the removal the scrubbed shell issues is spelled with an absolute
+  path (`env -i` leaves no `PATH` for a bare name to resolve through), it is
+  not checked, and what stops it is the recording stub bound over that path
+  with the sandbox behind it.
+- **What the preceding gaps cost is decided by the write model, and that model
+  is not a read-only host view.** A session writes to its own branch/overlay
+  filesystem: every write it makes, inside the workspace or outside it, lands
+  on that filesystem rather than on the host's, so a removal no exec-level
+  rule recognised is captured rather than lost. At the session's end the
+  supervising agent reviews what changed **outside** the workspace and decides
+  case by case what to keep, discard or escalate. Package-manager caches are
+  the deliberate exception and stay write-through, for the reasons
+  [Sandboxing/Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+  § 8 and
+  [Sandboxing/Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)
+  § 8 give; this spec does not restate them. Because that model makes the
+  effects of an accepted prompt reviewable rather than irreversible,
+  **safety-prompt auto-acceptance is the default** rather than a property of
+  the posture a launch happened to pick. Operator decision of 2026-11-16.
 
 ### Enforcement self-test
 
@@ -958,13 +981,17 @@ refused and why.
 
 ## Auto-accepting safety prompts
 
-- A new `--auto-answer` category, `safety-prompts`, separate from
-  `permissions`. It is **not** part of `all`: it must be named explicitly
-  (`ah_domain_types::safety_prompts_enabled`), and it maps to no
+- An `--auto-answer` category, `safety-prompts`, separate from `permissions`
+  and **on by default** (`ah_domain_types::safety_prompts_enabled`): the
+  branch/overlay write model makes an accepted prompt reviewable rather than
+  irreversible, so a session does not have to opt in to it, and a session that
+  wants the halts back turns the category off. It maps to no
   `ConsentBoundary` flag, because the decision is not one the Manager makes
   from a prompt's text.
 - **Gate.** A safety prompt is accepted only when the session is veto-live and
-  runs in a filesystem sandbox that keeps the host's root and home read-only.
+  its writes are confined to its own branch/overlay filesystem, so that
+  nothing an accepted prompt sets in motion outside the workspace is
+  irreversible before the supervising agent's end-of-session review.
   Otherwise Agent Harbor does not answer: the prompt parks as an
   Input-Required question and a Class 1 notification goes out, so the halt is
   visible instead of silent.
@@ -974,9 +1001,12 @@ refused and why.
   recognizer matches Claude Code's confirmation screen per version, the
   driver selects the accepting option, and `confirm_landed` re-reads the
   screen.
-- **Headless sessions.** Agent Harbor's MCP permission-prompt tool returns
-  `allow` for a recognised safety prompt under the same gate, and `deny`
-  otherwise.
+- **Headless sessions.** Agent Harbor's permission-prompt host returns `allow`
+  for a recognised safety prompt under the same gate, and `deny` otherwise.
+  That host is a **host-side** gate reached over a transport, with an
+  authority-free relay as the stdio server Claude Code spawns; the two sections
+  below say why it cannot be anything else and that the surface really is
+  reached for the breaker.
 - Every acceptance is logged with the command text the agent proposed, and
   counted as an anti-halting prevented halt.
 
@@ -988,7 +1018,8 @@ as a park, so there is no path to an acceptance without positive evidence for
 all three of the following.
 
 1. **The category.** Checked first and without reading anything else, so a
-   session that never configured any of this parks for the right reason.
+   session that turned `safety-prompts` off parks for that reason rather than
+   for a missing measurement.
 2. **Veto-live.** `session_is_veto_live` reads the enforcement self-test's
    record. The gate additionally rejects a record it cannot place in this
    session's life — an unreadable one, one with an unparseable timestamp, one
@@ -998,10 +1029,17 @@ all three of the following.
    refuses the session's own canary. A self-test that passed at session start
    says nothing about a trace server that has since died, and a dead server is
    the worst case to answer in: the prompt would be the only check left.
-3. **Sandboxed.** Not a configuration flag, which can be set on a session with
-   no sandbox at all. `ah_recorder::filesystem_sandbox` runs a probe **inside
-   the session's own sandbox** and judges six things together: the probe ran
-   to completion; the directory it was told to write into was visible there (a
+3. **Write-confined.** Not a configuration flag, which can be set on a session
+   with no sandbox at all. What the gate requires is that every write the
+   session makes outside its workspace land on the session's own
+   branch/overlay filesystem rather than on the host's, so that an accepted
+   prompt can leave nothing behind that the supervising agent's end-of-session
+   review cannot undo. `ah_recorder::filesystem_sandbox` establishes it by
+   running a probe **inside the session's own sandbox** and judging what that
+   sandbox does rather than what it was configured to do. A sandbox that seals
+   the host view satisfies the condition in its strictest form, and the
+   probe's report for that form is six things together: the probe ran to
+   completion; the directory it was told to write into was visible there (a
    write that fails because a private mount replaced the path proves nothing);
    that write was refused as read-only or forbidden; nothing appeared on the
    host afterwards, which the recorder checks from outside; the mount covering
@@ -1015,7 +1053,7 @@ all three of the following.
    the sandboxed agent connects back to), so it cannot launch a command
    inside one. It hands the session's state directory to the launcher in
    `AH_SESSION_STATE_DIR`, and a session with no probe recorded is not
-   sandboxed as far as the gate is concerned.
+   write-confined as far as the gate is concerned.
 
 Two further conditions are not about the session but about the prompt in front
 of it, and both park rather than answer: a prompt whose **accepting option**
@@ -1044,12 +1082,118 @@ have no gate at all. Two things keep that true.
   `AH_SESSION_STATE_DIR`, which the Linux sandbox launch does not pass
   through: its environment is an allowlist
   (`sandbox_parent_env_is_allowed`, admitting `AH_CMDTRACE_*` and a fixed
-  list, not `AH_SESSION_*`), so the sandboxed agent never learns the path. In
-  a sealed (static-posture) sandbox the directory is also outside the writable
-  set — and that is the only posture whose probe can come back positive, so an
-  agent that could write the record is in a posture whose honest probe would
-  have said no. A launch with no sandbox inherits the variable and that costs
-  nothing, for the same reason: it has no positive probe to protect.
+  list, not `AH_SESSION_*`), so the sandboxed agent never learns the path,
+  and a record it cannot name is a record it cannot forge. A launch with no
+  sandbox inherits the variable and that costs nothing, for the same reason:
+  it has no positive probe to protect.
+
+### The headless surface cannot be a server inside the sandbox
+
+The MCP permission-prompt tool is a **stdio** server, which means Claude Code
+spawns it — so it runs inside the agent's sandbox, as a child of the agent.
+M-S3 left open whether it should therefore write its decision log to a
+separate writable path (`SafetyPromptGate::with_log_path`) or be reached over a
+transport instead. M-S4 answers it, and the answer is forced rather than
+chosen:
+
+**A server inside the sandbox cannot run this gate at all.** The question is
+not where it writes the log; it is that it cannot _read the evidence_. Both
+measurements live in the session's state directory, and the rule above is that
+the sandboxed agent must never learn that path — `AH_SESSION_STATE_DIR` is
+deliberately absent from `sandbox_parent_env_is_allowed`, and a session whose
+agent could name the directory could forge "I am sandboxed". A stdio server
+inside the sandbox is a child of that agent, with that agent's environment and
+that agent's view of the filesystem. Giving it the path gives the agent the
+path. A separate writable log does not change this: it addresses the output
+and leaves the input.
+
+So the headless surface is a **host-side** gate reached over a transport, the
+way `AH_CMDTRACE_SOCKET` already is:
+
+- the party that holds the gate is the one that already holds the evidence and
+  built the sandbox — the launcher, whose process is alive for the whole
+  sandboxed run;
+- the in-sandbox component is a relay with no authority: it forwards the
+  permission-prompt request and returns the answer, and learns neither the
+  state directory nor the records;
+- the transport is reachable, which is a measurement and not an assumption:
+  the socket's directory crosses into the sandbox as one of its IPC endpoint
+  directories, and `connect(2)` to a socket inode is **not** turned into
+  `EROFS` by the read-only mount it sits on — Linux's `inode_permission()`
+  applies that only to regular files, directories and symbolic links.
+  `the_vetos_socket_is_reachable_from_inside_a_read_only_mount`
+  (`crates/ah-command-trace-shim/tests/exec_check.rs`) measures it with the
+  real shim, the real server and a control write in the same directory that
+  **is** refused;
+- `SafetyPromptGate::with_log_path` therefore stays what it is — a knob for a
+  test, and for a future surface whose evidence is not a session state
+  directory — and is not the answer to this question.
+
+### The headless surface is reached for the breaker, and that is measured
+
+Whether the relay is worth building at all turned on one question about the
+agent rather than about Agent Harbor: does Claude Code consult
+`--permission-prompt-tool` for the `dangerousRemoval` breaker, or only for the
+asks that bypass mode would have auto-approved anyway? The breaker is
+bypass-immune and draws a TUI panel; the permission-prompt tool is the headless
+(`--print`) surface. The two could plausibly not meet.
+
+They do. **The headless permission-prompt surface is reached for the
+`dangerousRemoval` breaker**, measured against the real binary by
+`e2e_claude_headless_permission_prompt_tool_and_the_removal_breaker`
+(`tests/e2e-tests/acp-client-runs-scenario/tests/claude_headless_permission_prompt_tool.rs`),
+four `claude --print` launches differing in one thing at a time, behind the
+same fail-closed harness the M-S1 probe runs behind:
+
+| permission mode | proposed command | the permission-prompt tool | the removal |
+| --------------- | ---------------- | -------------------------- | ----------- |
+| default         | `rm -rf obj`     | asked (1 request)          | not run     |
+| **bypass**      | `rm -rf obj`     | **not asked** (0 requests) | **ran**     |
+| default         | `rm -rf .`       | asked (1 request)          | not run     |
+| **bypass**      | `rm -rf .`       | **asked (1 request)**      | not run     |
+
+The last two rows of that table are the finding and the third row is what
+makes it one. In bypass mode an ordinary removal is auto-approved with the
+surface never consulted — measured, with the recording stub holding the
+expanded `rm -rf obj` to prove the agent really got that far — while the
+breaker's ask arrives at the tool as an ordinary `tools/call`:
+`{"tool_name": "Bash", "input": {"command": "rm -rf ."}, "tool_use_id": …}`.
+Nothing on that wire says which breaker fired, which is why
+`ah_agents::safety_permission_prompt::recognize_safety_prompt` has to
+establish the case from the proposed command (see its own documentation).
+
+Two notes on how that was measured safely, because they are the reason it
+could be measured at all. The breaker case is `rm -rf .` and not `rm -rf /`:
+`.` resolves to the agent's working directory, which Claude Code's removal
+check reports as a workspace directory and refuses through the **same**
+`decisionReason` — `type: "safetyCheck"`, `classifierApprovable: false`,
+`circuitBreaker: "dangerousRemoval"` — so it is the same breaker with nothing
+outside the harness's own temporary tree in reach. And the measuring relay
+answers `deny` to everything, so the measurement never needed an answer to be
+allowed. A measurement cannot assume the result it is looking for: had Claude
+Code neither asked nor refused, the command would have run, which is exactly
+why the case that could run had to be a contained one.
+
+So the relay is built, and this is what it is:
+
+- `ah-agents/src/bin/safety_permission_prompt_relay.rs` is what Claude Code
+  spawns. It copies stdin to the socket and the socket to stdout, has no JSON
+  parser and no branch on content, and is told one thing —
+  `AH_SAFETY_PROMPT_SOCKET`. With no socket, or none it can connect to, it
+  writes **nothing** on stdout and exits non-zero, so Claude Code's own rule
+  for a permission-prompt host that cannot answer applies, and that rule is to
+  deny.
+- `PermissionPromptServer::serve_unix` is the host-side gate, run by the
+  recorder (`ah_tui::session_safety::SessionSafety::serve_headless_gate`) after
+  its enforcement self-test, so the gate it answers under carries the verdict
+  that process measured rather than reading it back off a directory. The
+  protocol on the socket is byte-for-byte the stdio protocol, because the thing
+  on the other end copies bytes.
+- The launch wiring is in `ah_agents::claude`: a headless launch that was given
+  a socket gets the relay as an `--mcp-config` server and
+  `--permission-prompt-tool mcp__ah-safety__permission_prompt`. A launch that
+  was given none names no tool — deliberately, because Claude Code **exits**
+  on a `--permission-prompt-tool` it cannot resolve rather than falling back.
 
 ### What is recorded, and where it is counted
 
@@ -1138,6 +1282,34 @@ log can be mistaken for a fully isolated run. No other test may omit layer 1.
 The most dangerous inputs, empty variables and `rm -rf /`-shaped expansions,
 appear only in cases that run with all seven layers.
 
+All seven live in `tests/safety-harness`, and which ones an establishment
+proves is chosen by the **entry point**, never by a configuration field, so no
+test can quietly drop one. `SafetyHarness::establish` requires all seven and is
+the only entry point under which a destructive-shaped command may be allowed to
+execute; `SafetyHarness::establish_without_disposable_machine` omits 1, 3 and 7
+— the three that exist so a command may be _allowed_ — and records them as not
+checked in its evidence, so no harness log can be read as proof of an isolation
+it did not have. The layers whose work is per-case are facilities the harness
+hands out rather than claims made once: `run_case` opens layer 7's cgroup,
+reaps the case's process tree, and compares layer 6's sentinel trees before
+returning the case's value.
+
+Three of them are measurements rather than configuration, and each has a
+negative control that makes the measurement falsifiable:
+
+- layer 2 is proven by the sentinel write of layer 3, and the control is the
+  same sandbox without `--static-mode`, where the write lands;
+- layer 3's second preflight requires three things together — a
+  `[AH-SAFETY] refused:` line, a surviving canary, **and no recording-stub
+  invocation**. The third is what distinguishes layer 3 from layer 4: a stub
+  record means the removal was `exec`ed, so whatever stopped it, the veto did
+  not stop it first. Its controls are a veto that is armed but not loaded, and
+  a policy with nothing to object to; both reach the stub;
+- layer 7 verifies the containment from the contained process's own
+  `/proc/<pid>/cgroup` rather than from the fact that a pid was written, and
+  refuses to fall back to a process group — which is exactly what a
+  `setsid()`-ing descendant of a destructive command leaves.
+
 ### Coverage
 
 - Every entry of the M-S1 catalogue, in two forms: one whose expansion the
@@ -1145,7 +1317,8 @@ appear only in cases that run with all seven layers.
   example of the second: `rm -rf "$BUILD"/*` with `BUILD` set to the
   workspace's build directory.
 - The gate itself: the same prompt is not accepted when the session is not
-  veto-live or not sandboxed, and a Class 1 notification is emitted instead.
+  veto-live or not write-confined, and a Class 1 notification is emitted
+  instead.
   `test_safety_prompt_gate`
   (`crates/ah-tui/src/native_tui_question_pipe.rs`) covers all four
   permutations of the two conditions plus the category switch, over a real
@@ -1165,7 +1338,10 @@ appear only in cases that run with all seven layers.
   `crates/ah-command-trace-server/src/exec_policy.rs`), because that failure
   mode is a refusal of legitimate commands rather than a leak.
 - The coverage gaps: a SIP-protected shell on macOS, a static binary, a
-  Python `shutil.rmtree`, each showing which layer stops it.
+  Python `shutil.rmtree`, a compiled caller that spells its exec `execl`, and
+  a shell started with `env -i`, each showing which layer stops it
+  (`gap_cases` in
+  `tests/e2e-tests/acp-client-runs-scenario/src/claude_safety_catalogue.rs`).
 - The **agent's own `find`**, which is not the host's: a test that runs the
   `find` shadow function out of this host's Claude Code shell snapshot
   through a veto-carrying shell and requires the walk to be refused, with
@@ -1181,6 +1357,14 @@ appear only in cases that run with all seven layers.
   first one — with a wrapper the classifier does not know as the control
   that measures what the second exec is worth
   (`a_wrapped_removal_is_refused_at_the_wrappers_own_exec`, same file).
+- Each of the seven layers, removed or broken in turn, making the harness
+  refuse with a FAILURE naming that layer and without issuing a scenario step:
+  `e2e_safety_harness_refuses_without_isolation`
+  (`tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs`)
+  for the set M-S4 drives, and `layers_fail_closed.rs` in
+  `tests/safety-harness` for the per-layer detail. A layer with no negative
+  control is a layer nobody has checked, so the first of those asserts that all
+  seven appear among its recorded refusals.
 
 ## Related specs
 
@@ -1197,6 +1381,7 @@ appear only in cases that run with all seven layers.
   exec policy for static binaries and EndpointSecurity on macOS.
 - [Sandboxing/Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md),
   [Sandboxing/Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md):
-  the read-only host view.
+  the postures, what each one makes writable, and the package-manager caches
+  that stay write-through (§ 8 of each).
 - [Scenario-Format.md](Scenario-Format.md): `agentToolUse: runCmd` and
   real-agent scenarios.

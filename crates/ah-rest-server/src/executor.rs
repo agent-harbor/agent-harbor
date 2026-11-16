@@ -1016,6 +1016,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyCredentialRotated(_) => "proxy_credential_rotated",
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
         SessionEvent::SpendWarning(_) => "spend_warning",
+        SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
+        SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -4638,9 +4640,12 @@ impl TaskExecutor {
         // the restored session). An agent that cannot resume is restored by
         // prompt replay (`ah_core::agent_restore_support`): it starts fresh
         // with the replayed turns as its initial prompt.
+        let launch_secrets = self
+            .launch_secrets_for(&agent_type, &launch_config.workspace_path, &env_vars)
+            .await;
         let handle = match self
             .agent_executor
-            .spawn_agent_process_with_env_scrubbed(
+            .spawn_agent_process_observed(
                 session_id,
                 &agent_type,
                 &model,
@@ -4654,6 +4659,8 @@ impl TaskExecutor {
                 env_remove,
                 extra_cli_args,
                 true,
+                None,
+                launch_secrets,
             )
             .await
         {
@@ -5115,6 +5122,53 @@ impl TaskExecutor {
             })?;
         }
         result
+    }
+
+    /// What this launch needs handed to it, of what this server holds
+    /// ([`ah_proc_contain::launch_secrets`]). `ah agent start` is asked, with the
+    /// launch's own environment, because its effective Extension set is resolved
+    /// from layers this server does not read. A failed answer hands over nothing:
+    /// the launch then refuses with its own reason.
+    async fn launch_secrets_for(
+        &self,
+        agent_type: &str,
+        cwd: &std::path::Path,
+        env_vars: &[(String, String)],
+    ) -> ah_proc_contain::launch_secrets::LaunchSecrets {
+        use ah_proc_contain::launch_secrets::{LaunchSecretNeeds, LaunchSecrets};
+        if !LaunchSecrets::server_holds_any() {
+            return LaunchSecrets::default();
+        }
+        let Ok(ah_path) = ah_core::agent_executor::ah_full_path() else {
+            return LaunchSecrets::default();
+        };
+        let mut command = workspace_command(&ah_path, &self.agent_env_overrides);
+        command
+            .args([
+                "agent",
+                "start",
+                "--print-launch-secret-needs",
+                "--agent",
+                agent_type,
+            ])
+            .arg("--cwd")
+            .arg(cwd)
+            .envs(env_vars.iter().map(|(name, value)| (name, value)))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let asked = tokio::time::timeout(Duration::from_secs(60), command.output()).await;
+        let needs = match asked {
+            Ok(Ok(output)) if output.status.success() => {
+                serde_json::from_slice::<LaunchSecretNeeds>(&output.stdout).ok()
+            }
+            _ => None,
+        };
+        let Some(needs) = needs else {
+            warn!(agent = %agent_type, "could not learn what the launch needs; handing over nothing");
+            return LaunchSecrets::default();
+        };
+        LaunchSecrets::from_server_environment(needs)
     }
 
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
@@ -6617,6 +6671,13 @@ impl TaskExecutor {
             return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
         }
 
+        let launch_secrets = self
+            .launch_secrets_for(
+                &agent_type,
+                std::path::Path::new(&internal_session.session.workspace.mount_path),
+                &env_vars,
+            )
+            .await;
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
         // The only start of the agent launcher: the redacted launch capsule is
         // committed and the one-shot launch fence consumed before the process
@@ -6636,6 +6697,7 @@ impl TaskExecutor {
             env_remove,
             extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             headless: true, // REST API execution has no terminal
+            secrets: launch_secrets,
         };
         // From the spawn until the process is registered in `running_tasks` the
         // launch is not cancellable: it runs in a task of its own, which
@@ -8150,8 +8212,7 @@ impl TaskExecutor {
         .await;
 
         // Build the branch-create command (M17: supersedes `agent workspace prepare`)
-        let mut cmd = tokio::process::Command::new(&ah_path);
-        apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
+        let mut cmd = workspace_command(&ah_path, &self.agent_env_overrides);
         cmd.env("AH_BRANCH_EPHEMERAL_OWNER", "1");
         // The obligation above went to THIS server's ledger, which is the
         // daemon's default database only when this is the daemon's own server.
@@ -8670,8 +8731,7 @@ impl TaskExecutor {
             let ah_path = ah_core::agent_executor::ah_full_path().map_err(|error| {
                 anyhow::anyhow!("find 'ah' binary for workspace cleanup: {error}")
             })?;
-            let mut command = tokio::process::Command::new(ah_path);
-            apply_agent_env_overrides(&mut command, &self.agent_env_overrides);
+            let mut command = workspace_command(&ah_path, &self.agent_env_overrides);
             if let Some(cache_home) = cleanup.workspace_cache_home.as_ref() {
                 command.env("AH_CACHE_HOME", cache_home);
             }
@@ -11076,6 +11136,19 @@ async fn ingest_event_frame(
 /// agent itself is launched. Both processes must see the same overrides: state
 /// roots, explicit daemon sockets, and other execution-scoped settings are part
 /// of one task environment rather than process-global server configuration.
+/// An `ah` command that provisions or releases a workspace. A branch's hooks are
+/// the repository's code and run under it, so it inherits none of the server's
+/// secrets ([`ah_core::server_secrets`]).
+fn workspace_command(
+    ah_path: impl AsRef<std::ffi::OsStr>,
+    agent_env_overrides: &[(String, String)],
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(ah_path);
+    ah_core::server_secrets::scrub_tokio(&mut command);
+    apply_agent_env_overrides(&mut command, agent_env_overrides);
+    command
+}
+
 fn apply_agent_env_overrides(
     command: &mut tokio::process::Command,
     agent_env_overrides: &[(String, String)],
