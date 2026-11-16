@@ -12471,7 +12471,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Always created (even in headless mode) so that TUI frame scrollback is captured
     // and can be dumped to stdout on exit for scrollable dead panes.
     let recording_terminal_state = std::rc::Rc::new(std::cell::RefCell::new(
-        TerminalState::new_with_scrollback(pty_rows, pty_cols, 1_000_000),
+        TerminalState::new_with_scrollback(pty_rows, pty_cols, ah_recorder::LIVE_SCROLLBACK_LINES),
     ));
     let mut activity_viewer_config: Option<ViewerConfig> = None;
 
@@ -12843,7 +12843,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let viewer_config = ViewerConfig {
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
-            scrollback: 1_000_000, // Match the terminal state scrollback
+            scrollback: ah_recorder::LIVE_SCROLLBACK_LINES, // Match the terminal state scrollback
             is_replay_mode: false,
         };
         activity_viewer_config = Some(viewer_config.clone());
@@ -13660,7 +13660,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                                     let viewer_config = ViewerConfig {
                                                         terminal_cols: outer_cols,
                                                         terminal_rows: outer_rows,
-                                                        scrollback: 1_000_000,
+                                                        scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
                                                         is_replay_mode: false,
                                                     };
                                                     let view_model = build_session_viewer_view_model(
@@ -15861,7 +15861,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
-            scrollback: 1_000_000,
+            scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
             is_replay_mode: true,
         });
         // Initial active view resolved from the flag (both remain reachable at

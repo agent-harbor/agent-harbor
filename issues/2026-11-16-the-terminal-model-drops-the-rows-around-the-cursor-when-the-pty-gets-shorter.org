@@ -1,0 +1,110 @@
+#+TITLE: The terminal model drops the rows around the cursor when the PTY gets shorter, so a redraw by relative cursor moves lands on the wrong rows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ e049521419; vt100 fork 2a2fc6a (blocksense-network/vt100-rust, branch agent-harbor) as pinned in Cargo.lock
+  :area: crates/ah-recorder/src/terminal_state.rs, crates/ah-recorder/src/screen_snapshot.rs, crates/ah-tui/src/record.rs
+  :END:
+
+* Observed
+
+  Under the session viewer, the screen of an agy (Antigravity CLI) session was
+  garbled: fragments of different frames overlapped on one row, for example
+  =essaging Parent Agent · 2m8s/nix/store/…Generating= and
+  =▸ My idea foskills to browse=. Standalone agy in tmux does not do this.
+
+  The recording of that session (=81f2d992-0227-479a-b7d7-e5f482641958=)
+  has two resize records: 201x139 at the start and 201x69 at output byte
+  14714189. Replaying the same output bytes through xterm.js (=@xterm/headless=
+  5.5.0) with the resize applied at that offset gives a clean final screen.
+  Our model gives the garbled one (=ah agent replay --fast= and the live
+  viewer).
+
+  agy repaints with relative cursor moves (about 35,000 cursor-up sequences in
+  the recording, 850 erase-line), so it depends on the terminal keeping the
+  content that is above the cursor when the height changes.
+
+  =Grid::set_size= in the vt100 fork (=src/grid.rs=) resizes the row vector
+  with =rows.resize(n, …)=. When the height shrinks that removes the rows at
+  the bottom and keeps the top, and then clamps the cursor to the last row.
+  The rows around the cursor are lost, and the cursor now sits on a row that
+  held other content.
+
+  Minimal repro, a binary with =vt100= as a path dependency on the locked
+  checkout (10 rows, 8 lines printed, shrink to 5 rows, repaint two rows up):
+
+  #+begin_src rust
+  fn dump(p: &vt100::Parser, t: &str) {
+      println!("--{t} cursor={:?}", p.screen().cursor_position());
+      for l in p.screen().contents().lines() { println!("  |{l}"); }
+  }
+  fn main() {
+      let mut p = vt100::Parser::new(10, 20, 100);
+      for i in 1..=8 { p.process(format!("L{i}\r\n").as_bytes()); }
+      p.process(b"prompt>");
+      dump(&p, "before");
+      p.screen_mut().set_size(5, 20);
+      dump(&p, "after shrink to 5 rows");
+      p.process(b"\x1b[2A\rREPAINT\x1b[K");   // cursor up 2, rewrite that row
+      dump(&p, "after CUU2+rewrite");
+  }
+  #+end_src
+
+  Output:
+
+  #+begin_example
+  --before cursor=(8, 7)
+    |L1 … |L8  |prompt>
+  --after shrink to 5 rows cursor=(4, 7)
+    |L1  |L2  |L3  |L4  |L5
+  --after CUU2+rewrite cursor=(2, 7)
+    |L1  |L2  |REPAINT  |L4  |L5
+  #+end_example
+
+  The same bytes in xterm.js (10 rows, =resize(20, 5)=): after the shrink the
+  screen is =L5 L6 L7 L8 prompt>= and the repaint rewrites the =L7= row
+  (=L5 L6 REPAINT L8 prompt>=).
+
+* Expected
+
+  After a height change, the model must show what the terminal it stands in
+  for shows, so that a program's relative cursor moves address the same rows
+  in both. =specs/ah-agent-record.md= (viewer: "Every resize repaints the whole
+  screen") already states how tmux 3.6 shrinks a pane: it deletes the rows below
+  the cursor first, then moves rows off the top, into the history on the primary
+  screen and for good on the alternate screen. The model's own shrink rule is
+  Not specified. Proposed: the same rule, so that the rows above and at the
+  cursor are kept and the cursor keeps its row relative to them.
+
+* Evidence
+
+  - =node= replay of the recording's extracted output through =@xterm/headless=
+    with =t.resize(201, 69)= at byte 14714189: final screen clean. The garbled
+    live pane was tmux window =reprobuild-docs= on the operator's management
+    session (agy running under =ah=). Both are measured.
+  - The repro above, run with =cargo run= against
+    =~/.cargo/git/checkouts/vt100-rust-5b5ad995fccc123c/2a2fc6a=: measured.
+  - That agy's garbling at 69 rows is this and nothing else is an inference
+    from the replay difference; a recorded session resized while agy runs, with
+    the new rule in place, would confirm it.
+
+* Suggested direction
+
+  Fix it in the vt100 fork's =set_size=: when the height shrinks, first drop
+  blank rows below the cursor, then scroll the top rows into the scrollback (the
+  alternate screen has none) until the cursor row fits, and adjust the cursor
+  and saved cursor row by the same amount; when it grows, pull scrollback rows
+  back above the content as tmux does. The alternative, keeping the model as it
+  is and relying on the app's redraw after =SIGWINCH=, does not work for agy,
+  whose next frame is an incremental diff against the screen it believes it
+  left. A regression test would be the repro above, plus one that replays the
+  recording's tail across the shrink. Once it is fixed, the repro can also be a
+  =TerminalState= test in =crates/ah-recorder=.
+
+* Related
+
+  - specs/ah-agent-record.md, viewer: "Every resize repaints the whole screen".
+  - No existing issue or milestone covers it (searched =issues/= for resize and
+    shrink on origin/agents at e049521419; the hits are unrelated).

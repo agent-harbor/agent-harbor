@@ -12443,7 +12443,8 @@ touch '{}'
         // Local oracle: replay Data up to (exclusive of) byte offset 10 through
         // the public TerminalState API — exactly the leader's local render.
         let oracle_grid: Vec<String> = {
-            let mut terminal = TerminalState::new_with_scrollback(24, 80, 1_000_000);
+            let mut terminal =
+                TerminalState::new_with_scrollback(24, 80, ah_recorder::LIVE_SCROLLBACK_LINES);
             for (off, bytes) in &chunks {
                 if *off >= 10 {
                     break;
