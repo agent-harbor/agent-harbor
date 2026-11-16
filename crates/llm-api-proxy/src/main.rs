@@ -1954,14 +1954,15 @@ struct ServeRemoteArgs {
     )]
     capture_session_idle_ttl: u64,
 
-    /// Seconds after which a capture session expires however busy it is.
+    /// Seconds after which a capture session expires however busy it is. No
+    /// limit by default: only the idle TTL and the per-device cap end a
+    /// session (`specs/LLM-Request-Capture.md` § Capture-session bounds).
     #[arg(
         long = "capture-session-max-age",
         value_name = "SECONDS",
-        default_value_t = llm_api_proxy::remote::CaptureSessionLimits::DEFAULT_MAX_AGE.as_secs(),
         value_parser = clap::value_parser!(u64).range(1..)
     )]
-    capture_session_max_age: u64,
+    capture_session_max_age: Option<u64>,
 
     /// Most capture sessions one device holds; issuing one more evicts the
     /// device's least recently used session.
@@ -2201,7 +2202,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         credentials: credentials.clone(),
         capture_session_limits: llm_api_proxy::remote::CaptureSessionLimits {
             idle_ttl: Duration::from_secs(args.capture_session_idle_ttl),
-            max_age: Duration::from_secs(args.capture_session_max_age),
+            max_age: args.capture_session_max_age.map(Duration::from_secs),
             max_per_device: usize::try_from(args.capture_sessions_per_device).unwrap_or(usize::MAX),
         },
         ca_watch_interval: optional_interval(args.ca_watch_interval),

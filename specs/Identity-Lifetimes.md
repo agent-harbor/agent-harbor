@@ -134,14 +134,6 @@ changes:
   rebuild) before `issue_device_token` changes its default. Until then the
   default stays 90 days, and a lapsed token is replaced with the user's
   session.
-- **Capture sessions without a maximum age.**
-  `CaptureSessionLimits::DEFAULT_MAX_AGE` is still 7 days, and
-  `--capture-session-max-age` still requires a value. It becomes optional,
-  with no maximum age when it is absent (LLM-Request-Capture.md §
-  Capture-session bounds); a session reloaded after a restart is then judged
-  by its idle time only. Relays started by a build without LRC-AREQ5
-  (agent-harbor v0.6.16 and earlier) do not open a new session, so their
-  agents still need a relaunch when a session closes.
 - **Fleet Connect reconcile with a configured SVID lifetime.**
   `fleet::identity_material_is_usable` still treats an expired SVID as
   unusable, and its next pass mints a new one from the user's mint budget,
@@ -172,3 +164,8 @@ changes:
   and no renewal timer for a certificate that does not expire.
 - `ah_cli::agent::access_point::build_server_tls_from_shared_issuer_inner`:
   the hub's server leaf.
+- `llm_api_proxy::remote::CaptureSessionLimits::max_age` (`None` by
+  default) and the expiry rule `is_expired` in
+  `crates/llm-api-proxy/src/remote/capture.rs`, which applies an age only
+  when one is configured; `serve-remote --capture-session-max-age`
+  (`crates/llm-api-proxy/src/main.rs`) is optional and sets it.
