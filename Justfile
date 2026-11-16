@@ -195,6 +195,14 @@ CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-poin
 # ah-cli` failed with "ah-sudo-broker binary not found ... build it first" while
 # a `--workspace` run passed by accident. Unix-only, like the tests.
 CARGO_BUILD_AH_SUDO_BROKER := "-p ah-sudo-broker"
+# `llm-api-proxy`'s M20 broker-process test
+# (`t_m20_credential_broker_process.rs`) runs `ah-credential-broker`'s
+# `ah-credential-broker-isolation-probe` binary from `target/debug`.
+# `llm-api-proxy` uses that crate only as a library, which does not produce
+# the binary, so `just test-rust-package llm-api-proxy` failed with "the M18
+# isolation probe must be built alongside this test". Same gap and fix as
+# `ah-sudo-broker` above; Unix-only, like the crate and the test.
+CARGO_BUILD_AH_CREDENTIAL_BROKER := "-p ah-credential-broker"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
@@ -294,6 +302,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_LLM_API_PROXY + " " + \
   CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_AH_SUDO_BROKER + " " + \
+  CARGO_BUILD_AH_CREDENTIAL_BROKER + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
 # Windows builds the AgentHarborFS test surface that applies there: the WinFSP
