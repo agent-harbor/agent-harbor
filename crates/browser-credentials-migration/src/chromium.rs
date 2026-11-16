@@ -278,12 +278,21 @@ impl ChromiumCookieStore {
     /// browser, not by Agent Harbor. Reads of a managed import target go
     /// through the same path; the hardening costs them nothing but the
     /// `quick_check` of a small file.
+    ///
+    /// The open creates and writes no file in the profile
+    /// ([`ForeignOpenOptions::without_side_files`]): a plain read-only open
+    /// of a WAL-mode store creates its missing `-wal`/`-shm` files and writes
+    /// the WAL index into an existing `-shm`
+    /// (<https://www.sqlite.org/wal.html#readonly>).
     fn open_readonly(&self) -> Result<Connection, CookieError> {
         let db_path = self.cookie_db_path();
         if !db_path.exists() {
             return Err(CookieError::DatabaseNotFound(db_path));
         }
-        Ok(open_foreign_sqlite(&db_path, ForeignOpenOptions::new())?)
+        Ok(open_foreign_sqlite(
+            &db_path,
+            ForeignOpenOptions::new().without_side_files(),
+        )?)
     }
 
     /// Open the Cookies database in read-write mode, creating it if needed.

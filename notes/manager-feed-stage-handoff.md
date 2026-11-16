@@ -225,8 +225,8 @@ FM-AREQ36's observation is ☑.
     provider caches across the two (seen live).
   - Refusals: capture off with `ANTHROPIC_BASE_URL` at the mock, and
     `ah codex`.
-- Run them with `AH_TEST_CLAUDE=<claude 2.1.322>`: the dev shell pins 2.1.312
-  and the test refuses any other version. Use fresh `ah` and `llm-api-proxy`:
+- The tests refuse any Claude Code but 2.1.322, which the dev shell now pins
+  (see the next section), so no override is needed. Use fresh `ah` and `llm-api-proxy`:
   `test-rust-package-focused` runs whatever `target/debug` holds, so either
   build them first or use `just test-rust-package`.
 - Bug found and fixed: an uncaptured, unsandboxed `--manager-feed` launch took
@@ -250,3 +250,26 @@ FM-AREQ36's observation is ☑.
   to the background and reports exit 130. That is not a failure: watch the PID
   or a sentinel line written by the command itself, not the relay's echo of
   it.
+
+## Dev shell pinned to Claude Code 2.1.322 (2026-11-16, approved by agent-upgrades)
+
+`cffd334524`, preceded by `7ba0b90587`. The `claude-code-default` in
+`nix/agent-versions.nix` is 2.1.322, the version the fleet runs (m4,
+nixos-ci-bare-001, home-pc). 2.1.322 was added to the window with the vendor
+manifest's sha256s, including the Windows mirror; nothing else rolled.
+
+- Checked: `nix develop` puts 2.1.322 on PATH. The
+  `claude-code-default-floor` and `claude-agent-acp-pinned-claude-code` checks
+  build. In a plain dev shell, without `AH_TEST_CLAUDE`, the three
+  manager-feed e2e tests pass.
+- The commit hook `credential-switch-coverage` requires a credential-switch
+  measurement for every pinned version. 2.1.322 was measured (fake accounts,
+  loopback only) and behaves like 2.1.140-2.1.316, so the claude row of
+  `agent-credential-switching/strategy.toml` now ends at 2.1.322. The range
+  edges in `ah-credentials` and the `Claude-Code.md` table moved with it.
+- `7ba0b90587` fixes the probe, not the product. 2.1.322 draws its
+  folder-trust menu ("❯ No, exit" first) before it accepts keys. The probe's
+  Down was dropped and its Enter quit the TUI, which recorded a bogus
+  "no-model-request". Now it sends Down until the cursor moves.
+- Next: fleet mode end to end, in a new session that agent-upgrades launches
+  once pin 23 is on the hub.
