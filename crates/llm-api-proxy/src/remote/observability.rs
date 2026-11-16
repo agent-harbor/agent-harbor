@@ -1034,6 +1034,7 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
     );
 
     super::loss_metrics::render_loss(&mut text, &status.loss);
+    super::loss_metrics::render_at_risk(&mut text, &status.accounts, status.generated_at_ms);
 
     text.single(
         "ca_not_after_timestamp_seconds",
