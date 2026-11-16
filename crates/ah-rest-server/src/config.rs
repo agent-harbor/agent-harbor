@@ -522,6 +522,13 @@ pub struct ServerConfig {
     /// [`crate::auth::NamedApiKeys`].
     pub named_api_keys: Option<crate::auth::NamedApiKeys>,
 
+    /// The hub's bootstrap-token and owner-key state
+    /// (`specs/One-Click-Cloud-Launchers.md`), opened from
+    /// `AH_HUB_STATE_DIR` by `ah server start`. `Some` mounts
+    /// `POST /api/v1/auth/bootstrap-token/redeem` and makes the owner key it
+    /// mints authenticate. `None` for every other deployment.
+    pub bootstrap_state: Option<std::sync::Arc<crate::bootstrap_token::BootstrapState>>,
+
     /// Additional configuration file to load
     pub config_file: Option<String>,
 
@@ -615,7 +622,7 @@ pub struct ServerConfig {
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
-    /// `AH_VAULT_PASSPHRASE` or the OS keystore
+    /// `AH_VAULT_PASSPHRASE` (or `AH_VAULT_PASSPHRASE_FILE`) or the OS keystore
     /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
@@ -628,6 +635,13 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The organization's compute acquisition document
+    /// (`fleet.compute-acquisition.guide-path`): the Markdown file whose
+    /// `Delivery details` and `Hosting details` sections a prepared compute
+    /// order takes where a machine goes from ([`crate::compute_orders`],
+    /// FBAL-AREQ9). `None`: no order is prepared; the review reports its
+    /// measurements and asks for the document.
+    pub compute_acquisition_guide: Option<std::path::PathBuf>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -1382,6 +1396,7 @@ impl Default for ServerConfig {
             api_key: None,
             api_keys: None,
             named_api_keys: None,
+            bootstrap_state: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
@@ -1396,6 +1411,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            compute_acquisition_guide: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,

@@ -638,13 +638,15 @@ native view, and the leader followed by it does too.
 
 #### LRK-AREQ2: The leader key is 0x1E (`Ctrl+6`), typed without Shift, and configurable
 
+Approved by the operator 2026-11-11.
+
 `keys:ah-leader` (config variable `ah-leader` under `[tui.keymap]`, like every
-other `keys:*` binding) defaults to the control character **0x1E**, typed as
-**`Ctrl+6`**: on common layouts it needs no Shift. It was chosen because no
-agent, terminal default, terminal-hosting editor default or known multiplexer
-prefix binds it, while through tmux with default settings only the legacy
-control bytes are distinguishable and every other shift-free one is taken
-(surveyed 2026-11-01, refreshed 2026-11-04 from the programs' key tables,
+other `keys:*` binding) defaults to the control character **0x1E** (`Ctrl+^`),
+typed as **`Ctrl+6`**: on common layouts it needs no Shift. It was chosen
+because no agent, terminal default, terminal-hosting editor default or known
+multiplexer prefix binds it, while through tmux with default settings only the
+legacy control bytes are distinguishable and every other shift-free one is
+taken (surveyed 2026-11-01, refreshed 2026-11-04 from the programs' key tables,
 sources and bundles):
 
 | Key (byte)                             | Taken by                                                                                                                                                                                                                              |
@@ -658,28 +660,56 @@ sources and bundles):
 | function keys, double `Esc`            | Byobu, user tmux bindings (`F12`), missing function rows; Claude Code and Codex rewind                                                                                                                                                |
 | **`Ctrl+6` (0x1E)**                    | **nothing surveyed**                                                                                                                                                                                                                  |
 
-`[status:proposed]` (2026-11-04): each spelling of the leader is lost in some
-host, so the keymap accepts all of them and the status bar names the one that
-works:
+Each spelling of the leader is lost in some host, so the keymap accepts every
+spelling a terminal sends for it and the status bar names the one that works:
 
+- the keymap matches the leader as the raw byte 0x1E; as `Char('6')` or
+  `Char('^')` with Control, with or without Shift (crossterm's decoding of the
+  byte and of the kitty keyboard protocol); as CSI-u (`CSI 54;5u`,
+  `CSI 54;6u`, `CSI 94;5u`, `CSI 54:94;6u`); and as xterm modifyOtherKeys
+  (`CSI 27;5;54~`, `CSI 27;6;54~`, `CSI 27;5;94~`), which is tmux's default
+  `extended-keys-format` and which the recorder's input decoder (the vendored
+  crossterm parser) decodes to the same key;
+- it enters leader mode on a key **press** only: a release (the recorder
+  enables release reporting) and an auto-repeat of a held leader do nothing,
+  and do not reach the agent;
 - plain `Ctrl+6` is eaten or dead in Terminal.app (it beeps), the VS Code and
   Cursor terminal on Linux and Windows (`workbench.action.focusSixthEditorGroup`,
   in the default `terminal.integrated.commandsToSkipShell`), Zed's macOS pane
   keymap and GUI Emacs (`digit-argument`); there `Ctrl+Shift+6` delivers 0x1E;
 - `Ctrl+Shift+6` is eaten in kitty (`kitty_mod+6`), WezTerm (`ActivateTab(5)`)
   and Windows Terminal (`OpenNewTabProfile5`); there `Ctrl+6` delivers 0x1E;
-- the keymap matches the leader as the raw byte; as `Char('6')` or `Char('^')`
-  with Control, with or without Shift; as CSI-u (`CSI 54;5u`, `CSI 54;6u`,
-  `CSI 94;5u`, `CSI 54:94;6u`); and as xterm modifyOtherKeys (`CSI 27;5;54~`,
-  `CSI 27;6;54~`), which is tmux's default `extended-keys-format` and which
-  crossterm 0.29 does not parse, so the recorder decodes it itself. It acts on
-  key presses only (the recorder enables release reporting);
-- the leader caption and the command palette name it `Ctrl+6`, or
+- the leader caption and the command palette name the leader `Ctrl+6`, or
   `Ctrl+Shift+6` where only the shifted form arrives (`TERM_PROGRAM` is
-  `Apple_Terminal`, `zed`, or `vscode` on Linux and Windows).
+  `Apple_Terminal`, `zed`, or `vscode` on Linux and Windows). Behind a
+  multiplexer, which sets `TERM_PROGRAM` to its own name, they name `Ctrl+6`.
 
 A program the agent runs in its own terminal may bind 0x1E (Vim's alternate
 file); the leader pressed twice writes one leader to the agent (LRK-AREQ3).
+
+**The followers are mnemonic.** After the leader:
+
+| Follower | Binding                       | Action                                                                                                                           |
+| -------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `h`      | `keys:open-command-palette`   | opens the command palette (LRK-AREQ4); `?` (`keys:show-help`) does too                                                           |
+| `c`      | `keys:show-context-breakdown` | opens the [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown) popup                                              |
+| `$`      | `keys:show-cost-breakdown`    | opens the [cost popup](Session-Viewer-Status-Bar.md#cost-popup)                                                                  |
+| `a`      | `keys:show-account-popup`     | opens the [account popup](Session-Viewer-Status-Bar.md#account-popup)                                                            |
+| `v`      | `keys:show-version-popup`     | opens the [version popup](Session-Viewer-Status-Bar.md#version-popup)                                                            |
+| `t`      | `keys:switch-to-ah-tui`       | runs `keys:toggle-agent-activity-ui`: switches to the AH TUI (the Agent Activity view), and from it back to the agent's terminal |
+
+They are bindings of the session viewer's keymap like every other `keys:*`
+binding, resolved after the leader only, so a bare `h`, `c`, `$`, `a`, `v` or
+`t` is still the agent's in the native view and the view's own key elsewhere. The
+context breakdown's follower is `c` only: `keys:toggle-context-sidebar` (`F2`)
+is a bare key of the Agent Activity view, where it toggles the context sidebar,
+and is not a follower in the native view or a key of the post-record and
+replay viewers. Every other Agent Harbor command keeps its own key as its
+follower (LRK-AREQ3: leader `F4`, leader `F10`, leader `PgUp`).
+
+The no-Shift rule is the leader's: it is pressed with every command, so it
+must be reachable without a chord on every layout. A follower may need Shift:
+`$` does on most layouts, and a follower matches with or without Shift.
 
 #### LRK-AREQ3: After the leader
 
@@ -687,10 +717,13 @@ The leader is not written to the agent. It puts the viewer in **leader mode**
 until the next key press, which is resolved against the session viewer's
 keymap (the same `keys:*` bindings, with user overrides):
 
+- a mnemonic follower (LRK-AREQ2) runs its command: `c`, `$`, `a` and `v`
+  open their popups, `t` switches to the AH TUI;
 - a key bound to an Agent Harbor command runs that command, exactly as the
   bare key did before LRK-AREQ1 (e.g. leader `F4` switches views, leader `F10`
   closes the session, leader `PgUp` scrolls Agent Harbor's scrollback);
-- `keys:show-help` (`?`) opens the command palette (LRK-AREQ4);
+- `keys:open-command-palette` (`h`) and `keys:show-help` (`?`) open the
+  command palette (LRK-AREQ4);
 - the leader again writes one leader to the agent;
 - `Esc` leaves leader mode;
 - any other key leaves leader mode and is discarded: it was meant for Agent
@@ -700,15 +733,18 @@ keymap (the same `keys:*` bindings, with user overrides):
 Leader mode has no timeout. The follower key is never written to the agent.
 In the Agent Activity view, whose keys are Agent Harbor's already, the
 leader changes nothing: the key after it acts as the bare key does there
-(leader `PgUp` scrolls the Activity view), except that `?` opens the command
-palette and the leader twice writes nothing.
+(leader `PgUp` scrolls the Activity view, leader `F2` toggles its context
+sidebar), except that `h` and `?` open the command palette, the mnemonic
+followers act as in the native view, and the leader twice writes nothing.
 
-#### LRK-AREQ4: Leader then `?` opens the command palette
+#### LRK-AREQ4: Leader then `h` opens the command palette
 
 The command palette is an overlay listing **every** Agent Harbor command the
 live recorder offers, one row per command: its name (the operation's
 description, as the `?` help names it) and its keys, written as the full
-sequence (`Ctrl+6 F4`; inbox commands without the leader). At the top is a
+sequence with the command's mnemonic follower where it has one (`Ctrl+6 t`,
+`Ctrl+6 c`, `Ctrl+6 F10`; inbox commands without the leader). The leader
+`?` opens it too. At the top is a
 search field. While the palette is open:
 
 - typing a printable character edits the search, and the list shows only the
@@ -951,9 +987,7 @@ application-cursor mode), and a paste is written as one piece, wrapped in
   open: it dismisses the instruction overlay or ends a search. After the
   agent has exited, `Esc` closes the recorder. (Operator decision,
   2026-10-30: "Esc goes to the agent, and ah never takes Esc while the
-  agent's TUI is in the foreground; the dashboard needs its own key chord".
-  It replaces the double-`Esc` close of 2026-10-27, which took an agent's own
-  second `Esc`.)
+  agent's TUI is in the foreground; the dashboard needs its own key chord".)
 - **`keys:close-session-to-dashboard`** (default `F10`), reached as the
   leader followed by it (LRK-AREQ1, §6.0.5), closes the recorder: it stops
   the agent and returns focus to the dashboard, what a double `Esc` did

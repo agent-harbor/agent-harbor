@@ -28,6 +28,7 @@ pub mod auto_snapshot;
 pub mod badge_forge_webhook;
 pub mod binding_ledger;
 pub mod blocking_question_bridge;
+pub mod bootstrap_token;
 pub mod bot_supervisor;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
@@ -43,6 +44,7 @@ pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
+pub mod compute_orders;
 pub mod config;
 pub mod connected_servers;
 pub mod context_asks;
@@ -167,6 +169,7 @@ pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
+pub(crate) mod spend_dispatch;
 pub mod starting_point_image_launcher;
 pub mod startup_reconciliation;
 pub mod state;
@@ -194,6 +197,7 @@ pub mod task_socket;
 /// Public telemetry badges (badge M2): materializing a user's badge rollup
 /// per 5-minute bucket over the per-user deduplicated ledger, its default-off
 /// gate, and the settings save that invalidates it.
+pub mod telemetry_badge_svg;
 pub mod telemetry_badges;
 pub mod terminal_logs;
 /// The screen snapshot an attaching terminal follower is painted from.

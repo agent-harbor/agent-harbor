@@ -26,6 +26,7 @@
 //! from it.
 
 pub mod api_key;
+pub mod bootstrap_token;
 pub mod browser_flow;
 pub mod device_flow;
 pub mod enrollment;
@@ -277,6 +278,13 @@ impl LoginArgs {
             enrollment::validate_subcommand(&self)?;
             return enrollment::run_command(command, &self.location, self.json, config).await;
         }
+        // One-Click-Cloud-Launchers: `--bootstrap-token bootstrap_v1_...` claims
+        // a freshly booted hub for its owner. It shares the flag with the
+        // unattended executor form below and is told apart by the token's
+        // prefix, so it is decided first.
+        if let Some(token) = bootstrap_token::select(&self)? {
+            return self.run_hub_claim(&token, config).await;
+        }
         if enrollment::is_unattended(&self) {
             return enrollment::run_unattended(&self, config).await;
         }
@@ -405,6 +413,54 @@ impl LoginArgs {
                     "Vault enrollment and credential sync are not available yet (M3/M4); \
                      authenticated session stored.",
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// `ah login --server <url> --bootstrap-token bootstrap_v1_...`: redeem the
+    /// hub's first-boot token, save the hub in the catalog, store the session
+    /// and let the daemon self-enroll this workstation
+    /// ([`bootstrap_token`]).
+    async fn run_hub_claim(&self, token: &str, config: &ConfigResult) -> Result<()> {
+        let target = bootstrap_token::resolve_target(self.server.as_deref())?;
+        let credentials_dir = credentials_dir(config)?;
+        let claimed = bootstrap_token::claim(
+            target,
+            token,
+            self.resolved_device_name(),
+            &credentials_dir,
+            config,
+        )
+        .await?;
+        let SignInOutcome {
+            session_path,
+            fleet_summary,
+            ..
+        } = claimed.outcome;
+        if self.json {
+            crate::rest_cli::print_json(&serde_json::json!({
+                "status": "logged_in",
+                "server": claimed.target.url,
+                "server_name": claimed.target.name,
+                "auth": "bootstrap_token",
+                "api_key_file": claimed.key_file,
+                "session_path": session_path,
+                "fleet": fleet_summary
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
+            }))?;
+        } else {
+            print_line(&format!(
+                "Claimed {} as its owner and saved it as server '{}'.",
+                claimed.target.url, claimed.target.name
+            ));
+            print_line(&format!(
+                "The owner API key is stored in {} (readable only by you).",
+                claimed.key_file.display()
+            ));
+            if fleet_summary.is_some() {
+                print_line("This computer is joining your fleet; run `ah login status` to check.");
             }
         }
         Ok(())

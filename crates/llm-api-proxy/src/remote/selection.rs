@@ -45,9 +45,9 @@ use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::routing::ConfiguredAccount;
 use ah_credentials::{
     Account, AccountCandidate, AccountStatus, LiveSessionCounts, LoadFallbackDecider,
-    NoPermittedAccountError, PolicyWeights, RotationState, StoreLimitSnapshots,
-    filter_candidates_by_repo_policy, rank_load_fallback, reset_ordering_decided_with_tiers,
-    select_assignments_with_tiers,
+    NoPermittedAccountError, OverdueBoostSettings, PolicyWeights, RotationState,
+    StoreLimitSnapshots, filter_candidates_by_repo_policy, rank_load_fallback,
+    reset_ordering_decided_with_tiers, select_assignments_with_tiers,
 };
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
@@ -153,10 +153,15 @@ impl SelectionReason {
 /// The selection and switching settings of the proxy host's configuration
 /// file (`serve-remote --credentials-config`): `[credentials.selection]`,
 /// `[credentials.switching]` and `[credentials.interventions]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectionSettings {
     /// `max-concurrent-per-account` (at least 1).
     pub max_concurrent_per_account: u32,
+    /// `[credentials.selection.overdue-boost]`: the depletion target, time
+    /// constant and scale per agent and the target per account of the
+    /// expiry-weighted ordering (`MAS-AREQ7`). The defaults when unset or
+    /// unusable.
+    pub overdue: OverdueBoostSettings,
     /// `wait-out-session-limit-up-to`.
     pub wait_out_up_to: Duration,
     /// `auth-failure-persists-for` and `auth-failure-min-count`: when `401`s
@@ -208,6 +213,7 @@ impl Default for SelectionSettings {
     fn default() -> Self {
         Self {
             max_concurrent_per_account: PolicyWeights::default().max_concurrent_per_account,
+            overdue: OverdueBoostSettings::default(),
             wait_out_up_to: crate::rate_limit_wait::DEFAULT_WAIT_OUT_SESSION_LIMIT_UP_TO,
             health: HealthSettings::default(),
             interventions: InterventionSettings::default(),
@@ -229,10 +235,20 @@ impl SelectionSettings {
                     if let Some(cap) = selection.max_concurrent_per_account {
                         settings.max_concurrent_per_account = cap.max(1);
                     }
+                    // A table that cannot be used keeps the defaults (the
+                    // boost stays on its shipped N, τ and B); the error
+                    // names the key and never quotes a value of the file.
+                    match OverdueBoostSettings::from_config(selection.overdue_boost.as_ref()) {
+                        Ok(overdue) => settings.overdue = overdue,
+                        Err(error) => tracing::warn!(
+                            %error,
+                            "the proxy host's overdue-boost settings are invalid; using the defaults"
+                        ),
+                    }
                 }
                 Err(_) => tracing::warn!(
                     "[credentials.selection] of the proxy host's configuration is invalid; \
-                     using the default cap"
+                     using the default cap and overdue-boost settings"
                 ),
             }
         }
@@ -314,12 +330,20 @@ impl SelectionSettings {
         }
     }
 
-    /// The scored selection's weights under these settings.
+    /// The scored selection's weights under these settings, before any
+    /// agent's overdue-boost override ([`Self::weights_for`]).
     pub fn weights(&self) -> PolicyWeights {
         PolicyWeights {
             max_concurrent_per_account: self.max_concurrent_per_account.max(1),
             ..PolicyWeights::default()
         }
+    }
+
+    /// The scored selection's weights for sessions of `agent`: [`Self::weights`]
+    /// with the operator's overdue-boost `N`, `τ` and `B` for that agent
+    /// (`MAS-AREQ7`), by the library the local launcher uses too (`MAS-INV7`).
+    pub fn weights_for(&self, agent: &AgentSoftware) -> PolicyWeights {
+        self.overdue.weights_for(self.weights(), agent)
     }
 }
 
@@ -553,8 +577,10 @@ pub struct OrderInputs<'a> {
     pub limited: &'a HashSet<String>,
     /// Usage windows.
     pub limits: &'a dyn ah_credentials::LimitSnapshotSource,
-    /// Weights (with the configured cap).
+    /// Weights (with the configured cap and the agent's overdue-boost settings).
     pub weights: &'a PolicyWeights,
+    /// The operator's per-account overdue targets (`N`); the default sets none.
+    pub overdue: &'a OverdueBoostSettings,
     /// Rotation tie-break state.
     pub rotation: &'a RotationState,
     /// Now.
@@ -562,7 +588,7 @@ pub struct OrderInputs<'a> {
 }
 
 /// One account of the order [`candidate_order_explained`] returns.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RankedAccount {
     /// The account name.
     pub name: String,
@@ -581,6 +607,60 @@ pub struct RankedAccount {
     /// not on the wire: the capture-session answer's `selection_reason` is
     /// unchanged.
     pub reset_ordering_decided: bool,
+    /// The account's weekly expiry when it was ranked: the reset of its
+    /// account-wide **weekly** window, the unspent share and the days to the
+    /// reset ([`ah_credentials::weekly_expiry`]). `None` without a weekly
+    /// reading (neutral, `MAS-INV4`).
+    pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
+}
+
+/// How one capture session came to be bound to its account, as the
+/// observability of `MAS-AREQ7` exports it: the decision reason (the
+/// `selection_reason` of the answer), whether the weekly reset ordering decided
+/// it, and the account's weekly expiry at that moment. None of it names an
+/// account; the metric carries the existing account label only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BindingDecision {
+    /// The decision reason: why this account.
+    pub reason: SelectionReason,
+    /// The weekly reset ordering decided the binding
+    /// ([`RankedAccount::reset_ordering_decided`]).
+    pub reset_ordering_decided: bool,
+    /// The account's weekly window at the binding.
+    pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
+}
+
+impl BindingDecision {
+    /// The decision of binding `ranked`.
+    pub fn of(ranked: &RankedAccount) -> Self {
+        Self {
+            reason: ranked.reason,
+            reset_ordering_decided: ranked.reset_ordering_decided,
+            weekly_expiry: ranked.weekly_expiry,
+        }
+    }
+
+    /// A binding no ranking decided (a named account), with the account's
+    /// weekly window as read now.
+    pub fn unranked(
+        reason: SelectionReason,
+        weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
+    ) -> Self {
+        Self {
+            reason,
+            reset_ordering_decided: false,
+            weekly_expiry,
+        }
+    }
+
+    /// The days-to-reset bucket of the account's **weekly** window: the metric
+    /// label ([`ah_account_limits::DAYS_TO_RESET_BUCKETS`]).
+    pub fn days_to_reset_bucket(&self) -> &'static str {
+        self.weekly_expiry.as_ref().map_or(
+            ah_account_limits::DAYS_UNKNOWN,
+            ah_account_limits::WeeklyExpiry::bucket,
+        )
+    }
 }
 
 /// The accounts to try for a capture session, in order, each with why.
@@ -614,11 +694,19 @@ pub fn candidate_order_explained(
                 decided.get(&name).copied().filter(|_| reason == SelectionReason::LoadFallback);
             let reset_ordering_decided = decided_by == Some(LoadFallbackDecider::WeeklyReset)
                 || scored_by_reset.contains(&name);
+            let weekly_expiry =
+                inputs.accounts.iter().find(|account| account.name == name).and_then(|account| {
+                    ah_credentials::weekly_expiry(
+                        &inputs.limits.account_limits(account),
+                        inputs.now,
+                    )
+                });
             RankedAccount {
                 name,
                 reason,
                 decided_by,
                 reset_ordering_decided,
+                weekly_expiry,
             }
         })
         .collect();
@@ -646,14 +734,18 @@ fn rank_candidates(
         .filter(|account| !inputs.exclude.contains(&account.name))
         .collect();
     let as_candidates = |accounts: &[&Account]| -> Vec<AccountCandidate> {
-        accounts
+        let mut candidates: Vec<AccountCandidate> = accounts
             .iter()
             .map(|account| AccountCandidate {
                 account: (*account).clone(),
                 limits: inputs.limits.account_limits(account),
                 concurrent_sessions: inputs.live.get(&account.name).copied().unwrap_or(0),
+                overdue_target_seconds: None,
             })
-            .collect()
+            .collect();
+        // The operator's per-account depletion targets (`MAS-AREQ7`).
+        inputs.overdue.apply_to_candidates(&mut candidates);
+        candidates
     };
     // Policy first: nothing it excludes is ever returned.
     let permitted: Vec<AccountCandidate> = match inputs.policy {
@@ -814,6 +906,7 @@ mod tests {
         limited: HashSet<String>,
         limits: StoreLimitSnapshots,
         weights: PolicyWeights,
+        overdue: OverdueBoostSettings,
         rotation: RotationState,
     }
 
@@ -829,6 +922,7 @@ mod tests {
                     ..SelectionSettings::default()
                 }
                 .weights(),
+                overdue: OverdueBoostSettings::default(),
                 rotation: RotationState::default(),
             }
         }
@@ -852,6 +946,7 @@ mod tests {
                 limited: &self.limited,
                 limits: &self.limits,
                 weights: &self.weights,
+                overdue: &self.overdue,
                 rotation: &self.rotation,
                 now: now(),
             }

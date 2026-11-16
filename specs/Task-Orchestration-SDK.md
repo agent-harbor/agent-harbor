@@ -777,6 +777,11 @@ GET /api/v1/tasks/{taskId}/budget
   }
 ```
 
+The response also carries the hierarchical spend status beside these
+fields: `scopes`, `warning` and `cache`, defined in
+[Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md) §"Boundary 2"
+(item 2). The fields above describe the task's own ceiling only.
+
 `remaining` is `null` when `total` is — the uncapped case is spelled the
 same way in both fields, so a client tests one encoding rather than two.
 (JSON has no `Infinity` literal; a serializer handed `+∞` emits `null`

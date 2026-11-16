@@ -773,6 +773,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
@@ -952,6 +953,7 @@ mod oauth_tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
@@ -1482,7 +1484,8 @@ mod oauth_tests {
             json!([
                 "www.googleapis.com",
                 "docs.googleapis.com",
-                "drive.googleapis.com"
+                "drive.googleapis.com",
+                "sheets.googleapis.com"
             ])
         );
         // Two polls: one pending, one success.

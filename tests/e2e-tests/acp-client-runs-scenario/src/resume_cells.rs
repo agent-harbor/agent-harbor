@@ -3,8 +3,17 @@
 
 //! The cells of the native resume history matrix
 //! (`tests/resume_from_ahr_matrix.rs`), taken from the recovery capability
-//! registry: every agent Agent Harbor can write a session for and then resume
-//! natively (`ah_recovery_capability::Registry::seeded_resume_software`).
+//! registry. A cell is one of two kinds ([`CellKind`]):
+//!
+//! - an **AHR-import** cell: an agent Agent Harbor can write a session for
+//!   and then resume natively
+//!   (`ah_recovery_capability::Registry::seeded_resume_software`); the cell
+//!   resumes a session the production import wrote from a recorded AHR;
+//! - a **native-id** cell: an agent Agent Harbor writes no session for but
+//!   whose CLI resumes its own session by its recorded native id
+//!   (`ah_recovery_capability::Registry::native_id_resume_software`: Copilot,
+//!   Cursor, and every other such entry); the cell resumes a session the real
+//!   agent itself created, so it proves native-id resume, not AHR history.
 //!
 //! `build.rs` includes this file with `#[path]` and generates, from it, one
 //! `<tool>_resume_matrix.rs` per cell (the per-installed-version arm) and the
@@ -30,18 +39,32 @@ use ah_recovery_capability::{
     PathRole, PolicySetting, RenderInput, SecretRef, SecretResolver, SecretValue, StructuredLaunch,
 };
 
+/// What a cell resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellKind {
+    /// A session the production `ah session resume-ahr` import wrote from a
+    /// recorded AHR (the registry's seeded resume targets).
+    AhrImport,
+    /// A session the real agent itself created, resumed by the native id it
+    /// recorded (the registry's native-id resume targets; no AHR import).
+    NativeId,
+}
+
 /// One matrix cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResumeCell {
     /// The agent.
     pub software: AgentSoftware,
+    /// What the cell resumes.
+    pub kind: CellKind,
     /// The identifier in the generated file and function names
     /// (`claude_code` → `claude_code_resume_matrix.rs`,
     /// `run_resume_from_ahr_claude_code_for_install`).
     pub tool_ident: &'static str,
-    /// The variable listing its installed versions.
+    /// The variable listing its installed versions (AHR-import cells; a
+    /// native-id cell runs only the dev shell's binary and has none).
     pub env_var: &'static str,
-    /// The slug its install directories are named with.
+    /// The slug its install directories are named with (AHR-import cells).
     pub install_slug: &'static str,
 }
 
@@ -69,14 +92,17 @@ pub fn install_discovery(
     })
 }
 
-/// The matrix cells, in `AgentSoftware::all()` order.
+/// The matrix cells: the AHR-import cells, then the native-id cells, each in
+/// `AgentSoftware::all()` order.
 ///
 /// # Errors
 ///
-/// A registry resume target the harness has no install discovery for: the
-/// matrix must not silently lose a cell.
+/// A registry seeded resume target the harness has no install discovery
+/// for: the matrix must not silently lose a cell. A native-id cell needs no
+/// install discovery; it is named by the agent's CLI name.
 pub fn resume_cells() -> Result<Vec<ResumeCell>, String> {
-    ah_recovery_capability::registry()
+    let registry = ah_recovery_capability::registry();
+    let mut cells = registry
         .seeded_resume_software()
         .into_iter()
         .map(|software| {
@@ -89,12 +115,52 @@ pub fn resume_cells() -> Result<Vec<ResumeCell>, String> {
                 })?;
             Ok(ResumeCell {
                 software,
+                kind: CellKind::AhrImport,
                 tool_ident,
                 env_var,
                 install_slug,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    for software in registry.native_id_resume_software() {
+        let (tool_ident, env_var, install_slug) =
+            install_discovery(software).unwrap_or_else(|| (native_id_ident(software), "", ""));
+        cells.push(ResumeCell {
+            software,
+            kind: CellKind::NativeId,
+            tool_ident,
+            env_var,
+            install_slug,
+        });
+    }
+    Ok(cells)
+}
+
+/// The test name of a native-id cell the harness has no install discovery
+/// for: its CLI name as an identifier.
+fn native_id_ident(software: AgentSoftware) -> &'static str {
+    match software.cli_arg() {
+        "muse" => "muse",
+        "agy" => "agy",
+        "antigravity" => "antigravity",
+        _ => "native_id_cell",
+    }
+}
+
+/// The registry's resume of a cell's `software`: its seeded resume when Agent
+/// Harbor writes the session, otherwise its native resume when it is a
+/// native-id target. Anything else is refused.
+fn cell_resume(
+    software: AgentSoftware,
+) -> Result<ah_recovery_capability::ResumeRecipe<'static>, String> {
+    let registry = ah_recovery_capability::registry();
+    match registry.seeded_resume(software) {
+        Ok(resume) => Ok(resume),
+        Err(_) if registry.native_id_resume_software().contains(&software) => {
+            registry.native_resume(software).map_err(|refusal| refusal.to_string())
+        }
+        Err(refusal) => Err(refusal.to_string()),
+    }
 }
 
 /// The resume settings of one matrix launch, in the agent's own vocabulary.
@@ -144,12 +210,12 @@ impl SecretResolver for MockLlmCredential {
 /// conversation and the prompt) and its environment (the store root and the
 /// mocked endpoint's credential), rendered by
 /// `ah_recovery_capability::LaunchRecipe::render`. Only the registry's
-/// seeded resume targets have one.
+/// seeded and native-id resume targets have one.
 ///
 /// # Errors
 ///
-/// The registry does not resume `software` from a session Agent Harbor
-/// writes, or its recipe refuses the input (an id of the wrong format, a
+/// The registry resumes `software` neither from a session Agent Harbor
+/// writes nor by a native id alone, or its recipe refuses the input (an id of the wrong format, a
 /// setting it cannot preserve, a missing store root).
 pub fn render_resume_launch(
     software: AgentSoftware,
@@ -158,9 +224,7 @@ pub fn render_resume_launch(
     settings: &ResumeSettings,
     credential: &MockLlmCredential,
 ) -> Result<StructuredLaunch, String> {
-    let resume = ah_recovery_capability::registry()
-        .seeded_resume(software)
-        .map_err(|refusal| refusal.to_string())?;
+    let resume = cell_resume(software)?;
     let mut paths = BTreeMap::new();
     if let Some(root) = &settings.store_root {
         paths.insert(PathRole::NativeStoreRoot, root.clone());
@@ -192,29 +256,38 @@ pub fn launcher_selection_args(
     software: AgentSoftware,
     native_id: &str,
 ) -> Result<Vec<String>, String> {
-    ah_recovery_capability::registry()
-        .seeded_resume(software)
-        .map_err(|refusal| refusal.to_string())?
+    cell_resume(software)?
         .passthrough_args(native_id)
         .map_err(|error| format!("{software:?}: {error}"))
 }
 
 /// The module of the native resume history matrix that `build.rs` writes to
 /// `$OUT_DIR/native_resume_history_matrix.rs`: one test per cell, named by
-/// the cell's `tool_ident`, that runs
+/// the cell's `tool_ident`. An AHR-import cell runs
 /// `run_native_resume_history_cell(AgentSoftware::<variant>)` of the
-/// including test (`tests/resume_from_ahr_matrix.rs`).
+/// including test (`tests/resume_from_ahr_matrix.rs`), a native-id cell
+/// `run_native_id_resume_cell(AgentSoftware::<variant>)`.
 pub fn native_history_matrix_source(cells: &[ResumeCell]) -> String {
     let mut out = String::from(
         "// Auto-generated by build.rs from the recovery capability registry \
          (src/resume_cells.rs) — do NOT edit by hand.\n\n",
     );
     for cell in cells {
+        let (what, runner) = match cell.kind {
+            CellKind::AhrImport => (
+                "AHR-import cell: resumes a session the production import wrote",
+                "run_native_resume_history_cell",
+            ),
+            CellKind::NativeId => (
+                "native-id cell: resumes, by its recorded id, a session the agent itself created",
+                "run_native_id_resume_cell",
+            ),
+        };
         out.push_str(&format!(
-            "/// The registry's native resume cell for {software:?}.\n\
+            "/// The registry's native resume cell for {software:?} ({what}).\n\
              #[tokio::test(flavor = \"multi_thread\")]\n\
              async fn {ident}() -> anyhow::Result<()> {{\n    \
-                 super::run_native_resume_history_cell(ah_domain_types::AgentSoftware::{software:?}).await\n\
+                 super::{runner}(ah_domain_types::AgentSoftware::{software:?}).await\n\
              }}\n\n",
             software = cell.software,
             ident = cell.tool_ident,

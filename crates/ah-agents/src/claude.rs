@@ -1404,17 +1404,21 @@ impl AgentExecutor for ClaudeAgent {
             .as_ref()
             .and_then(|launch| launch.conversation_id.as_deref())
         {
-            // A launch that resumes this very conversation (a live agent
-            // upgrade restarting the agent on a newer executable,
-            // `specs/Live-Upgrades.md` § Stop and resume) pins and forks
-            // nothing: `claude --resume <id>` continues the session under the
-            // id the launcher already pinned, which is what the proxy's
-            // `X-Claude-Code-Session-Id` correlation needs.
-            let resumes_this_conversation =
-                crate::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
+            // A launch whose own arguments name this very conversation pins
+            // and forks nothing. One that resumes it (a live agent upgrade
+            // restarting the agent on a newer executable,
+            // `specs/Live-Upgrades.md` § Stop and resume) continues the
+            // session under the id the launcher already pinned, which is what
+            // the proxy's `X-Claude-Code-Session-Id` correlation needs; one
+            // that starts it with `--session-id` (the Manager's proxy-fed
+            // baseline, `specs/Manager-Agent.md` § "the proxy-fed baseline
+            // host") already gives Claude Code that id, and a second
+            // `--session-id` would be refused.
+            let names_this_conversation =
+                crate::passthrough_args::claude_own_conversation_id(&config.passthrough_args)
                     .as_deref()
                     == Some(conversation_id);
-            if !resumes_this_conversation {
+            if !names_this_conversation {
                 cmd.arg("--session-id");
                 cmd.arg(conversation_id);
             }
@@ -1429,7 +1433,7 @@ impl AgentExecutor for ClaudeAgent {
             // session's id and the LLM proxy's `X-Claude-Code-Session-Id`
             // correlation is preserved. Skip it if the operator already passed
             // `--fork-session`.
-            if !resumes_this_conversation
+            if !names_this_conversation
                 && crate::passthrough_args::claude_resumes_or_continues(&config.passthrough_args)
                 && !crate::passthrough_args::contains_option(
                     &config.passthrough_args,
@@ -4597,6 +4601,27 @@ mod tests {
             1,
             "and names it once, through --resume: {args:?}"
         );
+
+        // Starting the pinned conversation by its own `--session-id` (the
+        // Manager's proxy-fed baseline): the launcher pins nothing over it,
+        // so Claude Code is given the id once and does not refuse a second
+        // `--session-id`, and nothing is forked.
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec!["--session-id".into(), conversation.into()];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert_eq!(
+            args.iter().filter(|a| *a == "--session-id").count(),
+            1,
+            "starting the pinned conversation: one --session-id: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == conversation).count(),
+            1,
+            "and the id once: {args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "--fork-session"), "{args:?}");
 
         // Not armed: no rule anywhere, no pinned conversation.
         let plain_home = TempDir::new().unwrap();

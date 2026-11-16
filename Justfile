@@ -620,9 +620,18 @@ test-nix-home-manager-switch:
 
 # The Home Manager module's activation step hands the user's daemon over on
 # macOS as on Linux: it evaluates the module per platform and runs the
-# generated step with stub `ah` and `nix-store`. No VM, no Docker.
+# generated step with stub `ah` and `nix-store`. Its declared enrollment
+# (Self-Hosted-Fleet.md §3.2.1) writes the managed file and names it to the
+# daemon and the session. No VM, no Docker.
 test-nix-home-manager-module:
     {{root-dir}}/tests/nix-home-manager-module/activation-hands-over-on-every-platform.sh
+    {{root-dir}}/tests/nix-home-manager-module/managed-config-declares-enrollment.sh
+
+# Evaluation test of the NixOS user-daemon module's per-account declared
+# enrollment (Self-Hosted-Fleet.md §3.2.1): managed files, lingering, the
+# per-account environment file and the secret-path assertions. No VM.
+test-user-daemon-module-nix:
+    nix eval --impure --raw -f nix-shell-tests/user-daemon-accounts-module.nix
 
 # Run the NixOS VM-backed N -> N+1 system switch-flow integration test.
 test-nixos-system-switch:
@@ -632,6 +641,11 @@ test-nixos-system-switch:
 # executor enrollment, against the locally built `ah` (build it first).
 test-nixos-fleet-hub:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh
+
+# The fleet hub's appliance mode (separate /var/lib/ah volume, first-boot
+# bootstrap token, SQLite snapshots) booted in a NixOS VM against the local `ah`.
+test-nixos-fleet-hub-volume:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
 
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
@@ -1119,6 +1133,21 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
       exec just test-platform-package "{{pkg}}" "${@:2}"; \
     fi; \
     exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$(shift; {{quote-args}})"
+
+# NSP10: `packer validate` on the AWS session base image template, offline,
+# and the tags it applies (tests/packer-session-image/). Builds Packer and its
+# Amazon plugin from pinned sources through Nix on first use.
+test-packer-session-image:
+    ./tests/packer-session-image/run.sh
+
+# NSP10: the AWS session base image's provisioning scripts on a real local
+# VM (Ubuntu 24.04 cloud image under QEMU/KVM), whose guest enrolls with a
+# local `ah server start` and runs a session (tests/nsp10-session-guest/).
+# Needs /dev/kvm; downloads the cloud image (~600 MB) into NSP10_VM_DIR or a
+# fresh temporary directory.
+test-nsp10-session-guest:
+    cargo build -p ah-cli --bin ah
+    AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah" ./tests/nsp10-session-guest/run.sh
 
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
@@ -4871,6 +4900,20 @@ test-ah-lint-gate:
 # nix-env.sh; one log per test under .result/test-logs/git-hook-install/.
 test-git-hook-install:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks
+
+# The landing queue for `agents` (scripts/land_queue.py): real git
+# repositories, two concurrent queue instances, races, R1-R3, conflicts, red
+# attribution, timeouts and restarts with a recording gate; then the real
+# clippy gate in the gate tests' seven-crate fixture (docs-only skip, crate
+# change linted, a crate broken through a dependency it never touched, a lost
+# race that reuses the passed tree).
+test-land-queue:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+
+# What the landing queue did with your registered branch: its last landing
+# and recent bounces, read from the workspace record store.
+land-status *args:
+    cd "{{root-dir}}" && python3 scripts/land_queue.py status {{args}}
 
 # DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
 # pull requests into dev and stable and in the merge queue, directly (no SKIP),

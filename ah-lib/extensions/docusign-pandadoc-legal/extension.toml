@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `docusign-pandadoc-legal` Department SaaS
+# Connector (specs/Department-SaaS-Connectors.md, "Legal, Ops & Knowledge
+# Connectors"; milestone M6).
+#
+# The connector's MCP server is the `docusign-pandadoc` handler of
+# `ah-mcp-connector`: the PandaDoc document intake queue and document
+# details, DocuSign envelope listing, and a clause diff of a contract against
+# a playbook (by default ah-lib/templates/Commercial-Terms-Quote-And-SLA.md)
+# that sends nothing.
+#
+# DocuSign serves an account's API from its own base URI host, which the
+# per-tenant host template would name (pending approval); until then this
+# manifest declares only the fixed `account.docusign.com` and the handler
+# sends nothing to DocuSign, as for `salesforce-crm`.
+#
+# Read-only for now. The catalog's write column for this connector offers
+# two approval categories (`legal.approve` / `publication.approve`) for all
+# of its writes: creating a draft envelope or document from an approved
+# template, and sending a redlined counterparty response or a signature
+# request. A write-gated rule names exactly one category, so which applies
+# is open operator decision O, and
+# `pandadoc.documents.create_from_template`,
+# `docusign.envelopes.create_draft`, `pandadoc.documents.send` and
+# `docusign.envelopes.send` are in no tier (the gateway refuses them as
+# unclassified); the handler neither lists nor runs them. There is no write
+# tier, so the mode is fixed. It is deliberately not
+# `forbidden_tools = ["*"]`: that would classify the O tools as forbidden,
+# which is not what is decided.
+#
+# Each provider has its own credential; a launch needs both today (an open
+# item of M4-M6). Not declared yet: `broker_only` (decision G), the
+# `X-DocuSign-Signature-1` / PandaDoc webhook (decision L), a `service` key on
+# [[credentials]] (decision H).
+name = "docusign-pandadoc-legal"
+version = "1.0.0"
+title = "DocuSign & PandaDoc Legal Connector"
+description = "Read-only contract intake from PandaDoc and DocuSign and clause diffs against the commercial-terms playbook."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/contract-intake.md"
+
+[[mcp_servers]]
+name = "docusign-pandadoc"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["docusign-pandadoc", "--mode", "read-only"]
+
+[[credentials]]
+name = "docusign-oauth"
+kind = "oauth_subscription"
+scopes = ["signature"]
+inject_as = { env = "DOCUSIGN_ACCESS_TOKEN" }
+
+[[credentials]]
+name = "pandadoc-oauth"
+kind = "bearer_token"
+scopes = ["read"]
+inject_as = { env = "PANDADOC_ACCESS_TOKEN" }
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/legal/msas"
+label = "Workspace directory for ingested counterparty contracts and clause diffs"
+
+[connector_policy]
+department = "legal"
+allowed_egress_hosts = ["api.pandadoc.com", "account.docusign.com"]
+shield_patterns = ["contract_signatory_pii", "crm_contact_pii"]
+read_only_tools = [
+  "pandadoc.documents.list",
+  "pandadoc.documents.details",
+  "docusign.envelopes.list",
+  "legal.clauses.diff",
+]
+forbidden_tools = ["pandadoc.documents.delete", "docusign.envelopes.delete"]
+
+[requires]
+mcp = true
+skills = true
+credentials = true

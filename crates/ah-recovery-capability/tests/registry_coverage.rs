@@ -336,7 +336,8 @@ fn test_session_supervision_registry_covers_agent_software() {
         check_live_upgrade(entry, &mut fail);
     }
     // Exactly the entries the native resume history matrix proved on the dev
-    // shell's binaries are Supported (M2 P5, 2026-11-14), so an accidental
+    // shell's binaries are Supported (M2 P5, 2026-11-14; Copilot's native-id
+    // cell, M2 P6, 2026-11-15), so an accidental
     // promotion, or a lost one, fails here.
     let promoted: BTreeSet<String> = [
         "claude/native_cli@2.1.312..=2.1.312",
@@ -345,6 +346,9 @@ fn test_session_supervision_registry_covers_agent_software() {
         "opencode/native_cli@1.14.31..=1.14.31",
         "qwen/native_cli@0.23.4..=0.23.4",
         "goose/native_cli@1.50.1..=1.50.1",
+        // The native-id cell (no AHR import; Copilot is native-id resume
+        // only, SS-9), M2 P6, 2026-11-15.
+        "copilot/native_cli@1.0.40..=1.0.40",
     ]
     .into_iter()
     .map(|key| {
@@ -532,11 +536,18 @@ fn test_session_supervision_registry_covers_agent_software() {
             probe("2.1.313"),
             "version_outside_range",
         ),
+        // Muse declares no tested range (Copilot has one since M2 P6).
+        (
+            "muse",
+            Backend::NativeCli,
+            probe("1.0.0"),
+            "no_tested_version_range",
+        ),
         (
             "copilot",
             Backend::NativeCli,
             probe("1.0.0"),
-            "no_tested_version_range",
+            "version_outside_range",
         ),
         // A pair with an undeclared and a tested entry: only the tested
         // range selects.

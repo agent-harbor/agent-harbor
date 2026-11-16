@@ -75,6 +75,10 @@ import type {
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
   WorkspaceTemplateCatalogResponse,
+  ConnectorCatalogResponse,
+  ConnectorProposal,
+  ConnectorProposalListQuery,
+  ConnectorProposalListResponse,
   ApplyWorkspaceTemplateRequest,
   ApplyWorkspaceTemplateResponse,
   EnrollWorkspaceRequest,
@@ -337,8 +341,14 @@ import type {
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
   AccountPickerItems,
+  SessionUsageSummary,
+  UsageSummaryEnd,
+  UsageSummaryStreamHandlers,
+  ContextBreakdown,
+  ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
+import { USAGE_SUMMARY_END_SSE_EVENT, USAGE_SUMMARY_SSE_EVENT } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
   LlmTrafficAvailability,
@@ -1820,6 +1830,85 @@ export class ApiClient {
     if (query.sessionId) params.set('sessionId', query.sessionId);
     if (query.repo) params.set('repo', query.repo);
     return this.request(`/account-picker?${params.toString()}`);
+  }
+
+  /**
+   * A session's cost, spending rate and context occupancy as the server computed
+   * them (`GET /api/v1/sessions/{id}/usage-summary`, REST-Service/API.md
+   * § Session Usage Summary): the initial state, before the stream connects.
+   * `401` and `404` (a session the caller may not read, or none) throw
+   * `ApiClientError`.
+   */
+  async getSessionUsageSummary(id: string): Promise<SessionUsageSummary> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/usage-summary`);
+  }
+
+  /**
+   * The context breakdown of a session's request: the files still in the context
+   * with their line ranges, the parts, the largest results and the cache
+   * (`GET /api/v1/sessions/{id}/context-breakdown`, REST-Service/API.md
+   * § Context Breakdown). The component holding the request counts it, so the
+   * call may take seconds. A refusal (`401`, `404`, `409`, `410`, `422`, `429`,
+   * `502` to `504`) throws `ApiClientError`; {@link readContextBreakdownRefusal}
+   * reads its `code` and its own fields.
+   */
+  async getContextBreakdown(
+    id: string,
+    query: ContextBreakdownQuery = {},
+  ): Promise<ContextBreakdown> {
+    const params = new URLSearchParams();
+    if (query.requestId !== undefined) params.set('requestId', query.requestId);
+    if (query.refresh) params.set('refresh', 'true');
+    const text = params.toString();
+    const suffix = text ? `?${text}` : '';
+    return this.request(`/sessions/${encodeURIComponent(id)}/context-breakdown${suffix}`);
+  }
+
+  /** The URL of a session's usage-summary stream, for an `EventSource`. */
+  getSessionUsageSummaryStreamUrl(id: string): string {
+    return this.activeTeamUrl(
+      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/usage-summary/stream`,
+    );
+  }
+
+  /**
+   * Subscribes to a session's usage-summary stream with the browser's
+   * EventSource (`GET /api/v1/sessions/{id}/usage-summary/stream`): a `summary`
+   * frame is the whole state and replaces any earlier one, `end` closes the
+   * stream for good (the source is closed here, so it does not reconnect), and
+   * a dropped connection is reconnected by the browser, which gets a full
+   * `summary` first (a frame carries no id; nothing is replayed). Authenticates
+   * as the session event stream does.
+   *
+   * @returns EventSource instance (call .close() to unsubscribe)
+   */
+  subscribeToSessionUsageSummary(id: string, handlers: UsageSummaryStreamHandlers): EventSource {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client outside the browser.',
+      );
+    }
+    const eventSource = new EventSource(this.getSessionUsageSummaryStreamUrl(id));
+    eventSource.addEventListener(USAGE_SUMMARY_SSE_EVENT, (event: MessageEvent<string>) => {
+      try {
+        handlers.onSummary(JSON.parse(event.data) as SessionUsageSummary);
+      } catch (error) {
+        console.error('Failed to parse a usage summary frame:', error);
+      }
+    });
+    eventSource.addEventListener(USAGE_SUMMARY_END_SSE_EVENT, (event: MessageEvent<string>) => {
+      eventSource.close();
+      try {
+        handlers.onEnd?.(JSON.parse(event.data) as UsageSummaryEnd);
+      } catch (error) {
+        console.error('Failed to parse the usage summary end frame:', error);
+        handlers.onEnd?.({ reason: 'session_ended' });
+      }
+    });
+    eventSource.onerror = () => {
+      handlers.onError?.(eventSource.readyState === EventSource.CLOSED);
+    };
+    return eventSource;
   }
 
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
@@ -3478,6 +3567,55 @@ export class ApiClient {
    */
   async listWorkspaceTemplates(): Promise<WorkspaceTemplateCatalogResponse> {
     return this.request('/extensions?category=workspace-template');
+  }
+
+  /**
+   * Lists the installed and built-in Department SaaS Connectors
+   * (`GET /api/v1/extensions?category=saas-connector`) with their connector
+   * policy summary. It carries no credential status.
+   *
+   * @returns The connector catalog and any unreadable-manifest problems
+   */
+  async listSaasConnectors(): Promise<ConnectorCatalogResponse> {
+    return this.request('/extensions?category=saas-connector');
+  }
+
+  /**
+   * Lists the installed and built-in Department Presets
+   * (`GET /api/v1/extensions?category=department-preset`) with their members.
+   *
+   * @returns The preset catalog and any unreadable-manifest problems
+   */
+  async listDepartmentPresets(): Promise<ConnectorCatalogResponse> {
+    return this.request('/extensions?category=department-preset');
+  }
+
+  /**
+   * Lists write-gated connector tool proposals, oldest first
+   * (`GET /api/v1/proposals`). Served by single-user servers only; a
+   * multi-tenant server answers 404.
+   *
+   * @param query - Optional department and status filters
+   * @returns The matching proposals
+   */
+  async listConnectorProposals(
+    query: ConnectorProposalListQuery = {},
+  ): Promise<ConnectorProposalListResponse> {
+    const params = new URLSearchParams();
+    if (query.department) params.set('department', query.department);
+    if (query.status) params.set('status', query.status);
+    const suffix = params.toString();
+    return this.request(suffix ? `/proposals?${suffix}` : '/proposals');
+  }
+
+  /**
+   * One write-gated connector tool proposal (`GET /api/v1/proposals/{id}`).
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @returns The proposal
+   */
+  async getConnectorProposal(id: string): Promise<ConnectorProposal> {
+    return this.request(`/proposals/${encodeURIComponent(id)}`);
   }
 
   /**

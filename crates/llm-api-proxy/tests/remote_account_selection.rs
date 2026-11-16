@@ -563,6 +563,281 @@ async fn a_continued_native_conversation_keeps_the_account_that_served_it() {
     );
 }
 
+/// A base-URL Messages request of the conversation `conversation` whose
+/// body is `body`.
+async fn call_in_conversation_with(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    auth: &str,
+    conversation: &str,
+    body: &str,
+) -> HttpResponse {
+    let request = format!(
+        "POST /p/{PROVIDER_HOST}/v1/messages HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\nx-claude-code-session-id: {conversation}\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// `specs/Active-Proxy.md` § "Journal-feed turns", cache warming: in fleet
+/// mode a baseline's warm call is an upstream exchange of its capture
+/// session like any other. It carries the session's account and one
+/// content type, and the session's request log records it, while the feed
+/// turn itself is answered.
+#[tokio::test]
+async fn a_fleet_warm_call_is_an_exchange_of_its_capture_session() {
+    let mut log = TestLog::new("a_fleet_warm_call_is_an_exchange_of_its_capture_session");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(work.path(), &provider, &["alpha"], "").await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let conversation = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+    let mut opening = feeding("warm-baseline", "baseline", conversation);
+    opening["manager_feed"]["never_warm"] = serde_json::json!(false);
+    let baseline = open(&proxy, &ca_pem, opening).await;
+    log.check(baseline.status == 201, format!("issued: {}", baseline.json));
+    // Eight fed entries and the new one: 17 blocks, over the 15-block budget
+    // with nothing cached, so this feed turn is warmed first.
+    let mut messages = Vec::new();
+    for index in 0..8 {
+        messages.push(serde_json::json!({"role": "user", "content": format!("entry {index}")}));
+        messages.push(serde_json::json!({"role": "assistant", "content": "Noted."}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": "entry 8"}));
+    let body =
+        serde_json::json!({"model": "test-model", "max_tokens": 64000, "messages": messages})
+            .to_string();
+    let answer =
+        call_in_conversation_with(&proxy, &ca_pem, &baseline.auth(), conversation, &body).await;
+    log.check(
+        answer.status == 200
+            && response_header(&answer.head, "x-agent-harbor-synthesized").as_deref()
+                == Some("manager-feed"),
+        format!("the feed turn is answered: {}", answer.head),
+    );
+    let received = provider.drain();
+    log.check(
+        received.len() == 1,
+        format!("one warm call upstream: {}", received.len()),
+    );
+    log.check(
+        received[0].header_values("content-type").len() == 1,
+        format!(
+            "one content type: {:?}",
+            received[0].header_values("content-type")
+        ),
+    );
+    log.check(
+        account_of(&received[0].header_values("x-api-key").concat()) == "alpha",
+        "the warm call carries the session's account",
+    );
+    let requests_log = setup
+        .state_dir
+        .join("capture-sessions")
+        .join(baseline.id())
+        .join("requests.jsonl");
+    let mut lines = 0;
+    for _ in 0..50 {
+        lines = std::fs::read_to_string(&requests_log).unwrap_or_default().lines().count();
+        if lines > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    log.check(
+        lines == 1,
+        format!("the request log records the warm call: {lines} lines"),
+    );
+}
+
+/// A capture-session request of AH session `id` that enables the Manager
+/// feed stage for `role` of the baseline conversation `conversation`
+/// (`specs/Active-Proxy.md` § "Journal-feed turns"). The `state_dir` is the
+/// device's own path, which the fleet proxy ignores; `never_warm` keeps the
+/// provider's request count about the answered turns alone.
+fn feeding(id: &str, role: &str, conversation: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ah_session_id": id, "agent": "claude",
+        "manager_feed": {
+            "role": role, "baseline_conversation": conversation,
+            "state_dir": "/device/path/the/fleet/proxy/ignores", "never_warm": true
+        }
+    })
+}
+
+/// One HTTP/2 Messages request of the conversation `conversation`, inside an
+/// open tunnel: its status and the `x-agent-harbor-synthesized` marker.
+async fn h2_call_in_conversation(
+    client: &mut h2::client::SendRequest<bytes::Bytes>,
+    conversation: &str,
+) -> (u16, Option<String>) {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("https://{PROVIDER_HOST}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("x-api-key", PLACEHOLDER)
+        .header("x-claude-code-session-id", conversation)
+        .body(())
+        .expect("h2 request");
+    let ready = client.clone().ready().await.expect("h2 ready");
+    *client = ready;
+    let (response, mut send) = client.send_request(request, false).expect("send h2 request");
+    send.send_data(bytes::Bytes::from_static(REQUEST_BODY.as_bytes()), true)
+        .expect("send h2 body");
+    let response = response.await.expect("h2 response");
+    let status = response.status().as_u16();
+    let marker = response
+        .headers()
+        .get("x-agent-harbor-synthesized")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let mut body = response.into_body();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.expect("h2 body chunk");
+        let _ = body.flow_control().release_capacity(chunk.len());
+    }
+    (status, marker)
+}
+
+/// Spec § Affinity (decision Q119) with the Manager proxy-fed baseline
+/// (`specs/Active-Proxy.md` § "Journal-feed turns", "One account"): in fleet
+/// mode the fleet proxy's interception answers a baseline's feed turns, so no
+/// feed turn reaches the provider; the request observation that records the
+/// conversation's account runs before the feed stage, so the baseline's
+/// conversation is still recorded, and a fork that continues it lands on the
+/// baseline's account. Over HTTP/1.1 (base-URL) and HTTP/2 (a `CONNECT`
+/// tunnel). Fails if the stage answers before the observation.
+async fn proxy_fed_baseline_scenario(transport: &str) {
+    // The transport as an id fragment (`HTTP_1_1`, `HTTP_2`).
+    let tag = transport.replace(['/', '.'], "_");
+    let mut log = TestLog::new(&format!(
+        "a_proxy_fed_baseline_records_its_conversation_{tag}"
+    ));
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(work.path(), &provider, &["alpha", "beta", "gamma"], "").await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let conversation = "5d2e3f40-1a2b-4c3d-8e4f-5a6b7c8d9e01";
+    {
+        let baseline = open(
+            &proxy,
+            &ca_pem,
+            feeding(&format!("baseline-{tag}"), "baseline", conversation),
+        )
+        .await;
+        log.check(
+            baseline.status == 201,
+            format!("{transport}: the baseline is issued: {}", baseline.json),
+        );
+        let bound = baseline.account();
+        if transport == "HTTP/1.1" {
+            for _ in 0..2 {
+                let answer =
+                    call_in_conversation(&proxy, &ca_pem, &baseline.auth(), conversation).await;
+                log.check(
+                    answer.status == 200
+                        && response_header(&answer.head, "x-agent-harbor-synthesized").as_deref()
+                            == Some("manager-feed"),
+                    format!("{transport}: the feed turn is answered: {}", answer.head),
+                );
+            }
+        } else {
+            let mut client = h2_tunnel(&proxy, &ca_pem, PROVIDER_HOST, &baseline.auth()).await;
+            for _ in 0..2 {
+                let (status, marker) = h2_call_in_conversation(&mut client, conversation).await;
+                log.check(
+                    status == 200 && marker.as_deref() == Some("manager-feed"),
+                    format!("{transport}: the feed turn is answered: {status} {marker:?}"),
+                );
+            }
+        }
+        log.check(
+            served_accounts(&mut provider).is_empty(),
+            format!("{transport}: no feed turn reaches the provider"),
+        );
+        let ledger = std::fs::read_to_string(
+            setup
+                .state_dir
+                .join("capture-sessions")
+                .join(baseline.id())
+                .join("synthesized-turns.jsonl"),
+        )
+        .unwrap_or_default();
+        log.check(
+            ledger.lines().count() == 2,
+            format!("{transport}: the capture session's ledger records both turns"),
+        );
+        log.check(
+            setup.state_dir.join("manager-feed").is_dir()
+                && !Path::new("/device/path/the/fleet/proxy/ignores").exists(),
+            format!("{transport}: the stage keeps its record in the fleet proxy's own state"),
+        );
+
+        // Vacuity guard: a new session that continues nothing avoids the
+        // baseline's (loaded) account.
+        let other = open(&proxy, &ca_pem, session(&format!("unrelated-{tag}"))).await;
+        log.check(
+            other.status == 201 && other.account() != bound && other.reason() == "policy",
+            format!(
+                "{transport}: an unrelated session is chosen by load: {}",
+                other.json
+            ),
+        );
+
+        // The fork (`--resume <baseline> --fork-session`, role fork).
+        let mut fork_request = feeding(&format!("fork-{tag}"), "fork", conversation);
+        fork_request["continues_native_session"] = serde_json::json!(conversation);
+        let fork = open(&proxy, &ca_pem, fork_request).await;
+        log.check(
+            fork.status == 201
+                && fork.account() == bound
+                && fork.reason() == "native_session_affinity",
+            format!(
+                "{transport}: the fork lands on the baseline's account {bound}: {}",
+                fork.json
+            ),
+        );
+        // The fork's requests are forwarded, on that account.
+        let answer = call_in_conversation(
+            &proxy,
+            &ca_pem,
+            &fork.auth(),
+            "7f4a5b62-3c4d-4e5f-a061-7c8d9e0f1a23",
+        )
+        .await;
+        log.check(
+            answer.status == 200
+                && response_header(&answer.head, "x-agent-harbor-synthesized").is_none()
+                && served_accounts(&mut provider) == vec![bound.clone()],
+            format!("{transport}: the fork's turn is forwarded on {bound}"),
+        );
+    }
+
+    // A malformed feed spec is refused like any invalid field.
+    let malformed = open(
+        &proxy,
+        &ca_pem,
+        feeding("feed-bad", "baseline", "not-a-conversation"),
+    )
+    .await;
+    log.check(
+        malformed.status == 400 && malformed.json.to_string().contains("manager_feed"),
+        format!("a malformed manager_feed is refused: {}", malformed.json),
+    );
+}
+
+#[tokio::test]
+async fn a_proxy_fed_baseline_records_its_conversation_and_its_fork_follows_it_over_http1() {
+    proxy_fed_baseline_scenario("HTTP/1.1").await;
+}
+
+#[tokio::test]
+async fn a_proxy_fed_baseline_records_its_conversation_and_its_fork_follows_it_over_http2() {
+    proxy_fed_baseline_scenario("HTTP/2").await;
+}
+
 /// The portable policy of one governed repository.
 fn policy(providers: Option<&[&str]>, accounts: &[&str], preferred: &[&str]) -> serde_json::Value {
     let mut repository = serde_json::json!({ "id": "governed-repo", "account_sets": [accounts] });

@@ -541,6 +541,9 @@ struct Shared {
     live_tokens: Arc<LiveTokens>,
     /// Who may read the admin surface.
     admin: Arc<AdminAuth>,
+    /// The unspent-limits-loss counters of the metrics exposition
+    /// (`super::loss_metrics`, milestone LSM2).
+    loss: super::loss_metrics::LossFeed,
 }
 
 /// The device tokens of open connections, by SHA-256, with how many
@@ -621,6 +624,7 @@ impl Shared {
                 accounts: &self.accounts,
                 live_tokens: self.live_tokens.counts(),
                 verifier: self.verifier.status(),
+                loss: &self.loss,
             },
             chrono::Utc::now(),
         )
@@ -782,6 +786,7 @@ impl RemoteProxyServer {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
+            bindings: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
         });
@@ -827,6 +832,7 @@ impl RemoteProxyServer {
                 current: RwLock::new(Arc::new(generation)),
                 ca_change_sink: std::sync::OnceLock::new(),
                 admin: config.admin,
+                loss: super::loss_metrics::LossFeed::default(),
             }),
             generated_ca,
             ca_watch_interval: config.ca_watch_interval,
@@ -865,6 +871,18 @@ impl RemoteProxyServer {
         reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
     ) -> bool {
         self.shared.accounts.book.set_reporter(reporter)
+    }
+
+    /// Read the hub's limit history from `source` for the unspent-limits-loss
+    /// counters (LOSS-AREQ1; `ah_llm_proxy_account_unspent_limit_loss_ratio_total`
+    /// and `ah_llm_proxy_account_windows_ended_total`). Without it the
+    /// families are exported empty. Set once; a second call is ignored and
+    /// returns `false`.
+    pub fn set_limit_history_source(
+        &self,
+        source: Arc<dyn ah_credentials::unspent_loss::LimitHistorySource>,
+    ) -> bool {
+        self.shared.loss.set_history_source(source)
     }
 
     /// Emit the usage record of every inference request of a capture session,
@@ -1592,6 +1610,7 @@ where
         }
     };
     let credential = selected.credential;
+    let decision = selected.decision;
     let placeholder = credential.placeholder().cloned();
     if let Some(missing) = placeholder.as_ref().and_then(|placeholder| {
         placeholder
@@ -1611,7 +1630,7 @@ where
         return ca_rotation_required(missing).send(&mut stream).await;
     }
     let account = credential.account_name().to_string();
-    let session = match shared.capture_sessions.issue(device, &body, &account, selected.reason) {
+    let session = match shared.capture_sessions.issue(device, &body, &account, decision.reason) {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(
@@ -1630,12 +1649,15 @@ where
         .capture_sessions
         .record_affinity(selection.agent, &body.ah_session_id, &account);
     drop(selection_turn);
+    // `MAS-AREQ7`: count the binding by decision reason and the days to its
+    // account's weekly reset, and record it as the account's latest binding.
+    shared.accounts.record_binding(&credential, &decision).await;
     session.record_event(&AccountEventLine {
         at: chrono::Utc::now(),
         event: "account_selected".to_string(),
         account: account.clone(),
         from_account: None,
-        reason: selected.reason.as_str().to_string(),
+        reason: decision.reason.as_str().to_string(),
         reset_at_ms: None,
         wait_seconds: None,
     });
@@ -1646,7 +1668,7 @@ where
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
         account = %account,
-        selection_reason = %selected.reason.as_str(),
+        selection_reason = %decision.reason.as_str(),
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
@@ -1660,7 +1682,7 @@ where
         ah_session_id: record.ah_session_id.clone(),
         agent: record.agent.clone(),
         account: record.account.clone(),
-        selection_reason: Some(selected.reason.as_str().to_string()),
+        selection_reason: Some(decision.reason.as_str().to_string()),
         created_at: record.created_at,
         placeholder,
     };

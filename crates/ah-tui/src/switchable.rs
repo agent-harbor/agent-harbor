@@ -38,8 +38,8 @@ use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
 use crate::live_keys::{
-    INBOX_STEPS, LIVE_RECORDER_COMMANDS, leader_caption, leader_caption_key, leader_caption_short,
-    leader_followers,
+    INBOX_STEPS, LIVE_RECORDER_COMMANDS, LeaderForm, leader_caption, leader_caption_key,
+    leader_caption_short, leader_followers,
 };
 use crate::live_mouse::AgentMouseTracking;
 use crate::settings::{KeyboardOperation, Settings};
@@ -537,6 +537,9 @@ pub struct SwitchableSession {
     live: bool,
     /// Leader mode: the next key press is a follower (LRK-AREQ3).
     leader_pending: bool,
+    /// How the status row and the palette name the leader in this host
+    /// (LRK-AREQ2); the recorder sets it from the terminal it runs in.
+    leader_form: LeaderForm,
     /// The open command palette (LRK-AREQ4).
     palette: Option<CommandPalette>,
     /// Where the palette was drawn by the last render, for click-outside.
@@ -730,6 +733,7 @@ impl SwitchableSession {
             screen_switched: false,
             live: false,
             leader_pending: false,
+            leader_form: LeaderForm::default(),
             palette: None,
             palette_rect: None,
             context_popup: false,
@@ -824,7 +828,7 @@ impl SwitchableSession {
 
     /// Open the context breakdown popup over either view (SVSB-AREQ3): a
     /// click on `N% ctx`, the leader followed by
-    /// `keys:toggle-context-sidebar` in the native view, or the palette.
+    /// `keys:show-context-breakdown` (`c`), or the palette.
     pub fn open_context_popup(&mut self) {
         self.context_popup = true;
         // Opening the popup asks the endpoint for the files and parts
@@ -865,8 +869,9 @@ impl SwitchableSession {
     }
 
     /// Open the cost popup over either view (SVSB-AREQ6, SVSB-AREQ10): a
-    /// click on the cost or the spending-rate segment, or the palette's
-    /// "Show the session cost".
+    /// click on the cost or the spending-rate segment, the leader followed by
+    /// `keys:show-cost-breakdown` (`$`), or the palette's "Show the session
+    /// cost".
     pub fn open_cost_popup(&mut self) {
         self.cost_popup = true;
     }
@@ -2404,6 +2409,13 @@ impl SwitchableSession {
         self.palette.as_ref()
     }
 
+    /// Name the leader as `form` in the status row's caption and the command
+    /// palette (LRK-AREQ2): the recorder passes [`LeaderForm::detect`].
+    pub fn set_leader_form(&mut self, form: LeaderForm) {
+        self.leader_form = form;
+        self.refresh_live_status();
+    }
+
     /// Attach (or detach) the inbox order the viewer navigates (LRK-AREQ7).
     /// While one is attached `keys:inbox-next`/`keys:inbox-prev` act without
     /// the leader, the palette lists them and the status row shows `‹ N ›`.
@@ -2419,9 +2431,9 @@ impl SwitchableSession {
         }
         let keymap = self.settings.keymap();
         self.native.live_status = Some(crate::view_model::session_viewer_model::LiveStatusRow {
-            leader_caption: leader_caption(&keymap),
-            leader_caption_short: leader_caption_short(&keymap),
-            leader_key: leader_caption_key(&keymap),
+            leader_caption: leader_caption(&keymap, self.leader_form),
+            leader_caption_short: leader_caption_short(&keymap, self.leader_form),
+            leader_key: leader_caption_key(&keymap, self.leader_form),
             leader_followers: self.leader_pending.then(|| leader_followers(&keymap)),
             inbox_count: self.inbox.as_ref().map(|inbox| inbox.count()),
         });
@@ -2450,8 +2462,8 @@ impl SwitchableSession {
     }
 
     /// The live-recorder command `key` is bound to (a follower of the leader):
-    /// a command of [`LIVE_RECORDER_COMMANDS`], or an inbox step while an inbox
-    /// source is attached.
+    /// a command of [`LIVE_RECORDER_COMMANDS`] by its own key or its mnemonic
+    /// follower, or an inbox step while an inbox source is attached.
     fn live_command_for(
         &self,
         keymap: &crate::settings::KeymapConfig,
@@ -2464,8 +2476,11 @@ impl SwitchableSession {
         // search's `Ctrl+S`).
         LIVE_RECORDER_COMMANDS
             .iter()
+            .find(|cmd| {
+                keymap.matches(cmd.operation, key)
+                    || cmd.mnemonic.is_some_and(|follower| keymap.matches(follower, key))
+            })
             .map(|cmd| cmd.operation)
-            .find(|op| keymap.matches(*op, key))
             .filter(|op| self.live_command_availability().offers(*op))
             .or_else(|| self.inbox_step_for(keymap, key).map(InboxStep::operation))
     }
@@ -2502,18 +2517,12 @@ impl SwitchableSession {
                 self.toggle_follower_pane();
                 LiveKeyOutcome::Consumed
             }
-            // The context breakdown (SVSB-AREQ3): the popup over the native
-            // view; over the Agent Activity view, its `F2` sidebar, which
-            // shows the same content.
-            KeyboardOperation::ToggleContextSidebar => {
-                if self.active.is_activity() {
-                    self.activity.toggle_context_sidebar();
-                } else {
-                    self.open_context_popup();
-                }
+            // The context breakdown popup (SVSB-AREQ3), the cost popup and
+            // its checkbox (SVSB-AREQ6), over either view.
+            KeyboardOperation::ShowContextBreakdown => {
+                self.open_context_popup();
                 LiveKeyOutcome::Consumed
             }
-            // The cost popup and its checkbox (SVSB-AREQ6), over either view.
             KeyboardOperation::ShowCostBreakdown => {
                 self.open_cost_popup();
                 LiveKeyOutcome::Consumed
@@ -2546,6 +2555,7 @@ impl SwitchableSession {
         let entries = crate::live_keys::palette_entries(
             &self.settings.keymap(),
             self.live_command_availability(),
+            self.leader_form,
         );
         self.palette = Some(CommandPalette::new(entries));
     }
@@ -2595,10 +2605,18 @@ impl SwitchableSession {
             return self.handle_palette_key(key, switch);
         }
         let keymap = self.settings.keymap();
+        let is_leader = keymap.matches(KeyboardOperation::AhLeader, &key);
+        // The leader acts on presses only (LRK-AREQ2): an auto-repeat of a
+        // held leader neither enters leader mode, nor counts as the leader
+        // again (which would write a 0x1E to the agent), nor reaches the
+        // agent; leader mode, if on, stays on for the next press.
+        if is_leader && key.kind == KeyEventKind::Repeat {
+            return Ok(LiveKeyOutcome::Consumed);
+        }
         if std::mem::take(&mut self.leader_pending) {
             return self.handle_follower(key, app_cursor, &keymap, switch);
         }
-        if keymap.matches(KeyboardOperation::AhLeader, &key) {
+        if is_leader {
             self.leader_pending = true;
             return Ok(LiveKeyOutcome::Consumed);
         }
@@ -2614,16 +2632,18 @@ impl SwitchableSession {
     }
 
     /// The key after the leader (LRK-AREQ3): the leader again writes one
-    /// leader to the agent, `Esc` cancels, `?` opens the palette, a command's
-    /// key (one of [`LIVE_RECORDER_COMMANDS`], the one table the palette lists
-    /// too) runs it, any other key is discarded.
+    /// leader to the agent, `Esc` cancels, `h` (`keys:open-command-palette`)
+    /// or `?` opens the palette, a mnemonic follower (`c`, `$`, `t`) or a
+    /// command's key (one of [`LIVE_RECORDER_COMMANDS`], the one table the
+    /// palette lists too) runs its command, any other key is discarded.
     ///
     /// In the Agent Activity view, where bare keys are already Agent Harbor's,
     /// the leader changes nothing: the follower acts as the bare key does
     /// there (leader `F4` returns to the agent's terminal like a bare `F4`,
-    /// leader `PgUp` scrolls the Activity view, not the hidden native view),
-    /// except that `?` opens the palette and the leader again is dropped
-    /// (keys there never reach the agent).
+    /// leader `F2` toggles the context sidebar, leader `PgUp` scrolls the
+    /// Activity view, not the hidden native view), except that the palette
+    /// keys and the mnemonic followers act as in the native view, and the
+    /// leader again is dropped (keys there never reach the agent).
     fn handle_follower<S: TerminalModeSwitch>(
         &mut self,
         key: KeyEvent,
@@ -2641,13 +2661,22 @@ impl SwitchableSession {
         if key.code == KeyCode::Esc {
             return Ok(LiveKeyOutcome::Consumed);
         }
-        // `keys:show-help` (`?`; the session viewer's help key is the literal
-        // `?`, typed with or without Shift).
-        if key.code == KeyCode::Char('?')
-            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        // `keys:open-command-palette` (`h`) and `keys:show-help` (`?`; the
+        // session viewer's help key is the literal `?`, typed with or without
+        // Shift).
+        if keymap.matches(KeyboardOperation::OpenCommandPalette, &key)
+            || (key.code == KeyCode::Char('?')
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
         {
             self.open_palette();
             return Ok(LiveKeyOutcome::Consumed);
+        }
+        // The mnemonic followers act the same over either view.
+        let mnemonic = LIVE_RECORDER_COMMANDS
+            .iter()
+            .find(|cmd| cmd.mnemonic.is_some_and(|follower| keymap.matches(follower, &key)));
+        if let Some(cmd) = mnemonic {
+            return self.run_live_command(cmd.operation, switch);
         }
         if self.active.is_activity() {
             return self.handle_activity_key(key, keymap, switch);

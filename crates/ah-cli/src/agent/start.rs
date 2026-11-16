@@ -602,6 +602,22 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
     }
 }
 
+/// The conversation a launch runs under by its own passthrough arguments,
+/// which the launcher pins instead of a new one: the Claude Code session it
+/// resumes in place (a live agent upgrade, `specs/Live-Upgrades.md` § Stop and
+/// resume) or the one it starts with `--session-id <uuid>` (the Manager's
+/// proxy-fed baseline, `specs/Manager-Agent.md` § "the proxy-fed baseline
+/// host"). `None` for every other launch and agent: the launcher then pins a
+/// new id.
+pub(crate) fn launch_own_conversation(
+    agent: AgentSoftware,
+    passthrough: &[String],
+) -> Option<String> {
+    (agent == AgentSoftware::Claude)
+        .then(|| ah_agents::passthrough_args::claude_own_conversation_id(passthrough))
+        .flatten()
+}
+
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -9126,11 +9142,7 @@ impl AgentStartArgs {
             session_binding.as_ref(),
             turn_delivery,
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
-            (agent_software == AgentSoftware::Claude)
-                .then(|| {
-                    ah_agents::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
-                })
-                .flatten(),
+            launch_own_conversation(agent_software, &config.passthrough_args),
         )
         .await
         {

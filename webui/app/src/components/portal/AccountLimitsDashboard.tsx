@@ -815,6 +815,16 @@ function AccountDetail(props: {
             {props.card.pacing.basis === 'weekly' ? 'Pace' : '5h pace'}: {props.card.pacingLabel}
           </span>
         </p>
+        {/* MAS-AREQ7: the weekly reset and the unspent share. */}
+        <div
+          class="space-y-0.5 text-xs text-secondary"
+          data-testid={`account-limits-expiry-${testId()}`}
+          data-bucket={props.card.expiry.weekly?.bucket ?? 'unknown'}
+        >
+          <p data-testid={`account-limits-expiry-weekly-${testId()}`}>
+            {props.card.expiry.weeklyResetLabel}, {props.card.expiry.unspentLabel}
+          </p>
+        </div>
         {/* AL48: the 5-hour limit's verdict and its evidence. */}
         <Show when={props.card.fiveHourLimitNote}>
           {note => (

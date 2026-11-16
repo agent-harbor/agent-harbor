@@ -1,0 +1,22 @@
+#!/bin/sh
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# NSP10 test stand-in for an LLM agent (allowed_mocks: a real agent needs a
+# model behind it, which is non-deterministic and costs money). The enrollment
+# agent runs it in the guest exactly as it runs an agent's CLI. It executes
+# commands in the guest and reports their output on its terminal (recorded by
+# the session) and in nsp10-probe.out in its working directory, which the
+# launch collects as an output file.
+report() {
+  echo "NSP10-PROBE-BEGIN"
+  echo "args: $*"
+  echo "user: $(id -un)"
+  echo "kernel: $(uname -sr)"
+  . /etc/os-release && echo "os: ${PRETTY_NAME}"
+  echo "machine-id: $(cat /etc/machine-id)"
+  echo "bootstrap-unit: $(systemctl is-active ah-bootstrap-from-carrier.service 2>&1)"
+  echo "enrollment-agent: $(systemctl is-active ah-server-enrollment-agent.service 2>&1)"
+  echo "NSP10-PROBE-END"
+}
+report "$@" | tee nsp10-probe.out
