@@ -860,18 +860,24 @@ fn the_cost_popup_switches_the_figure_and_persists_it() {
     // Esc closes it.
     session.handle_live_key(key(KeyCode::Esc), false, &mut switch).expect("esc");
     assert!(!session.cost_popup_open());
-    // The spending rate opens it too, and a click outside closes it.
+    // The spending rate opens it too, anchored to the spending rate, the
+    // segment that was clicked (§ The shared status-row popup, "The
+    // anchor"), and a click outside closes it.
     let row = status_row(&mut session, 202);
     let rate = shown_rate(&row).expect("rate");
+    let rate_column = column_of(&row, &rate);
+    let cost_column = column_of(&row, &shown_cost(&row).expect("cost"));
+    assert_ne!(rate_column, cost_column, "the two segments are apart");
     session
-        .handle_live_mouse(
-            left_click(column_of(&row, &rate), HEIGHT - 1),
-            tracking,
-            &mut switch,
-        )
+        .handle_live_mouse(left_click(rate_column, HEIGHT - 1), tracking, &mut switch)
         .expect("click the rate");
     assert!(session.cost_popup_open());
     render_rows(&mut session, 202);
+    let drawn = session.status_popup().and_then(|popup| popup.layout()).expect("drawn").rect;
+    assert_eq!(
+        drawn.x, rate_column,
+        "the left edge is the spending rate's, not the cost's ({cost_column})"
+    );
     session
         .handle_live_mouse(left_click(0, 0), tracking, &mut switch)
         .expect("click outside");

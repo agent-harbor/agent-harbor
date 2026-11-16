@@ -40,7 +40,7 @@ use ah_plugin_protocol::messages::{
     PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams, SlotUpsertParams,
 };
 use ah_plugin_protocol::relay::HostPlugin;
-use ah_plugin_protocol::slot::declared_status_bar_widgets;
+use ah_plugin_protocol::slot::{declared_panel_titles, declared_status_bar_widgets};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -625,6 +625,7 @@ where
                         .map(|manifest| HostPlugin {
                             id: manifest.id.clone(),
                             status_bar_widgets: declared_status_bar_widgets(manifest),
+                            panel_titles: declared_panel_titles(manifest),
                         })
                         .collect();
                     plugin_frame_hub().push_host_up(&targets, plugins);
@@ -823,7 +824,8 @@ mod tests {
     }
 
     /// Protocol 1.1 on the stdout pump: the host's `hello` becomes the host
-    /// state (up, each plugin's declared status row widgets), a `slot/upsert`
+    /// state (up, each plugin's declared status row widgets and panel
+    /// titles), a `slot/upsert`
     /// is relayed as is, both on the tenant's TUI channel and retained for a
     /// late viewer; when the host goes down the state says so with the same
     /// plugins, and the retained widget content is dropped.
@@ -834,7 +836,7 @@ mod tests {
         let tenant = "m9-status-widgets";
         let mut tui = plugin_frame_hub().subscribe_tui(tenant);
         let ndjson = concat!(
-            r#"{"method":"hello","scope":"tenant","tenant":"m9-status-widgets","params":{"protocol":"1.1","plugins":[{"id":"ci-status","version":"0.1.0","contributes":{"slots":[{"id":"ci","location":"session-viewer.status-bar"},{"id":"badge","location":"task-card-badge"}]}}]}}"#,
+            r#"{"method":"hello","scope":"tenant","tenant":"m9-status-widgets","params":{"protocol":"1.1","plugins":[{"id":"ci-status","version":"0.1.0","contributes":{"panels":[{"id":"ci-detail","title":"CI"}],"slots":[{"id":"ci","location":"session-viewer.status-bar"},{"id":"badge","location":"task-card-badge"}]}}]}}"#,
             "
 ",
             r#"{"method":"slot/upsert","scope":"tenant","tenant":"m9-status-widgets","params":{"contributionId":"ci-status:ci","visible":true,"forms":[{"text":"CI ok"}]}}"#,
@@ -849,6 +851,11 @@ mod tests {
         assert!(payload.up);
         assert_eq!(payload.plugins[0].id, "ci-status");
         assert_eq!(payload.plugins[0].status_bar_widgets, ["ci"]);
+        assert_eq!(
+            payload.plugins[0].panel_titles.get("ci-detail").map(String::as_str),
+            Some("CI"),
+            "the panel popup's title"
+        );
         let upsert = tui.try_recv().expect("the upsert reached the hub");
         assert_eq!(upsert.event, SLOT_UPSERT_EVENT);
         assert!(upsert.data.contains("CI ok"));
