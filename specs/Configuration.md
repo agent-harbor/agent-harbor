@@ -1126,8 +1126,8 @@ Examples:
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
 - `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
-- `editor-open-command`: string — click-to-open command template (`{file}`/`{line}`/`{col}`); see `[editor].open-command` in the [Example TOML](#example-toml-partial).
-- `editor-placement`: string — where the editor opens under a multiplexer.
+- `open.<kind>.command`: string — the command template that opens an identifier of kind `<kind>` (`file`, `commit`, `milestone`, `issue`, `requirement`, `session`, `url`; placeholders such as `{file}`/`{line}`/`{col}`); see the [Example TOML](#example-toml-partial) and [Clickable-Identifiers.md](Clickable-Identifiers.md#opening).
+- `open.<kind>.placement`: enum — where it opens: `side-split`, `new-window` or `full-screen`.
 - `default-agents`: array — default agent selections for task creation, and
   the agent [`ah session new`](CLI/session.md#ah-session-new) runs. Each entry
   is an `AgentChoice` (`{ agent = { software, version }, model, count }`); the
@@ -1647,7 +1647,9 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   forks) must run them all on one
   ([Manager-Agent.md → the proxy-fed baseline host](Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22)).
   Default: none. Each launch then relies on the proxy keeping a continuation on its
-  conversation's account.
+  conversation's account. The daemon reads it from the host's layers; a value that is
+  blank or not a string, in any layer, is logged naming its layer, and no account is
+  named. Nothing uses it until the daemon starts a Manager session.
 - **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
   With neither key set and no installed `default-agents` entry there is no Manager session, and
   the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is
@@ -3256,7 +3258,7 @@ string.
 
 Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 `crates/ah-config-types/src/ui.rs`): `session-viewer.click-to-open` (bool, on),
-`session-viewer.file-open-split-mode` (SplitMode; inherits `default-split-mode`),
+`session-viewer.side-split-direction` (SplitMode values; inherits `default-split-mode`),
 `session-viewer.view-switcher` (bool). See the [Example TOML](#example-toml-partial).
 
 ### `[tui.status-bar]` Section
@@ -4110,28 +4112,31 @@ editor = "nvim"
 # `sh -c` on Unix, `%ComSpec% /C` on Windows.
 command-execution-shell-windows = ['C:\Program Files\Git\bin\sh.exe', '-c']
 
-# Click-to-open-file (see Click-To-Open-File.md). `open-command` is the single
-# template a user overrides to change what runs; `placement` decides where the
-# file opens (existing editor / new pane / new window / split). When Agent Harbor
-# runs under its own multiplexer or none, the split opens as an in-viewer view.
-[editor]
-open-command = "nvim +{line} {file}"   # placeholders: {file} {line} {col}
-placement = "new-pane"                   # existing | new-pane | new-window | split-horizontal | split-vertical
+# Clickable identifiers (see Clickable-Identifiers.md). Each kind has its own open
+# command, and `placement` decides where it opens. Side splits go through the one
+# split routine: under an external multiplexer that can split it splits through it,
+# otherwise the built-in multiplexer lays the view out inside the viewer.
+editor = "nvim"
+
+[open.file]
+command = "nvim +{line} {file}"          # placeholders: {file} {line} {col}
+placement = "side-split"                 # side-split | new-window | full-screen
+
+[open.commit]
+command = "git show {commit}"            # placeholders: {commit} {repo}
 
 # New session windows opened from the TUI dashboard use this split mode
 # (SplitMode: none | horizontal | vertical | auto; `none` = new full window).
 default-split-mode = "auto"
 
-# Session viewer + Agent Harbor built-in multiplexer behavior. These apply when a
-# file opens inside the viewer (the `ah` built-in multiplexer, or no external
-# multiplexer); under an external multiplexer, `editor.placement` governs instead.
+# Session viewer + Agent Harbor built-in multiplexer behavior. These apply to views
+# opened through the split routine.
 [session-viewer]
-click-to-open = "on"                     # on | off — clickable file paths in the terminal viewer
-# Reuses the same SplitMode algorithm as dashboard windows. When unset it
-# INHERITS `default-split-mode` (above); set it only to override for file-opens.
-# `none` opens the file full-screen; horizontal/vertical/auto open a split.
-# file-open-split-mode = "vertical"      # none | horizontal | vertical | auto (default: inherit default-split-mode)
-view-switcher = "on"                     # on | off — status-bar switcher between session views and opened files
+click-to-open = "on"                     # on | off — clickable identifiers in the terminal viewer
+# Direction in which the side split is subdivided by later views. When unset it
+# INHERITS `default-split-mode` (above).
+# side-split-direction = "vertical"      # horizontal | vertical | auto (default: inherit default-split-mode)
+view-switcher = "on"                     # on | off — status-bar switcher between session views and opened views
 focus-new-view = true                    # move focus to a newly opened split/full-screen view
 
 service-base-url = "https://ah.office-1.corp/api"  # WebUI fetch base; browser calls this URL
