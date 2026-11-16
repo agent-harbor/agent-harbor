@@ -354,6 +354,7 @@ fn translate_and_materialize(
             &connectors,
             &ah,
             session_id,
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
         )?;
     }
     let artifacts = extras_translate::materialize(&outcome, root)
