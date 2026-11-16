@@ -1126,3 +1126,71 @@
     mid-flight, during =agent-harbor-background= and well before the
     =agent-harbor-cli= closing burst where the SIGKILLs landed. So >9.9 GiB at
     =cores=6= is a floor on the peak, measured rather than inferred.
+
+*** Correction: the arithmetic above is wrong, and the guard measures less than it says
+
+    Two errors in the section above, both found by infra-fc against hms
+    Prometheus rather than by me. The measurements in this section are theirs.
+
+    **1. The ceiling arithmetic was wrong, in the direction that mattered.**
+    I wrote "two slots at a 20 GiB ceiling is 40 GiB against 128". The real
+    ceiling count for =ncb003-incus= is **6**, not 2 (=runner-budget.nix= at
+    live, raised from 4 on 2026-10-28 on the strength of "measured peak 67.5
+    of 125 GiB used ... at 4 runners"). So the sum of CI ceilings there is
+    6 x 20 = **120 GiB against 125.5 GiB physical** -- over-committed to
+    almost exactly the host's RAM, rather than the comfortable third I
+    claimed. I read a slot count off a different host's shape and did not
+    check it.
+
+    The conclusion I drew from the bad number happens to survive, because the
+    ceilings are not what filled the host *today*: measured on =ncb003=,
+    125.5 GiB total with 19.1 available, swapping 42 MiB/s, and the =garm-*=
+    containers holding only **14.6 GiB** of it. ARC sits at 15.9 (pinned at
+    its 16 GiB =c_max=) and cached+buffers at 13.2, which leaves roughly
+    **76 GiB of anonymous non-CI memory** -- campaign and session work on a
+    host that is a campaign host as well as a CI host. So the host was full of
+    something other than CI, which is what the section above inferred; it just
+    inferred it from arithmetic that did not hold.
+
+    **2. The guard ranks only CI containers, so its attribution is not about
+    this build.** =services/runner-memory-guard.nix= reads the cgroups of
+    =garm-*= containers, sorts them by =memory.current=, and stops the largest
+    one above a flat 4 GiB floor (=minContainerBytes=). It never measures
+    non-container memory. So "this job's container held the most memory on it"
+    means *most among CI containers*, not most on the host -- and with the
+    whole CI set at 14.6 GiB of a ~106 GiB working set, this job was the
+    largest of the small tenants on a host filled by someone else. An
+    8%-of-RAM container is named for pressure it did not cause.
+
+    That retires the reading in the section above that treated the 143 as
+    evidence about this build's appetite. It is not. The three exit-137s are
+    that evidence; the 143 is evidence that the office hosts are
+    oversubscribed by non-CI work. The 9.9 GiB stands only as a floor on what
+    the build held at that moment.
+
+    **3. And the claim about the GPU hosts was unsupported.** I wrote that
+    raising ceilings "on a host under that kind of pressure" makes the guard
+    fire sooner, and let that stand against =gpu001=/=gpu002=. Measured over
+    seven days -- share of time above the guard's 64 MiB/s, peak rate, and
+    all-time guard stops:
+
+    | host   | % over | peak MiB/s | stops | host RAM |
+    |--------+--------+------------+-------+----------|
+    | ncb004 | 26.9   |       1283 |     4 |  31 GiB  |
+    | ncb001 | 12.4   |        393 |     4 |  62 GiB  |
+    | ncb003 |  6.2   |        482 |     6 | 125 GiB  |
+    | ncb002 |  0.18  |        206 |     0 | 125 GiB  |
+    | hms    |  0.83  |        116 |     0 | 378 GiB  |
+    | gpu001 |  0.77  |        224 |     0 | 125 GiB  |
+    | gpu002 |  0.33  |        208 |     0 | 125 GiB  |
+
+    All **14** guard stops in the fleet's history are on =ncb001=, =ncb003=
+    and =ncb004=; none on =hms= or either GPU host. The (a)/(b) split above is
+    the right frame, but it does not put the GPU hosts in bucket (b): they
+    spent under 1% of the week above threshold and have never had a job
+    stopped.
+
+    What survives unchanged is the ordering: =--cores= first, because it is
+    the only lever that helps both constraints -- and, as infra-fc adds, the
+    only one that works on a host whose memory this repository does not
+    control.
