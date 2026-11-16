@@ -99,6 +99,7 @@ expand_nfpm_config() {
     -e "s|\${SCRIPTS_DIR}|${REPO_ROOT}/packaging/nfpm/scripts|g" \
     -e "s|\${LAUNCHER_DIR}|${REPO_ROOT}/packaging/nfpm/launchers|g" \
     -e "s|\${SYSTEMD_DIR}|${REPO_ROOT}/packaging/systemd|g" \
+    -e "s|\${POLKIT_DIR}|${REPO_ROOT}/packaging/linux/polkit|g" \
     -e "s|\${AHLIB_DIR}|${REPO_ROOT}/ah-lib|g" \
     -e "s|\${ELECTRON_DIR}|${REPO_ROOT}/electron-app/release|g" \
     -e "s|\${DESKTOP_DIR}|${REPO_ROOT}/packaging/nfpm/desktop|g" \

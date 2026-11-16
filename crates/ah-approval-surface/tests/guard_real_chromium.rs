@@ -51,7 +51,7 @@ struct Page {
 async fn open(path: &str, extra: &[&str]) -> Page {
     let shop = FixtureShop::start();
     let browser = Browser::launch(&shop.url(path), extra).expect("launch Chromium");
-    let mut driver = CdpPageDriver::connect(browser.port).await.expect("connect");
+    let mut driver = browser.driver().await.expect("attach to the page");
     // The start page is loading: wait until it has an address of the shop.
     for _ in 0..100 {
         if driver.url().await.is_ok_and(|u| u.contains(&format!(":{}", shop_port(&shop)))) {
@@ -59,7 +59,8 @@ async fn open(path: &str, extra: &[&str]) -> Page {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let peek = CdpPageDriver::connect(browser.port).await.expect("connect");
+    // The test's own view of the page, over the same pipe.
+    let peek = driver.clone();
     Page {
         _shop: shop,
         _browser: browser,
@@ -301,7 +302,7 @@ async fn the_vault_fill_refuses_the_wrong_site_an_insecure_origin_and_a_form_tha
         &[&rule],
     )
     .unwrap();
-    let mut driver = CdpPageDriver::connect(browser.port).await.unwrap();
+    let mut driver = browser.driver().await.unwrap();
     for _ in 0..100 {
         if driver.url().await.is_ok_and(|u| u.contains("insecure.example.test")) {
             break;
