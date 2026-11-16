@@ -533,6 +533,11 @@
       every recorded arrival again through the production selection library, for the
       boost neutral and N ∈ {1, 2, 3} d × τ ∈ {0.5, 1, 2} d, at the shipped cap of 2 and,
       for the report only, with the cap lifted. The grid is in the Notes of 2026-11-15.
+      — 2026-11-16: rerun in the fleet's configuration (cap 25, the EWS8 admission gate on,
+      the proxy host's reading cadence, interactive openings) over the same grid, with the
+      gate wired into the simulator through =select_assignments_admitted= as the proxy's
+      =candidate_order_admitted= composes it; the grid and the cause are in the Notes of
+      2026-11-16.
     - [X] The simulator property runs for SEL-P-S31 and SEL-P-L22, and the five
       mutations (MUT-89..MUT-93) are killed. 64 generated traces per property in
       =ah-credentials=, 48 for the site parity in =llm-api-proxy=; eight mutation
@@ -546,43 +551,55 @@
       kept unchanged on the branch =ews6-areq7-verification=, one commit on top of
       =agents=, and not on =agents=. It passes once the admission stage (MAS-AREQ2,
       OD-10) replaces the fixed cap of 2, or once the operator changes the measures
-      (Notes, review of 2026-11-15).
+      (Notes, review of 2026-11-15). — 2026-11-16: =b505a4b0ab= cherry-picked, its
+      assertions unchanged, and run at cap 25 with the admission gate on. It still fails:
+      (a) 0.068, (b) 8 windows over 5% unspent and never limited (at most 2) and FM-23
+      4.89 (at most 0.5), and (d) 0.53 miss; (c) holds with 1 of 418 windows. Not passed,
+      so it is again kept off =agents=, on the branch =ews6-areq7-verification= rebased
+      onto the new =agents= tip (Notes of 2026-11-16, review).
 
 *** Verification
     - test_name: test_expiry_backtest_meets_the_areq7_measures
       file: crates/ah-credentials/tests/expiry_backtest.rs
-      description: SEL-T-522 over the EWS2 fixture and the simulator: (a) at least 90% of the bindings with two or more admitted candidates holding at least 10% unspent quota and resets at least 6 h apart go to the earliest reset, (b) unspent quota at most half the baseline, (c) the 5-hour limit rate within the MAS-AREQ2 bound, (d) the load ratio at least 2.
-      status: pending 2026-11-15: not on agents. It lives unchanged on the branch ews6-areq7-verification, one commit on top of agents, where it fails: the shipped defaults miss (a) 0.064, (b) FM-23 2.80 and (d) 1.22, and meet (c) with 0 of 694 (Notes). It can pass once the admission stage (MAS-AREQ2, OD-10) replaces the fixed cap, or once the operator changes the measures
+      description: SEL-T-522 over the EWS2 fixture and the simulator: (a) at least 90% of the bindings with two or more admitted candidates holding at least 10% unspent quota and resets at least 6 h apart go to the earliest reset, (b) both FM-23 at most 0.5 (the unspent quota at most half the baseline) and at most half the baseline's 4 windows that ended with more than 5% unspent and were never limited, so at most 2 (the count is the manager's correction of 2026-11-16; FM-23 stays asserted, review of 2026-11-16), (c) the 5-hour limit rate within the MAS-AREQ2 bound, (d) the load ratio at least 2.
+      status: failing 2026-11-16, kept on the branch ews6-areq7-verification (b505a4b0ab cherry-picked, assertions unchanged, rebased onto agents; not on agents) and run in the fleet's configuration (cap 25, the admission gate on, the proxy's reading cadence, interactive openings). The shipped defaults miss (a) 0.068 (1,151 of 16,917), (b) 8 baseline windows ended with more than 5% unspent and never limited, against at most 2 (the manager's correction of 2026-11-16; 8 below 100%), and FM-23 4.891 against at most 0.5 (4.109 account-weeks unspent, 1.172 of the boost-neutral run) and (d) 0.530, and meet (c) with 1 of 418 windows (0.0024). The boost-neutral run misses (a) 0.054 and (d) 1.018, so the measures discriminate. The cause is in the Notes of 2026-11-16. Before: 2026-11-15, at the cap of 2 without admission, (a) 0.064, FM-23 2.80, (d) 1.22, (c) 0 of 694
       allowed_mocks: none (recorded fixture and the in-repo simulator)
       falsifying_mutation: the boost neutral gives measures (a) and (d) at the baseline and the test is red. Applied on 2026-11-15 (=overdue_boost= returning 0): red, but the unmutated test is red too and the two runs differ by 0.001 in (a), so on this recording the test does not tell the boost from its absence (Notes).
       vacuity_guard: every run binds all 16,917 arrivals and ends all 47 completed windows of the baseline; the boost-neutral run must miss (a) or (d), so the measures can fail.
     - test_name: test_x14_grid_reports_the_measures_for_each_target_and_time_constant
       file: crates/ah-credentials/tests/expiry_backtest.rs
-      description: X14, the grid of N in {1, 2, 3} days and τ in {0.5, 1, 2} days and the boost neutral, at the shipped cap and with the cap lifted, reported to the test log. It asserts four things. Each run replays the whole recording and computes (a), (c) and (d). The boost-neutral run reproduces the recorded load ratio, under the baseline's definition, to within 10%. At the shipped cap no grid point does worse than the boost-neutral run on (a), (b) or (d) beyond the spread between grid points. With the cap lifted every grid point binds at least 0.30 more of the counted bindings to the earliest reset than the boost-neutral run, and meets (b) and (d).
-      status: passing 2026-11-15
+      description: X14, the grid of N in {1, 2, 3} days and τ in {0.5, 1, 2} days and the boost neutral, at the shipped cap and with the cap lifted (both without admission), and since 2026-11-16 in the fleet's configuration (cap 25, the admission gate on, the proxy's reading cadence, interactive openings), plus, for the boost neutral and the shipped defaults, that configuration with fresh telemetry, with scheduled openings and (report only) with a 5-hour reading given to the 10 accounts that have none; reported to the test log. It asserts five things. Each run replays the whole recording and computes (a), (c) and (d). The boost-neutral run reproduces the recorded load ratio, under the baseline's definition, to within 10%. At the shipped cap no grid point does worse than the boost-neutral run on (a), (b) or (d) beyond the spread between grid points. With the cap lifted every grid point binds at least 0.30 more of the counted bindings to the earliest reset than the boost-neutral run, and meets (b) and (d). With admission the gate admits at least one binding of every run.
+      status: passing 2026-11-16 (36 runs; the admission rows are in the Notes of 2026-11-16)
       allowed_mocks: none (recorded fixture and the in-repo simulator)
       falsifying_mutation: the boost neutral (=overdue_boost= returning 0). Applied on 2026-11-15 in review: red, because with the cap lifted every grid point stays at the boost-neutral (a) of 0.054 and misses (b) and (d).
       vacuity_guard: every run binds all 16,917 arrivals and ends all 47 completed windows of the baseline.
     - test_name: test_sel_p_s31_the_expiry_preference_only_reorders
       file: crates/ah-credentials/tests/expiry_simulation_properties.rs
       description: SEL-P-S31 over 64 generated traces: the candidate set with the boost is the set after the hard exclusions, no held, capped, backed-off or inactive account is bound by it, the boost is the specified formula, finite, at most B and above the other terms' spread, neutral with no weekly reading, before the target and below the floor, and with no boost the decision is the boost-neutral one; the local entry point never binds a refused account.
-      status: passing 2026-11-15
+      status: passing 2026-11-16 (the runs keep the selection without the admission stage; an override in them is a failure)
       allowed_mocks: none (generated traces, the production library, independent oracles of the spec's rules)
       falsifying_mutation: MUT-89 (both forms), MUT-90, MUT-92 (the boost form) and MUT-93 (both forms) each turn it red.
       vacuity_guard: asserts more than 1,000 decisions, 100 boosted, 50 neutral, 10 stale readings, 100 decisions with a configured B below the spread, 50 held candidates with a boost and 100 load-fallback decisions.
     - test_name: test_sel_p_l22_spill_in_reset_order
       file: crates/ah-credentials/tests/expiry_simulation_properties.rs
       description: SEL-P-L22 over 64 generated traces: the boost is ordered by the weekly reset, the earliest reset is bound wherever its boost dominates the other terms, a refused candidate is skipped for the next, and the load fallback (only when no scored candidate exists) is least loaded, then tier, then earliest reset, then name; the literal statement's share is reported.
-      status: passing 2026-11-15
+      status: passing 2026-11-16
       allowed_mocks: none (generated traces, the production library, independent oracles of the spec's rules)
       falsifying_mutation: MUT-90, MUT-91, MUT-92 (the fallback form) and MUT-93 (B below the spread) each turn it red.
       vacuity_guard: asserts more than 1,000 scored and 100 fallback decisions, 500 dominance checks and 500 monotone pairs.
     - test_name: test_sel_p_l22_local_and_proxy_sites_agree_over_simulated_traces
       file: crates/llm-api-proxy/tests/remote_account_selection_expiry_sim.rs
       description: SEL-P-L22 (sites agree) and SEL-P-S31 (affinity and hint bindings unchanged) over 48 generated traces: at every decision the proxy host's candidate_order_explained binds the simulator's account with the matching reason, with and without a configured default account; for a scored binding the local launcher's select_assignments binds the same account and reset_ordering_decided gives the proxy's reason; an affinity or device hint naming a free account binds it with and without the boost.
-      status: passing 2026-11-15
+      status: passing 2026-11-16 (15,631 decisions, unchanged)
       allowed_mocks: none (the production proxy ordering and library; InMemoryLimitSnapshots is the crate's in-memory LimitSnapshotSource, seeded with the simulated readings)
       vacuity_guard: asserts more than 1,000 decisions, 500 scored and 100 fallback, 300 with a default account, 300 local comparisons, 20 decided by the reset ordering and 1,000 affinity checks.
+    - test_name: test_sel_p_s13_the_simulator_binds_as_the_proxy_admitted_order
+      file: crates/llm-api-proxy/tests/remote_account_selection_expiry_sim.rs
+      description: SEL-P-S13 for the simulator (added 2026-11-16): with the admission stage on, over 48 generated traces (cap 2, 3, 6 or 25, interactive or scheduled, fresh or lagging telemetry), at every decision the simulator's binding (=selection_sim::place_admitted=, which the backtest binds through) is the first account of the proxy host's =candidate_order_admitted= on the same inputs and closed-state rows, with the same reason and admission outcome, the same deferral, and the same closed-state rows after it.
+      status: passing 2026-11-16 (16,335 decisions: 7,700 admitted, 2,000 under the cap with the gate unavailable, 1,012 overridden, 1,387 deferred, 4,236 load fallback, 4,001 with a denied account; after the manager decision of 2026-11-16 on at-cap denials)
+      allowed_mocks: none (the production proxy ordering and library; InMemoryLimitSnapshots seeded with the simulated readings)
+      falsifying_mutation: the simulator's runtime switch keeps a scheduled opening's class instead of failing open: red (seed 9, a re-bind deferred by the simulator and overridden by the proxy). The load-fallback filter of the denied accounts is an equivalent mutant in the simulator (Notes of 2026-11-16).
+      vacuity_guard: at least 1,000 decisions, 300 admitted, 100 unavailable under the cap, 20 with a denied account, 5 overrides, 5 deferrals and 50 load-fallback bindings.
 
 *** Implementation Details
     - =crates/ah-credentials/src/selection_sim.rs= (feature =test-support=): the minimal
@@ -592,9 +609,21 @@
       times and closes 5-hour windows, ends sessions, refreshes the selector's view,
       binds arrivals one at a time, spends, holds accounts at a limit and moves their
       sessions by the runtime switch, then samples the measures. Every binding is made by
-      =selection_sim::place=, which composes the production =select_assignments_with_tiers=
-      (step 4) and =rank_load_fallback= (step 5) as the proxy's =rank_candidates= does,
-      with the shipped hard exclusions and the cap of =PolicyWeights::max_concurrent_per_account=.
+      =selection_sim::place_admitted= (=place= is its binding), which composes the
+      production library as the proxy's =rank_candidates= does. Without the admission
+      stage (=SimConfig::admission= =None=) that is =select_assignments_with_tiers= (step 4)
+      then =rank_load_fallback= (step 5), with the shipped hard exclusions and the cap of
+      =PolicyWeights::max_concurrent_per_account=. With it (2026-11-16) it is
+      =select_assignments_admitted= over the eligible accounts the limit book does not
+      hold, with the proxy host's =AdmissionInputs= (=AdmissionInputs::new= of the launch
+      class, so the spec's margin, band and 15-minute =telemetry-max-age=, no calibration,
+      the shipped cap of 2 while the gate is unavailable) and the closed-state rows the run
+      keeps between decisions as the limit book does; its answer is final when it binds or
+      defers, otherwise =rank_load_fallback= ranks the eligible accounts the gate did not
+      deny. A runtime switch fails open (interactive). The configured cap is the fail-safe,
+      the clock is the simulated one, and the simulator computes nothing of the gate. A
+      deferred arrival asks again at the first step after =retry_after_ms= and is abandoned
+      if its departure comes first.
       A =SimObserver= sees every decision. Randomness: SplitMix64, one stream per process
       derived from (seed, process name).
     - The recorded trace (=Trace::from_recording=, assumptions in its documentation and
@@ -605,8 +634,11 @@
       in; held intervals excluded); a 5-hour window, opened by the first spend and closed
       5 hours later, only for an account whose =rolling_5h= series yields a rate; demand
       from the live-session gauge, a rise being an arrival and a fall ending the oldest
-      sessions of the account (16,917 arrivals, 21 sessions live at the start); fresh
-      telemetry; no admission stage.
+      sessions of the account (16,917 arrivals, 21 sessions live at the start). The
+      2026-11-15 runs: fresh telemetry, no admission stage. The fleet runs of 2026-11-16:
+      the proxy's reading cadence (=Telemetry::UntilUsed=: a reading refreshes in a step
+      after the account served, so an idle account's reading ages), the admission stage
+      on, cap 25, every arrival interactive (the recording carries no launch class).
     - Generated traces (=generate_trace=): 3 to 8 accounts over 3 days, resets spread over
       the week, used shares from fresh to spent, accounts without a weekly reading or a
       5-hour limit, not active, backed off, held by the limit book for a reason their
@@ -615,11 +647,14 @@
       lagging telemetry per seed. =AH_EWS_SIM_SEED= replays one seed,
       =AH_EWS_SIM_CASES= sets the count.
     - Measure definitions (=MeasureDefinition=): (a) over new-session bindings, admitted
-      meaning eligible, not held and not backed off, at least 10% unspent, resets at least
+      meaning eligible, not held and not backed off (and, with the admission stage, not
+      denied by the gate for that opening; the share counting the denied ones too is
+      reported beside it), at least 10% unspent, resets at least
       6 hours apart, a hit being the earliest reset (resets within 5 minutes are one);
       (b) and FM-23 over the 47 completed windows of the EWS2 baseline observed at least
       a day, against its 0.84 account-weeks; (c) over the 5-hour windows with at least one
-      binding, against β = 2%; (d) over accounts under 98% used (unspent quota), with
+      binding, against β = 2% (the windows with a =five_hour_override= binding are counted
+      apart as well); (d) over accounts under 98% used (unspent quota), with
       under a day against four to seven days to the reset. The same (d) on the recording
       is 0.97 (1.23 under the baseline's 50% definition).
 
@@ -891,6 +926,259 @@
       depends on it. Once EWS8 is completed, SEL-T-522/X14 is rerun at cap 25 with admission
       on; measure (c) must hold, and the verification test kept on the branch
       =ews6-areq7-verification= is brought back to =agents= when it passes honestly.
+    - 2026-11-16 (EWS6 rerun, implementation agent, nixos-ci-bare-002; *for the manager and
+      the operator*): *SEL-T-522/X14 at cap 25 with the EWS8 admission gate on. Measure (c)
+      holds. (a), (b) and (d) are still missed, at every grid point, and the verification
+      test stays red.* The thresholds and the test's assertions are unchanged.
+      - *What was run.* The simulator binds through the admission-wired pipeline
+        (=selection_sim::place_admitted=, Implementation Details): stage 2
+        (=select_assignments_admitted=) before the scores and the boost, then the load
+        fallback over the accounts the gate did not deny, as the proxy host's
+        =candidate_order_admitted= composes it. The new parity test
+        (=test_sel_p_s13_the_simulator_binds_as_the_proxy_admitted_order=) checks that over
+        16,335 generated decisions, closed-state rows and deferrals included. The gate reads
+        each account's simulated =rolling_5h= reading in points (C-hat = 100), the live
+        sessions at the rung-4 burn of the configured cap, the closed-state rows the run
+        keeps, and the simulated clock. The configured cap of 25 is the fail-safe; an
+        account whose gate is unavailable is held at the shipped 2. The verification test
+        (=b505a4b0ab= cherry-picked without conflict, assertions unchanged) now runs both of
+        its runs in this configuration. It is red, so it stays off =agents=, on the branch
+        =ews6-areq7-verification=. The runs include the manager decision of 2026-11-16
+        (EWS8 Notes): an account at its cap that the gate denies is denied, so no fallback
+        binds it.
+      - *The grid* (the test log of
+        =test_x14_grid_reports_the_measures_for_each_target_and_time_constant=; the last
+        column is the 2026-11-15 row of the same grid point, at the cap of 2 without
+        admission, fresh telemetry). "At the bound" counts the misses where every
+        earliest-reset candidate was at its concurrency bound (25, or 2 with the gate
+        unavailable). The last two rows are report only (see the cause).
+      | run (admission on, cap 25) | (a) earliest reset (hits / counted; at the bound) | (b) windows >5% unspent, never limited (at most 2); below 100%, never limited (baseline 7) | unspent, FM-23, vs neutral | (c) 5-h limit (hits / windows) | (d) load ratio | scored (admitted / unavailable) / override / fallback | cap 2, no admission (2026-11-15 grid; (b) counts rerun 2026-11-16): (a), (b) counts, FM-23, (c), (d) |
+      |----------------------+----------------------+----------------------+----------------------+----------------------+----------------------+----------------------+----------------------|
+      | boost neutral | 0.054 (907 / 16,917; 10,271) | 8; 9 | 3.507, 4.175, 1.000 | 0 / 625 = 0.0000 | 1.018 | 16,915 (13,951 / 2,964) / 0 / 2 | 0.063, 8; 8, 2.799, 0 / 692, 1.221 |
+      | N 1 d, tau 0.5 d | 0.058 (976 / 16,917; 13,367) | 8; 8 | 3.711, 4.418, 1.058 | 1 / 539 = 0.0019 | 0.693 | 16,915 (14,106 / 2,809) / 0 / 2 | 0.063, 8; 8, 2.800, 0 / 692, 1.218 |
+      | N 1 d, tau 1 d | 0.058 (987 / 16,917; 11,948) | 10; 10 | 5.282, 6.288, 1.506 | 4 / 350 = 0.0114 | 0.339 | 16,909 (14,395 / 2,514) / 7 / 1 | 0.062, 8; 8, 2.802, 0 / 694, 1.215 |
+      | N 1 d, tau 2 d | 0.073 (1,240 / 16,917; 14,189) | 8; 8 | 4.332, 5.157, 1.235 | 4 / 327 = 0.0122 | 0.456 | 16,837 (14,480 / 2,357) / 3 / 77 | 0.062, 8; 8, 2.803, 0 / 691, 1.214 |
+      | N 2 d, tau 0.5 d | 0.057 (971 / 16,917; 13,344) | 8; 8 | 3.709, 4.415, 1.058 | 1 / 539 = 0.0019 | 0.693 | 16,914 (14,094 / 2,820) / 0 / 3 | 0.063, 8; 8, 2.804, 0 / 691, 1.216 |
+      | N 2 d, tau 1 d | 0.068 (1,151 / 16,917; 13,788) | 8; 8 | 4.109, 4.891, 1.172 | 1 / 418 = 0.0024 | 0.530 | 16,910 (14,292 / 2,618) / 0 / 7 | 0.064, 8; 8, 2.797, 0 / 694, 1.222 |
+      | N 2 d, tau 2 d | 0.068 (1,152 / 16,917; 14,002) | 8; 8 | 4.163, 4.956, 1.187 | 1 / 404 = 0.0025 | 0.432 | 16,903 (14,341 / 2,562) / 5 / 9 | 0.063, 8; 8, 2.806, 0 / 694, 1.217 |
+      | N 3 d, tau 0.5 d | 0.057 (968 / 16,917; 13,262) | 8; 8 | 3.713, 4.420, 1.059 | 1 / 551 = 0.0018 | 0.703 | 16,915 (14,057 / 2,858) / 0 / 2 | 0.063, 8; 8, 2.799, 0 / 690, 1.221 |
+      | N 3 d, tau 1 d | 0.057 (967 / 16,917; 13,434) | 8; 8 | 4.015, 4.780, 1.145 | 1 / 499 = 0.0020 | 0.684 | 16,903 (14,146 / 2,757) / 0 / 14 | 0.063, 8; 8, 2.800, 0 / 690, 1.218 |
+      | N 3 d, tau 2 d | 0.059 (992 / 16,917; 13,510) | 8; 8 | 4.029, 4.797, 1.149 | 1 / 490 = 0.0020 | 0.686 | 16,905 (14,132 / 2,773) / 0 / 12 | 0.063, 8; 8, 2.793, 0 / 694, 1.219 |
+      | fresh telemetry, boost neutral | 0.054 (915 / 16,917; 10,249) | 8; 9 | 3.520, 4.191, 1.000 | 0 / 625 = 0.0000 | 1.012 | 16,917 (14,073 / 2,844) / 0 / 0 |  |
+      | fresh telemetry, N 2 d, tau 1 d | 0.076 (1,281 / 16,917; 14,951) | 7; 7 | 3.515, 4.184, 0.998 | 3 / 438 = 0.0068 | 0.692 | 16,917 (14,548 / 2,369) / 0 / 0 |  |
+      | scheduled, boost neutral | 0.054 (907 / 16,917; 10,271) | 8; 9 | 3.507, 4.175, 1.000 | 0 / 625 = 0.0000 | 1.018 | 16,915 (13,951 / 2,964) / 0 / 2 |  |
+      | scheduled, N 2 d, tau 1 d | 0.068 (1,151 / 16,917; 13,788) | 8; 8 | 4.109, 4.891, 1.172 | 1 / 418 = 0.0024 | 0.530 | 16,910 (14,292 / 2,618) / 0 / 7 |  |
+      | 10 accounts given a 5-hour reading, boost neutral | 0.065 (1,092 / 16,917; 18) | 8; 9 | 1.701, 2.025, 1.000 | 0 / 1186 = 0.0000 | 1.377 | 16,917 (16,708 / 209) / 0 / 0 |  |
+      | 10 accounts given a 5-hour reading, N 2 d, tau 1 d | 0.254 (4,296 / 16,917; 9,147) | 2; 2 | 1.608, 1.915, 0.946 | 1 / 510 = 0.0020 | 2.026 | 16,917 (16,700 / 217) / 0 / 0 |  |
+        Thresholds: (a) at least 0.90; (b) at most 2 of the 47 baseline windows ending with
+        more than 5% unspent and never limited (the manager's correction of 2026-11-16: the
+        recording has 4 such windows, not 7; 7 counts every never-limited window below 100%,
+        three of them with only 4%, 3% and 1% unspent; =specs/Credentials-Management.md=
+        MAS-AREQ7 (b) and =BASELINE_UNSPENT_NEVER_LIMITED= in the test say 4, and the test
+        asserts the recording gives 4 and 7), and FM-23 (the unspent share summed, over the
+        recorded 0.84 account-weeks) at most 0.5: (b) holds only when both hold (review of
+        2026-11-16: the count is added, the FM-23 threshold is kept); (c) at most 0.02; (d)
+        at least 2. Under (b) the cap-2 rows miss (8 windows, FM-23 2.80), the rows with the
+        cap lifted meet it (0 windows, FM-23 at most 0.004; 15 windows and FM-23 4.05 for
+        their boost-neutral run), and every admission row misses both checks except the
+        report-only gated shipped row, whose count meets (2 windows) and whose FM-23 1.92
+        does not.
+        Of the windows that reached their limit, 2 (N 1 d, τ 1 d) had a
+        =five_hour_override= binding; none in any other run. The
+        scheduled rows equal the interactive ones, because no arrival of the shipped or
+        neutral run ever found no admitted account (0 overrides, 0 deferrals).
+      - *(c) holds* in every admission run: 1 of 418 windows with a binding (0.0024) for the
+        shipped defaults, at most 4 of 327 (0.0122, N 1 d, τ 2 d) over the grid, against
+        β = 0.02. On this
+        recording the gate seldom has to deny: the recorded 5-hour spend per live session is
+        0.18 to 1.35 points an hour, and the rung-4 forecast at the configured cap is 0.85 ×
+        100 / (5 × 25) = 0.68 points an hour, so a window seldom nears its limit, and the gate
+        denied the earliest-reset candidate of only 186 counted bindings. No simulator or gate
+        bug was found, so no library change was made.
+      - *Cause of the misses, (a).* 13,788 of the 16,917 counted bindings of the shipped run
+        missed with every earliest-reset candidate at its bound. A throwaway diagnostic (not
+        kept) of the same run before the at-cap change (13,798 such misses then) classified the first earliest-reset candidate of each miss:
+        in 12,016 it was one of the 10 accounts the gate can never decide on, held at the
+        shipped cap of 2 (=Unavailable { NoBindingWindow }=); in 1,627 it carried the 25
+        sessions of the fail-safe; in 1,325 it was an idle account whose reading was older
+        than 15 minutes, at 0 sessions (=Unavailable { StaleReading }=; a miss to the
+        score, see below); 186 were denied by the gate. The 10 accounts get no 5-hour reading in the replay: 6
+        (=acct-004=, =-009=, =-016=, =-019=, =-025=, =-032=) have no =rolling_5h= series in the
+        recording at all, and 4 (=acct-010=, =-014=, =-030=, =-031=) have a sparse one (238 to
+        806 samples, 5 to 174 current, never above 0%) from which the trace derives no rate,
+        so it models no 5-hour window (=Trace::from_recording=, unchanged). This is EWS8's
+        open item: the gate reads only the =rolling_5h= row, and an account without one keeps
+        the cap of 2. Even with every account gated (the report-only rows, a never-filling
+        5-hour window given to those 10), (a) reaches only 0.254: 9,147 misses are at the
+        fail-safe, because the fleet carries about 87 live sessions and one earliest-reset
+        account takes at most 25, and the boost is 0 until N before the reset, so bindings
+        counted further from it are decided by the other score terms. With the cap-blocked
+        bindings left out of the denominator (the reading the 2026-11-15 review noted, not the
+        test's) the shipped run's (a) would be 1,151 / 3,129 = 0.37.
+      - *Cause, (b) and (d), and why they are worse than at the cap of 2* (the counted (b) is
+        8 windows at the cap of 2 and with admission alike, 10 at N 1 d, τ 1 d; FM-23 below). The 19 gated
+        accounts may take up to 25 sessions while the 10 ungated ones take 2 each, so load
+        moves off the ungated accounts and their weekly windows end unspent (FM-23 4.18 for
+        the boost-neutral run, 2.03 with all 29 gated), and an ungated account near its reset
+        cannot draw load ((d) 0.53; 2.03 with all gated). The boost does not repair this
+        within the cap: on the gated accounts it concentrates load on the earliest resets,
+        which then reach their weekly limit (28 weekly limits against 25 neutral) while the
+        capped accounts still idle, so (b) is 1.17 of the boost-neutral run.
+      - *What would change the verdict.* Each is the operator's or the manager's decision,
+        not this file's: a binding window for the accounts without a =rolling_5h= reading
+        (the EWS8 remaining item: their other windows, or AL48-SEL's "not applicable"
+        reading of stage 2, which today maps to the cap); a larger fail-safe than 25 for a
+        fleet of about 87 live sessions; or a measure (a) that leaves cap-blocked bindings
+        out. With all three, the report-only row still misses (a); it meets (d) with 2.03
+        and the count of (b) with 2 windows, but not (b)'s FM-23 (1.92).
+      - *Spec readings recorded (no spec edited).* (1) Launch classes: the recording carries
+        none; an opening that states none is interactive (=LaunchClass=, the capture-session
+        request's default), so the fleet runs are interactive and an arrival nothing admits
+        is overridden. The other reading, every arrival scheduled (it waits =retry_after_ms=,
+        rounded up to the next step, and asks again; abandoned at its departure), was run too
+        for the boost neutral and the shipped defaults and is identical on this recording.
+        (2) Reading cadence: production readings arrive with served responses, and the
+        recording shows it: of the 25,583 five-minute steps in which a Claude account's
+        =rolling_5h= gauge had no live session at either end, the reading changed in 3, and in
+        16,403 its reset had passed. So the fleet runs use =Telemetry::UntilUsed= (a reading
+        refreshes in a step after the account served) with the gate's 15-minute
+        =telemetry-max-age=; fresh telemetry is reported beside it ((a) 0.076, FM-23 4.18,
+        (d) 0.69 for the shipped defaults). With the lagging readings an idle account whose
+        weekly reset has passed gets the full B (the issue recorded on 2026-11-15), which is
+        part of the 1,325 stale-reading misses. (3) MAS-AREQ7 (a) counts "admitted
+        candidates", whose admission passed, so a candidate the gate denied for an opening
+        does not count; the share counting them is reported and differs by at most 0.002.
+        (4) A cap-blocked earliest reset stays a miss of (a), as in 2026-11-15. (5) (c)
+        counts every binding Agent Harbor placed; the windows with a =five_hour_override=
+        binding are reported apart (MAS-AREQ2: "an explicit override after a warning" is a
+        forced launch): 2 of the limited windows of one grid point had one.
+      - *Mutations (2026-11-16)*, each applied alone, the focused test run
+        (=just test-rust-package-focused <crate> -E 'binary(<test>)'=), the file restored from
+        a copy and checked with =sha256sum -c= (=selection.rs= =9d643bda…= after the at-cap
+        change, =selection_sim.rs= =b14d6d9c…=); every restore check passed:
+        | mutation                                                                            | test binary                            | result                                                                   |
+        |-------------------------------------------------------------------------------------+----------------------------------------+--------------------------------------------------------------------------|
+        | MUT-89: the held-limit filter keeps a boosted account                               | =expiry_simulation_properties=         | red (exit 100): S31, "the local entry point bound a refused account", seed 9 |
+        | MUT-89: =score_account='s cap does not refuse a boosted account                     | =expiry_simulation_properties=         | red: S31, "the boost changed the candidate set", seed 0                  |
+        | MUT-89: only the stage-1 bound check of =run_selection= lets a boosted account through | =expiry_simulation_properties=       | green (exit 0); not equivalent, killed in review by SEL-T-517 (below)    |
+        | MUT-89: both bound checks of =run_selection= let a boosted account through          | =expiry_simulation_properties=         | red: S31, "the scored selection bound a refused account", seed 0, and L22 |
+        | MUT-90: the boost grows with the time left                                          | =expiry_simulation_properties=         | red: L22 "a later reset has the larger boost", seed 0, and S31           |
+        | MUT-91: the name before the weekly reset in =rank_load_fallback=                    | =expiry_simulation_properties=         | red: L22, the fallback order, seed 1                                     |
+        | MUT-92: a missing weekly reading scores B                                           | =expiry_simulation_properties=         | red: S31, the formula, seed 0                                            |
+        | MUT-92: no counted reset ranks as the earliest in the fallback                      | =expiry_simulation_properties=         | red: L22, the fallback order, seed 1                                     |
+        | MUT-93: the exponent not capped at the reset                                        | =expiry_simulation_properties=         | red: S31, "the boost is not in [0, B]", seed 0                           |
+        | MUT-93: B not raised above the other terms' spread                                  | =expiry_simulation_properties=         | red: L22 (dominance), seed 3, and S31                                    |
+        | the boost neutral (=overdue_boost= returns 0)                                       | =expiry_backtest=                      | red: the grid (with the cap lifted every point stays at the neutral (a) 0.054 and misses (b) and (d)); the verification red as it is unmutated, now with the shipped run equal to the neutral one ((a) 0.054) |
+        | MUT-106 (new): the bound check before the gate's denial (reading 7 restored)        | =admission_selection=                  | red: SEL-T-125 and the amended fail-safe test                            |
+        | MUT-106                                                                             | =remote_account_selection_admission=   | red: "a fallback chose the denied account" (the load fallback ranked =full= by its weekly reset) |
+        | the proxy's load fallback no longer drops the denied accounts (MUT-20c's form)      | =remote_account_selection_admission=   | red: the proxy ranked ["fresh", "overdue"] (=check_denied_boost_is_never_selected=) |
+        | the simulator's runtime switch keeps a scheduled class (no fail-open)               | =remote_account_selection_expiry_sim=  | red: SEL-P-S13 parity, "the sites do not defer alike" on a re-bind, seed 9 |
+        | the simulator's load fallback ranks the denied accounts too                         | =remote_account_selection_expiry_sim=  | *green (exit 0): equivalent*, see below                                  |
+        The verification test is red unmutated, so its falsifying mutation cannot be shown
+        to turn it from green to red; under the boost-neutral mutant its shipped run equals
+        its neutral run.
+        Two survivors. The first was argued equivalent and is not; the second is equivalent:
+        - The stage-1 bound check of =run_selection= alone. The per-slot loop applies the
+          same bound to the same account (=live >= bound_of(..)=, with =live= at least the
+          account's live count), so the boosted account is never ranked. But the mutant puts
+          it in =scored=, where the held-limit filter (FC10) counts it as a free account: with
+          a boosted, not held account at the cap and a held account under it, the held
+          account is dropped and nothing is chosen, where the shipped code chooses the held
+          one (every eligible account held). The review (2026-11-16) added that case to
+          SEL-T-517 (=test_overdue_boost_orders_by_reset_is_exponential_dominant_and_never_adds_a_candidate=,
+          =a_at_cap_free=): unmutated it passes, and under this mutant it is red (=left: None,
+          right: Some("acct-b")=; =just test-rust-package-focused ah-credentials -E
+          'test(test_overdue_boost_orders_by_reset) | binary(expiry_simulation_properties)'=,
+          exit 100, the file restored and checked with =sha256sum -c=). The strategy's MUT-89
+          entry says so.
+        - The simulator's load-fallback filter of the denied accounts: =place_admitted=
+          reaches its fallback only when =select_assignments_admitted= placed nothing and
+          deferred nothing, and =run_selection= does that only when its denied list is
+          empty (with a denial it always overrides or defers; =earliest_admission= returns
+          a wait for every denied account, all of which have a gate). So the filter is
+          dead in the simulator, which takes only the first account. It is kept as the
+          proxy's composition, where it is live: the proxy's order continues past an
+          admitted account, and a later pass can leave a denied account to the fallback
+          (the =with_free= case of =check_a_denied_account_at_its_cap_is_never_a_fallback=,
+          and the MUT-20c form above). The parity test's falsifying mutation is the
+          fail-open one.
+        The proptest seed files: none were left by these runs (=git status= shows none).
+      - *Spec amendments in this change* (the manager's decisions of 2026-11-16, not this
+        file's): =specs/Credentials-Management.md= MAS-AREQ7 measure (b) now counts the
+        baseline as the windows that ended with more than 5% unspent and were never limited,
+        4 of 47, so at most 2, besides FM-23 at most 0.5 (before: FM-23 alone).
+        =specs/Account-Selection-Test-Strategy.md=: SEL-T-125 and MUT-106 (new, EWS8 Notes of
+        2026-11-16), and the MUT-89 row names the stage-1 cap form and SEL-T-517 (review of
+        2026-11-16). The review kept FM-23 at most 0.5 asserted beside the count (the
+        manager's "Do not weaken any threshold"), so (b) now states both.
+      - *Evidence (2026-11-16, nixos-ci-bare-002, load average 30 to 130,
+        CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4, tree =ews6-rerun= on =origin/agents=
+        =f0c4795296=, uncommitted):*
+        - =just test-rust-package-focused ah-credentials -E 'binary(admission_selection) | binary(expiry_backtest) | binary(expiry_simulation_properties) | test(selection_admission::) | test(selection::) | test(admission::)'=:
+          exit 100, 66 run, 65 passed, 1 failed (the verification test, as above).
+        - =just test-rust-package-focused llm-api-proxy -E= the binaries
+          =remote_account_selection_admission=, =remote_account_selection=,
+          =remote_account_selection_expiry=, =remote_account_selection_expiry_sim= and the
+          =remote::selection::=, =remote::injection::=, =remote::capture::= unit tests:
+          exit 0, 77 passed.
+        - =just test-rust-package ah-credentials=: exit 100, 819 run, 812 passed, 7 failed:
+          the six known =enrollment_m17= Chromium tests and the verification test.
+        - =just test-rust-package llm-api-proxy=: exit 100, 1,489 run, 1,487 passed, 1
+          skipped, 2 failed: the known =t_m20_credential_broker_process=, and
+          =remote_claude::a_held_claude_login_is_refreshed_on_the_proxy_for_two_devices_without_reuse=
+          (load average about 120), which passed alone on a rerun
+          (=just test-rust-package llm-api-proxy -E 'test(a_held_claude_login_...)'=: exit 0),
+          as in EWS8's evidence.
+        - =cargo fmt -p ah-credentials -p llm-api-proxy -- --check=: exit 0.
+        - =cargo clippy --locked -p ah-credentials -p llm-api-proxy --all-targets --all-features -- -D warnings=: exit 0.
+        - =prek run --files= the 11 changed files: first run exit 1, only prettier
+          re-aligning the tables of =specs/Account-Selection-Test-Strategy.md= (whitespace);
+          the rerun exit 0 (clippy of the touched packages and their dependents, cspell, the
+          Markdown lints, cargo fmt and the milestone lint among the passing hooks).
+    - 2026-11-16 (review agent, EWS6 rerun). *EWS6 stays partially completed: the
+      verification is red in the fleet's configuration, and it cannot pass on this
+      recording under the current rulings.* Read the whole diff and every changed test.
+      - *Blocking reasons.* (1) The 10 accounts with no 5-hour reading in the replay (6
+        with no =rolling_5h= series, 4 with one the trace derives no rate from) are
+        =Unavailable= to the gate and stay at the shipped cap of 2, under the operator's
+        ruling "Do not widen the cap for accounts without admission"; in the diagnostic run
+        (before the at-cap change) 12,016 of the 13,798 at-bound misses of (a) had such an
+        account as the first earliest reset. (2) The fail-safe cap of 25 binds: the fleet carries about 87 live sessions
+        and one earliest-reset account takes at most 25, so even with every account gated
+        (the report-only rows) (a) reaches only about 0.25 (0.254), far from 0.90.
+        Neither is the simulator's or the library's defect; each is a ruling or a measure
+        the operator or the manager owns.
+      - *The grid* is the table above: (c) holds in every admission row; (a), (b) and (d)
+        miss in every admission row of the grid, the shipped defaults with (a) 0.068, (b) 8
+        windows and FM-23 4.89, (d) 0.53.
+      - *Changed in review.* (1) Measure (b) is both checks: the counted windows (at most 2)
+        and FM-23 at most 0.5, asserted together in =Measures::meets= (the rerun had
+        demoted FM-23 to report only; the manager: "Do not weaken any threshold"), and
+        =specs/Credentials-Management.md= MAS-AREQ7 (b) says both. No grid assertion
+        changes outcome: the rows with the cap lifted meet both (FM-23 at most 0.004). (2)
+        MUT-89 in its stage-1-only form was not equivalent (the survivors above); SEL-T-517
+        now kills it, and the strategy's MUT-89 row says so. (3) The verification test is
+        not on =agents=: it is one commit on top of it on the branch
+        =ews6-areq7-verification-2= (=ews6-areq7-verification= holds =b505a4b0ab= on the
+        older base, and a rebase of it under the same name would need a force push). The
+        backtest file on =agents= keeps the grid test, which passes.
+      - *Confirmed.* The proxy's load fallback drops the first pass's denied accounts
+        (=rank_candidates=, the =rest= filter), and the library now puts an at-cap account
+        the gate denies on that list, so the proxy source needs no change. The two amended
+        tests (the fail-safe cases of =admission_selection= and =check_cap_semantics=) now
+        assert a wait where they asserted the shipped fallback at the cap: a stronger
+        assertion that follows from the manager's rule, not a loosening. The simulator's
+        load-fallback filter is equivalent there (=earliest_admission= returns a wait for
+        every non-empty denied list, so the fallback is reached only with none).
+      - *Evidence (review, nixos-ci-bare-002, load average 20 to 80, CARGO_BUILD_JOBS=4
+        NEXTEST_TEST_THREADS=4, the tree without the verification test):*
+        =just test-rust-package ah-credentials=: exit 100, 818 run, 812 passed, 6 failed
+        (the six known =enrollment_m17= Chromium tests). =just test-rust-package
+        llm-api-proxy=: exit 100, 1,489 run, 1,488 passed, 1 skipped, 1 failed (the known
+        =t_m20_credential_broker_process=). =cargo fmt -p ah-credentials -p llm-api-proxy --
+        --check= and =cargo clippy --locked -p ah-credentials -p llm-api-proxy --all-targets
+        --all-features -- -D warnings=: exit 0. The prek pre-commit hooks of each commit
+        passed (prettier re-aligned the strategy's tables once; whitespace only).
 
 ** EWS7: Land, pin, deploy and compare on the fleet
    :PROPERTIES:
@@ -1314,6 +1602,10 @@
       7. No-pass trigger: the no-pass rule applies only when the gate denied an account;
          accounts that are only at their cap keep the shipped fallbacks (local
          most-recently-used, proxy load fallback), since the cap is not the gate.
+         — Replaced by the manager decision of 2026-11-16 (below): an account at its cap
+         was not tested by the gate, so one the gate would deny reached the shipped
+         fallbacks, a later stage that admitted what admission rejected (=MAS-INV2=,
+         =MAS-CON3=).
       8. A hint (affinity, associated account) that applies wins over a deferral: the
          =409= is answered only when no hint binds and nothing is admitted.
       9. Proxy re-ranking: alternates after an admitted account are admitted ones only;
@@ -1443,6 +1735,53 @@
       - =cargo fmt --all -- --check=: exit 1, only on the unchanged
         =daemon_installed_version_activation.rs=. =cargo clippy --locked -p ah-credentials
         -p llm-api-proxy -p ah-cli --all-targets --all-features -- -D warnings=: exit 0.
+    - 2026-11-16, the manager's decision (replaces reading 7 of step 2): an account that is
+      both at its cap and denied by the gate was never tested by the gate, so it never
+      reached the denied list and fell to the shipped fallbacks (the proxy's load fallback,
+      the local most-recently-used); =MAS-INV2= and =MAS-CON3= say that a candidate
+      5-hour admission rejects is admitted by no later stage, and the load fallback is a
+      later stage. Implemented in this change (EWS6 rerun, implementation agent):
+      - =run_selection= (=crates/ah-credentials/src/selection.rs=): with the admission
+        stage, an account excluded only by its concurrency bound, and not held at a limit
+        (FC10), is kept aside in stage 1 and tested by the gate in every slot after the
+        rankable ones; a denial now counts whether or not the account is at its bound
+        (the denial check comes before the bound check). A denied at-cap account goes on
+        =AdmittedSelection::denied=, its closed-state row is returned, it is never ranked,
+        and it counts for the no-pass rule: nothing admitted and at least one account denied
+        (at the cap or not) gives the interactive override (onto the denied account with the
+        lowest load, as before) or the wait. An account only at its bound, not denied, leaves
+        the shipped fallbacks as before. Without the admission stage nothing changes.
+      - The proxy (=candidate_order_admitted=, =crates/llm-api-proxy/src/remote/selection.rs=)
+        needed no code change: its load fallback already drops every account of the first
+        pass's =denied=, which now carries the at-cap denials. The local launcher's
+        most-recently-used fallback (=ah-cli=) runs only when the library places nothing and
+        defers nothing, which it no longer does with a denial, so =ah-cli= is unchanged.
+      - Reading (for the manager): when the only denied account is at the fail-safe cap, the
+        interactive override places on it above the cap. Before this decision the proxy's
+        load fallback did the same (it is not capped); the override at least carries the
+        warning and the =five_hour_override= reason.
+      - Tests: SEL-T-125 (new, =specs/Account-Selection-Test-Strategy.md=, with MUT-106):
+        =sel_t_125_an_at_cap_account_the_gate_denies_is_denied=
+        (=crates/ah-credentials/tests/admission_selection.rs=, the local entry point) and
+        =check_a_denied_account_at_its_cap_is_never_a_fallback= inside
+        =test_admission_filters_before_the_boost_at_both_sites=
+        (=crates/llm-api-proxy/tests/remote_account_selection_admission.rs=): two accounts at
+        a cap of 3, one denied (the earliest weekly reset, which the load fallback ranks
+        first) and one only capped; scheduled waits at both sites with the same wait,
+        interactive overrides onto the denied one, no fallback ranks it, and the capped
+        account alone keeps the load fallback. Amended, because they encoded reading 7: in
+        =unavailable_falls_back_to_the_shipped_cap_and_available_allows_the_fail_safe= the
+        26th slot on a fresh counted window now waits (the 26th session does not fit the
+        window, so the gate denies the account at its cap); in =check_cap_semantics= a fresh
+        percent-only window with 25 live now waits at both sites instead of the proxy's
+        load fallback.
+      - Evidence: as in the EWS6 Notes of 2026-11-16 (the same runs); MUT-106 is red at both
+        sites (=admission_selection=: SEL-T-125 and the amended fail-safe test;
+        =remote_account_selection_admission=: "a fallback chose the denied account"). The
+        proxy's own load-fallback filter of the denied accounts is live and tested: removing
+        it turns =check_denied_boost_is_never_selected= red (the proxy ranked ["fresh",
+        "overdue"]), and the =with_free= case of the SEL-T-125 check covers it for an
+        at-cap denial.
 
 * Decisions that shape later campaigns
 
