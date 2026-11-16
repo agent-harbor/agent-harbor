@@ -880,6 +880,12 @@
         inherit pkgs lib;
         binaryBase = ah-binary-unwrapped;
       };
+      # The AppImage runtime we build (type2-runtime with the teardown fix) and
+      # the electron-builder AppImage toolset that carries it
+      # (specs/Packaging.md § "The AppImage runtime and the electron-builder
+      # toolset").
+      appimageRuntime = import ./appimage-runtime.nix { inherit pkgs lib; };
+
       linuxBackgroundRelease = withReleaseChannel (releaseOutputName "ah-background-release") linuxBackground.binary;
 
       # The postInstall of an `ah` package (see `ah-binary`), bundling the
@@ -2826,6 +2832,18 @@
         webui-csr-offline = webuiCsr.webui-csr;
       }
       // lib.optionalAttrs isLinux {
+        # Both runtimes and the toolset: static PIEs of the right machine with
+        # no interpreter, NEEDED or RUNPATH, the magic bytes, the four
+        # zero-filled sections, the fork's commit as the version (run for the
+        # host's architecture), and the manifest's hashes
+        # (scripts/appimage-toolset.py verify-toolset).
+        appimage-toolset =
+          pkgs.runCommand "appimage-toolset-check" { nativeBuildInputs = [ pkgs.python3 ]; }
+            ''
+              python3 -I ${../scripts/appimage-toolset.py} verify-toolset --run-version ${appimageRuntime.toolset}
+              touch "$out"
+            '';
+
         # Compile the production custody crate against musl's ancillary-header
         # field widths and execute the real recvmsg/SCM_RIGHTS kernel tests.
         # The rest of the crate's integration suite runs natively via just;
@@ -3230,6 +3248,11 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
+        # teardown test's negative control.
+        appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;
+        appimage-runtime-aarch64 = appimageRuntime.runtimes.aarch64;
+        appimage-toolset = appimageRuntime.toolset;
         ah-background = linuxBackground.native;
         ah-background-portable = linuxBackground.portable;
         ah-background-release = linuxBackground.mkNative linuxBackgroundRelease;

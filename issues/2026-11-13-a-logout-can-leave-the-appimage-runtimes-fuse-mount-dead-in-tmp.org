@@ -239,6 +239,27 @@
   4. The upstream pull request, after the operator has seen the fork, the
      commit and the PR text (the spec's "The upstream pull request").
 
+* Implementation of design D (2026-11-16)
+
+  Implemented and staged for review (BPP-M2i deliverable 5): our runtime is
+  type2-runtime built in nix/appimage-runtime.nix from the fork commit
+  agent-harbor/type2-runtime a7e83f3 (the teardown fix alone, on upstream
+  fedfad5), shipped through electron-builder 26.18.1's AppImage toolset.
+  - Runtime teardown test, 200 rounds of each kind: 0 dead mounts with our
+    runtime; 23, 137 and 23 with the unpatched build.
+  - Incus, on the x64 image built with it (sha256 e2a668d0...): the FUSE part
+    of the full run left no dead mount over its logouts and its
+    =systemctl --user stop=; the closing cycles alone (=--cycles-only=: 4
+    =loginctl terminate-user= logouts and 2 session logouts, 3 stops, 3
+    =systemctl --user kill --kill-whom=all --signal=SIGTERM= rounds) left 0;
+    the same cycles on the same image behind the unpatched runtime left 2
+    (after two kill rounds).
+  - Not resolved yet: the full Incus run must pass, and it stops at its
+    extract-mode check on another runtime defect
+    (issues/2026-11-16-the-type2-runtime-never-removes-its-extract-and-run-directory.org),
+    which awaits the operator. Its stock-session logouts with the GUI's own
+    mounts therefore have not run with the new runtime.
+
 * Notes
 
   The first note here, before the root cause was found, guessed that the

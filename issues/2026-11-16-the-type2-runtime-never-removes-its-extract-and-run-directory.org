@@ -1,0 +1,80 @@
+#+TITLE: The type2-runtime never removes its extract-and-run directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: AppImage/type2-runtime release 20251108 (dd6cebe, the runtime of electron-builder-binaries appimage@1.0.3), main fedfad5 and our fork a7e83f3 as built by nix/appimage-runtime.nix; the x64 AppImage 0.6.17 built by electron-builder 26.18.1 with our toolset (sha256 e2a668d0bca677cbe8b6a6af7279ac97510cace986141e5016175c2bc4b6677f) in just test-linux-appimage-runtime-incus
+  :area: upstream: AppImage/type2-runtime src/runtime/runtime.c (rm_recursive) linked with musl; ours: specs/Agent-Harbor-GUI.md facts A16 and D8, rule 6, and the Incus test's extract-mode check
+  :upstream: not filed
+  :END:
+
+* Observed
+
+  With design D's runtime, the Incus run (BPP-M2i, 2026-11-16, evidence
+  .result/test-logs/appimage-runtime-incus-designd-2) passed its FUSE part
+  (151 checks) and then failed at "extract (argument): quitting removes the
+  GUI's own extraction only": the GUI started with
+  =--appimage-extract-and-run= quit with status 0, and
+  =/tmp/appimage_extracted_<md5>= was still there, complete.
+
+  It reproduces on home-pc with a minimal image (an =AppRun= that exits 0)
+  and no =NO_CLEANUP=: =TMPDIR=<dir> <image> --appimage-extract-and-run=
+  exits 0 and leaves =<dir>/appimage_extracted_<md5>=, with our runtime, with
+  the same derivation built from upstream =fedfad5=, and with upstream's own
+  release binary of 20251108 (=--appimage-version= prints
+  =https://github.com/AppImage/type2-runtime/commit/dd6cebe=). =strace -f=
+  of the runtime shows =wait4= for the child and then =exit_group(0)=, with
+  no =unlink=, =rmdir= or even a =stat= of the directory in between.
+
+* Cause, in the source
+
+  =rm_recursive()= in =src/runtime/runtime.c= calls
+  =nftw(path, &rm_recursive_callback, 0, FTW_DEPTH | FTW_MOUNT | FTW_PHYS)=,
+  with an =fd_limit= of 0. musl's =nftw= (=src/misc/nftw.c=, 1.2.5, line 129)
+  begins with =if (fd_limit <= 0) return 0;=, so it walks nothing and reports
+  success. glibc treats 0 as 1, which is why AppImageKit's runtime (glibc)
+  did remove the directory. The runtime is always built with musl (upstream
+  in Alpine, ours with nixpkgs' static musl), so =rm_recursive= never runs.
+  A second, smaller defect: the callback returns =false= (0, "continue") when
+  =remove= or =rmdir= fails, so a partial removal is reported as success too.
+
+* Expected
+
+  Without =NO_CLEANUP=, the extract-and-run branch removes the directory once
+  its child exits (the runtime's own help and =main=; spec fact A16, which D8
+  carried over from reading the source). Passing a positive =fd_limit= (for
+  example 64) and returning non-zero from the callback on failure would do it.
+
+* Consequences here
+
+  - Fact D8 of specs/Agent-Harbor-GUI.md is wrong for the built runtime: the
+    extract-and-run branch does not remove its directory. A16's "removes it
+    when its program exits" no longer holds once design D ships.
+  - The GUI's own extraction under =$TMPDIR= (=/tmp=) is left behind after
+    every =--appimage-extract-and-run= or =APPIMAGE_EXTRACT_AND_RUN=1= start:
+    about 700 MiB per image version (the name is the image's MD5, so a
+    second start of the same image reuses it). Rule 6's private base is not
+    affected (the unit sets =NO_CLEANUP=1= there anyway).
+  - The Incus test's extract-mode check fails, so the full run cannot pass
+    with design D as approved.
+
+* Not done, and why
+
+  Change 3 of the approved design is "the patch, and only it": the fork's
+  commit carries only the teardown fix. Fixing =rm_recursive= too would widen
+  it (and the pull request), and so would accepting the leftover directory in
+  the test or the spec. Both need the operator's decision. Options:
+  1. A second commit on the fork, and a second upstream pull request, for
+     =rm_recursive= (=fd_limit= and the callback's return value), with a
+     regression test (the minimal image above).
+  2. Accept the leftover directory until upstream fixes it, and amend A16,
+     D8, rule 6's text and the Incus check accordingly.
+
+* Evidence
+
+  - The Incus run: .result/test-logs/appimage-runtime-incus-designd-2
+    (evidence/evidence.json, evidence/99-final/extractions.txt,
+    evidence/logs/gui-extract-argument.log).
+  - The minimal reproduction and the strace: the BPP-M2i scratchpad, dd/ex
+    (u.AppImage and strace2.txt for fedfad5, stock.AppImage for 20251108).
