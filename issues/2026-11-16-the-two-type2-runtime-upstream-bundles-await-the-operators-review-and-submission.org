@@ -1,0 +1,70 @@
+#+TITLE: The two type2-runtime upstream bundles await the operator's review and submission
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :owner: the operator (Zahary Karadjov) reviews; submission from the account he chooses
+  :area: =upstream-patches/type2-runtime-ignore-termination-signals-during-teardown/=, =upstream-patches/type2-runtime-remove-extract-and-run-directory/=, =upstream-patches/SERIES.md=, =nix/appimage-runtime.nix=
+  :END:
+
+* Why this is an issue
+
+  Our Linux AppImage ships a type2-runtime built from our fork
+  (agent-harbor/type2-runtime, branch =agent-harbor-runtime=, pinned at
+  =54e022d9a6a52f623c66b086e86a8e25e0cc2e6a=) because upstream
+  AppImage/type2-runtime has two defects we fixed there
+  ([[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] § "Our own AppImage runtime (design D)", change 3
+  and its exit criterion):
+
+  1. a SIGTERM during the FUSE daemon's teardown leaves a dead mount
+     (issues/2026-11-13-the-appimage-runtime-loses-its-fuse-mount-when-sigterm-meets-its-last-client-exiting.org);
+  2. extract-and-run never removes its directory when the runtime is built
+     with musl (issues/2026-11-16-the-type2-runtime-never-removes-its-extract-and-run-directory.org).
+
+  Both fixes are prepared as upstream pull-request bundles by
+  metacraft-dev-guidelines =policies/preparing-prs-for-internal-review.md=
+  (BPP-M2i deliverable 7, commit f6fe43da219). Until upstream releases both,
+  we carry the fork, so the bundles are the way out of that. On 2026-11-16
+  the operator (Zahary Karadjov) decided that he reviews them at leisure and
+  that BPP-M2i does not wait for it. This issue keeps that work visible.
+
+* State on 2026-11-16
+
+  - Neither bundle is approved (no =REVIEW-APPROVED=); nothing is opened or
+    filed on AppImage/type2-runtime.
+  - Digests: teardown e3c6e028…, cleanup 936e78c8… (=submit-prepared-pr
+    --digest <bundle>=).
+  - Both apply cleanly on upstream =main= =fedfad51acc2= (base and head on
+    2026-11-16); their =verify.sh= reproduce the defect on the unpatched base
+    and on upstream release 20251108 and pass with the fix; the dry run's
+    forbid scan is clean.
+  - Signed-off-by in both patches: =Zahary Karadjov <zahary@agent-harbor.com>=
+    (from =~/.gitconfig=). The operator may want a different identity
+    upstream; changing it changes the digest and needs a re-review.
+  - PR branches the bundles will create on the fork:
+    =fix-dead-mount-after-teardown-signal= and
+    =fix-extract-and-run-cleanup-with-musl=. Neither exists yet.
+  - Prior art (read-only search, 2026-11-16): #99 may be the teardown race;
+    #154 and #138 do not conflict with it; #153 is related, not addressed;
+    #157 interacts with the cleanup fix (its PR.md says how). Nothing reports
+    either defect.
+  - The stale fork branch =ignore-termination-signals-during-teardown=
+    (a7e83f3, no test, no sign-off) was deleted on 2026-11-16 at the
+    operator's request, after checking that no pin, bundle or pull request
+    used it.
+
+* To close it
+
+  1. The operator reviews each bundle (policy § 4) and approves it:
+     =metacraft-dev-guidelines/scripts/submit-prepared-pr --approve --reviewer "<name>" upstream-patches/<bundle>=,
+     committing =REVIEW-APPROVED=.
+  2. Before submitting: re-run the prior-art search, and
+     =submit-prepared-pr --verify --against-head <bundle>=; if upstream
+     =main= moved, =--recut=, re-run =verify.sh= and review again.
+  3. Submit from the chosen account, teardown first:
+     =submit-prepared-pr --submit --fork agent-harbor/type2-runtime <bundle>=,
+     and record each PR URL in its =PR.md= and =bundle.toml= (policy § 6).
+  4. Follow the PRs to merge (policy § 7). When an upstream release carries
+     both fixes, move =nix/appimage-runtime.nix= to it, drop the fork pin,
+     and record the upstream commits; then this issue resolves.
