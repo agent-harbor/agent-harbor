@@ -1064,8 +1064,13 @@ already drive against both agents' mocks.
 
 The host registers under `ManagerSessionHost` for `ManagerAgent::ClaudeCodeAcp`
 (mechanism `ProxyFedBaseline`) and `ManagerAgent::Agy` (mechanism
-`AgyInProcessFork`); `manager.agent` must therefore be able to name an ACP
-command (☐ Open, in the questions file). Each spawn's decision is read from
+`AgyInProcessFork`); `manager.agent = "acp"` names its command in
+`manager.acp-command` (**ENV** `AH_MANAGER_ACP_COMMAND`), such as
+`claude-code-acp` or `agy acp`, read only when `manager.agent` is `acp`
+(agent-upgrades, 2026-11-16, Q2 (a); [Configuration.md → `[manager]` Section](Configuration.md)).
+The command's agent picks the mechanism: claude-code-acp's is
+`ManagerAgent::ClaudeCodeAcp`, agy's `ManagerAgent::Agy`; a command naming
+neither is refused at install, as `acp` without a command is. Each spawn's decision is read from
 the fork's turn, recorded as below.
 
 **The Manager session and its forks are sessions** (operator decision,

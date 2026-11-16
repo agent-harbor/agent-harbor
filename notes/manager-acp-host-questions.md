@@ -40,6 +40,10 @@ Today `manager.agent = "acp"` is refused at install ("names no ACP command").
 
 Blocks: the install of either agent (the host itself can be built and tested).
 
+**Answered (agent-upgrades, 2026-11-16): (a).** `manager.acp-command` /
+`AH_MANAGER_ACP_COMMAND`, read when `manager.agent` is `acp`, wired as
+`manager.account` is; in `specs/Configuration.md` and `specs/Manager-Agent.md`.
+
 ## Q3. Who builds the proxy side, and when?
 
 Two proxy pieces are needed and neither exists in production:
