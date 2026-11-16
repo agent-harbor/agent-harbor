@@ -92,6 +92,8 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
         | SessionEvent::SpendWarning(_)
+        | SessionEvent::BudgetCircuitBreakerTripped(_)
+        | SessionEvent::BudgetOverrideApproved(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
