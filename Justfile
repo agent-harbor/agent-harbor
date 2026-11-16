@@ -4864,6 +4864,11 @@ test-bump-nixpkgs-package:
 test-verify-fork-package-darwin-contract:
     @bash "{{root-dir}}/tests/verify-fork-package-darwin-contract-test"
 
+# Evaluate every package the aarch64 portable release job builds, and pin each
+# musl package's Rust target to its own architecture (evaluation only).
+test-portable-linux-aarch64-eval:
+    @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
+
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
 [positional-arguments]

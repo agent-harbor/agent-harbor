@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The aarch64 release job (build-portable-linux-aarch64 in release.yml) builds
+# the portable packages on an aarch64 guest. Release dry run 43771904139 died
+# there at evaluation: `agentharborfs-fuse-musl` was limited to x86_64-linux and
+# hardcoded the x86_64 musl target. This test evaluates every package that job
+# builds for aarch64-linux, and pins each musl package's Rust target to its own
+# architecture, so the next such regression fails here and not in a release run.
+#
+# Real Nix evaluation, no mocks: it needs only `nix`, not an aarch64 builder
+# (evaluation never builds). Exit 0 on success, 1 on a failed check, 2 on a
+# missing prerequisite.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+command -v nix >/dev/null || { echo "portable-linux-aarch64-eval-test: nix is required" >&2; exit 2; }
+
+nix_eval() {
+  nix --extra-experimental-features 'nix-command flakes' eval --raw "$@"
+}
+
+failures=0
+check() { # description, command...
+  local what="$1"
+  shift
+  if "$@" >/dev/null; then
+    printf 'ok: %s\n' "${what}"
+  else
+    printf 'FAIL: %s\n' "${what}" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+# The packages the aarch64 job builds through `just build-portable-*`.
+portable_packages=(
+  agentharborfs-fuse-portable
+  ah-portable
+  ah-fs-snapshots-daemon-portable
+  agentharborfs-daemon-portable
+  agentharborfs-interpose-shim-portable
+)
+for pkg in "${portable_packages[@]}"; do
+  check "${pkg} evaluates for aarch64-linux" \
+    nix_eval "${root}#packages.aarch64-linux.${pkg}.drvPath"
+done
+
+# Each musl package builds for its own architecture.
+for pkg in agentharborfs-fuse-musl ah-musl ah-fs-snapshots-daemon-musl; do
+  for arch in aarch64 x86_64; do
+    got="$(nix_eval "${root}#packages.${arch}-linux.${pkg}.CARGO_BUILD_TARGET" 2>/dev/null || true)"
+    want="${arch}-unknown-linux-musl"
+    if [[ "${got}" == "${want}" ]]; then
+      printf 'ok: %s on %s-linux targets %s\n' "${pkg}" "${arch}" "${want}"
+    else
+      printf 'FAIL: %s on %s-linux targets %q, want %s\n' "${pkg}" "${arch}" "${got}" "${want}" >&2
+      failures=$((failures + 1))
+    fi
+  done
+done
+
+((failures == 0)) || { printf '%d check(s) failed\n' "${failures}" >&2; exit 1; }
