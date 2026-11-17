@@ -175,6 +175,7 @@ pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
     PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
     TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
+    sqlite_file_is_plaintext,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
