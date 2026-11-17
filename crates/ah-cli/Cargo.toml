@@ -897,6 +897,9 @@ pbkdf2 = "0.12"
 pem = "3"
 prost = "0.14"
 prost-types = "0.14"
+# Public-Telemetry-Badges M5: `profile_badge_cli` parses the README snippet and
+# the exported badge as XML. Same version as ah-rest-server, so no new lockfile entry.
+roxmltree = "0.20"
 serde_yaml = "0.9"
 serial_test = "3"
 sha1 = "0.10"

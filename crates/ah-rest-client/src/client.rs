@@ -24,6 +24,12 @@ use crate::team::{
 };
 use std::sync::Arc;
 
+mod telemetry_badge;
+pub use telemetry_badge::{
+    ORG_TELEMETRY_BADGE_SETTINGS_PATH, TELEMETRY_BADGE_CONFIG_PATH, TelemetryBadgeSvgQuery,
+    telemetry_badge_svg_path,
+};
+
 const AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
 const HEADER_LAST_EVENT_SEQ: &str = "X-AH-Last-Event-Seq";
