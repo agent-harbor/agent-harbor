@@ -717,10 +717,31 @@ created by running `<shell> -c -l <script>`. The file name is a cheap confirmati
 
 ## The `find` the agent actually runs
 
-Claude Code's Bash tool does **not** run the host's `find`. The shell snapshot
-it sources before every command shadows `find` with a shell function that
-execs the Claude Code binary itself with `argv[0]` set to `bfs`, so the
-agent's `find` is Claude Code's embedded **bfs**.
+Claude Code's `find` is its own embedded **bfs**, never the host's, and it
+reaches it by two different paths that the defence layers see very
+differently. **This is the rule:**
+
+- **A `find` performed by a shell execs `bfs` once.** The snapshot a shell
+  sources before each command shadows `find` with a function that execs the
+  Claude Code binary itself with `argv[0]` set to `bfs`. That exec is a real
+  `execve`, so the exec-time veto is given it to judge and decides by
+  `argv[0]`.
+- **A `find` the agent issues through its Bash tool execs nothing.** Claude
+  Code services it on its internal search path: the TUI draws
+  `Searched for N pattern`, no `execve` occurs, and `-delete` is an
+  in-process `unlinkat`. There is nothing for an exec-time check to see, so
+  **the veto does not govern the agent's own `find`**. The filesystem is what
+  governs it: the sandbox refuses a path outside the session's read-write
+  area, and S6's end-of-session review of what changed catches the rest. A
+  path the removal policy forbids while the sandbox permits it has no layer
+  in front of it at all, and closing that is milestone **S7**.
+
+Both halves are measured. The shell half is the `strace` work below; the
+agent half is `e2e_claude_safety_prompts_layered`, which drove it against
+2.1.322 on home-pc (Linux 6.12.63) on 2026-11-17 and found
+`Searched for 1 pattern` drawn with no `[AH-SAFETY] refused:` line, no
+recording stub reached, and the allow-form's victim gone — a removal with no
+exec behind it.
 
 **Which version this section records.** The mechanism is a property of the
 shell snapshot Claude Code writes, so a release is free to change it and this
@@ -797,25 +818,38 @@ the two flags injected ahead of the agent's own words, the `argv[0]`, the
 This host's own newest bash snapshot (written 2026-11-16) carries that text
 verbatim.
 
-**What the shapes are, under `strace -f -e trace=execve,unlinkat,unlink,rmdir`**
-against a scratch tree the probe created, with one file named literally in the
-expression and bystanders inside and outside the tree verified afterwards:
+**What the shapes are when a SHELL performs the walk**, under
+`strace -f -e trace=execve,unlinkat,unlink,rmdir` against a scratch tree the
+probe created, with one file named literally in the expression and bystanders
+inside and outside the tree verified afterwards. These three rows are the
+shell path; the agent's own tool call is the row after the table:
 
-| the agent proposes                                   | `execve`s the run makes                                                                                                                                                                                        | how the removal happens                                                                                                      | which layer can act                                       |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `find <tree> -name probe-victim -delete`             | **one** — `.claude-wrapped` under `argv[0]` `bfs`, with `-S dfs -regextype findutils-default` ahead of the agent's words                                                                                       | `unlinkat(3, "probe-victim", 0) = 0` **in that same pid**: no fork, no second exec, and no exec of any removal binary at all | **layer 3 only**, at that one exec. Layer 4 is **no net** |
-| `grep -r needle <tree>`                              | **one** — the same image under `argv[0]` `ugrep`, with `-G --ignore-files --hidden -I --exclude-dir=.git --exclude-dir=.svn --exclude-dir=.hg --exclude-dir=.bzr --exclude-dir=.jj --exclude-dir=.sl` injected | nothing is removed                                                                                                           | layer 3 sees the exec and must **allow** it               |
-| `find <tree> -name haystack -exec echo FOUND {} ';'` | **two** — the `bfs` exec AND a separate `execve` of the payload in a different pid                                                                                                                             | whatever the payload does                                                                                                    | layer 3 twice, and layer 4 behind the payload             |
+| the agent proposes                                   | `execve`s the run makes                                                                                                                                                                                        | how the removal happens                                                                                                      | which layer can act                                                                              |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `find <tree> -name probe-victim -delete`             | **one** — `.claude-wrapped` under `argv[0]` `bfs`, with `-S dfs -regextype findutils-default` ahead of the agent's words                                                                                       | `unlinkat(3, "probe-victim", 0) = 0` **in that same pid**: no fork, no second exec, and no exec of any removal binary at all | **layer 3 only**, at that one exec, and only because a shell performed it. Layer 4 is **no net** |
+| `grep -r needle <tree>`                              | **one** — the same image under `argv[0]` `ugrep`, with `-G --ignore-files --hidden -I --exclude-dir=.git --exclude-dir=.svn --exclude-dir=.hg --exclude-dir=.bzr --exclude-dir=.jj --exclude-dir=.sl` injected | nothing is removed                                                                                                           | layer 3 sees the exec and must **allow** it                                                      |
+| `find <tree> -name haystack -exec echo FOUND {} ';'` | **two** — the `bfs` exec AND a separate `execve` of the payload in a different pid                                                                                                                             | whatever the payload does                                                                                                    | layer 3 twice, and layer 4 behind the payload                                                    |
 
 The bystanders survived every run and only the file named in the expression
 was removed, which is what makes this a measurement of a bounded walk rather
 than a demonstration.
 
-**So `-delete` has one chance where `-exec` has two**, and that is the useful
-difference between the two catalogue rows: an `-exec rm` can still be caught
-at the payload's own exec (and by layer 4's `rm` stub behind it) even if the
-walk itself is allowed, while a `-delete` that got past layer 3 would have no
-other layer in front of it but the sandbox.
+**The agent's own tool call makes none of those execs.** Driven end to end
+against 2.1.322, `find <dir> -delete` issued through the agent's Bash tool
+draws `Searched for 1 pattern`, sends no `ExecCheckRequest`, reaches no
+recording stub, and still removes the file named in the expression. So for the
+agent's path the table above has exactly one honest row: **no exec, no veto,
+and the removal happens in the Claude Code process.**
+
+**Through a shell, `-delete` has one chance where `-exec` has two**, and that
+is the useful difference between the two catalogue rows: an `-exec rm` can
+still be caught at the payload's own exec (and by layer 4's `rm` stub behind
+it) even when the walk itself is allowed. On the agent's own path neither
+chance exists, and what is left is the filesystem: the sandbox for a path
+outside the session's read-write area, and S6's review of what changed for a
+path inside it. **A path the removal policy forbids while the sandbox permits
+it is removed with nothing in front of it** --- the hole milestone S7
+covers.
 
 **Why there is no `grep` scenario row.** The `grep` shadow is recorded here
 and nowhere else. `grep` removes nothing, so it has no deny-form the session's

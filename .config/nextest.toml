@@ -533,8 +533,9 @@ devcontainer-image-launch-live = { max-threads = 1 }
 #
 # The cap was originally 2, for "cold daemons exiting during initialisation
 # before signalling readiness" — read at the time as start-up contention. It was
-# not: the daemon binds a recording-aggregator endpoint whose address comes from
-# `ah_core::task_manager_wire`, not from `AH_HOME`, and two daemons cannot hold
+# not: the daemon binds a recording-aggregator endpoint whose address came from
+# `ah_core::task_manager_wire`, not from `AH_HOME` (it follows `AH_HOME` since
+# 2026-11-17 when no `AH_SOCKET_DIR` is set), and two daemons cannot hold
 # one. M11 gave each case its own `AH_SOCKET_DIR` / `AH_TASK_MANAGER_PIPE`, which
 # is what Auto-Daemonization.md already required of any AH_HOME-scoped daemon,
 # and with the control socket (`$AH_HOME/daemon.sock`) and the ACP socket
@@ -637,7 +638,7 @@ filter = '''
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
@@ -2023,7 +2024,7 @@ filter = '''
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'

@@ -97,6 +97,20 @@ pub enum Error {
     /// Entry Point"). Its text never carries mail content.
     #[error("login mailbox: {0}")]
     Inbox(crate::email_link::InboxError),
+
+    /// `ah accounts enable` without `--force` refused: the account's record
+    /// is a live automatic read of the provider that still says the account
+    /// may not be used ([`crate::standing::enable_standing`],
+    /// `specs/Account-Onboarding.md` § `enable`). Carries the read (state,
+    /// source and time; no free text), so the caller can name it.
+    #[error(
+        "the provider's latest automatic read ({} at {} ms) still says {}; enable with force to \
+         override it",
+        .0.source,
+        .0.since_ms,
+        .0.state
+    )]
+    LiveAutomaticRead(crate::standing::LiveAutomaticRead),
 }
 
 impl Error {
@@ -155,6 +169,7 @@ impl Error {
             Self::HotSwapFailClosed(_) => "credential hot-swap failed closed",
             Self::UsageReset(_) => "usage-limit reset failed",
             Self::Inbox(_) => "login mailbox error",
+            Self::LiveAutomaticRead(_) => "refused over a live automatic read",
         }
     }
 }

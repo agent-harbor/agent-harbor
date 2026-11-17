@@ -216,6 +216,10 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // Name the `oq` this package ships beside `ah` in `AH_OQ_BIN` for every
+    // process `ah` starts (the TypeScript plan readers run it), unless the
+    // operator set the variable. Still the only thread, as `set_var` requires.
+    ah_cli::bundled_oq::export_bundled_oq_at_process_start();
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
     // installed. Dispatched before the runtime, Clap, configuration and
@@ -937,6 +941,9 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
+                // The live viewer's version item and popup name this binary's
+                // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
+                args.ah_version = Some(ah_cli::long_version_string());
                 args.resume_launch = Some(ah_cli::resume_launch::resume_args);
                 args.launch_sandbox = Some(ah_cli::resume_launch::launch_sandbox);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization

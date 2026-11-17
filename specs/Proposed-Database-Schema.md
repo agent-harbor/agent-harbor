@@ -664,7 +664,11 @@ In summary:
   Once built, it supersedes this document's premise of one shared database with
   `tenant_id` on every table and app-level sharding by tenant. Inside a
   tenant's database `org_id` stays as a constant column, so that one schema
-  serves the shared database, a tenant database and SQLite alike.
+  serves the shared database, a tenant database and SQLite alike. A
+  commercial tenant's history key is its database's encryption key, so
+  per-tenant history keys arrive with the per-tenant database (operator
+  decision, 2026-11-17); no history-key table is added to the shared
+  database.
 - **Every history table that holds tenant rows carries `org_id`**, and
   every member's table also carries `owner_user_id`.
   - On PostgreSQL the two are the first columns of every key.
@@ -675,13 +679,17 @@ In summary:
     `chat_sync_*`, `chat_accounts`, `chat_session_aliases`), which today
     exist only on SQLite.
 - **Search on PostgreSQL is PostgreSQL's own full-text search.** It uses
-  `tsvector` and `tsquery` with GIN indexes, and `pg_trgm` for substrings.
-  This was decided on 2026-11-17, as the counterpart of SDS3's FTS5 in
-  `history.sqlite`, and is built after SDS3.
+  `tsvector` and `tsquery` with GIN indexes, and the `pg_trgm` extension,
+  which the store requires, for substrings. Both were decided on
+  2026-11-17, as the counterpart of SDS3's FTS5 in `history.sqlite`, and
+  are built after SDS3.
 - **Moving a tenant between deployments** is specified in
   [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (draft). Between OSS and the
-  commercial platform it keeps the tenant's ids and re-seals its history;
-  between commercial deployments it lifts the tenant's database.
+  commercial platform a move keeps the tenant's ids and re-seals its
+  history; a move into the commercial platform waits for the tenant's own
+  database. A move between commercial deployments lifts the tenant's
+  database, and that lift is specified in the platform repo's
+  `specs/Platform-On-Prem-Migration.md` (operator decisions, 2026-11-17).
 
 ### Dropped Tables
 

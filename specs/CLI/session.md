@@ -1612,6 +1612,15 @@ by the prompt API. Reusing it with the exact same prompt and attribution safely
 reports the existing delivery state; reusing it with any changed payload is a
 conflict.
 
+Through a server, a direct session's prompt is delivered by the machine running
+it: the server relays the message over that machine's reverse stream, and the
+answer, refusals included, is that machine's
+([REST-Service/API.md § Send Prompt to Existing Session](../REST-Service/API.md#send-prompt-to-existing-session),
+"A direct session"). While the machine cannot be reached the command fails with
+`origin_unreachable`; when it does not answer in time, with `origin_no_answer`,
+and the message may or may not have been delivered. A caller that retries
+either with the same `--operation-id` gets the message delivered at most once.
+
 `--as <PARTICIPANT>` (alias `--on-behalf-of <USER>`) attributes the delivered
 message to a specific [participant](../Multi-Participant-Sessions.md) — e.g. a bridge
 relaying a channel user, or a manager tool — instead of the authenticated caller.

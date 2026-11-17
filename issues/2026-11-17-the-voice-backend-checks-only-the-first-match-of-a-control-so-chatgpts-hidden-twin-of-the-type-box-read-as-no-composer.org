@@ -1,0 +1,54 @@
+#+TITLE: The voice backend checks only the first match of a control, so ChatGPT's hidden twin of the "Type" box read as "no composer"
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-17
+  :fixed_by: fix(voice): match a control's shown element, not its first match
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 06b8c0b3bd (origin/agents)
+  :area: electron-app/src/main/browser-automation/voice/side-channel.ts, web-voice-session.ts, provider-probe.ts
+  :END:
+
+* Observed
+
+  The VMP-M7 side-channel check on chatgpt.com (m1-mini, 2026-11-17, the
+  first run) reported "no composer visible during voice mode" and typed
+  nothing, although the voice-mode text box was on screen. chatgpt.com's
+  voice mode keeps two =div[role="textbox"][aria-label="Type"]= elements:
+  the first hidden (0x0), the second shown (504x36 at 478,652 in a 1280x800
+  window), during the spoken reply and after it. The click probe's report of
+  the same day already listed both (=after.textInputs=: visible false, then
+  true).
+
+* Expected
+
+  specs/Voice-Backend-System.md drives a provider's page "the way a user
+  drives it": a control counts when it is shown. =typeDuringVoice= tested
+  =frame.locator(sel).first().isVisible()=, which looks only at the first
+  match in document order. The same pattern chose the start, stop and
+  overlay controls (=web-voice-session.ts= =firstVisible=, the start and
+  stop clicks, =dismissOverlays=) and the probe's =visibleOf= and clicks, so
+  a hidden twin ahead of any of them would read as absent or be clicked
+  instead.
+
+* Evidence
+
+  - The first check's report (the VMP-M7 agent's report side-chatgpt.json, not in the repository):
+    =composer= null, the problem above. Its probe-click report: two "Type"
+    boxes, the first hidden.
+  - After the fix, the second check (the VMP-M7 agent's report side-chatgpt-run1.json, not in the repository; plan VMP-M7 Implementation Details, "ChatGPT side channel, the second check (2026-11-17)"):
+    composer =[role="textbox"][aria-label="Type"]= found, the question
+    typed and answered aloud, voice on before and after; =text_boxes= shows
+    the hidden twin first.
+
+* Resolution
+
+  =web-voice-session.ts= =visibleMatch= (=locator(sel).filter({ visible: true }).first()=)
+  is used for every visibility check and click of a control in
+  side-channel.ts, web-voice-session.ts and provider-probe.ts. The side
+  channel records the page's text boxes (attributes, visibility, geometry;
+  never content) during the reply and at the composer search. Test:
+  provider-session.test.ts "chatgpt.com's voice-mode box is found and typed
+  into behind a hidden twin"; reverting =visibleMatch= to =.first()= fails
+  it.

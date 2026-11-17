@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `finance-suite` Department Preset
+# (specs/Department-SaaS-Connectors.md, "Department Preset Bundles";
+# milestone M4, operator decision K).
+#
+# `--with finance-suite` enables the four Finance & Billing connectors and the
+# `accounting-operations` practice whose loop their skills are steps of. Xero
+# is in the preset by decision K (option x). A launch with this preset is
+# refused while credential brokering is missing (operator decision C, until
+# M7d): `stripe-finance`, `quickbooks-accounting` and `xero-accounting` are
+# credentialed and write-gated.
+name = "finance-suite"
+version = "1.0.0"
+title = "Finance & Billing Department Connectors"
+description = "Enables the Stripe, QuickBooks Online, Xero and Mercury/Brex connectors together with the accounting-operations practice."
+readme = "README.md"
+categories = ["department-preset"]
+depends_on = [
+  "stripe-finance",
+  "quickbooks-accounting",
+  "xero-accounting",
+  "mercury-brex-treasury",
+  "accounting-operations",
+]
