@@ -568,9 +568,9 @@ TLINK-AREQ3 to TLINK-AREQ9 and takes the links from the stage's spans instead of
 | TLINK-AREQ8, the bytes written to xterm.js are the session's bytes                                                                                                                                                                                                                                                                     | Spans travel as session events, never in the PTY stream                                                                                                                                                                                                                                                                       |
 | TLINK-AREQ9, handles: shape, resolution rules 1–4, precedence, superseded handles, the viewed session not linked to itself                                                                                                                                                                                                             | Shape and precedence are the stage's session kind ([Kind precedence](#kind-precedence)); which spellings link and the superseded and ambiguous answers are the session source's; the panel drops only a session target that is the page's own session, and the mark's extent stays claimed so nothing inside it links instead |
 
-The matcher cases of the panel's own recognition, which the stage's spans replace (`terminal-link-tokens`,
-the recognition of `terminal-buffer-text`, `session-link-directory`), become cases of the registry's and the stage's tests
-with the same inputs and expected results.
+The inputs and expected results of the panel's matcher tests (`terminal-link-tokens`, the
+recognition of `terminal-buffer-text`, `session-link-directory`) are cases of the registry's and the
+stage's tests, so the links the panel takes from the stage's spans are the ones its matchers made.
 
 ### Marking style
 

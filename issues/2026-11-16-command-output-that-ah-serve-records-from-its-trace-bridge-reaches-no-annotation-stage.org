@@ -63,6 +63,28 @@
   asserts that the timeline event built from the bridge's output is followed
   by an =IdentifierSpans= batch marking that path. It fails today (no batch).
 
+* Scope (added 2026-11-17)
+
+  The output is a surface CLK2 must cover, not one outside it.
+  =specs/Clickable-Identifiers.md= CLK-AREQ1 names "tool results" among the
+  session output whose file paths open their file "in the same way in the
+  terminal SessionViewer and the WebUI", and CLK-AREQ9 requires the one
+  filter's output to reach the WebUI timeline viewer, "which show[s] the
+  LLM's text output (thoughts, messages, tool results)". A traced command's
+  output is a tool result shown on the WebUI timeline. CLK2 of
+  =milestones/2026-11-16-Clickable-Identifiers.milestones.org= serves both
+  requirements and lists "the file kind's behavior is CLK-AREQ1 and does not
+  change" among its deliverables; at the base, Path 1b marked this output.
+
+  It is not fixed in CLK2's change because each fix decides which component
+  owns a duty, which the design does not settle: either the session's
+  recorder produces the command-output events (taking that duty from
+  =ah serve=), or =ah serve= hosts an instance of the stage for the events
+  it produces itself, which § "Where the one filter sits" rules out as
+  written ("The filter is the recorder's annotation stage"; the recorder "is
+  the only process that holds all three inputs"). Either needs the
+  developer's approval of a design amendment before the code.
+
 * Related
 
   =specs/Clickable-Identifiers.md= § "Where the one filter sits", CLK-AREQ9;

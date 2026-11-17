@@ -160,13 +160,14 @@ impl LineCache {
     /// Store `spans` for `text` computed in `generation`, keeping what was
     /// last emitted for it.
     fn store(&mut self, text: &Arc<str>, generation: u64, spans: Arc<[IdentifierSpan]>) {
-        let size = text.len() + spans_size(&spans) + LINE_CACHE_ENTRY_OVERHEAD;
         if let Some(entry) = self.lines.get_mut(&**text) {
-            self.bytes = self.bytes - entry.size + size;
             entry.generation = generation;
             entry.spans = spans;
+            let size = entry_size(text, &entry.spans, entry.emitted.as_ref());
+            self.bytes = self.bytes - entry.size + size;
             entry.size = size;
         } else {
+            let size = entry_size(text, &spans, None);
             self.lines.insert(
                 Arc::clone(text),
                 CachedLine {
@@ -185,7 +186,17 @@ impl LineCache {
     fn set_emitted(&mut self, text: &str, spans: Arc<[IdentifierSpan]>) {
         if let Some(entry) = self.lines.get_mut(text) {
             entry.emitted = Some(spans);
+            let size = entry_size(text, &entry.spans, entry.emitted.as_ref());
+            self.bytes = self.bytes - entry.size + size;
+            entry.size = size;
         }
+        self.evict();
+    }
+
+    /// Bytes counted toward the bound, the per-line overhead included.
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
     }
 
     fn evict(&mut self) {
@@ -202,6 +213,22 @@ impl LineCache {
     fn len(&self) -> usize {
         self.lines.len()
     }
+}
+
+/// Bytes a cached line counts toward the bound: its text, its marks, the
+/// span set last emitted for it when that is not the same allocation as its
+/// marks (it differs once the registry changed since the emission), and a
+/// fixed per-line overhead.
+fn entry_size(
+    text: &str,
+    spans: &Arc<[IdentifierSpan]>,
+    emitted: Option<&Arc<[IdentifierSpan]>>,
+) -> usize {
+    let emitted_size = match emitted {
+        Some(emitted) if !Arc::ptr_eq(emitted, spans) => spans_size(emitted),
+        _ => 0,
+    };
+    text.len() + spans_size(spans) + emitted_size + LINE_CACHE_ENTRY_OVERHEAD
 }
 
 fn spans_size(spans: &[IdentifierSpan]) -> usize {
@@ -1176,4 +1203,57 @@ pub fn resolve_path_token(
         .iter()
         .map(IdentifierTarget::to_link_target)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marks(path: &str) -> Arc<[IdentifierSpan]> {
+        Arc::from(vec![IdentifierSpan {
+            kind: SPAN_TERMINAL,
+            start: 0,
+            end: path.len() as u32,
+            id_kind: b"file".to_vec(),
+            targets: vec![IdentifierTarget {
+                key: format!("file:{path}").into_bytes(),
+                path: path.as_bytes().to_vec(),
+                exists: true,
+                ..IdentifierTarget::default()
+            }],
+        }])
+    }
+
+    /// The line cache never counts more than its bound, the span sets it
+    /// keeps as "last emitted" included, and drops the oldest lines first.
+    #[test]
+    fn test_line_cache_counts_everything_it_keeps_within_its_bound() {
+        let bound = 8 * 1024;
+        let mut cache = LineCache::new(bound);
+        for n in 0..1_000 {
+            let text: Arc<str> = Arc::from(format!("line {n} cites src/lib.rs"));
+            cache.store(&text, 1, marks("src/lib.rs"));
+            // Emitted in an earlier generation: a separate allocation that
+            // the cache keeps beside the current marks.
+            cache.set_emitted(&text, marks("src/lib.rs"));
+            cache.store(&text, 2, marks("src/lib.rs"));
+            assert!(
+                cache.bytes() <= bound,
+                "after line {n}: {} bytes > {bound}",
+                cache.bytes()
+            );
+        }
+        let counted: usize = cache.lines.values().map(|line| line.size).sum();
+        assert_eq!(counted, cache.bytes(), "the running total is the sum");
+        assert!(cache.get("line 0 cites src/lib.rs").is_none(), "oldest dropped");
+        assert!(cache.get("line 999 cites src/lib.rs").is_some(), "newest kept");
+        // A line whose emitted set is its current marks counts them once.
+        let text: Arc<str> = Arc::from("shared marks");
+        let spans = marks("src/lib.rs");
+        let mut single = LineCache::new(bound);
+        single.store(&text, 1, Arc::clone(&spans));
+        let before = single.bytes();
+        single.set_emitted(&text, spans);
+        assert_eq!(single.bytes(), before);
+    }
 }

@@ -15,8 +15,9 @@
  * is in `AH_CLK_RECORDED_SESSION`): every recorded session event (the agent's
  * messages and the stage's span batches, in recorded order, exactly as the
  * recorder wrote them) and the recorded PTY bytes. Without that variable this
- * spec has nothing to show and is skipped with that reason; the Rust test
- * fails when it does not see both surfaces pass.
+ * spec has nothing to show: `playwright.config.ts` collects it only when the
+ * variable is set, and the Rust test fails when it does not see both surfaces
+ * pass.
  *
  * This spec hands the recording to the broker, the real `ah-rest-server`
  * binary of the WebUI E2E stack, through its mock control API (`push-events`,
@@ -76,9 +77,13 @@ interface RecordedSessionBundle {
 }
 
 const bundlePath = process.env.AH_CLK_RECORDED_SESSION;
-const bundle: RecordedSessionBundle | undefined = bundlePath
-  ? (JSON.parse(readFileSync(bundlePath, 'utf-8')) as RecordedSessionBundle)
-  : undefined;
+if (!bundlePath) {
+  // The config collects this spec only when the variable is set.
+  throw new Error(
+    'AH_CLK_RECORDED_SESSION is unset: clickable_identifiers_matrix.rs records the session this spec shows',
+  );
+}
+const bundle = JSON.parse(readFileSync(bundlePath, 'utf-8')) as RecordedSessionBundle;
 
 /**
  * Bridge the browser's same-origin terminal WebSocket to the real broker's,
@@ -356,11 +361,6 @@ function report(recorded: RecordedSessionBundle, info: TestInfo): void {
 }
 
 test.describe('Clickable identifiers on a recorded real-agent session', () => {
-  test.skip(
-    !bundle,
-    'AH_CLK_RECORDED_SESSION is unset: clickable_identifiers_matrix.rs records the session this spec shows',
-  );
-
   let client: MockServerClient;
   let context: TestContext | undefined;
 
@@ -374,11 +374,11 @@ test.describe('Clickable identifiers on a recorded real-agent session', () => {
   test.afterEach(async ({}, info) => {
     await context?.cleanup();
     context = undefined;
-    if (bundle) report(bundle, info);
+    report(bundle, info);
   });
 
   test('webui_timeline_opens_the_cited_file', async ({ page }) => {
-    const recorded = bundle!;
+    const recorded = bundle;
     test.setTimeout(120_000);
     context = client.createTestContext('clk-timeline');
     const sessionId = `clk-timeline-${Date.now()}`;
@@ -403,7 +403,7 @@ test.describe('Clickable identifiers on a recorded real-agent session', () => {
   });
 
   test('webui_terminal_opens_the_cited_file', async ({ page }) => {
-    const recorded = bundle!;
+    const recorded = bundle;
     test.setTimeout(120_000);
     context = client.createTestContext('clk-terminal');
     const sessionId = `clk-terminal-${Date.now()}`;
