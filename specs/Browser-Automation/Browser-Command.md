@@ -38,6 +38,10 @@ runs on a schedule and reports, per site, whether the flow passed, met a
 challenge or was blocked. A site that starts blocking is reported, not retried
 harder.
 
+The sites the suite covers and their read-only flows come from the installed
+site packs' health checks ([Extensions.md → Site packs](../Extensions.md#site-packs-site-areq1site-areq6)),
+plus any sites in the user's own suite configuration.
+
 #### BRW-AREQ2: A challenge hands the page to the person, and the handoff is measured `[status:approved]`
 
 When a site shows a captcha, a login wall or a bot check, the agent stops and
