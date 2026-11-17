@@ -87,10 +87,10 @@
    show, the server's behaviour.
 
    *The Codex series gate every Codex analysis.* On 2026-11-15 the three Codex
-   weekly utilization series (=codex-zahary-agent-harbor-com=,
-   =codex-zahary-gmail-com=, =codex-zaharyk-gmail-com=) read 0 for their whole
+   weekly utilization series (=codex-account-1=,
+   =codex-account-2=, =codex-account-3=) read 0 for their whole
    retention (2026-11-03 onward, 339, 333 and 333 samples), the hub lists three
-   differently named Codex accounts (=codex-imported=, =koynov=, =metacraft=) with
+   differently named Codex accounts (=codex-imported=, =codex-account-4=, =metacraft=) with
    "no data yet", and the =reset_timestamp= series hold values that lie minutes
    before their own sample (a stale or unset reading, not a schedule). The operator
    and another manager are fixing the collection; this campaign does not. Until
@@ -848,7 +848,7 @@
       operator.
     - [ ] A read of what each provider answers for a suspended or payment-expired account, taken
       from the proxy's recorded faults (no live call): the status and body shape for
-      =zahary-karadjov-agent-harbor-dev=, recorded in the Notes as the fixture for the
+      =account-B=, recorded in the Notes as the fixture for the
       automatic source. The Anthropic usage body's =disabled_reason= is under =extra_usage= and is
       not this field.
     - [ ] Stage 1 of the selection (the library, the proxy site and the local launcher) excludes
@@ -887,7 +887,7 @@
       4 jobs, no more than one heavy build per host.
     - Evidence for the requirement is in
       =issues/2026-11-15-account-standing-has-no-recorded-reason.org=; the evidence account is
-      =zahary-karadjov-agent-harbor-dev= (the operator corrected the name 2026-11-15).
+      =account-B=.
 
 ** MRP15: Land, pin, apply and compare on the fleet (the manager's)
    :PROPERTIES:
