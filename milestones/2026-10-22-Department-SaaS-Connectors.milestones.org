@@ -1301,7 +1301,7 @@
     - [x] (Decision E: the LLM proxy shields.) Carry the union of the session's effective connectors' `shield_patterns` from the launch to the session's LLM proxy through a proxy configuration surface this sub-milestone specifies (distinct from the boolean `--shield-patterns` backstop toggle), resolving names with `ah_active_proxy::shield::resolve_patterns` at launch so an unknown name is a launch-time error (Outbound-Secret-Shielding.md § Department pattern registry).
     - [x] (Decision E: one `PlaceholderMap` in the proxy.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
     - [x] (Decision E: the gateway refuses tokenized arguments under `third_party_no_store`.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
-    - [ ] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none. Done for the local `ah <agent>` launch path (`department_shield_for_launch`, the wrapper checks in `prepare_agent_command_with_optional_request_capture`); open for the REST server's task materialization and remote executors (Outstanding Tasks).
+    - [x] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none. The local `ah <agent>` launch path refuses an unshielded route (`department_shield_for_launch`, the wrapper checks in `prepare_agent_command_with_optional_request_capture`); a task the REST server launches (locally, on a remote REST executor or in a delegated VM) and a launch on a remote executor (`--sandbox-type devcontainer` or `vm`, local and cloud orchestrators) carry no patterns to a proxy and refuse every pattern-declaring connector before any side effect, in one shared wording (`refuse_shield_patterns_without_a_shielding_proxy`).
     - [x] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); pending Spec Changes entries.
 
 *** Verification
@@ -1326,6 +1326,33 @@
     - test_name: a_tokenized_argument_is_refused_in_a_third_party_no_store_session
       file: crates/ah-cli/src/extras/gateway.rs
       description: In a third_party_no_store session a read-only or write-gated call whose arguments contain an [AH_TKN_<hex>] token is refused with a tool error and reaches neither the connector nor the proposal store; in a trusted-local session the same call is forwarded
+      status: passing
+    - test_name: shield_patterns_without_a_shielding_proxy_are_refused_naming_them
+      file: crates/ah-extensions/src/gateway_launch.rs
+      description: The shared refusal names the declaring connectors in launch order and the deduplicated, first-seen union of their patterns with the caller's reason; connectors that declare no pattern neither appear in it nor cause it
+      status: passing
+    - test_name: a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: A REST task naming a connector that declares shield_patterns is refused by the production TaskExecutor::start_task before its workspace is touched, naming the connector, its patterns and the REST launch as the reason; the session is failed and its own event record carries the refusal
+      status: passing
+      falsifying_mutation: Removing the executor's pre-provisioning refusal lets the launch past it (the consumption-time refusal then reports it without the "refusing to launch session" context)
+    - test_name: a_rest_task_without_shield_patterns_is_not_refused_at_launch
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: Through the server's real resolution (task set and role set) and the real consumption seam, a pattern-declaring connector is refused with nothing materialized, and the same connector without patterns is allowed by both and its skill materialized
+      status: passing
+      falsifying_mutation: Removing the consumption-time refusal materializes the pattern-declaring connector
+    - test_name: an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: With the organization enabling an Extension that is not installed (it resolves but does not load), the server's pre-provisioning check still refuses the pattern-declaring connector beside it; consumption of the same set stops at the unloadable Extension, showing that loading the set in one call would have skipped the check
+      status: passing
+    - test_name: a_remote_executor_launch_with_a_shield_pattern_connector_is_refused
+      file: crates/ah-cli/tests/connector_shield_remote_executor.rs
+      description: The real ah binary launching on --sandbox-type vm and devcontainer refuses a connector declaring shield_patterns before argument validation and before any executor boots, naming the connector, its patterns and the remote executor; the same launch of a connector declaring none passes the check
+      status: passing
+      falsifying_mutation: Removing the remote-executor refusal from AgentStartArgs::run lets the launch reach argument validation
+    - test_name: department_patterns_block_a_body_over_8_mib
+      file: crates/llm-api-proxy/tests/department_shield_live.rs
+      description: With department patterns active, a valid JSON body one byte over MAX_SHIELD_INPUT_BYTES (8 MiB) carrying an IBAN is blocked with shield_input_too_large, and a body exactly at the bound is scanned and forwarded tokenized
       status: passing
 
 *** Modules to Study & Entry Points
@@ -1353,6 +1380,21 @@
       sections: ah extensions connector-gateway
       summary: New --session-trust-class option (the grant marker is a floor; trusted-local under a grant refuses to start); in a third-party-no-store session a read-only or write-gated call whose arguments carry an [AH_TKN_…] placeholder is refused with a tool error and neither forwarded nor held.
       commits: b6faa83abd
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data (new "Paths that cannot shield refuse"); Key Integration Tests
+      summary: Only the local `ah <agent>` launch hands the patterns to the proxy. A task the REST server launches (local, remote REST executor or delegated VM) and a launch on a remote executor (devcontainer or vm, local or cloud orchestrator) refuse a connector declaring patterns, before the workspace is provisioned or the executor booted, naming the connectors, the patterns' union and the reason in one shared wording; item 3 no longer says those paths are open. Key Integration Tests lists the REST and remote-executor refusal tests.
+      commits: <uncommitted>
+      approval: pending
+    - spec: specs/Outbound-Secret-Shielding.md
+      sections: Department pattern registry; Key Integration Tests
+      summary: The REST server's task launch and remote executors refuse pattern-declaring connectors before any side effect, since only the local launch hands the patterns to the proxy. Key Integration Tests lists the unscannable-body and over-8-MiB blocking tests.
+      commits: <uncommitted>
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: Outbound Secret Shielding
+      summary: The refused unshielded launches include every task the REST server launches and every launch on a remote executor.
+      commits: <uncommitted>
       approval: pending
 
 *** Implementation Details
@@ -1398,6 +1440,34 @@
     marker before anything else and refuses tokenized arguments for read-only and
     write-gated calls under `third_party_no_store`.
 
+    Unshielded paths (deliverable 4). `ah_extras::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`
+    is the one refusal (`GatewayLaunchError::UnshieldedShieldPatterns`), and
+    `department_shield_for_launch` now calls it for an `Unshielded` route.
+    REST server: no route carries patterns to a proxy (the server materializes
+    the set itself and passes the launcher only `--mcp-config`;
+    `dispatch_remote_rest_task` and `record_delegated_vm_session` run at
+    provisioning and forward none), so `TaskExecutor::start_task_inner`
+    calls `refuse_unshielded_connector_shield_patterns` right after
+    `task_launch_context`, before provisioning and routing; it resolves the
+    task set and every role set as `consume_task_extras_with_builtins` does
+    and fails the session with the refusal as an event. A set that does not
+    resolve is left to consumption, which reports it as before; an Extension
+    that resolves but does not load is skipped and the rest are still checked
+    (a remote REST or delegated-VM route never consumes, so loading the set
+    in one call would let one unloadable name hide a connector);
+    `translate_and_materialize` refuses the same set again
+    (`refuse_shield_patterns_on_server_launch`), covering a relaunch.
+    `extras_config_scope` and `extras_store_with_builtins` were factored out
+    of `consume_task_extras` for the two callers. Remote executors: the
+    bundle (`remote_extras_bundle_env`) is unpacked by
+    `install_remote_extras_bundle` in the guest as plain files, and nothing
+    there exports patterns, so `AgentStartArgs::run` calls
+    `refuse_remote_executor_shield_patterns` right after the enablement gate
+    (before `validate_args`, the executor's boot and the bundle) for
+    `--sandbox-type devcontainer|vm` (the cloud orchestrators are `vm`
+    backends); `remote_extras_bundle_env` refuses again over the set it
+    bundles. A Direct API launch reaches the REST server and is refused there.
+
     Deviation from the Verification text: the e2e test's patterns are the
     shipped `stripe-finance` plus `mercury-brex-treasury` lists (a finance
     launch), because `stripe-finance` alone declares no `tax_id_ein_ssn` and the
@@ -1417,10 +1487,34 @@
     `raw-tls-mitm-launch` made it fail (the IBAN reached the provider raw and
     URL-encoded).
 
+    Evidence for deliverable 4 and the 8 MiB test (2026-11-17,
+    `just test-rust-package-focused`): ah-rest-server
+    `binary(task_create_extras_consume) | test(/extras_consume/) | test(/shield_pattern/)`
+    4/4; ah-cli `binary(connector_shield_remote_executor) | test(/extras_launch/) | test(/extras::gateway/)`
+    44/44; llm-api-proxy `binary(department_shield_live) | test(/shield/)`
+    34/34; ah-extensions (whole package) 253/253; the pre-commit clippy hook
+    (touched packages and their dependents) passed. Falsifying mutations,
+    each restored byte-identical afterwards: dropping the executor's
+    pre-provisioning refusal failed
+    `a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch` (the
+    refusal came from consumption, after provisioning); dropping the
+    consumption-time refusal failed
+    `a_rest_task_without_shield_patterns_is_not_refused_at_launch` (the
+    connector was materialized); dropping the refusal in
+    `AgentStartArgs::run` failed
+    `a_remote_executor_launch_with_a_shield_pattern_connector_is_refused`
+    (the launch reached argument validation).
+    Review (2026-11-17): the pre-provisioning check loaded the resolved set
+    in one call and returned `Ok` when any Extension of it failed to load,
+    so an org-enabled Extension that is not installed hid a pattern-declaring
+    connector on the remote REST and delegated-VM routes; it now loads each
+    Extension on its own. After the fix and the reformat, ah-rest-server
+    (same filter) 5/5 and ah-cli (same filter) 44/44.
+
 *** Outstanding Tasks
-    - The REST server's task materialization (`ah-rest-server/src/extras_consume.rs`) and remote executors' in-VM materialization resolve connectors but do not carry their shield patterns to a proxy or refuse without one; only the local `ah <agent>` launch path does.
+    - Carrying connector shield patterns to an LLM proxy for a REST-server-launched task or a remote executor is not built; those paths refuse pattern-declaring connectors (deliverable 4). Building it needs a scoped decision (which proxy runs where, and how the server's resolved set reaches it).
     - Tool-result text that is itself JSON is scanned as text (emails, phones, identifiers are found), not walked by key, so a structured contact name inside a JSON-string tool result is not tokenized by its key.
-    - Operator approval of the four Spec Changes entries above (all `approval: pending`; decision E approved the design, not this text). `:status:` stays `partially_completed` until they are approved.
+    - Operator approval of the seven Spec Changes entries above (all `approval: pending`; decision E approved the design, not this text). `:status:` stays `partially_completed` until they are approved.
 
 *** Key Source Files
     - `crates/ah-active-proxy/src/shield/session.rs`: `TokenMinter`, `tokenize_json_with`, `tokenize_text_with`, `is_token`, `contains_token`.
@@ -1432,7 +1526,11 @@
     - `crates/ah-cli/src/agent/start.rs`: `llm_traffic_route`, the refusals in `prepare_agent_command_with_optional_request_capture`.
     - `crates/ah-cli/src/agent_launchers.rs`: `SHIELD_DEPARTMENT_PATTERNS_ENV`, `secret_shielding_launch_args`.
     - `crates/ah-cli/src/extras/gateway.rs`: `--session-trust-class`, the tokenized-argument refusal.
-    - `crates/ah-extensions/src/gateway_launch.rs`: `wrap_connector_servers` emits the strict class under a grant.
+    - `crates/ah-extensions/src/gateway_launch.rs`: `wrap_connector_servers` emits the strict class under a grant; `refuse_shield_patterns_without_a_shielding_proxy`, the shared unshielded-launch refusal.
+    - `crates/ah-rest-server/src/extras_consume.rs`: `refuse_unshielded_connector_shield_patterns`, `SERVER_LAUNCH_UNSHIELDED_WHY`, the consumption-time refusal.
+    - `crates/ah-rest-server/src/executor.rs`: the pre-provisioning refusal in `start_task_inner`.
+    - `crates/ah-cli/src/agent/start.rs`: `refuse_remote_executor_shield_patterns` (also run by `remote_extras_bundle_env`).
+    - `crates/ah-cli/tests/connector_shield_remote_executor.rs` (new).
     - `crates/llm-api-proxy/tests/department_shield_live.rs` (new).
 
 ** M7: Connector Runtime Enforcement Closure (live shielding, broker materialization, tools/list, chat-binding)

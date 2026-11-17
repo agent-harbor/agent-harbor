@@ -8782,6 +8782,11 @@ impl AgentStartArgs {
         // reported before any session side effect. See
         // `enforce_extension_enablement_gate`.
         self.enforce_extension_enablement_gate()?;
+        // Department SaaS Connectors M7f (decision E): a remote executor
+        // cannot apply connector shield patterns, so such a launch is refused
+        // here, before the executor is booted or anything is delivered. See
+        // `refuse_remote_executor_shield_patterns`.
+        self.refuse_remote_executor_shield_patterns()?;
 
         // Validate before acquiring an external execution boundary, but enter
         // the delegated scope before credentials, workspace preparation, or
@@ -12905,6 +12910,50 @@ impl AgentStartArgs {
         }
     }
 
+    /// Refuse a REMOTE-executor launch (`--sandbox-type devcontainer|vm`, local
+    /// or cloud orchestrators) whose effective connectors declare
+    /// `shield_patterns` (Department SaaS Connectors M7f, operator decision E).
+    ///
+    /// The patterns run only in the session's `llm-api-proxy`, which the local
+    /// launch hands them to on the capture wrapper's command line
+    /// (`--shield-department-pattern`). A remote executor receives the Extension
+    /// set as a pre-materialized bundle ([`Self::remote_extras_bundle_env`],
+    /// installed by `install_remote_extras_bundle` in the guest), and nothing on
+    /// that route carries the patterns to an LLM proxy in the executor, so the
+    /// connectors' data would reach the provider untokenized. Runs before
+    /// argument validation and every side effect of the launch; a resolution
+    /// failure is left to the place in the launch that reports it.
+    fn refuse_remote_executor_shield_patterns(&self) -> anyhow::Result<()> {
+        if !self.is_remote_executor_launch() {
+            return Ok(());
+        }
+        let Ok(Some((_, _, resolved, _))) = self.resolve_effective_extras() else {
+            return Ok(());
+        };
+        self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)
+    }
+
+    /// The refusal of [`Self::refuse_remote_executor_shield_patterns`] over an
+    /// already resolved set; the remote delivery
+    /// ([`Self::remote_extras_bundle_env`]) runs it again over the set it
+    /// bundles, so no bundle carrying a pattern-declaring connector is built.
+    fn refuse_shield_patterns_delivered_to_a_remote_executor(
+        &self,
+        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+    ) -> anyhow::Result<()> {
+        crate::agent::extras_launch::department_shield_for_launch(
+            resolved,
+            &crate::agent::extras_launch::LlmTrafficRoute::Unshielded {
+                why: format!(
+                    "the agent runs in a remote executor (--sandbox-type {}), and the Extension \
+                     delivery to it carries no shield patterns to an LLM proxy there",
+                    self.sandbox_type
+                ),
+            },
+        )?;
+        Ok(())
+    }
+
     /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
     /// Extra set, or `None` when there is nothing to deliver. Reuses the SAME
     /// resolve → translate → confine → materialize as the local seam
@@ -12929,6 +12978,9 @@ impl AgentStartArgs {
         else {
             return Ok(None);
         };
+        // M7f: never deliver a pattern-declaring connector to an executor that
+        // cannot shield its data (refused earlier in `run` too).
+        self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)?;
         let caps = agent_software.extra_translation_capability();
 
         // EX12/EX13: the per-Extra option override map threaded into the remote
