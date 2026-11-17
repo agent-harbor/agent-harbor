@@ -1699,3 +1699,136 @@
    A job that never reports and costs four hours of a scarce windows runner
    every draw is worth someone's attention; it is recorded as an operator item
    rather than acted on, because it gates nothing in this promotion.
+
+* The =04fff77e17= draw: the nextest fix held, and one host produced both reds
+
+  The draw closed at *8 of 10*. =lint= came back =SUCCESS= a second
+  consecutive time, which settles it: the 240-minute cancellation two draws
+  ago was capacity, not errors behind a capacity story.
+
+** The fix worked; the budget is what ran out
+
+   =Rust tests \vert x86_64-linux= did not fail at the sha1 test. Step 23
+   ("Run library-unit tests") had *failed* after 64 minutes in attempt 2; this
+   time it ran past that point and was still running when the job was
+   =cancelled= at 12:16Z. What ran out was the job's own
+   =timeout-minutes: 240=, because the steps *before* the unit shard spent 204
+   of those 240 minutes:
+
+   | step                       | this draw (gpu-server-001) | attempt 2 (gpu-server-002) |
+   |----------------------------+----------------------------+----------------------------|
+   | Check compilation          | 45.9 min                   | 16.1 min                   |
+   | GuiAssert binding gate     | 42.3 min                   | 17.4 min                   |
+   | cgroup test binaries       | 41.7 min                   | 22.5 min                   |
+   | Extras package tests       | 12.6 min                   | 2.8 min                    |
+   | SQLCipher spike            | 6.4 min                    | 2.0 min                    |
+   | *steps 1-22 total*         | *204 min*                  | *94 min*                   |
+
+   Same commit, same steps, 2-4x slower, so the unit shard only *began* at
+   11:38. The cap's own comment in =ci.yml= says it was sized as "the 112 it
+   needs for setup plus a budget for the tests twice the longest reading there
+   is". Setup cost 204. The cap did not fail; the measurement it was sized
+   against no longer described the host.
+
+** Why that host was slow: it was building the package at the same time
+
+   =Build package \vert x86_64-linux= failed a sixth time, and the runner's
+   epilogue now names the cause itself:
+
+   #+begin_quote
+   =gpu-server-001=: this job reached 24 GiB memory cap and the kernel
+   OOM-killed 1 process(es) in it. ... the job needs less memory (fewer
+   parallel builds, e.g. nix =--max-jobs=/=--cores=, cargo =-j=) or a larger
+   runner.
+   #+end_quote
+
+   It ran *06:43 to 11:53 on gpu-server-001* -- the same physical machine,
+   across the test shard's whole 08:14-11:38 window -- with
+   =NIX_BUILD_CORES: 24= inside a 24 GiB container and 2 derivations
+   compiling at the OOM.
+
+   So this draw's two required reds are not two problems. They are one
+   24-thread host running a 310-minute whole-product nix build and a
+   3.5-hour test shard at once, each making the other miss its budget. The
+   host's dossier already records it timing out release jobs at load 291,
+   remedied by capping =maxRunners= at 4; that cap is not enough for these two
+   jobs together.
+
+*** Three of my own numbers here were wrong
+
+    - The container cap is *24 GiB*, printed by the job. Not the 20 GiB I
+      quoted from the runner-budget arithmetic.
+    - I wrote that derivation concurrency at death is 1, so =--max-jobs= has
+      nothing to reduce. This draw had *2*. But in 4 of the 6 failures a lone
+      =agent-harbor-cli= OOMed, so =--max-jobs 1= still cannot be
+      *sufficient*: =--cores= remains the necessary lever.
+    - I will not pick the =--cores= number by feel. 24 GiB over 24 cores is
+      1 GiB per =rustc=, which rust codegen and linking routinely exceed, but
+      the defensible number comes from the peak-RSS measurement, which could
+      not be run from this session (high-mem-server is unreachable over
+      NetBird from here).
+
+** Two real races on the darwin leg, found and fixed
+
+   =Rust tests \vert aarch64-darwin= failed too, on m3, with two tests. Both
+   are genuine races in test code, and neither can come from this branch's
+   commits: the =Justfile= diff is comment-only, the =.config/nextest.toml=
+   override touches only =ah-platform-api='s lib tests, and =dev= is an
+   ancestor of this head. The previously green run had the *identical* test
+   set -- 146/146 and 21194/21194, 68 skipped -- so nothing newly ran.
+
+*** A marker read that accepted a prefix
+
+    =marker_of= returned the first *non-empty* content of a marker that the
+    fake host writes with a shell =env > file= redirect. =env='s stdout is a
+    regular file, so it is fully buffered and emitted in several =write=s --
+    the dump is ~58 KB here, mostly =PATH=/=HOST_PATH= under Nix -- and a
+    reader accepting non-empty content can observe a *prefix*.
+
+    The failure captured 149 variables and 58,718 bytes with no
+    =XDG_CONFIG_HOME=, while =rustdesk_env= sets that variable
+    unconditionally. A complete env must contain it, so the read provably was
+    not complete.
+
+    All three such writers now publish by =mv= from a =.part= file beside the
+    target, i.e. one =rename(2)= in the same directory, so a reader sees
+    either no file or the finished one. The sibling helper's 2-second deadline
+    is now 30s, matching the one next to it -- that 2-second figure is the
+    documented cause of five failures of this same family on this same leg.
+
+    It was not m3 fd exhaustion. I guessed that first and checked:
+    =kern.num_files= was 10,467 of 524,288.
+
+*** A socket wait on the wrong event
+
+    The guiassert test waited for =socket.exists()= and then dialled exactly
+    once. A unix socket path appears at =bind(2)=, but connections are refused
+    until the daemon reaches =listen(2)=, and a =connect(2)= in that window
+    fails with ECONNREFUSED -- =Connection refused (os error 61)=, which is
+    the observed error verbatim. The old loop also fell through on timeout and
+    dialled anyway, so a slow daemon reported itself identically to a dead
+    one. It now retries the handshake to a deadline, which is safe because
+    =GuiAssert::connection= stores a connection only after =open= succeeds.
+
+** Why =areq2= had no diagnostic, and why I was wrong to expect one
+
+   I said this would be the first draw whose head could produce an =areq2=
+   log. That was wrong, and not by a little: the =Upload test logs= step
+   collects only workspace-relative paths under =target/=, while these
+   per-test logs are written under =$TMPDIR=, which
+   =scripts/run-test-suite.sh= roots *outside* the workspace on purpose --
+   macOS =sockaddr_un= stops at roughly 104 bytes (Linux 108) and a persistent
+   runner's workspace path already spends most of it, so the suite binds under
+   =/Users/Shared/.aht-<hash>= or =/var/tmp/.aht-<hash>=.
+
+   So no such log has ever been collected, which is why
+   =e2e_ah_drives_guiassert_fixture_over_serve= could name a 16 KB log in run
+   44031075022 that nobody can read, and why the =areq2= timeout left nothing
+   but nextest's bare "has been running for over 60 seconds".
+
+   A bounded collection step now copies them in: =*.log= and =*.timing= only,
+   nothing above 8 MiB, and a hard stop at 4000 files, because that same root
+   also holds whole materialised workspaces that must not be uploaded.
+   Exercised against a real root on this workstation, it picks up exactly the
+   guiassert log CI had been discarding, and leaves a 9 MiB log and a
+   workspace's =main.rs= behind.
