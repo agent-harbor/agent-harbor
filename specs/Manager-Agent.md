@@ -250,7 +250,7 @@ when its context reached its token budget._
 <a id="fm-areq25"></a>
 <a id="fm-areq25-each-event-spawns-a-manager-session-from-the-journal---loop-smart"></a>
 
-### FM-AREQ25: Events are processed by event forks seeded from the journal; how long a fork lives is a knob (`--loop smart`)
+### FM-AREQ25: Events are processed by short-lived event forks seeded from the journal; how long a fork lives is a knob (`--loop smart`)
 
 There is **no long-lived Manager session that accumulates events** (operator
 decision, 2026-11-13). Every event is processed by an **event fork**: a
@@ -259,26 +259,36 @@ mechanism (§ How a Manager Session Is Made), with the event's prompt after
 the seed. The events are:
 
 - an inbox item coming due for evaluation;
-- an operator message in a Manager conversation (FM-AREQ27 and
-  § Manager Conversations decide which fork continues a conversation);
+- an operator message in a Manager conversation, except a message in a live
+  back-and-forth, which stays in that conversation's session under FM-AREQ27's
+  stickiness whatever these knobs say (§ Manager Conversations, FM-AREQ47);
 - a proactive wake, such as examining a stalled task, deciding whether a raised
   question can be resolved without involving the developer, or adjudicating a step
   transition;
 - a distillation step (FM-AREQ28).
 
 That every event needs a fresh fork is **not proven** (operator, 2026-11-18).
-Two knobs describe how long a fork lives, so the design can be compared by
-experiment ([Configuration.md → `[manager]`](Configuration.md#manager-section)):
+The design allows **short-lived forks to exist for the purposes of processing
+events** (the operator's words), and two knobs describe how long such a fork
+lives, so the design can be compared by experiment (their keys, types and
+defaults: [Configuration.md → `[manager]`](Configuration.md#manager-section)):
 
 - **`manager-event-forking-ttl`** (a duration; default `0s`): how long an
   event fork may go on taking further events after it was made.
 - **`manager-max-tokens-in-fork`** (a token count; default `100000`): a fork
   whose context has reached this size takes no further events.
 
+The TTL is meant to stay short: minutes, not hours, as the range the experiment
+explores (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)). A fork that lived for hours would be
+the long-lived session the 2026-11-13 decision retired.
+
 With `manager-event-forking-ttl = 0` **each event gets a fresh fork**, exactly
-the design of 2026-11-13: a fork processes its one event and ends. With a TTL
+the design of 2026-11-13: a fork processes its one event and ends, and a live
+back-and-forth with the operator stays in its conversation's session under
+FM-AREQ27's stickiness, which neither knob changes. With a TTL
 above 0, a fork that has finished an event stays alive and the next event of
-the same Manager is delivered to it as a new turn, until the TTL expires or the
+the same Manager (other than a conversation message, FM-AREQ47) is delivered to
+it as a new turn, until the TTL expires or the
 fork reaches `manager-max-tokens-in-fork`; the event after that gets a fresh
 fork seeded from the latest journal. The default is `0` because every cache
 measurement and every decided mechanism (FM-AREQ35..FM-AREQ37) was taken on
@@ -345,11 +355,13 @@ Agent Harbor commands retrieve the previous conversation's history, so the resum
 thread acts on up-to-date workspace state and a warm prompt cache (operator decision,
 2026-11-13, replacing "fork the latest canonical Manager state with a reference").
 A conversation is a named, durable thread the Manager can also start, split and
-settle; continuing one always starts from the latest journal, and its kick-off
-prompt names it and its history (FM-AREQ45..FM-AREQ49, operator, 2026-11-18;
-[Manager Conversations](#manager-conversations)). The window and the journal rule
-above apply within `manager-event-forking-ttl` and `manager-max-tokens-in-fork`
-(FM-AREQ25).
+settle; continuing one after it has gone quiet always starts a fresh fork from the
+latest journal seed, whose kick-off prompt names it and its history
+(FM-AREQ45..FM-AREQ49, operator, 2026-11-18;
+[Manager Conversations](#manager-conversations)). Stickiness is independent of
+`manager-event-forking-ttl` and `manager-max-tokens-in-fork` (FM-AREQ25): a
+conversation's session is not an event fork, keeps its own
+`conversation-stickiness-secs`, and is never handed other events.
 
 <a id="fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill"></a>
 
@@ -587,7 +599,7 @@ workspace, deletes the server's cache, rebuilds it, and gets the same ledger;
 another drops every change event and still converges at the next periodic
 recomputation.
 
-### FM-AREQ41: AREQs are found in every spec file of the workspace, and in proposals
+### FM-AREQ41: AREQs are found in every spec file of every workspace repository, and in proposals
 
 The ledger reads:
 
@@ -595,10 +607,16 @@ The ledger reads:
    [Task-Details-Review-Sidebar.md → Derivation rules](Task-Details-Review-Sidebar.md#derivation-rules))
    in the spec files (`specs/**/*.md`, `Authoritative-Requirements.md`, and the
    AREQ blocks of `*.milestones.org` files) of **every repository of the
-   workspace that has a `latest` branch**, read at that branch's tip (operator,
-   2026-11-18: "tracked globally in the workspace if they are in a repo with a
-   latest branch"). ☐ Open for the operator: whether each product repository's
-   `unstable` role branch (`agents`) counts too.
+   workspace**, read at each of the repository's branch roles that the
+   lifecycle needs: `latest` where it has one, its `unstable` branch
+   (`agents`) and its `mainline` (`dev`), and its release tags (FM-AREQ42).
+   `agent-harbor`'s own AREQs are read like any other repository's.
+   The operator's "latest branch" condition decides which **unapproved** AREQs
+   are tracked globally and shown from every session (operator, 2026-11-18:
+   "The unapproved AREQs are tracked globally in the workspace if they are in a
+   repo with a latest branch"): the proposed AREQs of repositories with a
+   `latest` branch. ☐ Open for the operator: whether a product repository's
+   `unstable` branch (`agents`) also makes its proposed AREQs global.
 2. **AREQs on a branch**: the same headings added or changed on a branch,
    shown in that branch's scope of the changes sidebar until the branch lands.
 3. **Proposed AREQs** that are in no spec file yet: a Manager conversation
@@ -645,7 +663,8 @@ Stuck is a flag, not a stage.
 
 Each AREQ has a record, `.ah/areqs/<repo>/<ID>.org` in the workspace root
 repository (proposals: `.ah/areqs/proposed/<slug>.org`), committed on `latest`
-and pushed directly like the Manager Journal (☐ Proposed). The Manager keeps
+and pushed directly like the Manager Journal (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator): the record
+store, its schema and its lint are this branch's addition). The Manager keeps
 its properties current with `ah agent areq track`:
 
 - `:INITIATIVE:` the initiative it belongs to;
@@ -707,24 +726,29 @@ after it was settled (default 3 days; [Configuration.md](Configuration.md#manage
 A hidden conversation is not deleted: it stays in the history search and opens
 again from there. Any new message in a settled or hidden conversation, from the
 operator or the Manager, makes it active again. The operator can settle and
-unsettle a conversation from its menu (☐ Proposed). The Manager's prompt tells
+unsettle a conversation from its menu (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator); `ah agent conversation reopen`
+and `current` are the Manager's equivalents, likewise proposed). The Manager's prompt tells
 it to settle a conversation when its question is answered and nothing in it
-waits on anyone, and never to settle one with a proposed AREQ or a feedback
-request still open in it.
+waits on anyone. Settling a conversation that still has a proposed AREQ or an
+open feedback request is refused, naming them (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)), so a
+settled conversation never hides something waiting on the operator.
 
 ### FM-AREQ47: A continued conversation starts from the fresh journal and is told where its history is
 
-A message in an existing conversation is an event (FM-AREQ25). It continues in
-the conversation's live fork only while that fork may take it (FM-AREQ27's
-stickiness, within `manager-event-forking-ttl` and
-`manager-max-tokens-in-fork`); otherwise it is processed by a fresh fork seeded
-from the latest journal, never by resuming an old fork. The **kick-off prompt**
-of such a fork, after the seed, says:
+A message in an existing conversation stays in the conversation's own session
+only during a live back-and-forth, within FM-AREQ27's stickiness window
+(`conversation-stickiness-secs`), which the event-fork knobs do not affect.
+Continuing a conversation after it has gone quiet **always** starts a fresh fork
+from the latest journal seed (the operator: "The conversations are still
+subjected to the rule of always continuing from the fresh journal seed state");
+neither an old fork nor a live event fork is ever reused for it. The **kick-off
+prompt** of that fork, after the seed, says:
 
 - which conversation this is: its id, title, origin and the conversation it
   split from, if any;
 - its summary, when one was written (FM-AREQ48), and its last
-  `manager.conversation-kickoff-turns` turns inline (default 6);
+  `manager.conversation-kickoff-turns` turns inline (default 6; the knob is
+  ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator));
 - how to read the rest: `ah agent conversation history <CONVERSATION>
 [--turns <N>] [--since <TIME>]`, and `ah session transcript` for the fork
   that served a given turn;
@@ -736,8 +760,10 @@ instead of by session.
 
 ### FM-AREQ48: A conversation can be summarized before it expires
 
-With `manager.conversation-summarize-on-expiry = true` (default; ☐ Proposed),
-when a settled conversation is about to be hidden, an event fork writes a short
+With `manager.conversation-summarize-on-expiry = true` (default; ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)),
+when a settled conversation is about to be hidden (this spec reads the
+operator's "about to expire" as "about to be hidden"; ☐ Open for the operator),
+an event fork writes a short
 summary of it (what was asked, decided and left open, with pointers), stored with
 the conversation and pointed to by a journal entry. The summary is a durable
 artifact, so writing it spends tokens under FM-AREQ11's exception; no screen
@@ -1674,7 +1700,10 @@ to apply to under the new model._
 _Serves: `FM-AREQ25`, `FM-AREQ26`, `FM-AREQ27`_
 
 Every piece of interactive and autonomous Manager work runs in a **short-lived
-session spawned from the journal** (operator decision, 2026-11-13). There is no
+session made from the journal** (operator decision, 2026-11-13): an event fork,
+which with `manager-event-forking-ttl = 0` processes one event and with a TTL
+above zero may process several; that one fresh fork per event is the right
+design is not proven ([FM-AREQ25](#fm-areq25), operator, 2026-11-18). There is no
 canonical Manager session: the journal on disk is the Manager's memory, and the
 seed ([The seed](#the-seed-fixed-order-append-only)) gives every spawn the same cached
 prefix.
@@ -1709,18 +1738,26 @@ investigation ran in an ephemeral fork of it._
 
 #### Event forks and their lifetime (`FM-AREQ25`)
 
-☐ Proposed (operator, 2026-11-18). The items above describe one fork per event,
+☐ Proposed (operator, 2026-11-18: "allowing short-lived forks to exist for the
+purposes of processing events"). The items above describe one fork per event,
 which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
 
-- **Which fork takes an event.** The Manager has at most one **live fork**: the
-  most recent fork that has finished its event, is younger than
+- **Conversation sessions are not event forks.** A message in a live
+  back-and-forth goes to its conversation's session under FM-AREQ27's
+  stickiness (`conversation-stickiness-secs`), at any TTL, including `0`; a
+  conversation continued after it has gone quiet always gets a fresh fork from
+  the latest journal seed (FM-AREQ47). The live event fork below never takes a
+  conversation message, and a conversation's session never takes another
+  event.
+- **Which fork takes an event.** For the other events (evaluations, wakes,
+  distillation steps), the Manager has at most one **live event fork**: the
+  most recent event fork that has finished its event, is younger than
   `manager-event-forking-ttl` (counted from its creation; ☐ Open: or from its
   last event) and whose context is below `manager-max-tokens-in-fork`. The next
-  event goes to it as a new turn. Otherwise, or when the live fork is still busy
-  with an event, the event gets a fresh fork seeded from the latest journal,
-  which becomes the live fork (☐ Proposed: a busy fork never queues an event).
-  A conversation's messages follow FM-AREQ27 and § Manager Conversations: they
-  go to the conversation's own fork while it may take them.
+  such event goes to it as a new turn. Otherwise, or when the live event fork
+  is still busy, the event gets a fresh fork seeded from the latest journal,
+  which becomes the live event fork. "At most one live event fork" and "a busy
+  fork never queues an event" are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
 - **What an event delivered to a live fork carries.** Before the event's prompt,
   the journal entries appended since the fork's seed or its previous event, in
   journal order (☐ Proposed). The fork thus acts on current state; a fresh fork
@@ -1842,8 +1879,10 @@ While teams may optionally gate distilled updates behind a pre-commit approval b
 **`"post-hoc-review"`**: updates land immediately so the fleet benefits right away,
 and the UI makes them effortless to inspect, undo, or refine after the fact:
 
-- In the Task Details **Review Sidebar** ([WebUI-PRD.md → Review Sidebar](WebUI-PRD.md#review-sidebar),
-  where **Spec Changes** is the first tab) and in the Manager Chat / Workspace Feed:
+- In the Task Details **Review Sidebar** (owned by
+  [Task-Details-Review-Sidebar.md → The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar);
+  since 2026-11-18 **AREQs** is its first tab, RS-AREQ9, and the items below
+  describe where the cards sit within it) and in the Manager Chat / Workspace Feed:
   1. **AREQ Changes at a Glance**: A pinned section at the very top of **Spec Changes**
      renders every added, modified, or removed `<NS>-AREQ<n>` requirement card across
      all repositories in the branch/workspace.
@@ -1884,12 +1923,15 @@ The operator acts on a proposed AREQ in the changes sidebar
 - **Reword** edits the text in place; the edit is saved to the proposal record
   (or, for a committed heading, to the spec file) and the Manager's next fork
   sees it in the record.
-- **Approve** writes the AREQ, as worded, into its governing spec file with
-  `[status:approved]`, assigns its number, and moves its record from
-  `proposed/` to `<repo>/`; the server commits both as the operator on the
-  spec's repository branch (`latest`, or `agents` for a product repository,
-  ☐ Proposed) and on the workspace root's `latest`. From then on it is in
-  the undelivered inventory.
+- **Approve** records the operator's approval at once (the AREQ's record and
+  the ledger show it `approved`, and it is in the undelivered inventory from
+  then on) and prepares the spec edit: the AREQ, as worded, written into its
+  governing spec file with `[status:approved]` and its assigned number. The
+  edit lands the way any change to that repository lands: through the landing
+  queue for a repository with an `agents` branch, or as a pull request to
+  `latest` for a spec repository (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)). Alternative, for the
+  operator: the server commits the edit directly on that branch as the
+  operator, which is faster but bypasses the landing queue.
 - **Reject** marks it `rejected` with an optional reason the Manager reads.
 
 Each action appends a journal entry (FM-AREQ22), so the Manager's next fork
@@ -3164,8 +3206,11 @@ track-concurrent-sessions = true
 ☐ **Under evaluation; no option is chosen.** The mechanism is chosen **per
 agent**, and for each agent it is the most efficient one buildable (`FM-AREQ34`,
 operator decision 2026-11-14). The operator decided on
-2026-11-13 that the Manager has no long-lived session. Every event spawns a
-session seeded from the Manager Journal, the seed has a fixed order and is
+2026-11-13 that the Manager has no long-lived session. Every event is processed
+by an event fork seeded from the Manager Journal, a fresh one per event at the
+default `manager-event-forking-ttl = 0` and possibly one taking several events
+above it ([FM-AREQ25](#fm-areq25); per-event freshness is not proven, operator,
+2026-11-18), the seed has a fixed order and is
 only ever appended to, and the rolling restart moves the seed's baseline
 forward in the journal. The decision itself belongs to the sections on the
 Manager's session lifecycle; this section does not restate it. It lists the ways of making such a per-event session **cheap**: started

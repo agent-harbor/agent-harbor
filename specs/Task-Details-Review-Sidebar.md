@@ -125,24 +125,31 @@ tabs and RS-AREQ2's pinned AREQ block: the AREQ cards move from the top of Spec
 Changes into the AREQs tab, and Spec Changes keeps the wide-blast-radius block
 of RS-AREQ3 at its top. The AREQs tab has three blocks:
 
-1. **Needs your approval**: every `proposed` AREQ of the ledger's global scope
-   (FM-AREQ41), on every page, in whichever session it was proposed.
+1. **Needs your approval**: every `proposed` AREQ the ledger tracks globally
+   (those of repositories with a `latest` branch, FM-AREQ41), on every page, in
+   whichever session it was proposed.
 2. **In this scope**: the AREQs added, changed or removed in the page's scope
    (RS-AREQ10), with their diff, as RS-AREQ2's cards were.
-3. **Undelivered**: the undelivered inventory (FM-AREQ44), collapsed by
-   default, grouped by stage, each AREQ with its initiative, milestones,
-   sessions, age and stuck flag.
+3. **Undelivered**: the undelivered inventory, collapsed by default, with the
+   grouping and the fields
+   [Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)
+   specifies.
 
 Parent: `FM-AREQ29`, `FM-AREQ39`, `FM-AREQ44`. ☐ Open for the operator: whether
 Implementation Details stays a tab.
 
 ### RS-AREQ10: The scope follows the page: branches for the Manager, milestones or commits for a branch
 
-- **A Manager conversation** (the main Manager session has no branch): the
-  changes are grouped by the **active branches the Manager created**, directly or
-  through the sessions and campaigns it started, one group per branch with its
+- **The main Manager conversation** (the root Manager session has no branch;
+  the operator: "When I talk to the root/main manager session, it doesn't have
+  an assocaited branch, so the changes are grouped by the active branches that
+  the manager indirectly created"): the changes are grouped by **all the active
+  branches the workspace's Manager created**, directly or through any of its
+  conversations, sessions and campaigns, one group per branch with its
   repository, the session working on it and its stage (working, waiting for
-  review, landing). A branch leaves the list when it lands or is abandoned.
+  review, landing). A branch leaves the list when it lands or is abandoned. A
+  filter narrowing the groups to the branches one conversation led to may be
+  offered (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)); it is never the default.
 - **A session working in a branch** (a campaign driver, an implementation agent,
   a reviewer): the changes of **that branch**, grouped **per milestone** (the
   default, from the milestones files the branch changes, as RS-AREQ5 groups
@@ -159,8 +166,9 @@ milestones files, with no LLM call (`FM-AREQ11`).
 
 Each proposed AREQ card has **Reword**, which turns its text into an editor in
 place and saves on confirm, **Approve**, one click, and **Reject**, with an
-optional reason. Approve writes the AREQ into its spec file as worded and puts it
-in the undelivered inventory; the effects are specified in
+optional reason. Approve records the approval at once, puts the AREQ in the
+undelivered inventory and prepares its spec edit as worded; the effects, and how
+the edit lands, are specified in
 [Manager-Agent.md → Approving, rewording and rejecting](Manager-Agent.md#approving-rewording-and-rejecting).
 A card already approved keeps RS-AREQ4's **Undo / Revert** and **Request
 Changes**. The card shows the conversation the AREQ came from and links to it.
@@ -169,11 +177,13 @@ Parent: `FM-AREQ29`, `FM-AREQ43`.
 ### RS-AREQ12: Feedback requests the operator must act on are in the sidebar
 
 Above the categories, a **Needs you** strip lists the open feedback requests and
-approval requests of the page's scope (for a Manager conversation, those of the
-sessions it started), each opening its question card. Its single source is the
-persisted per-session wait state that feeds the inbox (Inbox-Prioritization M16)
+approval requests of the page's scope (for the main Manager conversation, those
+of every session the Manager started, as RS-AREQ10 scopes its branches), each
+opening its question card. Its single source is the persisted per-session wait
+state that feeds the inbox
 ([Inbox-Prioritization.md → Inbox Items](Inbox-Prioritization.md#inbox-items)),
-never a list of its own. Parent: `FM-AREQ9`, `FM-AREQ12`.
+never a list of its own; that state is Inbox-Prioritization `M16`
+(`session_wait_state`, in flight on another branch, not yet on `agents`). Parent: `FM-AREQ9`, `FM-AREQ12`.
 
 ### RS-AREQ13: The sidebar opens on what needs the operator
 
@@ -187,7 +197,8 @@ typing in it. Items stay until acted on (level-triggered, `FM-AREQ40`). Parent:
 
 The AREQs tab, the scope groups and the "Needs you" strip are served by the
 review record's REST route and the ledger's
-(`GET /api/v1/areqs`, `GET /api/v1/manager/conversations/{id}/changes`), and the
+(`GET /api/v1/areqs`, and `GET /api/v1/manager/changes`, the Manager's active
+branches, with an optional `?conversation=<id>` filter), and the
 TUI's changes pane prints the same record (RS-AREQ7). Parent: `FM-AREQ11`.
 
 ## Design

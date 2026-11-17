@@ -156,6 +156,10 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Navigate Left                                                                       | `navigate-left`                  | `Left`, `Alt+Left`                                                              |
 |                                 | Navigate Right                                                                      | `navigate-right`                 | `Right`, `Alt+Right`                                                            |
 
+The **Conversations and AREQs** actions come from the operator's request of
+2026-11-18 ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)); their
+key assignments are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
+
 Note: In the table, "C-" means Control, "M-" means Meta (often Alt/Option), and combinations like "C-M-" use both. Please note that the Meta key should be the Option key on macOS and the Alt key otherwise. This can be overridden with the configuration option `tui.keymap.meta-key`.
 
 ### The Leader Key in the Live Recorder

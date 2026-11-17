@@ -221,12 +221,14 @@ ah agent conversation current
 - `start` creates a conversation (`FM-AREQ45`), posts the message as the
   Manager's first turn, records a journal entry, and prints the conversation id.
   `--reason split` requires `--split-from`.
-- `settle` / `reopen` set the state (`FM-AREQ46`). `settle` is refused while a
-  proposed AREQ or an open feedback request belongs to the conversation, naming
-  them.
+- `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
+  `settle` is refused, naming them, while a proposed AREQ or an open feedback
+  request belongs to the conversation).
 - `history` prints the turns, oldest first, each with the event fork that served
   it (its session id, for `ah session transcript`); `--turns` keeps the last N.
 - `current` prints the conversation the calling fork is serving, if any.
+- `reopen` and `current` are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator); the operator asked
+  for starting and settling.
 
 ### ah agent areq
 

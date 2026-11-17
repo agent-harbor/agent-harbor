@@ -116,7 +116,8 @@ names no repository, branch, agent or model:
   state.
 - `≡ OPTIONS` (`keys:show-launch-options`) opens the Advanced Task Launch Options
   modal ([TUI-PRD.md](TUI-PRD.md#advanced-task-launch-options-modal)) with its
-  **Send to** section; choosing **Coding task** there brings back the
+  **Send to** section; choosing **Coding task** there (an option that is
+  ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)) brings back the
   repository, branch and agent chips of §2.1 for that message.
 - In an existing conversation the compact layout of §2.2 is used and the router
   does not run.

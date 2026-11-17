@@ -167,11 +167,11 @@ The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-di
   initiatives, each with one progress gauge per milestones campaign
   (`▰▰▰▱▱ 3/5`), expandable down to sessions and sub-agents as R12 shows them.
 - The tree is the left pane of the TUI's home
-  ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)); the card grid
-  of R1 and the managers row of R11 are its full-screen mode
-  (`keys:toggle-sidebar-fullscreen`).
-- Enter on a conversation opens it in the centre pane; `s` settles or reopens it
-  (`keys:settle-conversation`).
+  ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)); its
+  full-screen mode (`keys:toggle-sidebar-fullscreen`) is this dashboard, the
+  card grid of R1 with the managers row of R11, unchanged.
+- Enter on a conversation opens it in the centre pane; `keys:settle-conversation`
+  settles or reopens it ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md)).
 
 ## Verification
 

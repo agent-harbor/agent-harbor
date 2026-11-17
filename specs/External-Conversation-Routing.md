@@ -1451,10 +1451,11 @@ sessions, plans or the fleet, or that asks for work to be done) or **web chat**
 (a self-contained question for a web chat service, run as `ah ask` /
 [`ah chat`](CLI/chat.md#ah-chat) runs it). The call sees the message and a
 fixed list of the workspace's repository and initiative names, nothing else. It
-returns its choice in under 2 seconds or the message goes to the Manager. When
-the model is unsure, or the call fails, the message goes to a **Manager
-conversation** (☐ Proposed): the Manager can hand a pure question to web chat,
-while the reverse loses the workspace's context. The choice and its reason are
+returns its choice within `[router] timeout` (2 seconds) or the message goes to
+the Manager. When the model is unsure, or the call fails, the message goes to a
+**Manager conversation**: the Manager can hand a pure question to web chat,
+while the reverse loses the workspace's context. The timeout, its value, this
+Manager fallback and the `[router]` keys are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator). The choice and its reason are
 recorded on the new conversation and shown with it.
 
 ### CKR-AREQ2: Trigger words force a mode

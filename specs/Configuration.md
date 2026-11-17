@@ -1753,13 +1753,14 @@ max-tokens-in-fork = 100000     # a fork whose context reaches this takes no fur
 ```
 
 - `manager.event-forking-ttl`: **Flag** `--manager-event-forking-ttl`, **ENV**
-  `AH_MANAGER_EVENT_FORKING_TTL`. A duration (`0s`, `90s`, `10m`), counted from
-  the fork's creation (☐ Open: or from its last event). `0s` is the default and
-  reproduces exactly one fresh fork per event. Above zero, an idle fork younger
-  than the TTL takes the Manager's next event; a busy one does not (☐ Proposed).
+  `AH_MANAGER_EVENT_FORKING_TTL`. A duration (`0s`, `90s`, `10m`); default `0s`.
 - `manager.max-tokens-in-fork`: **Flag** `--manager-max-tokens-in-fork`, **ENV**
-  `AH_MANAGER_MAX_TOKENS_IN_FORK`. A positive token count of the fork's context;
-  read only when the TTL is above zero. Default `100000` (☐ Proposed).
+  `AH_MANAGER_MAX_TOKENS_IN_FORK`. A positive token count; default `100000`
+  (the value is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)).
+- What the two keys mean, including that `0s` reproduces exactly one fresh fork
+  per event and that conversation stickiness is independent of them, is
+  specified only in [Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)
+  and [Event forks and their lifetime](Manager-Agent.md#event-forks-and-their-lifetime).
 - **Precedence**: the standard chain; the server and the daemon read both from
   the host's layers. **Validation**: a negative or malformed duration, or a zero
   or malformed token count, is logged naming its layer and the default applies;
@@ -1771,21 +1772,24 @@ max-tokens-in-fork = 100000     # a fork whose context reaches this takes no fur
 ```toml
 [manager]
 conversation-hide-settled-after = "3d"     # a settled conversation leaves the tree after this
-conversation-summarize-on-expiry = true    # write a summary when a settled conversation is hidden
+conversation-summarize-on-expiry = true    # summary before a settled conversation is hidden (FM-AREQ48)
 conversation-kickoff-turns = 6             # turns inline in a continued conversation's kick-off prompt
 ```
 
+What these keys mean is specified in
+[Manager-Agent.md → FM-AREQ46..FM-AREQ48](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide);
+the operator asked for the hide delay and the summary knob,
+`conversation-kickoff-turns` is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
+
 - `manager.conversation-hide-settled-after`: **Flag**
   `--manager-conversation-hide-settled-after`, **ENV**
-  `AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER`. A duration; `0s` hides a
-  conversation as soon as it is settled.
+  `AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER`. A duration; default `3d`.
 - `manager.conversation-summarize-on-expiry`: **Flag**
   `--manager-conversation-summarize-on-expiry`, **ENV**
-  `AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY`. A boolean (FM-AREQ48).
+  `AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY`. A boolean; default `true`.
 - `manager.conversation-kickoff-turns`: **Flag**
   `--manager-conversation-kickoff-turns`, **ENV**
-  `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; `0` puts no turn inline and
-  leaves the history to `ah agent conversation history`.
+  `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
 - **Precedence and validation** as for `event-forking-ttl`.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
@@ -1843,7 +1847,9 @@ leader_suffix = ""      # optional word required after the name; default empty
 
 ### `[router]` Section
 
-☐ Proposed (operator, 2026-11-18). The conversation-kind router that sends a new
+☐ Proposed (agent-upgrades / manager-ux-spec, not the operator: the keys, the 2 s
+timeout and the Manager fallback; the router itself is the operator's, 2026-11-18).
+The conversation-kind router that sends a new
 conversation to the Manager or to web chat
 ([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
 
@@ -1860,7 +1866,8 @@ timeout = "2s"      # past this, the message goes to a Manager conversation
 
 ### `[areq-ledger]` Section
 
-☐ Proposed (operator, 2026-11-18). The AREQ ledger
+☐ Proposed (agent-upgrades / manager-ux-spec, not the operator; the ledger itself is
+the operator's, 2026-11-18). The AREQ ledger
 ([Manager-Agent.md → The AREQ Ledger](Manager-Agent.md#the-areq-ledger),
 `FM-AREQ39`..`FM-AREQ44`) is computed from current state; these keys only tune
 when it is recomputed and when an AREQ counts as stuck:

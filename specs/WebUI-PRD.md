@@ -124,9 +124,9 @@ and the changes sidebar on the right. Sending the first message turns the page
 into that conversation's page (its task-details page in the Activity view,
 [WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar)).
 The dashboard of [Dashboard Layout](#dashboard-layout) moves to `/dashboard`,
-which is the sidebar's full-screen mode (WHOME-AREQ3); its links and bookmarks
-keep working (☐ Proposed). A user's own setting may make `/dashboard` the
-start page.
+which is the sidebar's full-screen mode (WHOME-AREQ3). That its old links and
+bookmarks keep working, and a user's own setting that makes `/dashboard` the
+start page, are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
 
 ### WHOME-AREQ2: The left sidebar is a tree: conversations, then initiatives
 
@@ -150,21 +150,24 @@ in this order:
 
 Sessions that belong to no initiative are grouped under **Other sessions**, and
 past sessions and chats under a collapsed **History** group, searched by the
-sidebar's history search box (☐ Proposed). Every node shows its state and inbox
+sidebar's history search box (both groups are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)). Every node shows its state and inbox
 badge; clicking one opens its page. The tree is computed from records with no
 LLM call (`FM-AREQ11`).
 
-### WHOME-AREQ3: A full-screen button turns the sidebar into the dashboard
+### WHOME-AREQ3: A full-screen button expands the sidebar into the current dashboard page
 
-The sidebar's header has a **full-screen** button (and the
-`toggle-sidebar-fullscreen` shortcut). Full screen, the sidebar takes the whole
-window and becomes the dashboard ([Dashboard Layout](#dashboard-layout)): the
-same tree with room for more initiative indicators (per-milestone timelines,
-the undelivered inventory of
-[Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory))
-and the advanced filter controls of the [Filter Bar](#filter-bar). The button
-again, or `Escape`, returns to the page the operator came from. The URL follows
-the mode (`/dashboard`), so the browser's Back works.
+The sidebar's header has a **full-screen** button (the operator: "which expands
+it to become the current dashboard page - this is mostly useful as a way to put
+more initiative indicators and more advanced filter controls on screen"). Full
+screen, the sidebar **is the existing dashboard page**
+([Dashboard Layout](#dashboard-layout)), with its own initiative indicators (the
+task cards, the [Managers Strip](#managers-strip) and its plan progress) and its
+advanced filter controls ([Filter Bar](#filter-bar)); nothing is rebuilt for
+the mode. The dashboard may also show the undelivered inventory of
+[Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory).
+The button again, or `Escape`, returns to the page the operator came from. The
+URL follows the mode (`/dashboard`), so the browser's Back works. The
+`toggle-sidebar-fullscreen` shortcut is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
 
 ### WHOME-AREQ4: The input names no model or repository; settings open the Advanced Launch Task dialog
 
@@ -172,7 +175,9 @@ The new-conversation input box shows no model, agent, repository or branch
 selector by default. A **settings icon** beside the send button opens the
 **Advanced Launch Task dialog**, the [Advanced Options Modal](#advanced-options-modal)
 extended with a **Send to** choice: **Auto** (the router decides; the default),
-**Manager conversation**, **Web chat** or **Coding task**, and, for each, the
+**Manager conversation**, **Web chat** or **Coding task** (the last is
+☐ Proposed (agent-upgrades / manager-ux-spec, not the operator); the operator named "a manager or not, under what
+model, etc"), and, for each, the
 settings that apply (the Manager's model, the web chat services, or the agents,
 repository and branch of a coding task). A choice made there applies to the
 next message and is shown as a chip above the input box until cleared.
@@ -986,7 +991,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
     - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
-    - ☐ **Active tree** (proposed 2026-10-23; the default and only layout of the left sidebar since the operator's request of 2026-11-18, ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)): a toggle at the top of the sidebar switches the list to the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page
+    - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
     - **View switch (Activity ⇄ Terminal, Coding Sessions)**: For coding sessions, the center panel has two switchable modes — the **live Terminal** panel showing the session's native TUI, and the structured **Activity timeline**. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
@@ -1182,50 +1187,24 @@ After using the page on the real fleet the operator called it "very user-unfrien
 
 ##### Review Sidebar
 
-☐ Amended (operator, 2026-11-18): the sidebar's categories, scopes and actions are owned by
-[Task-Details-Review-Sidebar.md → The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar)
-(`RS-AREQ9`..`RS-AREQ14`): **AREQs** becomes the first tab, with proposed AREQs from the whole
-workspace, one-click Approve and Reword, and the undelivered inventory; the scope follows the
-page (a Manager conversation groups by the branches its Manager created, a branch session by
-milestone or commit); and a "Needs you" strip lists the feedback requests to act on. Where the
-table below differs, that spec wins.
+The right column of the task-details page is the review sidebar, which the
+operator calls the changes sidebar. Its categories (AREQs, Spec Changes, Tests,
+Implementation Details, Code), their order, the scope per page, the
+AREQ approval, reword and undo actions, the "Needs you" strip and the
+`GET /api/v1/tasks/{id}/review-record` route are owned by
+[Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
+(`RS-AREQ1`..`RS-AREQ14`; since 2026-11-18,
+[The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar)), from
+`FM-AREQ10`, `FM-AREQ11` and `FM-AREQ29`. This page only places it: a
+collapsible right column, opened by the right sidebar toggle of the header
+([WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md)), and resized without
+hiding the terminal (TDP-AREQ10). The tabs are views of the milestones files and
+the diff; nothing in them is written for the view
+([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
 
-☐ Proposed (2026-10-21; extended 2026-10-27 per `FM-AREQ10` and `FM-AREQ29`). A reviewer of
-agent work cares about its parts in a fixed order of importance: authoritative requirements
-(`AREQ`s) and wide-blast-radius governance/behavior changes first, general spec changes next,
-the tests and their state almost always, the architecture often, the code rarely. The right
-column is therefore four tabs in that order, opening on the first that has content:
-
-| Tab                        | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Source                                                                        |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| **Spec Changes**           | Structured into three priority tiers at a glance:<br>1. **Authoritative Requirements (`AREQ` Changes — Pinned Top)**: One card per added, modified, or removed `### <NS>-AREQ<n>` requirement (`Authoritative-Requirements.md` or `:origin: developer` blocks in `specs/*.md`), with inline diff, origin badge (`operator-distilled` vs `branch-commit`), and 1-click **Undo / Revert** and **Request Changes** buttons.<br>2. **Wide-Blast-Radius Governance & Behavior Changes (Pinned Second)**: Cards for any edits touching `AGENTS.md`, `CLAUDE.md`, Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace role/workflow definitions, with the same 1-click **Undo / Revert** and **Request Changes** affordances.<br>3. **Specification Document Changes**: One card per changed spec: path, sections, the summary, approval state (pending is amber, with an **Approve** action when a feedback request for it is open), commits, plus **Summary ⇄ Diff** toggle and post-hoc **Undo / Request Changes**. | `AREQ` & governance diff extractor; `*** Spec Changes` entries; the spec diff |
-| **Tests**                  | The milestones' Verification entries grouped by milestone: name, description, status (passing / failing / pending), file link; failing first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `*** Verification`                                                            |
-| **Implementation Details** | The milestones' Implementation Details, rendered as written, with Key Source Files as links                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `*** Implementation Details`, `*** Key Source Files`                          |
-| **Code**                   | The diff viewer below, with the Key Source Files listed first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | the session diff                                                              |
-
-- **Post-hoc Undo & Refinement vs. Optional Pre-Approval (`FM-AREQ29`).** Most users prefer
-  seeing distilled or agent-authored `AREQ`, `AGENTS.md`, and spec changes land immediately and
-  having a frictionless way to undo or refine them after the fact:
-  - Clicking **Undo / Revert** on an `AREQ`, behavior-file, or spec card cleanly reverts that
-    specific hunk/commit in Git, records a Manager Journal entry noting the operator revert, and
-    delivers the delta to the Manager via `ah agent monitor`.
-  - Clicking **Request Changes** opens an inline feedback input anchored to that card and forks
-    the Manager session to revise the wording or scope.
-  - When a workspace sets `[manager_agent.distillation] approval = "require-approval"`,
-    distilled updates appear in the same top sections as staged amber cards with a 1-click
-    **Approve & Apply** button alongside **Discard** and **Request Changes**.
-- **Scope.** The milestones the task worked on: for an `ah implement` task, the
-  milestones of its plan that were in progress or completed during the task; a
-  selector narrows to one milestone. A task with no plan shows only **Code**, plus
-  **Spec Changes** (including extracted **AREQ** and **Wide-Blast-Radius** cards) built
-  from the diff's changed files without milestone summaries.
-- **Served** by `GET /api/v1/tasks/{id}/review-record`, which parses the plan at the
-  task's current revision with the shared milestone parser and joins the session
-  diff for the spec diffs and the Code tab. The same record feeds the inbox item
-  page and `ah session status --review`.
-- **The tabs are views of the file.** Nothing in them is written for the view; an
-  empty or stale tab is a defect in the milestones file, which the completion gate
-  catches ([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
+_Replaced (2026-11-18): this section held a copy of the tab table, the post-hoc
+undo and pre-approval rules and the scope rules, which had drifted from the
+owning spec; they live only there now._
 
 <a id="no-llm-generated-screens"></a>
 
