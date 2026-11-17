@@ -130,6 +130,15 @@ pub struct TelemetryBadgeConfigResponse {
     /// The included-organizations list (§ "Badge Scope Across
     /// Organizations"), sorted by id. Private to the user.
     pub organizations: Vec<TelemetryBadgeOrganization>,
+    /// The server's public origin (`public_base_url`, else the hosted
+    /// canonical origin) with its scheme and without a trailing `/`, or
+    /// `None` when neither is configured: the origin the embed snippet's
+    /// badge URLs name (§ "Embed Snippet"), so a client that reached the
+    /// server at another address (a loopback port, a private name) still
+    /// prints the address the badge is published at. Absent from an older
+    /// server's answer.
+    #[serde(default)]
+    pub public_origin: Option<String>,
 }
 
 /// One organization of the included-organizations list.

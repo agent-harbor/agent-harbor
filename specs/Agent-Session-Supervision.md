@@ -1007,9 +1007,7 @@ writes a successful result for the call:
   call in the agent's own interrupted form when a source (the agent's
   specification, its source code, or the installed release's bundle)
   establishes that form; otherwise it drops the call and reports the loss.
-  This rule is part of the operator's provisional decision of 2026-11-15:
-  the operator asked for the implementers' recommendation and accepted it
-  provisionally, pending measured declarations for these agents.
+  The operator confirmed this rule on 2026-11-17.
 
 | Agent       | Declared                  | Writer  | What the writer writes, and its source                                                                                                                                                                    |
 | ----------- | ------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -334,22 +334,37 @@ table below is the machine-checked inventory for package manifests.
 
 Every distributable artifact is composed from these components:
 
-| Component                         | Description                                 | Platforms             | Notes                                                                      |
-| --------------------------------- | ------------------------------------------- | --------------------- | -------------------------------------------------------------------------- |
-| `ah` CLI                          | Main CLI tool with embedded webui           | All                   | Standalone binary; webui assets embedded via `rust-embed`                  |
-| `llm-api-proxy`                   | LLM API proxy with routing and metrics      | All                   | Request routing, API translation, scenario playback; bundled with CLI      |
-| `agentharborfs-fuse`              | FUSE filesystem host                        | Linux                 | Mounts agent workspaces via FUSE; requires `fuse3` at runtime              |
-| `agentharborfs-daemon`            | AgentHarborFS control-plane daemon          | Linux                 | Serves AgentHarborFS branch operations for VM/container interpose sessions |
-| `agentharborfs-interpose-shim`    | AgentHarborFS LD_PRELOAD/DLL interpose shim | Linux, macOS, Windows | Redirects sandboxed file I/O into AgentHarborFS branches                   |
-| `ah-fs-snapshots-daemon`          | Privileged sandbox daemon                   | All                   | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS  |
-| `sandbox-tools`                   | Non-SIP GNU tools for interpose shims       | macOS only            | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)    |
-| Agent Harbor Electron app         | Desktop GUI (electron-builder)              | Linux, macOS          | On macOS, serves as the host app bundle for the FSKit extension            |
-| `AgentHarborFSKitExtension.appex` | FSKit filesystem extension                  | macOS                 | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app    |
-| SwiftUI AgentHarbor.app           | Native SwiftUI application                  | macOS (dev only)      | Development playground; **not** shipped to end users                       |
-| AI coding agents                  | Bundled codex, codex-acp, claude-code-acp   | Linux, macOS          | Linux: separate package; macOS: in app bundle Resources                    |
-| ah-lib                            | Standard library of prompts and skills      | All                   | Review agents, skills, workflow commands, agent system prompts             |
-| Voice runtime                     | Whisper GGML model + Piper TTS runtime      | Windows               | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)      |
-| Shell completions                 | bash/zsh/fish completions                   | All                   | Generated via `clap_complete` at build time                                |
+| Component                         | Description                                 | Platforms             | Notes                                                                        |
+| --------------------------------- | ------------------------------------------- | --------------------- | ---------------------------------------------------------------------------- |
+| `ah` CLI                          | Main CLI tool with embedded webui           | All                   | Standalone binary; webui assets embedded via `rust-embed`                    |
+| `llm-api-proxy`                   | LLM API proxy with routing and metrics      | All                   | Request routing, API translation, scenario playback; bundled with CLI        |
+| `oq`                              | Org query/schema CLI                        | All                   | Bundled with `ah` in every package (operator decision 2026-11-15); see below |
+| `agentharborfs-fuse`              | FUSE filesystem host                        | Linux                 | Mounts agent workspaces via FUSE; requires `fuse3` at runtime                |
+| `agentharborfs-daemon`            | AgentHarborFS control-plane daemon          | Linux                 | Serves AgentHarborFS branch operations for VM/container interpose sessions   |
+| `agentharborfs-interpose-shim`    | AgentHarborFS LD_PRELOAD/DLL interpose shim | Linux, macOS, Windows | Redirects sandboxed file I/O into AgentHarborFS branches                     |
+| `ah-fs-snapshots-daemon`          | Privileged sandbox daemon                   | All                   | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS    |
+| `sandbox-tools`                   | Non-SIP GNU tools for interpose shims       | macOS only            | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)      |
+| Agent Harbor Electron app         | Desktop GUI (electron-builder)              | Linux, macOS          | On macOS, serves as the host app bundle for the FSKit extension              |
+| `AgentHarborFSKitExtension.appex` | FSKit filesystem extension                  | macOS                 | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app      |
+| SwiftUI AgentHarbor.app           | Native SwiftUI application                  | macOS (dev only)      | Development playground; **not** shipped to end users                         |
+| AI coding agents                  | Bundled codex, codex-acp, claude-code-acp   | Linux, macOS          | Linux: separate package; macOS: in app bundle Resources                      |
+| ah-lib                            | Standard library of prompts and skills      | All                   | Review agents, skills, workflow commands, agent system prompts               |
+| Voice runtime                     | Whisper GGML model + Piper TTS runtime      | Windows               | Offline STT model + Piper exe/DLLs/voice; see [Voice](#voice-windows)        |
+| Shell completions                 | bash/zsh/fish completions                   | All                   | Generated via `clap_complete` at build time                                  |
+
+`oq` (`github.com/agent-harbor/oq`) is the Org-document query and schema CLI
+that Agent Harbor's TypeScript workflows and loops run to read milestone plans
+and Manager Journal entries ([Milestones-Files.md § Declarative Org-Document
+Schema & oq](../ah-lib/specs/Milestones-Files.md#declarative-org-document-schema--oq-ah-libspecsmilestones-fileschematoml)).
+Every package builds it from the revision `Cargo.lock` pins for `oq-core` and
+installs it in the directory of the `ah` executable (`cli/` in the app
+bundles and installers, `bin/` elsewhere): Nix from `nix/packages.nix`
+(`oq`, and `oq-portable`, a static musl build, for the native Linux packages,
+the portable tarballs and the Electron Linux payload), and the cargo-built
+Electron payloads through `scripts/build-oq-from-cargo-lock.py`, which reads the
+pin from `Cargo.lock`. `ah` names the bundled file in `AH_OQ_BIN` for the
+processes it starts, so it need not be on `PATH`; no package adds an `oq`
+launcher to `/usr/bin`.
 
 ---
 
@@ -917,6 +932,7 @@ use the system dynamic linker. Distributed as `.tar.gz` — extract anywhere and
 agent-harbor-portable-<version>-x86_64-linux.tar.gz
   agent-harbor-portable-x86_64-linux/
     bin/ah
+    bin/oq                       # bundled oq (static musl), beside ah
     bin/agentharborfs-fuse
     bin/agentharborfs-daemon
     bin/ah-fs-snapshots-daemon
@@ -1071,6 +1087,7 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         ah                           # CLI binary (with embedded webui)
         ah-fs-snapshots-daemon       # Privileged sandbox daemon (required)
         llm-api-proxy                # LLM API proxy (routing, metrics, translation)
+        oq                           # Org query/schema CLI (named in AH_OQ_BIN by ah)
         codex                        # AI coding agent
         codex-acp                    # AI coding agent (ACP variant)
         claude-code-acp              # AI coding agent (ACP variant)
@@ -1207,7 +1224,7 @@ sandbox:
 | Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                                                                                                                                                                                                                                                                                    |
 | Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists. `scripts/check-electron-app-payload.py` then checks the output against `electron-app/bundle-files.json` (every preload and renderer the main process loads), here and again on the finished bundle before signing; the DMG script runs the same check before electron-builder ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) DAPP-AREQ1). |
 | `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                                                                                                        |
+| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim and the flake's `oq` (the `oq-core` revision `Cargo.lock` pins). [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                                        |
 | `Contents/Library/LoginItems/`          | `Agent Harbor Background Process.app`, as `crates/ah-background/macos/` describes it. `ah-background` is the workspace build of that package; the Skia archive its build script would download is a fixed-output `fetchurl` passed as `SKIA_BINARIES_URL`. It links only system libraries and frameworks, so `bundle-macos-dylib-closure.sh` finds nothing to copy and `Contents/MacOS/` holds the binary alone (a non-system dylib would go to `Contents/MacOS/lib/`). The bundle is signed with its own `entitlements.plist` (audio input).                                                                                                           |
 | `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                                                                                                                                                                                                                                                                                    |
@@ -2498,6 +2515,7 @@ the chosen installation directory, with the Electron app's auxiliary files in
       llm-api-proxy.exe               # LLM API proxy
       agentharborfs-winfsp-host.exe         # AgentHarborFS WinFsp adapter host
       ah_sandbox_interpose_shim.dll   # Sandbox interpose DLL (cdylib)
+      oq.exe                          # Org query/schema CLI (named in AH_OQ_BIN by ah.exe)
     voice-models/                     # Bundled voice runtime — see §Voice
       whisper/
         ggml-base.bin                 # Offline Whisper STT model (~141 MB)
@@ -2521,6 +2539,7 @@ the Windows activation store:
       llm-api-proxy.exe
       agentharborfs-winfsp-host.exe
       ah_sandbox_interpose_shim.dll
+      oq.exe
     voice-models\
       whisper\
       piper\
@@ -2689,6 +2708,7 @@ force-close active runner processes.
 | `scripts/sign-windows-local.sh`                                                 | Local build + sign + verify pipeline                                                                                                      |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS/MSI prerequisite checks, voice assets, sign hook, publish                               |
 | `Justfile` `build-cli-windows-x64`                                              | Builds `ah.exe` with `--features ah-cli/voice`, `llm-api-proxy.exe`, `agentharborfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
+| `scripts/build-oq-from-cargo-lock.py`                                           | Builds `oq.exe` at the `oq-core` revision `Cargo.lock` pins (`cargo install --locked`), beside `ah.exe`                                   |
 | `Justfile` `provision-voice-models-windows`                                     | Downloads and checksum-verifies the bundled voice runtime into `resources/voice-models/`                                                  |
 | `scripts/provision-voice-local-models.py` (`windows-package` profile)           | Pinned URLs/checksums for the bundled Whisper model and Piper runtime/voice                                                               |
 | `crates/ah-voice/src/bundled.rs`                                                | Resolves bundled voice assets relative to `ah.exe` at runtime                                                                             |

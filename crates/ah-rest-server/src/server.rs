@@ -1971,6 +1971,9 @@ impl Server {
                 "/sessions/:id/resume",
                 post(handlers::sessions::resume_session),
             )
+            // Spend Circuit-Breakers M5: raise a tripped ceiling and resume
+            // the sessions it paused. See `budget_approval.rs`.
+            .merge(budget_approval_routes())
             .route(
                 "/sessions/:id/prompt",
                 post(handlers::sessions::prompt_session),
@@ -4596,6 +4599,24 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The budget-approval routes, relative to `/api/v1`
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+/// Built here, not in `build_app`'s route chain, whose frame in an
+/// unoptimized build is already close to a test thread's stack (see
+/// [`ServerFuture`]).
+#[inline(never)]
+fn budget_approval_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/approve-budget",
+            post(crate::budget_approval::approve_session_budget),
+        )
+        .route(
+            "/tasks/:id/approve-budget",
+            post(crate::budget_approval::approve_task_budget),
+        )
+}
+
 /// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
 /// Summary): the one-shot read and its own SSE stream, which is never part of
 /// the session event stream. Built in a function of its own, like
@@ -4738,6 +4759,12 @@ fn account_limits_routes() -> Router<AppState> {
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the
         // ingest's segment names no account (see the handler).
+        // The plan-worth listing (AL-AREQ12). Static, so it is matched before
+        // the `{account_id}` pattern below.
+        .route(
+            "/account-limits/plan-worth",
+            get(handlers::account_limits::get_plan_worth),
+        )
         .route(
             "/account-limits/:account_id",
             get(handlers::account_limits::get_account_limits)

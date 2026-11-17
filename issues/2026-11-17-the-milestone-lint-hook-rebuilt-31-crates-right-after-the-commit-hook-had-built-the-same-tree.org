@@ -1,0 +1,66 @@
+#+TITLE: The milestone-lint hook rebuilt 31 crates (20 min) right after the commit's own milestone-lint had built ah from the same tree, and the cause is not known
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ c3be721cdb in =~/ah/vmp-land= on home-pc (Linux, 32 CPUs, load 30-45), agent-harbor's dev shell (=direnv exec=), prek 0.3.11, rust 1.94.1, =CARGO_BUILD_JOBS=8=, =CARGO_INCREMENTAL=0=, =CARGO_TARGET_DIR= =~/.cache/ah/cargo-target/49671810eafc07d5=
+  :area: =scripts/hooks/ah_lint_gate.py= (=cargo build --locked -p ah-cli --bin ah=), the =milestone-lint= hook in =.pre-commit-config.yaml=
+  :END:
+
+* Observed
+
+  In one checkout and one target directory, with no Rust source, lock or
+  toolchain change between the steps (the working tree was clean after 2):
+
+  1. 05:05 +0200: =git commit= of c3be721cdb (Python, TypeScript, results
+     and the milestone file) ran the =milestone-lint= hook, which built
+     =ah= (the fast-forward just before had brought in Rust changes) and
+     passed. =debug/ah= has mtime 05:05.
+  2. =prek run --stage pre-commit milestone-lint --from-ref c3be721cdb^1
+     --to-ref c3be721cdb -v= (to quote the hook's output), started a few
+     minutes later: "Compiling" 31 crates, from =ah-core= and
+     =ah-passthrough-protocol= up, "Finished `dev` profile … in 20m 16s";
+     the hook reported a duration of 1220.90 s and passed.
+  3. Right after, =CARGO_LOG=cargo::core::compiler::fingerprint=info cargo
+     build --locked -p ah-cli --bin ah= under =direnv exec .=: no crate
+     compiled, 48 s including the dev-shell entry.
+
+  So the build in step 2 found 31 workspace crates stale that step 1 had
+  just built, and step 3 found nothing stale. The fingerprint log was not
+  on in step 2, so the reason cargo gave is not known. =ah-core= has no
+  build script, and no crate's build script reads git state.
+
+  An earlier report of the same kind is explained and is not this defect:
+  the 2026-11-17 re-check of four landed commits saw =96bc964396= (a
+  Python-only commit) rebuild 112 crates after a build at =b84cf04206=, but
+  =b84cf04206= is not an ancestor of =96bc964396=; 51 commits and 119 Rust
+  files (=Cargo.lock= and =crates/ah-domain-types/= among them) differ
+  between the two.
+
+* Expected
+
+  The hook's own comment and =scripts/hooks/ah_lint_gate.py= rely on the
+  =ah= build being a near no-op when nothing Rust changed, and
+  =issues/2026-11-06-pre-commit-clippy-and-milestone-lint-thrash-one-cargo-target-dir-so-a-commit-touching-rust-and-a-milestone-file-rebuilds-both-cold.org=
+  records what it costs when it is not. Neither the =clippy= hook nor
+  anything else that writes this target with another compiler frontend ran
+  between steps 1 and 2 (the commit's =clippy= hook found no touched
+  package), so that issue's mechanism does not obviously apply.
+
+  Next step: rerun the sequence with
+  =CARGO_LOG=cargo::core::compiler::fingerprint=info= exported for the
+  commit and for the =prek run=, and compare the first "dirty" reason.
+
+* Evidence
+
+  - =~/vmp-m7-land-tmp/c1.log= and =ml.log= on home-pc during the landing
+    (copied to the VMP session scratchpad on m4, =vmp-m7-land/logs/=):
+    the commit's hook output and the =prek run -v= output with its
+    "Compiling" lines and "Finished … 20m 16s".
+  - =build2.log= (same place): the fingerprint-logged no-op build of step 3.
+
+* Related
+
+  - issues/2026-11-06-pre-commit-clippy-and-milestone-lint-thrash-one-cargo-target-dir-so-a-commit-touching-rust-and-a-milestone-file-rebuilds-both-cold.org
+  - issues/2026-11-17-the-milestone-lint-hook-cannot-lint-a-milestone-file-on-a-host-under-42-gib-free-a-code-commit-refuses-and-a-docs-only-commit-defers-to-a-ci-agents-does-not-have.org

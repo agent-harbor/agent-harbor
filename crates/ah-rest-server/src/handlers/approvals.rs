@@ -43,7 +43,7 @@
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::login::deliver_system_message_to_session;
-use crate::handlers::session_capabilities::{cancel_use, reserve_cover};
+use crate::handlers::session_capabilities::{CoverSet, cancel_use, reserve_covers};
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
@@ -256,6 +256,7 @@ pub(crate) fn request_response(record: &LoginRequestRecord) -> ServerResult<Appr
         expires_at: record.expires_at.clone(),
         decision: document.decision,
         covered_by: document.covered_by,
+        also_covered_by: document.also_covered_by,
         pending_grant: document.pending_grant,
         audit: document.audit,
     })
@@ -423,10 +424,11 @@ pub(crate) async fn expire_record(
             retire_surface(state, tenant, &updated.id.0.to_string());
         }
         if let Some(pending) = &pending_grant {
-            cancel_use(
+            cancel_uses(
                 state,
                 tenant,
                 &pending.grant_id,
+                &pending.also_grant_ids,
                 &updated.id.to_string(),
                 "expired",
             )
@@ -464,6 +466,19 @@ pub(crate) async fn expire_record(
 /// and names the grant in `coveredBy`; with a window it stays `Pending` with a
 /// `pendingGrant` saying when it runs, the session's inbox announces it, and a
 /// person can cancel it until then.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests",
+    request_body = CreateApprovalRequest,
+    responses(
+        (status = 200, description = "Raised: `Pending` for a person, or `Completed` (or `Pending` with `pendingGrant`) when the session's grants cover the step", body = ApprovalRequest),
+        (status = 400, description = "Invalid category, step, surface or expiry", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "The caller may not raise a request for the named session or task", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "The named session does not exist", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn create_approval_request(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -588,9 +603,10 @@ pub(crate) struct ApprovalExtras {
 }
 
 /// [`raise_approval`] with the document extras of a request the server
-/// prepared. A request that also requires another category is never covered by
-/// a capability grant: a grant is for one category, so the person who holds
-/// every required one decides it.
+/// prepared. A request that also requires another category is covered only
+/// when the session holds a grant for every required category, each within its
+/// limits (a lease: `pay` and `sign`); otherwise the person who holds every
+/// required category decides it.
 pub(crate) async fn raise_approval_with(
     state: &AppState,
     tenant: &TenantContext,
@@ -694,6 +710,7 @@ async fn raise_approval_for_session_with(
             .iter()
             .map(|category| category.as_str().to_string())
             .collect(),
+        also_covered_by: Vec::new(),
         order: extras.order.clone().map(Box::new),
         audit: vec![audit_entry(
             ApprovalAuditEvent::Raised,
@@ -715,17 +732,17 @@ async fn raise_approval_for_session_with(
         })
         .await?;
 
-    // A session's capability may cover the step; a step without a session has
-    // no grants.
+    // A session's capabilities may cover the step, when they cover every
+    // category it requires; a step without a session has no grants.
     let mut record = record;
-    let coverable = extras.also_requires.is_empty();
-    if let Some(session_id) = record.session_id.clone().filter(|_| coverable) {
+    if let Some(session_id) = record.session_id.clone() {
         let request_id = record.id.0.to_string();
-        if let Some(covered) = reserve_cover(
+        if let Some(covered) = reserve_covers(
             state,
             tenant,
             &session_id,
             category,
+            &extras.also_requires,
             &body.step,
             &request_id,
         )
@@ -848,21 +865,26 @@ async fn render_step_from_template(
 }
 
 /// Carry out a cover reserved for `request`: a window of `0` completes it at
-/// once, a longer window announces it and sets when it runs. On failure the
-/// request stays pending for a person (the reserved use is given back).
+/// once, a longer window announces it and sets when it runs. The window is the
+/// longest of the covering grants' ([`CoverSet::window_seconds`]). On failure
+/// the request stays pending for a person (every reserved use is given back).
 async fn apply_cover(
     state: &AppState,
     tenant: &TenantContext,
     request: &LoginRequestRecord,
-    covered: &crate::handlers::session_capabilities::Covered,
+    cover: &CoverSet,
 ) -> Option<LoginRequestRecord> {
     let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let request_id = request.id.0.to_string();
-    let grant_note = format!(
-        "capability {:?} of grant {}",
-        covered.capability, covered.grant_id
-    );
-    let result = if covered.window_seconds == 0 {
+    let covered = &cover.primary;
+    let window_seconds = cover.window_seconds();
+    let also_grant_ids = cover.also_grant_ids();
+    let grant_note = std::iter::once(covered)
+        .chain(&cover.also)
+        .map(|c| format!("capability {:?} of grant {}", c.capability, c.grant_id))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let result = if window_seconds == 0 {
         let used = audit_entry(
             ApprovalAuditEvent::Used,
             None,
@@ -873,20 +895,26 @@ async fn apply_cover(
         let grant_id = covered.grant_id.clone();
         store
             .update_approval(request.id, |current, document| {
-                complete_on_grant(current, document, &decided_by, &grant_id, &used)
+                complete_on_grant(
+                    current,
+                    document,
+                    &decided_by,
+                    &grant_id,
+                    &also_grant_ids,
+                    &used,
+                )
             })
             .await
     } else {
         let runs_at = timestamp(
             Utc::now()
-                + chrono::Duration::seconds(
-                    i64::try_from(covered.window_seconds).unwrap_or(i64::MAX / 2),
-                ),
+                + chrono::Duration::seconds(i64::try_from(window_seconds).unwrap_or(i64::MAX / 2)),
         );
         let pending = PendingGrant {
             grant_id: covered.grant_id.clone(),
             capability: covered.capability,
             runs_at: runs_at.clone(),
+            also_grant_ids: also_grant_ids.clone(),
         };
         let announced = audit_entry(
             ApprovalAuditEvent::Announced,
@@ -909,28 +937,23 @@ async fn apply_cover(
     };
     match result {
         Ok(updated) => {
-            if covered.window_seconds > 0 {
+            if window_seconds > 0 {
                 if let (Some(session_id), Ok(document)) =
                     (updated.session_id.as_deref(), approval_document(&updated))
                 {
-                    announce_to_session(
-                        state,
-                        session_id,
-                        &updated,
-                        &document,
-                        covered.window_seconds,
-                    )
-                    .await;
+                    announce_to_session(state, session_id, &updated, &document, window_seconds)
+                        .await;
                 }
             }
             Some(updated)
         }
         Err(error) => {
             warn!(request_id = %request_id, error = %error, "a granted step could not be applied; a person must approve it");
-            cancel_use(
+            cancel_uses(
                 state,
                 tenant,
                 &covered.grant_id,
+                &also_grant_ids,
                 &request_id,
                 "could not be applied",
             )
@@ -940,13 +963,31 @@ async fn apply_cover(
     }
 }
 
-/// Complete `current` on the authority of a grant: the decision, the covering
-/// grant and the audit entry; no pending window remains.
+/// Give back the uses a granted step reserved on its grant `grant_id` and on
+/// the grants of the further categories it required (`also_grant_ids`), when
+/// the step is cancelled, rejected, expired or could not be applied.
+async fn cancel_uses(
+    state: &AppState,
+    tenant: &TenantContext,
+    grant_id: &str,
+    also_grant_ids: &[String],
+    request_id: &str,
+    detail: &str,
+) {
+    for id in std::iter::once(grant_id).chain(also_grant_ids.iter().map(String::as_str)) {
+        cancel_use(state, tenant, id, request_id, detail).await;
+    }
+}
+
+/// Complete `current` on the authority of its grants: the decision, the
+/// covering grant (and those of the further categories it required), and the
+/// audit entry; no pending window remains.
 fn complete_on_grant(
     current: &LoginRequestRecord,
     document: &mut serde_json::Value,
     decided_by: &str,
     grant_id: &str,
+    also_grant_ids: &[String],
     entry: &ApprovalAuditEntry,
 ) -> ah_local_db::Result<Option<DbStatus>> {
     if !current.is_pending() {
@@ -969,6 +1010,9 @@ fn complete_on_grant(
     };
     set_field(document, "decision", &decision)?;
     set_field(document, "coveredBy", &grant_id)?;
+    if !also_grant_ids.is_empty() {
+        set_field(document, "alsoCoveredBy", &also_grant_ids)?;
+    }
     set_field(document, "pendingGrant", &serde_json::Value::Null)?;
     push_audit(document, entry)?;
     Ok(Some(DbStatus::Completed))
@@ -1011,7 +1055,14 @@ pub(crate) async fn settle_granted_step(
                     "Cannot transition: window already settled",
                 ));
             }
-            complete_on_grant(current, stored, &decided_by, &pending.grant_id, &used)
+            complete_on_grant(
+                current,
+                stored,
+                &decided_by,
+                &pending.grant_id,
+                &pending.also_grant_ids,
+                &used,
+            )
         })
         .await
         .ok()?;
@@ -1122,6 +1173,20 @@ pub(crate) async fn release_session(
 // =============================================================================
 
 /// GET /api/v1/approval-requests
+#[utoipa::path(
+    get,
+    path = "/api/v1/approval-requests",
+    params(
+        ("status" = Option<String>, Query, description = "Only requests in this status"),
+        ("sessionId" = Option<String>, Query, description = "Only this session's requests")
+    ),
+    responses(
+        (status = 200, description = "The approval requests the caller may see", body = ApprovalRequestList),
+        (status = 400, description = "Unknown status filter", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn list_approval_requests(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -1161,6 +1226,18 @@ pub async fn list_approval_requests(
 /// The resource a requester without a session long-polls: `Pending` until a
 /// person answers, then `Completed` with the decision, or `Expired` or
 /// `Withdrawn`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/approval-requests/{id}",
+    params(("id" = String, Path, description = "The approval request id")),
+    responses(
+        (status = 200, description = "The request, its decision once answered, and its audit trail", body = ApprovalRequest),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request, or one of another agent's task", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn get_approval_request(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -1335,6 +1412,21 @@ pub(crate) async fn require_person_credential(
 /// without the grant, is refused and the attempt audited; the request stays
 /// `Pending`. The decision is audited and delivered to the parked session
 /// through `Session::deliver`, which resumes it.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests/{id}/decision",
+    params(("id" = String, Path, description = "The approval request id")),
+    request_body = ApprovalDecisionRequest,
+    responses(
+        (status = 200, description = "Decided; the parked session resumes with the decision", body = ApprovalRequest),
+        (status = 400, description = "Malformed id, an edit of a step that is not text, or an invalid body", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent, a person without every category the request requires, or no person credential (APR-AREQ6)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The request is no longer pending", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 // One parameter per axum extractor.
 #[allow(clippy::too_many_arguments)]
 pub async fn decide_approval_request(
@@ -1507,10 +1599,11 @@ pub async fn decide_approval_request(
 
     // A rejected granted step never runs: its use is given back.
     if let (Some(pending), ApprovalOutcome::Rejected) = (&document.pending_grant, outcome) {
-        cancel_use(
+        cancel_uses(
             &state,
             &tenant,
             &pending.grant_id,
+            &pending.also_grant_ids,
             &updated.id.to_string(),
             "rejected",
         )
@@ -1609,6 +1702,20 @@ fn decision_message(
 /// The request becomes `Withdrawn` and is audited; a person's withdrawal also
 /// releases the parked session with a message saying the step was not
 /// approved, while the requester's own needs none.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests/{id}/withdraw",
+    params(("id" = String, Path, description = "The approval request id")),
+    request_body(content = Option<WithdrawApprovalRequest>, description = "Why, optionally"),
+    responses(
+        (status = 200, description = "Withdrawn (or, for a granted step in its window, cancelled); its reserved grant uses are given back", body = ApprovalRequest),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request, or one of another agent's task", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The request is no longer pending", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn withdraw_approval_request(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -1664,10 +1771,11 @@ pub(crate) async fn withdraw_loaded(
         .await
         .map_err(store_error)?;
     if let Some(pending) = &pending {
-        cancel_use(
+        cancel_uses(
             state,
             tenant,
             &pending.grant_id,
+            &pending.also_grant_ids,
             &updated.id.to_string(),
             "cancelled",
         )

@@ -501,3 +501,180 @@ fn test_openapi_spec_documents_the_session_delete_reason() {
         "DeleteSessionRequest carries `reason`"
     );
 }
+
+/// The approval-request (with their surfaces), capability policy and grant, and
+/// compute-order routes are documented, with the statuses a client tells apart,
+/// and the documents they exchange are published schemas
+/// (`specs/Interactive-Login-Requests.md` APR-AREQ1-APR-AREQ6;
+/// `specs/Fleet-Balance/Compute-Remedies.md` § 7, FBAL-AREQ9).
+#[test]
+fn test_openapi_spec_documents_the_approval_capability_and_compute_order_routes() {
+    let openapi = ApiDoc::openapi();
+    let paths = &openapi.paths.paths;
+    let route = |path: &str| paths.get(path).unwrap_or_else(|| panic!("{path} is not documented"));
+    let statuses = |operation: Option<&utoipa::openapi::path::Operation>, what: &str| {
+        operation
+            .unwrap_or_else(|| panic!("{what} is not documented"))
+            .responses
+            .responses
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let has = |found: &[String], wanted: &[&str], what: &str| {
+        for status in wanted {
+            assert!(
+                found.iter().any(|s| s == status),
+                "{what} lacks {status}: {found:?}"
+            );
+        }
+    };
+
+    let approvals = route("/api/v1/approval-requests");
+    has(
+        &statuses(approvals.post.as_ref(), "POST /approval-requests"),
+        &["200", "400", "403"],
+        "raise",
+    );
+    has(
+        &statuses(approvals.get.as_ref(), "GET /approval-requests"),
+        &["200"],
+        "list",
+    );
+    has(
+        &statuses(
+            route("/api/v1/approval-requests/{id}").get.as_ref(),
+            "GET /approval-requests/{id}",
+        ),
+        &["200", "404"],
+        "get",
+    );
+    has(
+        &statuses(
+            route("/api/v1/approval-requests/{id}/decision").post.as_ref(),
+            "decision",
+        ),
+        &["200", "403", "404", "409"],
+        "decision",
+    );
+    has(
+        &statuses(
+            route("/api/v1/approval-requests/{id}/withdraw").post.as_ref(),
+            "withdraw",
+        ),
+        &["200", "404", "409"],
+        "withdraw",
+    );
+
+    // The prepared page a person (or a covered payment) completes the step on
+    // (APR-AREQ3, APR-AREQ5).
+    has(
+        &statuses(
+            route("/api/v1/approval-requests/{id}/surface").get.as_ref(),
+            "GET surface",
+        ),
+        &["200", "403", "404", "409"],
+        "surface handle",
+    );
+    has(
+        &statuses(
+            route("/api/v1/approval-requests/{id}/surface/heartbeat").post.as_ref(),
+            "surface heartbeat",
+        ),
+        &["204", "403", "404"],
+        "surface heartbeat",
+    );
+    has(
+        &statuses(
+            route("/api/v1/approval-requests/{id}/surface/actions").post.as_ref(),
+            "surface actions",
+        ),
+        &["200", "400", "403", "404", "409", "503"],
+        "surface action",
+    );
+    has(
+        &statuses(
+            route("/api/v1/approval-requests/{id}/surface/verify").post.as_ref(),
+            "surface verify",
+        ),
+        &["200", "400", "404", "409"],
+        "surface verify",
+    );
+
+    // The capability policies and grants (APR-AREQ4).
+    has(
+        &statuses(
+            route("/api/v1/capability-policy").get.as_ref(),
+            "GET capability-policy",
+        ),
+        &["200", "403"],
+        "read the policies",
+    );
+    has(
+        &statuses(
+            route("/api/v1/capability-policy/{scope}").put.as_ref(),
+            "PUT capability-policy/{scope}",
+        ),
+        &["200", "400", "403"],
+        "set a policy",
+    );
+    let grants = route("/api/v1/capability-grants");
+    has(
+        &statuses(grants.post.as_ref(), "POST capability-grants"),
+        &["200", "400", "403", "404"],
+        "grant",
+    );
+    has(
+        &statuses(grants.get.as_ref(), "GET capability-grants"),
+        &["200", "400", "403"],
+        "list grants",
+    );
+    has(
+        &statuses(
+            route("/api/v1/capability-grants/{id}/revoke").post.as_ref(),
+            "revoke",
+        ),
+        &["200", "403", "404", "409"],
+        "revoke",
+    );
+
+    let orders = route("/api/v1/compute-orders");
+    has(
+        &statuses(orders.post.as_ref(), "POST /compute-orders"),
+        &["200", "400", "403", "409"],
+        "raise an order",
+    );
+    has(
+        &statuses(
+            route("/api/v1/compute-orders/{id}").get.as_ref(),
+            "GET /compute-orders/{id}",
+        ),
+        &["200", "404"],
+        "get an order",
+    );
+
+    let schemas = openapi.components.expect("components").schemas;
+    for schema in [
+        "CreateApprovalRequest",
+        "ApprovalRequest",
+        "ApprovalRequestList",
+        "ApprovalDecisionRequest",
+        "WithdrawApprovalRequest",
+        "PendingGrant",
+        "CreateComputeOrder",
+        "AcquisitionRecommendation",
+        "ComputeOrder",
+        "PreparedOrder",
+        "LoginSurfaceResponse",
+        "SurfaceAction",
+        "SurfaceActionResult",
+        "CapabilityPolicy",
+        "CapabilityPolicyBody",
+        "CreateCapabilityGrants",
+        "CapabilityGrantList",
+        "CapabilityGrant",
+        "RevokeCapabilityGrant",
+    ] {
+        assert!(schemas.contains_key(schema), "{schema} schema missing");
+    }
+}

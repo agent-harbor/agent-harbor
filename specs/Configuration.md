@@ -3556,7 +3556,10 @@ connectors bring their own `shield_patterns` (financial identifiers, contact and
 signatory PII). The launch passes their union to the session's LLM proxy as
 `--shield-department-pattern <name>` flags, separate from the `patterns` backstop
 toggle; with any of them the proxy shields in `strict` mode even when `mode` is
-`off`, and a launch whose LLM traffic would not pass through the proxy is refused
+`off`, and a launch whose LLM traffic would not pass through the proxy is refused,
+which today includes every task the REST server launches and every launch on a
+remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
+patterns to a proxy
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 
 #### Trust-tiered secret-shielding sources

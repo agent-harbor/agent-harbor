@@ -193,9 +193,38 @@ relay in the other direction, and nothing either side was given is dropped:
   through the same writer, in order with the frames. When the recorder
   exits, it gives the terminal up to 2 s to take what is still queued and
   then drops the rest, so nothing is painted after the terminal is restored.
-- **The PTY reader waits for readiness.** It waits on the PTY for output
-  (polling with a short timeout so it also notices the agent exiting), and
-  never sleeps while output is waiting to be read.
+- **The PTY reader waits for events.** It blocks until the PTY has output, the
+  agent exits, or the recorder is shut down, and never sleeps while output is
+  waiting to be read (PTYE-AREQ1).
+
+#### PTYE-AREQ1: An idle recorder wakes only when something happens
+
+_Authoritative requirement (operator, 2026-11-06; PTYE = PTY Event-driven)._
+While the recorded child runs and is silent, the recorder's PTY capture thread
+does not wake up: it does not poll the child's state, the PTY, or the child's
+process group on a timer. It wakes only for output on the PTY, the child's exit,
+or shutdown.
+
+_Why:_ about 77 `ah claude --resume` wrappers on one Mac used 15-40% CPU each
+while their agents were idle (measured 2026-11-06); a `sample` showed half the
+capture thread in a process-table snapshot taken every ~10 ms.
+
+_Observed by:_ the capture thread's wake-up count over an idle window of a few
+seconds is a small constant, not proportional to the window (a test in
+`ah-recorder`), and an idle recorded session uses a negligible share of a core
+(`crates/ah-cli/tests/quiet_session_cpu_budget.rs`).
+
+Bounded deadlines are not polls and stay: the 100 ms quiet period after the
+child exits (for output still in flight) and the grace periods when terminating
+the process group. On targets without a kernel exit notification the reader may
+use a timed wait.
+
+_Design (serves PTYE-AREQ1):_ on macOS the capture thread blocks in one `kqueue`
+watching the PTY master (`EVFILT_READ`), the child (`EVFILT_PROC`/`NOTE_EXIT`)
+and a shutdown wake-up (`EVFILT_USER`); on Linux it blocks in `poll(2)` on the
+master, the child's `pidfd` and a wake-up descriptor. The process group is
+refreshed once, when the child exit is reported and before the leader is reaped
+(a zombie leader still pins the group), not on a timer.
 
 While the relay is degraded the live viewer's footer says so, at its left
 edge in the warning color, in both the native view and the Agent Activity

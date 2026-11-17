@@ -714,6 +714,16 @@ async fn recreate_legacy_sqlite_database(
 /// connection and no open sessions, which is why the open paths run
 /// [`crate::migrations::recreate_legacy_postgres_database`] *before* building
 /// the pool they pass here.
+///
+/// After the migrations, still under the lock, it runs the PostgreSQL data
+/// steps: data conversions that do not belong in the migration chain because
+/// they lift FORCE row-level security, which the `dev` range check refuses in
+/// a migration (docs/Database-Migrations.md, "Data steps on PostgreSQL").
+/// Each is idempotent. Running them here, rather than in each caller, means
+/// no caller can return a migrated database whose conversion has not run:
+/// `ah-migrate`'s product phase and the open paths all come through here.
+/// Today there is one, [`crate::RecordingGenerations::backfill_postgres`]
+/// (Fleet-Session-Archive.md §3 "Session properties").
 pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
     use sqlx::migrate::Migrate;
 
@@ -728,7 +738,11 @@ pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
         ))
     })?;
 
-    let migration_result = run_postgres_migrations(&mut connection, &POSTGRES_MIGRATOR).await;
+    let migration_result = match run_postgres_migrations(&mut connection, &POSTGRES_MIGRATOR).await
+    {
+        Ok(()) => run_postgres_data_steps(&mut connection).await,
+        Err(error) => Err(error),
+    };
 
     let unlock_result = Migrate::unlock(&mut *connection).await.map_err(|error| {
         crate::Error::migration(format!(
@@ -743,6 +757,40 @@ pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
         ))),
         (Ok(()), Ok(())) => Ok(()),
     }
+}
+
+/// The PostgreSQL data steps, in order, on the migration connection (see
+/// [`migrate_postgres_to_current`]). Each step logs what it changed, so an
+/// operator can see from `ah-migrate`'s log that a conversion ran and how
+/// many rows it touched; a failure names the step.
+async fn run_postgres_data_steps(connection: &mut sqlx::PgConnection) -> crate::Result<()> {
+    let converted =
+        crate::RecordingGenerations::backfill_postgres(connection)
+            .await
+            .map_err(|error| {
+                crate::Error::migration(format!(
+                    "PostgreSQL data step recording_generation_backfill failed: {error}"
+                ))
+            })?;
+    // A run that converts nothing (every run after the first) is not worth
+    // an operator's attention on the open paths, which run it on every open.
+    if converted > 0 {
+        tracing::info!(
+            component = "ah-local-db",
+            operation = "postgres_data_step",
+            step = "recording_generation_backfill",
+            converted,
+            "converted sessions marked imported to the recording generation property"
+        );
+    } else {
+        tracing::debug!(
+            component = "ah-local-db",
+            operation = "postgres_data_step",
+            step = "recording_generation_backfill",
+            "no session left to convert to the recording generation property"
+        );
+    }
+    Ok(())
 }
 
 /// Recreate a legacy PostgreSQL database behind `options` if there is one, then
@@ -1143,6 +1191,25 @@ pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
         tx: &mut Transaction<'_, Any>,
         org_id: &str,
     ) -> std::result::Result<(), sqlx::Error>;
+
+    /// Establish the authenticated member (a platform user id) on a
+    /// transaction [`Self::establish`] already signed for the member's
+    /// organization: the context of [`Database::begin_tenant_member_tx`],
+    /// which the relations with an owner policy require (the chat history's
+    /// sync state, FSA12).
+    ///
+    /// The default refuses, so a provider that only signs organizations can
+    /// never open a member transaction that silently sees no member's rows,
+    /// or, worse, one a policy cannot tell apart from another member's.
+    async fn establish_member(
+        &self,
+        _tx: &mut Transaction<'_, Any>,
+        _user_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        Err(sqlx::Error::Protocol(
+            "this tenant transaction context cannot sign a member".to_string(),
+        ))
+    }
 }
 
 /// The org-context provider of the single-owner PostgreSQL mode
@@ -1164,6 +1231,16 @@ impl TenantTransactionContext for SingleOwnerTenantContext {
         &self,
         _tx: &mut Transaction<'_, Any>,
         _org_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        Ok(())
+    }
+
+    /// Nothing to establish, as for the organization: a single-owner
+    /// database has no row-level security policies.
+    async fn establish_member(
+        &self,
+        _tx: &mut Transaction<'_, Any>,
+        _user_id: &str,
     ) -> std::result::Result<(), sqlx::Error> {
         Ok(())
     }
@@ -1943,6 +2020,46 @@ impl Database {
             }
             (DatabaseBackend::Sqlite, Some(context)) => {
                 context.establish(&mut tx, org_id).await?;
+            }
+            (DatabaseBackend::Sqlite, None) => {}
+        }
+        Ok(tx)
+    }
+
+    /// Begin a transaction signed for the organization `org_id` and its
+    /// member `user_id` (a platform user id), as the hosted vault signs its
+    /// requests (`begin_vault_tx` in `platform/crates/ah-vault-sync`). The
+    /// relations whose rows each belong to one member carry, besides the
+    /// forced tenant floor, a RESTRICTIVE owner policy on the member
+    /// (`owner_user_id = current_user_id()`, the chat history's sync state,
+    /// FSA12), so on hosted PostgreSQL every statement of the transaction
+    /// reaches only that member's rows in that organization.
+    ///
+    /// The provider establishes the organization first, then the member. As
+    /// in [`Self::begin_tenant_tx`], PostgreSQL requires an explicit provider
+    /// and fails closed without one; SQLite without a provider receives a
+    /// plain transaction, and the store's own predicates are the isolation
+    /// there.
+    ///
+    /// The membership itself is the request's: the tenant middleware resolved
+    /// the organization and the user from the credential before a store opens
+    /// this transaction.
+    pub async fn begin_tenant_member_tx(
+        &self,
+        org_id: &str,
+        user_id: &str,
+    ) -> crate::Result<Transaction<'_, Any>> {
+        let mut tx = self.pool.begin().await?;
+        match (&self.backend, &self.tenant_transaction_context) {
+            (_, Some(context)) => {
+                context.establish(&mut tx, org_id).await?;
+                context.establish_member(&mut tx, user_id).await?;
+            }
+            (DatabaseBackend::Postgres, None) => {
+                return Err(crate::Error::generic(
+                    "PostgreSQL tenant member transaction refused: no explicit org-context \
+                     provider",
+                ));
             }
             (DatabaseBackend::Sqlite, None) => {}
         }

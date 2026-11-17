@@ -1,0 +1,44 @@
+#+TITLE: The cold-cache ledger of serve-remote grows with every turn and is never rotated
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ afbdd6baaf (code read)
+  :area: crates/llm-api-proxy/src/cold_cache_loss.rs (=ColdCacheFeed=), crates/llm-api-proxy/src/account_cache.rs (=AccountCacheLedger::resume=), crates/llm-api-proxy/src/remote/server.rs (=open_cold_cache_feed=)
+  :milestone: milestones/2026-11-15-Loss-Metrics.milestones.org LSM4
+  :END:
+
+* Observed
+
+  =serve-remote= appends one JSON line to =<state-dir>/cold-cache-ledger.jsonl= for
+  every completed inference exchange of every capture session
+  (=ConnectionInjection::record_cold_cache=, called from =record_usage=). Nothing
+  ever removes, rotates or compacts the file. =AccountCacheLedger::resume= keeps
+  no entries in memory, so the process itself does not grow, but the file does, and
+  =ColdCacheFeed::open= reads and replays all of it at every start: start-up time
+  and the file both grow without a bound for a proxy that serves turns for months.
+  An entry holds a 12-character fingerprint per chain entry (up to 32) plus the
+  usual fields, on the order of 1 KiB, so a fleet at tens of thousands of turns a
+  day adds tens of megabytes a day. No measurement was made; this is from reading
+  the code.
+
+* Expected
+
+  [[file:../specs/Loss-Metrics.md][Loss-Metrics.md]] LOSS-INV2 requires the CCL series to survive a restart, and the
+  Design section says the counters are rebuilt from the replayed ledger. Neither
+  says how long the ledger is kept. Not specified. Proposed: the ledger is
+  bounded (rotated by size or age) without a counter ever decreasing, for example
+  by writing a snapshot of the totals, the per-session predecessor and the named
+  =(agent, account)= pairs at the head of the new file, and replaying from there.
+
+* Confirmation
+
+  Drive =ColdCacheFeed::record= with many turns and observe the file size and the
+  time of =ColdCacheFeed::open= growing linearly; a test that asserts a bound
+  fails today.
+
+* Related
+
+  milestones/2026-11-15-Loss-Metrics.milestones.org LSM4 follow-up (2026-11-16),
+  "Not verified".

@@ -23,15 +23,18 @@
 //! ([`start_budget_pause_coordinator`]), which, one trip at a time:
 //!
 //! 1. moves the session to [`SessionStatus::PausedByBudget`] (the row's status
-//!    and a status event), unless it is already paused, has ended, or a later
-//!    approval or resume already released the trip;
+//!    and a status event, in one conditional write that never overwrites a
+//!    status another writer set meanwhile), unless it is already paused, has
+//!    ended, a later approval or resume already released the trip, or the
+//!    trip was decided against a ceiling an approval has raised since;
 //! 2. routes the escalation: the `spend.approve` escalation chain of the
 //!    session's organization context
 //!    (`OrgContext::escalation_people(RequestCategory::SpendApprove)`),
 //!    filtered to the people whose `[org.spend]` monthly envelope has, after
 //!    this month's approvals (`spend_budget_overrides`), room for the
 //!    suggested top-up. The first of them bound to an account (the primary
-//!    approver) gets one notification through the `NotificationRouter`.
+//!    approver) gets one notification through the `NotificationRouter`,
+//!    once per pause whoever it went to.
 //!
 //! The pause's metadata ([`BudgetPauseState`]) is the trip event's payload,
 //! so the session's event log is where it is persisted. The Smart Inbox reads
@@ -44,12 +47,11 @@ use std::collections::HashMap;
 
 use ah_domain_types::spend::SpendWindowKind;
 use ah_notification_routing::{
-    ContentFormat, ListNotificationsFilters, NewNotification, NotificationKind,
-    NotificationKindMatcher, NotificationPayload, NotificationRecipient, NotificationSource, Trust,
-    Urgency,
+    ContentFormat, NewNotification, NotificationKind, NotificationPayload, NotificationRecipient,
+    NotificationSource, Trust, Urgency,
 };
 use ah_org_context::{MonthlyUsd, OrgContext, RequestCategory};
-use ah_rest_api_contract::{BudgetPauseState, Session, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{BudgetPauseState, Session, SessionStatus};
 use serde_json::json;
 
 use crate::inbox::{BudgetTrip, WaitFold};
@@ -153,7 +155,7 @@ pub enum TripOutcome {
 
 /// Pause the session of `trip` and route its escalation (module docs).
 pub async fn handle_trip(state: &AppState, trip: &BudgetTrip) -> anyhow::Result<TripOutcome> {
-    let Some(mut internal) = state.session_store.get_session(&trip.session_id).await? else {
+    let Some(internal) = state.session_store.get_session(&trip.session_id).await? else {
         return Ok(TripOutcome::Ignored);
     };
     if internal.session.status.is_terminal() {
@@ -175,20 +177,41 @@ pub async fn handle_trip(state: &AppState, trip: &BudgetTrip) -> anyhow::Result<
         return Ok(TripOutcome::Ignored);
     };
 
-    if internal.session.status != SessionStatus::PausedByBudget {
-        internal.session.status = SessionStatus::PausedByBudget;
-        state.session_store.update_session(&trip.session_id, &internal).await?;
-        state
-            .session_store
-            .add_session_event(
-                &trip.session_id,
-                SessionEvent::status(SessionStatus::PausedByBudget, now_ms()),
-            )
-            .await?;
+    // A trip decided against a ceiling that an approval has raised since is
+    // stale (a refusal racing the approval): the session stays as it is.
+    if crate::budget_approval::trip_predates_approval(state, &internal.session, &pause).await? {
+        return Ok(TripOutcome::Ignored);
+    }
+
+    // One conditional write: a status another writer set meanwhile (a stop,
+    // a terminal status) is never overwritten by the pause.
+    if !state
+        .session_store
+        .transition_session_status(
+            &trip.session_id,
+            &pausable_statuses(),
+            SessionStatus::PausedByBudget,
+        )
+        .await?
+    {
+        let now = state.session_store.get_session(&trip.session_id).await?;
+        if now.as_ref().map(|now| &now.session.status) != Some(&SessionStatus::PausedByBudget) {
+            return Ok(TripOutcome::Ignored);
+        }
     }
 
     let escalated_to = escalate(state, &internal.session, &pause).await?;
     Ok(TripOutcome::Paused { escalated_to })
+}
+
+/// The statuses a trip moves to `paused_by_budget`: every status that has not
+/// ended and is not already that pause.
+fn pausable_statuses() -> Vec<SessionStatus> {
+    SessionStatus::all()
+        .iter()
+        .filter(|status| !status.is_terminal() && **status != SessionStatus::PausedByBudget)
+        .cloned()
+        .collect()
 }
 
 /// Page the primary approver of `pause`, once per pause of its cap. Returns
@@ -205,21 +228,49 @@ async fn escalate(
     let org_id = tenant.org_id().as_str().to_string();
     let workspace = std::path::Path::new(&session.workspace.mount_path);
     let workspace = (!session.workspace.mount_path.is_empty()).then_some(workspace);
+    let campaign = session_campaign(state, session).await;
+    let key = pause_key(pause, &session.id, campaign.as_deref());
+    // Each of the cases that page nobody is logged with the pause it is
+    // about (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox Escalation &
+    // Notification Routing" item 2).
     let org = match crate::config::resolve_session_org_context(&state.db, &org_id, workspace).await
     {
         Ok(Some(org)) => org,
         // A solo workspace has no chain: the local operator holds every
         // grant, and the Smart Inbox item is their prompt.
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+            tracing::info!(
+                session_id = %session.id,
+                pause_key = %key,
+                scope = %pause.scope,
+                window = %pause.window,
+                unit = %pause.unit,
+                "the workspace has no [org], so its operator holds spend.approve and nobody is \
+                 paged; the Smart Inbox item is the prompt"
+            );
+            return Ok(None);
+        }
         Err(error) => {
             tracing::warn!(
                 session_id = %session.id,
+                pause_key = %key,
                 "the organization context of a budget-paused session could not be resolved, so \
                  nobody is paged: {error:#}"
             );
             return Ok(None);
         }
     };
+
+    let episode = episode_key(pause, &key);
+    // One page per pause, whoever it went to: an approver whose envelope
+    // filled between two siblings' trips must not make the pause page the
+    // next person in the chain as well. The idempotency key is unique per
+    // tenant, so it is looked up across every recipient.
+    if let Some(store) = state.notification_routes.as_ref() {
+        if store.find_by_idempotency_key(&org_id, &episode).await?.is_some() {
+            return Ok(None);
+        }
+    }
 
     let month_start = SpendWindowKind::Monthly.window_start_ms(now_ms_i64());
     let ledger = ah_local_db::SpendLedgerStore::new(state.db.pool());
@@ -231,9 +282,14 @@ async fn escalate(
     let Some((person, user_id)) = primary_approver(&org, pause, &used) else {
         tracing::warn!(
             session_id = %session.id,
+            pause_key = %key,
             scope = %pause.scope,
-            "nobody in the spend.approve escalation chain has room in their monthly envelope for \
-             the suggested top-up; the Smart Inbox item is the only prompt"
+            window = %pause.window,
+            unit = %pause.unit,
+            suggested_top_up = pause.suggested_top_up,
+            "nobody in the spend.approve escalation chain covers the suggested top-up (no room \
+             in their monthly envelope, or no account to page), so nobody is paged; the Smart \
+             Inbox item is the only prompt"
         );
         return Ok(None);
     };
@@ -241,32 +297,16 @@ async fn escalate(
     let Some(router) = crate::notification_routes::in_process_router(state, &org_id) else {
         tracing::info!(
             session_id = %session.id,
-            "no notification store is wired: the budget pause is in the Smart Inbox but not pushed"
+            pause_key = %key,
+            scope = %pause.scope,
+            window = %pause.window,
+            unit = %pause.unit,
+            "no notification store is wired, so nobody is paged: the budget pause is in the \
+             Smart Inbox but not pushed"
         );
         return Ok(None);
     };
-    let campaign = session_campaign(state, session).await;
-    let key = pause_key(pause, &session.id, campaign.as_deref());
-    let episode = episode_key(pause, &key);
     let recipient = NotificationRecipient::User(user_id);
-
-    // One page per pause: the coordinator handles one trip at a time, so a
-    // read of the recipient's pages before the publish is enough.
-    if let Some(store) = state.notification_routes.as_ref() {
-        let filters = ListNotificationsFilters {
-            kind: Some(NotificationKindMatcher::AnyOf(vec![
-                BUDGET_APPROVAL_NOTIFICATION_KIND,
-            ])),
-            ..ListNotificationsFilters::default()
-        };
-        let pages = store.list_notifications(&org_id, &recipient, &filters).await?;
-        if pages
-            .iter()
-            .any(|page| page.idempotency_key.as_deref() == Some(episode.as_str()))
-        {
-            return Ok(None);
-        }
-    }
 
     let urgency = if session.priority == ah_domain_types::SessionPriority::Urgent {
         Urgency::Critical
@@ -383,10 +423,6 @@ fn display_amount(unit: &str, value: u64) -> String {
 
 fn now_ms_i64() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-
-fn now_ms() -> u64 {
-    u64::try_from(now_ms_i64()).unwrap_or_default()
 }
 
 #[cfg(test)]

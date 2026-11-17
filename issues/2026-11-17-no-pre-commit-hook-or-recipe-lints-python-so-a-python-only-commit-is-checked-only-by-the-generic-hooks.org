@@ -1,0 +1,70 @@
+#+TITLE: No pre-commit hook or recipe lints Python, so a Python-only commit is checked only by the generic hooks
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ 96bc964396 (re-checked on home-pc, Linux, 2026-11-17, prek 0.3.11 in the dev shell); configuration read at =origin/agents= @ b5c6700972
+  :area: =.pre-commit-config.yaml=, =Justfile= (=lint-*= recipes), the dev shell's tool set
+  :END:
+
+* Observed
+
+  Commit =96bc964396= ("feat(voice-poc): run the latency bench against
+  Gemini Live (VMP-M8)") changes only Python and one result JSON:
+  =PoC/voice-mode/conductor/conductor.py=, =talkers.py=,
+  =tests/test_gemini.py=, =PoC/voice-mode/latency/bench.py=,
+  =check_results.py=, =guard.py=, =tests/fake_cloud_conductor.py= and
+  =results/2026-11-16-m1-mini-gemini-live.json=.
+
+  =prek run --stage pre-commit --from-ref 96bc964396^1 --to-ref 96bc964396=
+  ran only the generic hooks on it: =check-added-large-files=,
+  =check-merge-conflict=, =check-crlf=, the platform-pin and WebUI-pin
+  checks, =migrations-append-only=, =prettier= (the JSON), the SPDX header
+  hook and =clippy= ("no workspace package touched"). Every other hook was
+  skipped with "no files to check". Nothing parsed, linted, formatted or
+  type-checked the seven Python files.
+
+  The configuration has no such hook. =.pre-commit-config.yaml= defines 63
+  hooks; none runs ruff, flake8, pylint, black, mypy or pyright, and none
+  matches =\.py$= in general. The Python entries it has are each scoped to
+  one script and its own test (for example =scripts/hooks/check-crlf.py= and
+  =scripts/test_check_crlf.py=), so they guard those scripts, not Python
+  code. The =Justfile= has =lint-rust=, =lint-specs=,
+  =lint-milestone-files= and others, but no =lint-python=. The repository
+  tracks 311 Python files, 87 of them under =PoC/=.
+
+* Expected
+
+  =metacraft-dev-guidelines/policies/repo-requirements.md=:
+  - §9 "Linting Tools" names the standard tools for Python: =ruff format=
+    (formatter), =ruff check= (linter) and =mypy= (type checker,
+    recommended), as it names =cargo fmt= and =cargo clippy -D warnings= for
+    Rust.
+  - §3 asks for a =lint= recipe that calls a language-specific
+    =lint-<lang>= per language, and §4 for pre-commit hooks on every commit.
+
+  The shared code-quality rules
+  (=metacraft-dev-guidelines/policies/code-quality-guidelines.md=) apply to
+  Python as to Rust, and agent-harbor lints Rust at three scopes (=AGENTS.md=,
+  "Clippy runs at three scopes"). Python has no gate at any scope.
+
+  Proposed, for a human to decide: a hook over =\.py$= running =ruff check=
+  and =ruff format --check= (the tool from the dev shell, =language:
+  system=), a =lint-python= recipe that the CI lint job also runs, and a
+  decision on how to bring the existing 311 files to a clean baseline (fix
+  them, or a recorded per-file baseline that only shrinks).
+
+* Evidence
+
+  - The re-check's log =vmp-land-recheck/logs/3-prek-pre-commit.log= (the
+    VMP session scratchpad on m4): the hook list above.
+  - =grep -nE 'ruff|flake8|pylint|black|mypy|pyright' .pre-commit-config.yaml
+    Justfile= at =origin/agents= @ b5c6700972: no linter of Python (the only
+    matches anywhere in =.github/workflows=, =nix/= and =scripts/= are the
+    word "Copyright").
+  - =git ls-files '*.py' | wc -l=: 311; under =PoC/=: 87.
+
+* Related
+
+  - issues/2026-11-04-nothing-lints-the-platform-workspace-with-clippy-its-prek-hooks-are-not-installed.org

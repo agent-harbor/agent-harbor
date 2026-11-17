@@ -169,8 +169,11 @@ needing `spend.approve` (and `legal.approve` for a contract or lease), with a
 surface prepared up to the payment. It completes on the person's confirmation
 or an order confirmation Agent Harbor can verify, and is verified when the
 machine enrolls (row 3). The remedy runs at `prepare`; only a session the
-operator granted the payment capability completes the order itself, within
-that grant ([Remedies.md → Spend authority](Remedies.md#spend-authority)).
+operator granted the payment capability and, for a contract or lease, the
+signing capability completes the order itself, within those grants' limits
+([Remedies.md → Spend authority](Remedies.md#spend-authority),
+[Fleet-Economics.md](Fleet-Economics.md)). With the payment capability alone, a
+contract or lease waits for a person holding both categories.
 
 ## Rental policy
 
