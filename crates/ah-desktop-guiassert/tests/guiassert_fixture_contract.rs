@@ -661,15 +661,34 @@ fn e2e_ah_drives_guiassert_fixture_over_serve() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn socket daemon");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !socket.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
     let mut config = GuiAssertConfig::new(&fixture, TransportKind::Serve);
     config.socket = Some(socket.clone());
     config.state_dir = Some(socket_state.path().to_path_buf());
     let over_socket = GuiAssert::new(config);
-    let ready = over_socket.serve_ready();
+    // CAREFUL: this used to wait for `socket.exists()` and then dial exactly
+    // once, and that is the wrong event to wait for. The path appears at
+    // `bind(2)`, but connections are refused until the daemon reaches
+    // `listen(2)`, and a `connect(2)` landing in that window fails with
+    // ECONNREFUSED -- "Connection refused (os error 61)" on macOS. It is how
+    // this test failed on the aarch64-darwin leg of run 44031075022 (job
+    // 133863380621) while the identical test set passed 146/146 on the parent
+    // commit. ECONNREFUSED on an AF_UNIX path means the path is there and
+    // nobody is accepting on it -- either not listening *yet*, or listening and
+    // then gone. A single dial cannot tell those apart, and the old loop also
+    // fell through on timeout and dialled anyway, so a slow daemon reported
+    // itself identically to a dead one.
+    //
+    // Retrying the handshake is the correct wait, and it is safe to retry:
+    // `GuiAssert::connection` stores a connection only after `open` succeeds,
+    // so a refused attempt caches nothing and the next one dials afresh.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        let attempt = over_socket.serve_ready();
+        if attempt.is_ok() || std::time::Instant::now() >= deadline {
+            break attempt;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     log.step("socket ready", &ready);
     assert_eq!(ready.expect("socket ready").transport, "unix");
     assert_eq!(
