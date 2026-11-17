@@ -286,6 +286,47 @@ session's estimate stays unknown.
   and its description, and print no working directory, prompt or placeholder
   for them.
 
+### AD-AREQ7: The on-demand spawn runs the hidden `ah daemon serve`, which prints no deprecation banner
+
+✓ Met (`an_on_demand_spawn_runs_daemon_serve_and_writes_no_deprecation_banner`
+and `a_person_who_runs_daemon_serve_is_told_it_is_deprecated` in
+`crates/ah-cli/tests/daemon_on_demand_spawn.rs`).
+
+Decision of the operator, 2026-11-17, settling the two argv this spec and
+[CLI/server.md § Planned Changes](CLI/server.md#planned-changes) named for
+the spawn: CLI/server.md, the later decision, is followed. Every on-demand
+spawner of the per-user daemon — an `ah` command that finds no daemon
+(`ah session …`, `ah acp`, `ah tui`, `ah webui`, `ah health`, `ah task
+--execution server`), the recorder, the background service, the daemon port
+helper, the footprint measurement — runs the hidden
+`ah daemon serve --daemon-child`, never `ah server start
+--no-access-point-loop`. The deprecation banner of `ah daemon serve` is
+addressed to a person who runs it; a spawn writes none, to its stderr or to
+the daemon's log. The spawner marks itself with `--daemon-child`
+([CLI/server.md § Planned Changes](CLI/server.md#planned-changes) says how).
+A spawned `ah daemon serve` serves as `ah server start --no-access-point-loop`
+does with the same environment, including the persistent token-signing key of
+an API-key daemon.
+
+Not covered: the per-user startup service and a hot upgrade's successor are
+not on-demand spawns. They still start `ah server start --no-access-point-loop`
+(§ Toggling afterwards, [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)),
+until the `ah daemon start` of [CLI/server.md § Planned Changes](CLI/server.md#planned-changes)
+replaces it. The startup service's registration takes the on-demand spawn's
+executable, log file, sockets and environment, so the daemon it starts has
+the same payload identity, but keeps its own command, because
+`--at-startup` is a flag of `ah server start` alone. The per-user daemon a
+VM or devcontainer session starts also keeps `ah server start
+--no-access-point-loop --fleet-listen …`: it needs the fleet listener, which
+`ah daemon serve` does not host.
+
+- _Rationale:_ one argv for the spawn, named the same in both specs; a notice
+  nobody can act on, written into every spawned daemon's log, only hides the
+  lines that matter there.
+- _Observed:_ a daemon an `ah` command started lists as
+  `ah … daemon serve --daemon-child …`, and its `daemon.log` has no line
+  saying `ah daemon serve` is deprecated.
+
 ## Architecture
 
 ### Components
@@ -533,11 +574,14 @@ cmd.envs(std::env::vars())     // forward env so PATH / agent
 
 The new spawn path uses the same primitives. Differences:
 
-- Subcommand becomes `ah server start --no-access-point-loop --pid-file <path>
---control-sock <path> --task-manager-sock <path> --acp-sock <path>
---rest-host 127.0.0.1 --idle-timeout <secs>` (a single new
-  internal subcommand replaces both `ah acp server --daemon-child` and
-  the foreground `ah webui`).
+- Subcommand becomes the hidden `ah daemon serve --daemon-child`, with
+  `--pid-file <path> --control-sock <path> --task-manager-sock <path>
+--acp-sock <path> --rest-port <port> --idle-timeout <secs>` as a spawner
+  needs them (a single internal subcommand replaces both
+  `ah acp server --daemon-child` and the foreground `ah webui`). It is the
+  argv of every internal spawner, and `--daemon-child` keeps the deprecation
+  banner a person running `ah daemon serve` is shown out of the daemon's log
+  (AD-AREQ7, operator decision of 2026-11-17).
 - A daemon-mode log file (`ah_logging::get_standard_log_path_for_component("daemon")`)
   receives stderr.
 - The CLI waits up to `wait_secs` (default 5s) for the PID file to
@@ -623,8 +667,9 @@ that never itself waits for the child.
 
 ### Activity and idle shutdown
 
-The per-user daemon — `ah server start --no-access-point-loop`, the argv both
-the on-demand spawn and the resident registration start — shuts itself down
+The per-user daemon — `ah daemon serve --daemon-child`, the argv of the
+on-demand spawn (AD-AREQ7), and `ah server start --no-access-point-loop`, the
+one the resident registration starts — shuts itself down
 once it has been idle for `daemon.idle-timeout-secs`. That includes the
 per-user daemon the VM-session path starts with `--fleet-listen`: its fleet
 listener holds it up only while an executor is connected (below). Only the
@@ -2177,7 +2222,8 @@ Required updates (out of scope here, listed for traceability):
   reference Auto-Daemonization for the daemon lifecycle.
 - **[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_WebUI Process
   Management_** — `ah webui` becomes an alias / thin wrapper that
-  delegates to `ah server start --no-access-point-loop`; the PID-file path moves to
+  starts the per-user daemon with the on-demand spawn
+  (`ah daemon serve --daemon-child`, AD-AREQ7); the PID-file path moves to
   `server.pid` (with a deprecation period accepting `webui.pid` as
   fallback for older GUI builds).
 - **[REST-Service/API.md](REST-Service/API.md)** — add the AHR

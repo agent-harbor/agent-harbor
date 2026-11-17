@@ -43,13 +43,25 @@
 //! trip — when the argument already has the shape of a full id
 //! ([`is_full_session_id`]).
 //!
+//! **The server resolves a REST-backed argument** (`specs/Session-Handles.md`
+//! SH-AREQ7). [`expand_through_server`] sends it to the target's resolver
+//! (`GET /api/v1/sessions/resolve`, [`resolve_rest_target`]), which reads an
+//! exact id, a full or short handle and an id prefix in its own store, and
+//! uses the id it answers. That request is the command's own first request,
+//! so it carries no timeout of its own: a busy server is waited for, never
+//! mistaken for a missing session. Only a definitive "names nothing" goes on
+//! to the client-side candidates below, and only where the server cannot see
+//! them all (this machine's daemon: the report store and connected servers'
+//! sessions).
+//!
 //! **An id that resolves as given is never rewritten.** Candidate lists are
 //! incomplete — a server can `get` a session it does not list (an owner-chased
 //! or share-visible one), and a listing can fail while the report store still
-//! holds a longer id — so matching alone could turn `ses_1` into `ses_12`.
-//! [`expand_unless_resolvable`] therefore asks about the argument itself first
-//! and expands only on a definitive not-found; an unanswerable question keeps
-//! the argument. Every lookup is bounded by [`CANDIDATE_LOOKUP_TIMEOUT`].
+//! holds a longer id — so matching alone could turn `ses_1` into `ses_12`. The
+//! resolver tries the exact id first, the report store is asked about the
+//! argument itself first, and expansion runs only on a definitive not-found;
+//! an unanswerable question keeps the argument. Every candidate *listing* is
+//! bounded by [`CANDIDATE_LOOKUP_TIMEOUT`].
 //!
 //! A head spelled only in hex digits and `-` (an abbreviated UUID) is matched
 //! ASCII-case-insensitively, as git matches an abbreviated sha. The suffix and
@@ -83,6 +95,20 @@ pub enum SessionIdMatchError {
         candidates: Vec<String>,
         /// How many sessions matched in total.
         total: usize,
+    },
+    /// The server's resolver answered that the reference names several
+    /// sessions (`409`, SH-AREQ7): each candidate's id and handle.
+    #[error(
+        "session reference `{reference}` is ambiguous: it names {} sessions:\n{}\n\
+         Use a full handle <qualifier>:<name> or the session id",
+        .candidates.len(),
+        render_candidates(.candidates, &.candidates.len())
+    )]
+    AmbiguousReference {
+        /// The argument as given.
+        reference: String,
+        /// Each candidate as `<id>  <handle>`, as the server listed them.
+        candidates: Vec<String>,
     },
     /// The prefix is too short to be accepted, by policy.
     #[error(
@@ -249,16 +275,19 @@ pub fn stored_report_ids(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// How long a candidate lookup (the probe of the argument itself, or the
-/// session listing) may take before it is abandoned.
+/// How long a candidate *listing* (every session of this machine's daemon,
+/// for a prefix the server's resolver could not name) may take before it is
+/// abandoned.
 ///
-/// Resolution runs *before* the command's own request, so an unreachable or
-/// slow server must not stall the command longer than the command itself
-/// would have been stalled: past this, the argument is used as given and the
-/// command meets the server on its ordinary path.
+/// The listing is an extra request the command would not otherwise make, so
+/// a slow daemon must not stall the command for it: past this, the argument
+/// is used as given and the command meets the daemon on its ordinary path.
+/// The server's resolver is not bounded by it ([`resolve_rest_target`]): that
+/// answer is the command's own path.
 pub const CANDIDATE_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Whether the argument, exactly as given, names a session.
+/// Whether the argument, exactly as given, names a stored report
+/// ([`probe_report_store`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginalLookup {
     /// It does: it is never rewritten, even if it also prefixes longer ids.
@@ -271,30 +300,65 @@ pub enum OriginalLookup {
     Unknown,
 }
 
-/// The resolution policy, independent of where candidates come from.
+/// What a REST target's resolver answered for an argument
+/// ([`resolve_rest_target`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerResolution {
+    /// The one session it names: its id.
+    Resolved(String),
+    /// Several sessions: each candidate's id and, when it has one, handle.
+    Ambiguous(Vec<(String, Option<String>)>),
+    /// No session the caller may address (`404`).
+    NotFound,
+    /// The resolver could not be asked (no answer, an error status): the
+    /// argument is kept and the command meets the server on its own path.
+    Unknown,
+}
+
+/// The resolution policy, independent of where answers come from.
 ///
 /// An argument that is a full id is returned without running either future.
-/// Otherwise `probe` asks whether the argument names a session as given; only
-/// a definitive [`OriginalLookup::NotFound`] goes on to `candidates` and
-/// [`match_session_id`]. This is what keeps an id the server can resolve — but
-/// does not list, or that the listing missed — from being rewritten into a
-/// longer id that merely starts with it.
-pub async fn expand_unless_resolvable<P, L>(
+/// Otherwise `resolution` is the server's reading of it: a session it names
+/// is used by its id, an ambiguous one fails listing the candidates, and an
+/// unanswerable one is kept. Only a definitive [`ServerResolution::NotFound`]
+/// goes on to `candidates` and [`match_session_id`], for the sessions the
+/// server cannot see.
+pub async fn expand_through_server<R, L>(
     arg: &str,
-    probe: P,
+    resolution: R,
     candidates: L,
 ) -> Result<String, SessionIdMatchError>
 where
-    P: std::future::Future<Output = OriginalLookup>,
+    R: std::future::Future<Output = ServerResolution>,
     L: std::future::Future<Output = CandidateListing>,
 {
     if is_full_session_id(arg.trim()) {
         return Ok(arg.to_string());
     }
-    if probe.await != OriginalLookup::NotFound {
-        return Ok(arg.to_string());
+    match resolution.await {
+        ServerResolution::Resolved(id) => {
+            if id != arg {
+                tracing::debug!("the server resolved session reference `{arg}` to `{id}`");
+            }
+            Ok(id)
+        }
+        ServerResolution::Ambiguous(candidates) => {
+            let mut rendered: Vec<String> = candidates
+                .into_iter()
+                .map(|(id, handle)| match handle {
+                    Some(handle) => format!("{id}  {handle}"),
+                    None => id,
+                })
+                .collect();
+            rendered.sort();
+            Err(SessionIdMatchError::AmbiguousReference {
+                reference: arg.to_string(),
+                candidates: rendered,
+            })
+        }
+        ServerResolution::Unknown => Ok(arg.to_string()),
+        ServerResolution::NotFound => resolve_against(arg, &candidates.await),
     }
-    resolve_against(arg, &candidates.await)
 }
 
 /// The ids a prefix is matched against, together with whether the listing
@@ -394,29 +458,30 @@ pub fn probe_report_store(dir: &Path, id: &str) -> OriginalLookup {
     }
 }
 
-/// Whether `target` resolves `id` as given (`GET /api/v1/sessions/{id}`),
-/// bounded by [`CANDIDATE_LOOKUP_TIMEOUT`]. Only an HTTP 404 is
-/// [`OriginalLookup::NotFound`].
-pub async fn probe_rest_target(target: &RestTarget, id: &str) -> OriginalLookup {
-    match tokio::time::timeout(
-        CANDIDATE_LOOKUP_TIMEOUT,
-        target.rest_client().get_session(id),
-    )
-    .await
-    {
-        Ok(Ok(_)) => OriginalLookup::Resolves,
-        Ok(Err(ah_rest_client::RestClientError::ServerError { status, .. }))
-            if status == reqwest::StatusCode::NOT_FOUND =>
-        {
-            OriginalLookup::NotFound
+/// The session `target`'s resolver names for `reference`
+/// (`GET /api/v1/sessions/resolve`, SH-AREQ7).
+///
+/// Not bounded by a timeout of its own: the answer is the command's first
+/// request, and a server slower than a short bound is still a server that
+/// holds the session. A transport failure or an error status is
+/// [`ServerResolution::Unknown`], so the command reports the server's
+/// condition on its own path rather than a missing session.
+pub async fn resolve_rest_target(target: &RestTarget, reference: &str) -> ServerResolution {
+    use ah_rest_client::SessionResolution;
+    match target.rest_client().resolve_session_reference(reference).await {
+        Ok(SessionResolution::Found(resolved)) => {
+            ServerResolution::Resolved(resolved.view.session.id.clone())
         }
-        Ok(Err(error)) => {
-            tracing::debug!("could not ask whether session `{id}` exists: {error}");
-            OriginalLookup::Unknown
-        }
-        Err(_) => {
-            tracing::debug!("asking whether session `{id}` exists timed out");
-            OriginalLookup::Unknown
+        Ok(SessionResolution::Ambiguous(candidates)) => ServerResolution::Ambiguous(
+            candidates
+                .into_iter()
+                .map(|candidate| (candidate.id, candidate.handle.map(|handle| handle.display)))
+                .collect(),
+        ),
+        Ok(SessionResolution::NotFound) => ServerResolution::NotFound,
+        Err(error) => {
+            tracing::debug!("could not ask the server to resolve session `{reference}`: {error}");
+            ServerResolution::Unknown
         }
     }
 }
@@ -656,45 +721,66 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn an_id_that_resolves_as_given_is_never_rewritten() {
-        // `ses_1` names a session the server can `get` but does not list (or
-        // the listing failed and a longer stored id remains): kept, and the
-        // candidates are not even fetched.
-        let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::Resolves }, never())
+    async fn the_servers_answer_decides_and_only_its_not_found_expands() {
+        // The server names the session (an exact id, a handle, a prefix): its
+        // id is used, and the candidates are not even fetched.
+        let resolved = expand_through_server(
+            "host-a:term@mgr",
+            async { ServerResolution::Resolved("s-a-term".to_string()) },
+            never(),
+        )
+        .await
+        .expect("resolved");
+        assert_eq!(resolved, "s-a-term");
+        // `ses_1` is a session the server can `get` but does not list: kept.
+        let kept = expand_through_server(
+            "ses_1",
+            async { ServerResolution::Resolved("ses_1".to_string()) },
+            never(),
+        )
+        .await
+        .expect("kept");
+        assert_eq!(kept, "ses_1");
+        // An unanswerable resolver keeps it too: the command meets the server
+        // on its own path, and nothing is listed.
+        let kept = expand_through_server("ses_1", async { ServerResolution::Unknown }, never())
             .await
             .expect("kept");
         assert_eq!(kept, "ses_1");
-        // An unanswerable probe keeps it too: the command meets the server on
-        // its own path, as before prefixes existed.
-        let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::Unknown }, never())
-            .await
-            .expect("kept");
-        assert_eq!(kept, "ses_1");
-        // Only a definitive not-found expands.
+        // Only a definitive not-found consults the client-side candidates.
         let expanded =
-            expand_unless_resolvable("ses_1", async { OriginalLookup::NotFound }, async {
+            expand_through_server("ses_1", async { ServerResolution::NotFound }, async {
                 CandidateListing::answered(vec!["ses_12".to_string()])
             })
             .await
             .expect("expanded");
         assert_eq!(expanded, "ses_12");
         // A listing that names nothing leaves the argument as given.
-        let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::NotFound }, async {
+        let kept = expand_through_server("ses_1", async { ServerResolution::NotFound }, async {
             CandidateListing::answered(vec![])
         })
         .await
         .expect("kept");
         assert_eq!(kept, "ses_1");
-        // So does one that did not answer: the command still meets the server
-        // on its own path (the warning that says why is tested below).
-        let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::NotFound }, async {
-            CandidateListing::failed(ListingFailure::TimedOut)
-        })
+        // An ambiguous reference fails, naming every candidate with its handle.
+        let error = expand_through_server(
+            "@term@mgr",
+            async {
+                ServerResolution::Ambiguous(vec![
+                    ("s-b-term".to_string(), Some("host-b:term@mgr".to_string())),
+                    ("s-a-term".to_string(), Some("host-a:term@mgr".to_string())),
+                ])
+            },
+            never(),
+        )
         .await
-        .expect("kept");
-        assert_eq!(kept, "ses_1");
+        .expect_err("ambiguous");
+        let message = error.to_string();
+        assert!(message.contains("`@term@mgr` is ambiguous"), "{message}");
+        assert!(message.contains("s-a-term  host-a:term@mgr"), "{message}");
+        assert!(message.contains("s-b-term  host-b:term@mgr"), "{message}");
         // A full id runs neither lookup.
-        let kept = expand_unless_resolvable(PARENT, never(), never()).await.expect("full");
+        let kept = expand_through_server(PARENT, never(), never()).await.expect("full");
         assert_eq!(kept, PARENT);
     }
 
