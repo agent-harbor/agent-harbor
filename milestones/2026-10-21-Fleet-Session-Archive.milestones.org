@@ -6820,8 +6820,8 @@ Tests (gpu-server-002, the recipes' ephemeral PostgreSQL,
   package was left out to keep the build small under the disk limit).
 ** FSA12: Tenant-scoped personal chat history
 :PROPERTIES:
-:status: planned
-:depends_on: FSA5
+:status: in_progress
+:depends_on: FSA5 SDS3
 :complexity: large
 :END:
 
@@ -6830,8 +6830,31 @@ of the same model (tenant zero), so data migrates cleanly from the commercial
 platform to a local deployment and back, and the commercial platform can be
 licensed on-premise.
 
+*Operator decisions (2026-11-17, Zahary Karadjov)*, answering the spec
+phase's questions:
+- *PostgreSQL content store:* PostgreSQL's own full-text search
+  (=tsvector=/=tsquery= with GIN indexes) is the counterpart of SDS3's FTS5;
+  plaintext search on the server is acceptable, the stronger privacy need
+  being the local deployments'.
+- *Authoritative requirement: one PostgreSQL database per tenant*, not
+  shared tables with RLS, so that moving a tenant to an on-premise
+  PostgreSQL stays simple and a tenant's database can be encrypted with keys
+  the team cannot read (an AgentHarborOS confidential VM,
+  Sensitive-Store-Key-Custody.md). Recorded in Hosted-Tenant-Isolation.md
+  "Planned: one PostgreSQL database per tenant", with every conflict with
+  the shared-table design. An earlier statement exists only for
+  confidential organizations: the platform repo's
+  =specs/Confidential-Per-Org-Databases.decisions.md= (2026-10-09, Draft;
+  milestones CPO.M0–M9), first written here as Credential-Automation M25
+  (=e72f3290f23d=) and moved out (=7782da47769d=).
+- *Interim scope:* FSA12 builds the SDS3-independent parts now; the content
+  routes keep their =501= on multi-tenant servers; SDS3 added to
+  =depends_on=.
+- *Visibility per member:* each member sees only their own chats; coding
+  sessions follow the session search's team filter.
+
 *** Deliverables
-- [ ] Spec first (Encrypted-Chat-History-Database.md §7.1,
+- [-] Spec first (Encrypted-Chat-History-Database.md §7.1,
   Fleet-Session-Archive.md §4 "Tenancy and dialect",
   Hosted-Tenant-Isolation.md, Proposed-Database-Schema.md): the personal
   chat-history store is tenant-scoped. Every query names =org_id= and runs
@@ -6839,20 +6862,97 @@ licensed on-premise.
   cursors, sync state, FTS snapshots, history model) get PostgreSQL versions
   with the forced RLS floor and a Hosted-Tenant-Isolation class entry; the
   history keys are per tenant (the daemon's master key is tenant zero's).
-- [ ] Spec draft, for operator approval: moving a tenant's data between an
+  Drafted 2026-11-16, revised 2026-11-17 for the operator's decisions, reviewed by an
+  agent 2026-11-17 (Implementation Details); the keys amendment awaits
+  the operator's confirmation.
+- [-] Spec draft, for operator approval: moving a tenant's data between an
   OSS deployment and the commercial platform (hosted or on-premise), in
-  both directions.
-- [ ] Code: =/api/v1/chat-history/*= and =/api/v1/history/*= served on a
-  multi-tenant server, scoped to the caller's tenant; the =501= of
+  both directions. Drafted 2026-11-16 as
+  [[file:../specs/Tenant-Data-Moves.md][specs/Tenant-Data-Moves.md]] (Draft — awaiting operator approval); revised
+  2026-11-17 with the database lift between commercial deployments.
+- [ ] Code, SDS3-independent (now): the sync-state tables in both dialects
+  with =org_id= and =owner_user_id=, their hosted posture, the store's
+  tenant and member scoping, and =open_store_for_tenant= on a single-user
+  server; the content routes still =501= on a multi-tenant server.
+- [ ] Code, after SDS3: the PostgreSQL =conversations= relation with
+  full-text search, replacing =chat_sessions= and =chat_blind_index= there;
+  =/api/v1/chat-history/*= and =/api/v1/history/*= served on a multi-tenant
+  server, scoped to the caller's tenant, team and own chats; the =501= of
   =open_store_for_state= removed.
-- [ ] Tests: two tenants on PostgreSQL never see each other's chat history
-  through any route of either tree (replacing the =501= proof in
-  =search_is_scoped_to_the_callers_tenant=); single-user behaviour unchanged.
+- [ ] Tests: two tenants, and two members of one tenant, on PostgreSQL never
+  see each other's chat history or sync state through any route of either
+  tree (replacing the =501= proof in =search_is_scoped_to_the_callers_tenant=
+  once the content routes are served); single-user behaviour unchanged.
 
 *** Verification
-- test_name: cargo nextest run -p ah-rest-server --test session_search_server
-  description: Every chat-history and history route tenant-scoped on PostgreSQL; nothing answers 501
+- test_name: cargo nextest run -p ah-rest-server --test chat_history_sync_state_tenant_pg
+  description: SDS3-independent. Through the real request login, two tenants and two members of one tenant each read and write only their own sync-state rows; a write naming another tenant or member is refused by the floor or the owner policy; each new relation passes the boot posture check
   status: pending
+- test_name: cargo nextest run -p ah-cli --test session_search_server
+  description: After SDS3. On a multi-tenant server every chat-history and history read route answers each caller with its tenant's coding sessions (team-scoped) and its own chats only; nothing answers 501 (=search_is_scoped_to_the_callers_tenant=, whose 501 block this replaces; the entry this replaces named =ah-rest-server --test session_search_server=, which does not exist; the suite is =ah-cli='s)
+  status: pending
+- test_name: cargo nextest run -p ah-rest-server --test chat_history_tenant_scope_pg
+  description: After SDS3. Two tenants and two members on PostgreSQL through the real request login; every route of both trees returns only the caller's rows, another tenant's id answers as a missing one, and the tsquery search finds what FTS5 finds for the same corpus
+  status: pending
+
+*** Implementation Details
+*Spec phase, 2026-11-16 and 2026-11-17, gpu-server-002 (worktree
+=session-archive-fsa12=, branch =fsa12-spec=; reviewed by an agent and
+landed on =agents= 2026-11-17).*
+Designed against SDS3's store (=history.sqlite=, =Fts5HistoryStore=), not the
+blind index SDS3 removes (operator decision 2026-11-12). Amendments:
+- Encrypted-Chat-History-Database.md: §7.1 points to Planned Changes
+  "Tenant-scoped history (FSA12)": the model (a history per tenant, a chat
+  per member; tenant zero and its one member are the single-user case); the
+  visibility rule (=owner_user_id= on every row, =''= for the tenant's coding
+  sessions and for a single-user deployment's one user; on PostgreSQL the
+  forced floor plus a RESTRICTIVE owner policy and a CHECK that keeps a
+  member's row from becoming tenant-wide); the routes (single-user as today;
+  multi-tenant =501= until the content store); the PostgreSQL content store
+  (=conversations= with a weighted =tsvector=, GIN, =pg_trgm= for substrings,
+  =ts_rank_cd= with recency, a =tsquery= target for =history::query= proven
+  equivalent to FTS5); the sync-state tables' PostgreSQL versions (=org_id=
+  and =owner_user_id= lead every key; SQLite gains defaulted columns and
+  keeps its keys); =org_id= constant, not implicit, inside a tenant's own
+  database, and why; keys (tenant zero's is the daemon's master key; a
+  commercial tenant's is its database's encryption key, which needs the
+  database per tenant). The 2026-11-16 =tenant_history_keys= relation is
+  withdrawn: sealing rows per tenant in a shared database protects nothing
+  beside plaintext =tsvector= columns. This amendment needs the operator's
+  confirmation.
+- Fleet-Session-Archive.md §4 "Tenancy and dialect": the =501= bullet names
+  its FSA12 replacement; §8 records the PostgreSQL index decision.
+- Hosted-Tenant-Isolation.md: "Planned: tenant-scoped history (FSA12)" (the
+  seven sync-state relations, class R with the owner policy; the content and
+  move relations later); "Planned: one PostgreSQL database per tenant" (the
+  requirement, the earlier statement, the two planes, 17 conflicts); the
+  Summary and Open decisions point to it.
+- Proposed-Database-Schema.md: item 13, revised.
+- Tenant-Data-Moves.md (draft): item moves between OSS and commercial; the
+  database lift between commercial deployments; per-member identity mapping
+  (a commercial → OSS move carries exactly the exporting member's chats).
+
+Not settled by SDS3: how it derives =history.sqlite='s SQLCipher key (FSA12
+needs it derived from tenant zero's key). Not settled here: the key
+management of tenant databases, how today's shared tenants become
+tenant databases (Hosted-Tenant-Isolation.md Open decisions), and the owner
+of a single-user server's chats on PostgreSQL, where the CHECK refuses =''=
+(Encrypted-Chat-History-Database.md, "Visibility").
+
+Code plan (not started), SDS3-independent part:
+- fits today's shared hosted database: forward migrations in both dialects
+  for the seven sync-state tables (=org_id=, =owner_user_id=; PostgreSQL
+  CHECK and keys; SQLite defaulted columns); =ah-migrate= convergence (the
+  floor, the owner policy, =REQUEST_SIGNED_TENANT_TABLES=), the boot checks
+  and the guardrail classification; the signed org-and-member transaction
+  for these relations;
+- independent of the database layout: the store's queries naming the tenant
+  and the owner (=chat_history/sync.rs=, =profile_throttle.rs=, =status.rs=),
+  the SQLite refusal of another tenant or member, =open_store_for_tenant=
+  with the request's tenant and member on a single-user server, and the
+  tenant passed to =index_recorded_sessions= instead of tenant zero;
+- waits for the database per tenant: per-tenant key handling, pool
+  selection by tenant, and the lift.
 
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:

@@ -78,6 +78,7 @@ pub mod load;
 pub mod merge;
 pub mod model;
 pub mod pacing;
+pub mod plan_cost;
 pub mod probe;
 pub mod schedule;
 pub mod screens;

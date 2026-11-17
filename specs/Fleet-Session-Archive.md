@@ -1131,6 +1131,28 @@ stores, searches and excerpts entries).
     routes `501`; its sessions are searched per tenant through
     `GET /api/v1/search/sessions`. So no chat-history query of a multi-tenant
     server can reach another tenant's sessions.
+  - ☐ FSA12 (operator direction, 2026-11-06; decisions of 2026-11-17)
+    replaces that `501` with tenant-scoped routes. The OSS server becomes
+    the single-tenant case of one model, whose one tenant is tenant zero.
+    Under FSA12:
+    - every chat-history and history query names the request's tenant and
+      runs in its signed tenant transaction;
+    - each member sees only their own chats, and coding sessions follow
+      this index's team filter;
+    - the daemon-only sync-state tables gain PostgreSQL versions;
+    - each commercial tenant will have its own PostgreSQL database
+      ([Hosted-Tenant-Isolation.md § One PostgreSQL database per tenant](Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant));
+    - on PostgreSQL, after SDS3, this index and the tenants' history move
+      out of `chat_sessions` and `chat_blind_index` into one
+      `conversations` relation searched with PostgreSQL full-text search,
+      the counterpart of SDS3's FTS5.
+
+    Until then a multi-tenant server keeps answering the history routes
+    `501`. The design is in
+    [Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12),
+    and moving a tenant's data between deployments in
+    [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (draft).
+
 - **`GET /api/v1/search/sessions?q=&limit=&agent=&stream=`:** the server side
   of Federated-Session-Search.md §3.3, item 1, returning its §5 hit schema
   (`SessionSearchResponse`: `query`, `hits`, `total_hits`, `truncated`,
@@ -2038,6 +2060,16 @@ names what does not exist yet and the milestone that builds it.
   is projected into it; the projection moves its high-water mark as it
   would an imported recording's. Whether that drops frames its daemon then
   uploads is not established (`issues/2026-11-07-a-live-sub-session-projected-into-a-direct-parent-may-move-its-uploads-high-water-mark.org`).
+- **The session index on PostgreSQL after SDS3 (FSA12), decided
+  2026-11-17.** SDS3 replaces the blind index with FTS5 inside a SQLCipher
+  `history.sqlite`, and PostgreSQL has neither. The operator chose
+  PostgreSQL's own full-text search (`tsvector` and `tsquery` with GIN
+  indexes) as the counterpart, accepting plaintext search on the server.
+  The design is in
+  [Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12),
+  "The PostgreSQL content store". It is built after SDS3, and the
+  multi-tenant index stays in `chat_sessions` and `chat_blind_index` until
+  then.
 
 The questions FSA0 raised were decided on 2026-10-21 (FSA0 review):
 
