@@ -1,0 +1,103 @@
+#+TITLE: =ah session show <handle>= hangs on a loaded hub: the CLI resolves a handle as an id prefix under a 3 s probe and then fetches the whole session table, and a failed path resolution on the server answers 404
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: the fleet hub on macbook-2012 (agent-harbor 5176e8f358, "pin 22", 4,106 sessions), with the pin-22 CLI on macbook-2012 (=/nix/store/sv2vzggm…-agent-harbor-fleet-server/bin/ah=, =--server macbook-2012=); reported by the =agent-upgrades= manager
+  :area: crates/ah-cli/src/session_id_resolve.rs, crates/ah-cli/src/session_cmd.rs (=resolve_rest_slot=, the =Show= arm, =fetch_all_sessions=), crates/ah-rest-server/src/session_handles.rs (=resolve_session_path_reference=)
+  :spec: specs/Session-Handles.md SH-AREQ7; specs/CLI/session.md § Session id prefixes, § ah session children / ah session tree; specs/REST-Service/API.md § Get Session
+  :related: [[file:2026-10-29-ah-session-show-fetches-the-whole-session-table-to-count-one-sessions-children.org]] (the child count's full-table fetch, recorded before handles existed); [[file:2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.org]] (the parent filter); [[file:2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org]]
+  :END:
+
+* Observed
+
+  Reported: =ah session show <host>:<name>@<manager> --server macbook-2012=
+  (and the bare =<name>@<manager>=) printed
+
+  #+begin_example
+  warning: could not resolve session prefix `…` within 3s (the session store is busy); pass the full id or retry
+  #+end_example
+
+  and then a 404, although =ah session list= shows that exact
+  =handle.display=. With a 300 s budget the same command printed nothing.
+
+  The server resolves handles. =GET /api/v1/sessions/resolve?ref=…= answers
+  200 for the full handle, the bare =name@manager= and =@name@manager=
+  (1.4 to 3.2 s), and =GET /api/v1/sessions/<handle>= answers 200 in 2.6 to
+  3.9 s. The CLI does not ask it:
+
+  1. *The probe.* =resolve_rest_slot= treats every argument that is not a
+     UUID as an id prefix: it asks =GET /api/v1/sessions/{arg}= bounded by
+     =CANDIDATE_LOOKUP_TIMEOUT= (3 s), and only on a 404 lists every session
+     (=perPage=0=, also bounded by 3 s) to match the prefix. On this hub a
+     plain detail read takes 2.6 to 3.9 s and =GET /api/v1/sessions?perPage=1=
+     1.9 to 5.2 s, so the probe is abandoned about half the time.
+
+     Reproduced 2026-11-17 05:19 EET with the pin-22 CLI on macbook-2012
+     (=--log-level debug=): for =xps-nixos:promote-isonim@promotions= the
+     probe logged =asking whether session … exists timed out= after 3.8 s; the
+     argument was then kept as given.
+
+  2. *The child count.* The =Show= arm then calls =get_session_view= and
+     =fetch_all_sessions= — =GET /api/v1/sessions?perPage=0=, the full list
+     with full recording reconciliation — only to count the session's direct
+     children (the related 2026-10-29 issue). On this hub that request does
+     not finish in 200 s. Reproduced: both
+     =xps-nixos:promote-isonim@promotions= and =promote-isonim@promotions=
+     ran past a 120 s =timeout= with no output. The count is also computed
+     against the argument as typed (=resolve_session_children(&sessions,
+     &args.session_id, …)=), so for a handle it could never have matched the
+     session's id and would have read =unknown=.
+
+  3. *The 404.* The warning above is printed only when the probe answered
+     404 and the listing then timed out; the command's own
+     =GET /api/v1/sessions/{arg}= then answered 404 as well. A 404 for a
+     reference the hub resolves comes from the path resolver:
+     =resolve_session_path_reference= reads the reference with
+     =resolve_reference=, and when that read *fails* it only logs
+     =a session path reference could not be resolved= and passes the
+     request on unchanged, so the route looks the handle up as an id and
+     answers =404 Session not found=. A store that cannot answer is reported
+     as a session that does not exist. This hub's database is contended
+     (its pool waits reached 6 s and timed out in the related 2026-11-07
+     issue; =resolve= alone takes 1.4 to 3.2 s now). The hub restarted at
+     04:46 EET and its log is not readable without root, so the failing read
+     behind the reported 404 is not in evidence; it did not recur in the
+     reproduction above, which timed out instead.
+
+* Expected
+
+  - [[file:../specs/Session-Handles.md][Session-Handles.md]] SH-AREQ7: every
+    =SESSION_ID= argument accepts a full handle, a short handle or a bare name
+    holding =@=, "The hub resolves the reference, through
+    =GET /api/v1/sessions/resolve?ref=<reference>=", and an ambiguous one
+    makes "the CLI print[] that list and exit[] with an error". The CLI's
+    client-side prefix matching predates this and cannot resolve a handle at
+    all.
+  - [[file:../specs/CLI/session.md][CLI/session.md]] § Session id prefixes
+    bounds "every candidate lookup … by a short timeout, so an unreachable
+    server cannot stall a command before its normal path". A timeout shorter
+    than the server's ordinary answer makes the lookup fail on a reachable
+    server; the resolver's answer *is* the command's normal path.
+  - § ah session children / ah session tree: =show= reports the direct
+    children's count; the related 2026-10-29 issue records that it must not
+    cost the whole table.
+  - [[file:../specs/REST-Service/API.md][API.md]] § Get Session: "One [a
+    reference] naming nothing reaches the route as sent and meets its ordinary
+    =404=." A reference whose resolution failed has not been shown to name
+    nothing.
+
+* Suggested direction
+
+  1. CLI: resolve a reference that is not a full id through
+     =GET /api/v1/sessions/resolve=, with no bound of its own beyond the
+     command's request; use the session id it returns for every later
+     request; print the candidates of a =409= and fail. Keep the client-side
+     listing only where the server cannot see every candidate (this machine's
+     daemon: the report store, and connected servers' sessions).
+  2. CLI =show=: count the children with a parent-filtered, bounded list
+     request (=GET /api/v1/sessions?parentSessionId=<id>=) on the resolved id,
+     and read =unknown= when the server does not apply the filter.
+  3. Server: a failed path resolution answers the store's error, not the
+     route's 404. Amend API.md § Get Session.

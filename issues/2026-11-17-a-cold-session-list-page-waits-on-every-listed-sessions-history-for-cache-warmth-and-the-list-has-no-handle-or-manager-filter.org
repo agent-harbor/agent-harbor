@@ -1,0 +1,94 @@
+#+TITLE: A session-list page the server has not served before waits on every listed session's whole history for its cache-warmth estimate, and the list cannot be filtered by handle or manager
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: the fleet hub on macbook-2012 (=ah-fleet-hub.service=, agent-harbor 5176e8f358, "pin 22", restarted 2026-11-17 04:46 EET), 4,046 to 4,106 sessions; reported by the =agent-upgrades= manager
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=list_sessions=), crates/ah-rest-server/src/cache_warmth.rs (=CacheWarmthTracker::attach=), crates/ah-rest-api-contract/src/types.rs (=FilterQuery=), crates/ah-local-db/src/models.rs (=list_filtered_prefix=), crates/ah-cli/src/session_cmd.rs (=ah session list=)
+  :spec: specs/Inbox-Prioritization.md § Where it lives; specs/REST-Service/API.md § List Sessions; specs/CLI/session.md § ah session list; specs/Session-Handles.md D4
+  :related: [[file:2026-11-07-a-hub-answers-a-launch-500-on-a-pool-timeout-and-the-launch-fails-without-a-retry.org]] (the same hub's database contention, which sets the floor under every request below)
+  :END:
+
+* Observed
+
+  =ah session list --server macbook-2012 --json --page 11= took over 90 s; pages
+  1 to 10 were quick. Timed over REST (=GET /api/v1/sessions?page=N=, 50 per
+  page), from nixos-ci-bare-003:
+
+  | request                          | first time | again  |
+  |----------------------------------+------------+--------|
+  | page 30 (manager, earlier)       | 19.9 s     | 5.2 s  |
+  | page 31 (manager, earlier)       | 26.3 s     |        |
+  | page 24 (2026-11-17 05:2x)       | 14.3 s     | 7.3 s  |
+  | page 45                          | 18.3 s     | 6.5 s  |
+  | page 2                           | 3.4 s      | 2.4 s  |
+  | =perPage=0= (the whole list)     | > 200 s    |        |
+
+  A page costs 7 to 20 s more the first time it is served than the second. The
+  only per-session state a list request builds up in the server's memory is
+  the cache-warmth tracker's: =list_sessions= ends with
+
+  #+begin_example
+  state.cache_warmth.attach(&mut filtered_sessions, |session_id| {
+      async move { load_session_events_with_ahr(state, &session_id).await.events }
+  }).await;
+  #+end_example
+
+  and =CacheWarmthTracker::attach= awaits =session_warmth= for each listed
+  session in turn. A session the tracker has not hydrated is hydrated there and
+  then, from its whole history: every event the store holds for it and its
+  decoded AHR recording. A hub that restarted holds none, and an idle session
+  is never hydrated by a live event, so every older page pays 50 sequential
+  history loads. The recording summaries the same list reads are rows of the
+  database (=RecordingSummaries::listable=) and keep no state between
+  requests.
+
+  Even a warm page grows with its number: the store reads the whole prefix up
+  to the page's end (=list_session_prefix_for_team= with
+  =limit = page × perPage=; 2,250 rows for page 45) with its task rows and
+  handles, and the handler pages it in memory. On this hub that cost is
+  hidden by its request floor: =GET /api/v1/sessions?perPage=1= takes 1.9 to
+  5.2 s and =GET /api/v1/sessions/resolve= of one handle 2.5 s (the
+  contention of the related issue), so the measured difference between page 2
+  and page 45 warm (about 3 s) is within that noise.
+
+  There is also no way to ask for fewer sessions by who they are. The fleet
+  names each session =<host>:<window>@<manager>= (Session-Handles.md D4: "the
+  =@<manager>= stays in the name"), and a manager wanting its own sessions, or
+  one session by handle, has to page through all of them.
+
+* Expected
+
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] § Where it
+  lives: the server "publishes [the estimate] as =cacheWarmth= on session list
+  and detail responses", and "a session the tracker has not seen is rebuilt
+  from its history … on its first event or read". It says nothing of what a
+  list read costs, but [[file:../specs/REST-Service/API.md][API.md]] § List
+  Sessions states the principle for the list's other derived field, =cost=:
+  "the server reads it from a per-session ledger … so a page of items costs no
+  re-reading of a session's history." A page should cost what its rows cost,
+  not the sum of its sessions' histories.
+
+  No spec defines a handle or manager filter on =GET /api/v1/sessions= or
+  =ah session list=; that is new surface and needs a spec amendment.
+
+* Suggested direction
+
+  1. The list attaches the estimates the tracker already holds and does not
+     wait for the others: a session it has not hydrated is listed without
+     =cacheWarmth= and hydrated in the background (bounded, so a page of cold
+     sessions does not become 50 concurrent history loads); a later read shows
+     it, and the session's =cache_warmth= SSE frame announces it. The detail
+     read keeps hydrating synchronously. Amend Inbox-Prioritization.md § Where
+     it lives.
+  2. Filters =handle= (a full handle, or a name matched in every scope) and
+     =manager= (the =@<manager>= suffix of the handle's name) on
+     =GET /api/v1/sessions=, evaluated in SQL, and =ah session list --handle=
+     / =--manager=. Amend API.md § List Sessions and CLI/session.md.
+  3. Not done here: paging in SQL rather than over a prefix. The handler
+     merges sessions the store holds only in memory, recording-only sessions
+     and connected servers' sessions into the store's rows before it sorts and
+     pages, and it sorts parsed timestamps where SQL sorts their text, so an
+     =OFFSET= is sound only once both orders are proven the same. Kept open
+     here as the remaining part.
