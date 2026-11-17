@@ -172,6 +172,7 @@ impl FreshSpawnHost {
         prompt: String,
         role: &str,
         settings: serde_json::Map<String, serde_json::Value>,
+        parent: Option<&str>,
     ) -> serde_json::Value {
         let mut agent = serde_json::json!({
             "agent": { "software": self.choice.agent },
@@ -180,7 +181,7 @@ impl FreshSpawnHost {
         if !settings.is_empty() {
             agent["settings"] = serde_json::Value::Object(settings);
         }
-        serde_json::json!({
+        let mut request = serde_json::json!({
             "prompt": prompt,
             "repo": { "mode": "none" },
             "runtime": { "type": "local" },
@@ -189,7 +190,13 @@ impl FreshSpawnHost {
             "labels": { MANAGER_ROLE_LABEL: role },
             "workspace_path": self.workdir,
             "working_copy_mode": "in_place",
-        })
+        });
+        // A sub-agent session of `parent`: the task handler records the
+        // parentage and registers the event fan-out (`parentSessionId`).
+        if let Some(parent) = parent {
+            request["parentSessionId"] = parent.into();
+        }
+        request
     }
 
     /// Launch one Manager session as an ordinary task, under the launch
@@ -198,12 +205,13 @@ impl FreshSpawnHost {
     /// its agent entry. Returns its session id. The directory is checked
     /// again first: a repository made since the start (the Manager's own
     /// agent may run `git init` here) would change the prefix from this
-    /// launch on.
+    /// launch on. With `parent`, the session is a sub-agent session of it.
     pub(crate) async fn launch(
         &self,
         prompt: String,
         role: &str,
         settings: serde_json::Map<String, serde_json::Value>,
+        parent: Option<&str>,
     ) -> anyhow::Result<String> {
         refuse_inside_repository(Path::new(&self.workdir))?;
         let tenant = Self::tenant()?;
@@ -215,7 +223,7 @@ impl FreshSpawnHost {
             role: Some("owner".to_string()),
         };
         let team = TeamContext::new(tenant.clone(), None);
-        let body = serde_json::to_vec(&self.request(prompt, role, settings))?;
+        let body = serde_json::to_vec(&self.request(prompt, role, settings, parent))?;
         let origin = TaskLaunchOrigin {
             caller: LaunchCaller {
                 kind: LaunchCallerKind::Manager,
@@ -293,7 +301,13 @@ impl FreshSpawnHost {
 #[async_trait]
 impl ManagerSessionHost for FreshSpawnHost {
     async fn spawn(&self, spawn: &ManagerSpawn) -> anyhow::Result<String> {
-        self.launch(spawn.prompt(), EVALUATION_ROLE, serde_json::Map::new()).await
+        self.launch(
+            spawn.prompt(),
+            EVALUATION_ROLE,
+            serde_json::Map::new(),
+            None,
+        )
+        .await
     }
 
     /// Cancel the session's task, retrying a failed cancel: a session left
@@ -350,8 +364,9 @@ impl crate::manager_proxy_fed::ManagerLauncher for FreshSpawnHost {
         prompt: String,
         role: &str,
         settings: serde_json::Map<String, serde_json::Value>,
+        parent: Option<&str>,
     ) -> anyhow::Result<String> {
-        FreshSpawnHost::launch(self, prompt, role, settings).await
+        FreshSpawnHost::launch(self, prompt, role, settings, parent).await
     }
 }
 
