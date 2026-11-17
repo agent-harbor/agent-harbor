@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (items 1 and 2 fixed 2026-11-17; item 3, paging in SQL, remains)
   :recorded: 2026-11-17
   :observed_in: the fleet hub on macbook-2012 (=ah-fleet-hub.service=, agent-harbor 5176e8f358, "pin 22", restarted 2026-11-17 04:46 EET), 4,046 to 4,106 sessions; reported by the =agent-upgrades= manager
   :area: crates/ah-rest-server/src/handlers/sessions.rs (=list_sessions=), crates/ah-rest-server/src/cache_warmth.rs (=CacheWarmthTracker::attach=), crates/ah-rest-api-contract/src/types.rs (=FilterQuery=), crates/ah-local-db/src/models.rs (=list_filtered_prefix=), crates/ah-cli/src/session_cmd.rs (=ah session list=)
@@ -92,3 +92,27 @@
      pages, and it sorts parsed timestamps where SQL sorts their text, so an
      =OFFSET= is sound only once both orders are proven the same. Kept open
      here as the remaining part.
+
+* Resolution of items 1 and 2 (2026-11-17)
+
+  1. =list_sessions= calls =CacheWarmthTracker::attach_held=, which is
+     synchronous: it attaches the estimates the tracker holds and queues a
+     background rebuild (=Command::Hydrate=, carrying the listed record) of
+     each session it does not hold, at most two history loads at a time
+     (=LISTED_HYDRATIONS_AT_ONCE=). A =perPage=0= request queues none. The
+     detail read still waits. Test:
+     =test_a_list_never_waits_for_a_history_and_rebuilds_a_few_at_a_time=
+     (=cache_warmth_tests.rs=). Spec: Inbox-Prioritization.md § Where it
+     lives, API.md § Cache Warmth.
+  2. =handle=, =manager= and =parentSessionId= on =GET /api/v1/sessions=,
+     in SQL on SQLite (=push_session_list_filters=; a PostgreSQL store, which
+     claims no handles, matches nothing by handle or manager), and as one
+     predicate for the in-memory sources
+     (=crates/ah-rest-server/src/session_list_filters.rs=); a child session
+     matches no handle or manager filter. =ah session list --handle= /
+     =--manager= refuse a server that ignored them. Tests:
+     =session_store_filtered_prefix_filters_by_handle_manager_and_parent=
+     (=ah-local-db=), =the_list_filters_by_handle_manager_and_parent=
+     (=ah-rest-server/tests/session_handles.rs=). Spec: API.md § List
+     Sessions, CLI/session.md § ah session list, Session-Handles.md
+     § Interfaces.

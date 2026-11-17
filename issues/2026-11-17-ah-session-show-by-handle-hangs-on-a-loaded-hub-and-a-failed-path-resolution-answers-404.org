@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-17
   :observed_in: the fleet hub on macbook-2012 (agent-harbor 5176e8f358, "pin 22", 4,106 sessions), with the pin-22 CLI on macbook-2012 (=/nix/store/sv2vzggm…-agent-harbor-fleet-server/bin/ah=, =--server macbook-2012=); reported by the =agent-upgrades= manager
   :area: crates/ah-cli/src/session_id_resolve.rs, crates/ah-cli/src/session_cmd.rs (=resolve_rest_slot=, the =Show= arm, =fetch_all_sessions=), crates/ah-rest-server/src/session_handles.rs (=resolve_session_path_reference=)
@@ -101,3 +101,32 @@
      and read =unknown= when the server does not apply the filter.
   3. Server: a failed path resolution answers the store's error, not the
      route's 404. Amend API.md § Get Session.
+
+* Resolution (2026-11-17)
+
+  1. Every REST-backed session argument that is not a full id goes to
+     =GET /api/v1/sessions/resolve= (=RestClient::resolve_session_reference=,
+     =session_id_resolve::expand_through_server=), with no bound of its own;
+     the command then uses the id it answers. A =409= fails listing each
+     candidate's id and handle. Only a =404= from this machine's daemon goes
+     on to the bounded client-side listing (report store, connected
+     servers' sessions).
+  2. =show= counts the children of the resolved id with
+     =GET /api/v1/sessions?parentSessionId=<id>= in pages of 500, and reads
+     =unknown= when the server answers sessions that are not children.
+  3. =resolve_session_path_reference= answers =503= (no store detail: the
+     caller is not authenticated yet) when the store fails to read the
+     reference.
+
+  Tests: =test_session_show_takes_a_handle_and_counts_its_children=
+  (=ah-cli/tests/session_children.rs=),
+  =sh_areq7_a_path_reference_the_store_cannot_read_is_not_a_404=
+  (=ah-rest-server/tests/session_handles.rs=),
+  =the_servers_answer_decides_and_only_its_not_found_expands=
+  (=session_id_resolve.rs=). Spec: CLI/session.md § Session id prefixes and
+  § ah session children / ah session tree, API.md § Get Session,
+  Session-Handles.md SH-AREQ7.
+
+  Not changed: the hub's request floor (1.9 to 5.2 s for a one-row list,
+  2.5 s for one resolve) is the database contention of the related
+  2026-11-07 issue.

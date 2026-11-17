@@ -340,7 +340,22 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   `model_selected` records the model the session selected at that time; a status
   change recomputes. A session the tracker has
   not seen is rebuilt from its history (the store's events and its recording)
-  on its first event or read.
+  on its first event or read. A session list does not wait for that
+  rebuild `[status:proposed]`: it carries the estimate of each listed session
+  the tracker already holds, and lists one it does not hold yet without
+  `cacheWarmth` while the tracker rebuilds it in the background, a few
+  sessions at a time. A later read shows the estimate, and the session's
+  `cache_warmth` SSE frame announces it. A request for the whole list
+  (`perPage=0`) starts no rebuilds, so it does not queue one per session in
+  the store. A session's detail read still waits for its rebuild, and a live
+  event of a session waiting in that queue rebuilds it at once. _Why:_ a rebuild reads the session's whole history, so a
+  page of sessions the server had not read since it started cost one history
+  per row, read one after another: 7 to 20 s per page of 50 on a hub with
+  4,000 sessions
+  ([issue](../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)).
+  The list's `cost` is kept so that a page costs no re-reading of a history
+  ([REST-Service/API.md § List Sessions](REST-Service/API.md#list-sessions)),
+  and an active session is rebuilt by its first live event anyway.
 - **Surface identification inputs.** The host is the one the capture reported
   for the session, else the host of the session's own endpoint
   (`llmProvider.baseUrl`), else its agent's provider host. The model is the
