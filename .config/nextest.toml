@@ -308,6 +308,14 @@ setup = 'build-workspace-bin-ah'
 filter = 'package(=ah-command-trace-e2e-tests) & (binary(=host_home_credential_capture) | binary(=transparent_capture_ahr))'
 setup = 'build-workspace-bin-fake-agent-cli'
 
+# `launcher-commands-e2e`'s HL2 test replaces each agent CLI with
+# `ah-agents`' `fake_agent_cli`, another package's binary that
+# `-p launcher-commands-e2e` (and so `just test-rust-package-focused`) never
+# builds; the test takes it from this script.
+[[profile.default.scripts]]
+filter = 'package(=launcher-commands-e2e) & binary(=launcher_basic) & test(=launcher_forwards_passthrough_args_verbatim)'
+setup = 'build-workspace-bin-fake-agent-cli'
+
 # Account Limits AL43: the `ah tui` limits page's hub test
 # (`crates/ah-tui/tests/account_limits_page_hub.rs`) runs a real hub and real
 # workstation daemons, each an `ah` process, through `ah-cli`'s fleet harness
