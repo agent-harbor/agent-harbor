@@ -78,7 +78,10 @@ no host of ours and no client count: each run declares it in its
 configuration (`config.path`, guard.cloud_spec_of) and records
 guard.cloud_talker() where the talker host's load and health would be, and
 guard's thresholds then check only those records. The bench refuses to
-start without GEMINI_API_KEY. The export records the talker (`cloud`) and
+start without GEMINI_API_KEY, and the key reaches the conductor only: each
+brain starts without it (brain_env, TALKER_KEY_VARS), since the brain's
+agent, and through Agent Harbor's ACP server the adapter and Claude Code,
+inherit the brain's environment and need no talker key. The export records the talker (`cloud`) and
 the cases it ran (`cases`: --variants × --utts), and check_brain_results.py
 --cloud gemini --variants ... checks exactly those.
 """
@@ -163,8 +166,25 @@ def run_name(stamp, variant, utt, k):
 # one run
 # --------------------------------------------------------------------------
 
+# The talkers' API keys: what talkers.py's GeminiTalker reads (GEMINI_API_KEY,
+# else GOOGLE_API_KEY), set for a --cloud bench by ../keys/with-gemini-key.
+# Only the conductor's talker uses one.
+TALKER_KEY_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+
+
+def brain_env(environ=None):
+    """The environment a brain starts with: the bench's (`environ`, default
+    os.environ) without TALKER_KEY_VARS. The brain passes its environment on
+    to its agent (brain.py's AcpAgent, or ah's ACP server and access point,
+    which hand it to the adapter and Claude Code), and none of them needs a
+    talker key: keeping it out keeps a third-party agent from reading it."""
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in environ.items() if k not in TALKER_KEY_VARS}
+
+
 def start_brain(facts, log_path, port_file, args):
-    """brain/run.sh on a free port in its own process group; returns (proc, url, secs to ready)."""
+    """brain/run.sh on a free port in its own process group, in brain_env();
+    returns (proc, url, secs to ready)."""
     if port_file.exists():
         port_file.unlink()
     argv = ["bash", str(BRAIN_RUN), "--responder", "none", "--trace", "--port", "0", "--port-file", str(port_file),
@@ -174,7 +194,7 @@ def start_brain(facts, log_path, port_file, args):
     argv += brain_agent_argv(args)
     started = time.time()
     log = open(log_path, "w")
-    proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=brain_env())
     while not port_file.exists():
         if proc.poll() is not None or time.time() - started > args.brain_start_wait:
             stop_brain(proc)
@@ -209,7 +229,7 @@ def ah_build(env=None):
     `ah --version` (None when it cannot be run), the commit it was built from
     when the bench is told (AH_COMMIT; None otherwise), and the adapter the
     server runs (AH_ACP_ADAPTER, run.sh's default claude-code-acp)."""
-    env = os.environ if env is None else env
+    env = brain_env(env)
     ah = env.get("AH_BIN") or "ah"
     try:
         done = subprocess.run([ah, "--version"], capture_output=True, text=True, timeout=60, env=dict(env))
@@ -513,6 +533,8 @@ def plan(repeat, cases, alternate=False):
 def bench_runs(args):
     for utt, text in UTTERANCES.items():
         bench.make_wav(wav_of(utt), text)
+    # The conductor's environment: the bench's, with a --cloud talker's key
+    # (the brain's has none: brain_env).
     env = dict(os.environ, CONDUCTOR_CACHE=str(bench.CACHE), HF_HOME=str(bench.CACHE / "hf"),
                HF_HUB_DISABLE_TELEMETRY="1", PYTHONUNBUFFERED="1")
     threshold = threshold_of(args)

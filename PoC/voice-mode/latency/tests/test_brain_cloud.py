@@ -14,6 +14,8 @@ runs, with the Gemini Live talker, on m1-mini).
 - The export names the talker and the cases it ran; the checker passes it
   only with --cloud gemini and those --variants, and rejects a run that
   declares another talker than the one checked, either way.
+- The Gemini key reaches the conductor and never the brain (brain_env): the
+  brain hands its environment to its agent.
 
 What is real: brain_bench.main (the lock, the plan, run_one, the export),
 bench.wait_until_idle and guard's thresholds, brain.py as its own process
@@ -27,10 +29,12 @@ the dev shell), fake_conductor.py in place of conductor.py (the real one
 needs Gemini Live with a key, the STT service and the VAD models), fixed
 m1-mini host snapshots and no `say`. The gpu talker's probe, its host's
 load and its /health are tripwires: a cloud run must not read them. The
-key is a placeholder that is not a secret.
+key is a placeholder that is not a secret; the scripts that record which
+key variables the brain and the conductor saw write the names only.
 """
 
 import json
+import stat
 
 import pytest
 
@@ -148,3 +152,30 @@ def test_the_cloud_bench_refuses_to_start_without_the_key(cloud_env, capsys, mon
     monkeypatch.delenv("GEMINI_API_KEY")
     with pytest.raises(SystemExit, match="--cloud gemini needs the Gemini key"):
         cloud_env(ANSWER, "--cloud", "gemini", "--variants", "early-facts", capsys=capsys)
+
+
+def recording(path, seen, target):
+    """A script that writes which talker-key variables are set (names only)
+    to `seen`, then execs `target` with its arguments."""
+    names = " ".join(brain_bench.TALKER_KEY_VARS)
+    path.write_text("#!/usr/bin/env bash\n"
+                    f'for v in {names}; do [[ -n "${{!v:-}}" ]] && echo "$v"; done >> "{seen}"\n'
+                    f'echo --- >> "{seen}"\nexec "{target}" "$@"\n')
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def test_the_key_reaches_the_conductor_and_never_the_brain(cloud_env, capsys, tmp_path, monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "another-test-key-not-a-secret")
+    brain_seen, conductor_seen = tmp_path / "brain-seen", tmp_path / "conductor-seen"
+    monkeypatch.setattr(brain_bench, "BRAIN_RUN",
+                        recording(tmp_path / "brain-rec.sh", brain_seen, brain_bench.BRAIN_RUN))
+    # The fixture's --python stand-in runs fake_conductor.py; a later --python wins.
+    python = recording(tmp_path / "python-rec.sh", conductor_seen, tmp_path / "python")
+    rc, printed, out, prompts = cloud_env(ANSWER, "--cloud", "gemini", "--variants", "early-facts",
+                                          "--utts", "branch", "--python", str(python), capsys=capsys)
+    assert rc == 0 and printed.count("accepted: first useful") == 1, printed
+    assert brain_seen.read_text() == "---\n", "a talker key reached the brain"
+    assert conductor_seen.read_text() == "GEMINI_API_KEY\nGOOGLE_API_KEY\n---\n"
+    # And ah's --version, which the export runs for the ah-acp-server route.
+    assert brain_bench.brain_env({"GEMINI_API_KEY": "k", "GOOGLE_API_KEY": "k", "PATH": "/bin"}) == {"PATH": "/bin"}
