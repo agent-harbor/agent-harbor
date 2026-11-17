@@ -246,6 +246,7 @@ pub mod workflow_run;
 pub mod workspace_events;
 pub mod workspace_feed;
 pub mod workspace_feed_sweep;
+pub mod workspace_materializers;
 pub mod zulip_inbound;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};

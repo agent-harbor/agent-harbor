@@ -31050,6 +31050,13 @@
             "type": "string",
             "description": "`root`, `dedicated` or `db-only`."
           },
+          "materializer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The project materializer the workspace names: the id of a registered\nmaterializer (`plain-git`, `reprobuild`, ...) that plans its\nmembership (`specs/Workspace-Repositories.md` \"Tracked branches\"). The\nserver looks it up in its own registry. Absent means the built-in\nplain Git materializer."
+          },
           "path": {
             "type": [
               "string",

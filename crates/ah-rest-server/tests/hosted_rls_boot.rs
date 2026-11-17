@@ -2828,8 +2828,8 @@ async fn hosted_server_refuses_drifted_org_resource_ledger_clear_function() {
 /// The request role's converged column UPDATE grant on `workspaces`
 /// (`WORKSPACES_REQUEST_COLUMN_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
 const WORKSPACE_COLUMN_UPDATES: &str = "UPDATE (team_id, enrollment_state, source_kind, \
-     source_repository, source_path, source_revision, enrolled_by, enrolled_at, unenrolled_by, \
-     unenrolled_at)";
+     source_repository, source_path, source_revision, source_materializer, enrolled_by, \
+     enrolled_at, unenrolled_by, unenrolled_at)";
 
 #[tokio::test]
 async fn hosted_server_refuses_drifted_workspaces_relation() {

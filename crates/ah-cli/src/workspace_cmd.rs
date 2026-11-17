@@ -192,8 +192,23 @@ pub struct EnrollArgs {
     /// directory's name)
     #[arg(long)]
     pub name: Option<String>,
+    /// The project materializer that plans the workspace's membership: the id
+    /// of a materializer the server has registered (`plain-git`, `reprobuild`,
+    /// ...). The server, the workspace feed and execution profile previews
+    /// plan the workspace through it. Default: the built-in plain Git one
+    #[arg(long, value_name = "ID", value_parser = parse_materializer_id)]
+    pub materializer: Option<String>,
     #[command(flatten)]
     pub target: RestTargetArgs,
+}
+
+/// A materializer id as the registry spells one (`--materializer`).
+fn parse_materializer_id(raw: &str) -> Result<String, String> {
+    if ah_project_materializer::registry::is_valid_id(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err("a materializer id is lowercase letters, digits, '-' and '_' (at most 64)".to_string())
+    }
 }
 
 /// `ah workspace register`.
@@ -424,7 +439,10 @@ fn workspace_at(path: &Path) -> anyhow::Result<WorkspaceResolution> {
 /// accepts: the selected source, at the revision its workspace file was loaded
 /// from. Refused when that is not a commit, because an enrollment names a
 /// revision and an uncommitted file has none.
-fn accepted_source(resolution: &WorkspaceResolution) -> anyhow::Result<AcceptedSource> {
+fn accepted_source(
+    resolution: &WorkspaceResolution,
+    materializer: Option<&str>,
+) -> anyhow::Result<AcceptedSource> {
     let source = &resolution.source;
     match &source.outcome {
         SourceOutcome::Loaded(layer) => {
@@ -445,6 +463,7 @@ fn accepted_source(resolution: &WorkspaceResolution) -> anyhow::Result<AcceptedS
                 repository: Some(layer.locator.repository.clone()),
                 path: Some(layer.locator.path.clone()),
                 revision: Some(revision),
+                materializer: materializer.map(str::to_string),
             })
         }
         // A root checkout without a workspace file: the source is accepted,
@@ -455,12 +474,14 @@ fn accepted_source(resolution: &WorkspaceResolution) -> anyhow::Result<AcceptedS
             repository: Some(".".to_string()),
             path: Some(WORKSPACE_FILE_PATH.to_string()),
             revision: None,
+            materializer: materializer.map(str::to_string),
         }),
         SourceOutcome::DatabaseOnly => Ok(AcceptedSource {
             kind: SourceKind::DbOnly,
             repository: None,
             path: None,
             revision: None,
+            materializer: materializer.map(str::to_string),
         }),
         SourceOutcome::Failed(reason) => {
             bail!(
@@ -475,6 +496,7 @@ fn source_ref(source: &AcceptedSource) -> WorkspaceSourceRef {
         kind: source.kind.as_str().to_string(),
         repository: source.repository.clone(),
         path: source.path.clone(),
+        materializer: source.materializer.clone(),
     }
 }
 
@@ -502,6 +524,9 @@ fn describe_source(source: Option<&AcceptedSource>) -> String {
             if let (Some(repository), Some(path)) = (&source.repository, &source.path) {
                 let _ = write!(text, " {repository}:{path}");
             }
+            if let Some(materializer) = &source.materializer {
+                let _ = write!(text, " planned by {materializer}");
+            }
             let _ = write!(
                 text,
                 " at {}",
@@ -525,7 +550,7 @@ fn describe_source(source: Option<&AcceptedSource>) -> String {
 /// so a refused enrollment changes nothing.
 async fn run_enroll(args: &EnrollArgs, cwd: &Path, config: &ConfigResult) -> anyhow::Result<()> {
     let resolution = workspace_at(args.path.as_deref().unwrap_or(cwd))?;
-    let source = accepted_source(&resolution)?;
+    let source = accepted_source(&resolution, args.materializer.as_deref())?;
     let mut declaration = resolution.workspace.config.clone().unwrap_or_default();
     let uid = match (&declaration.id, args.new_identity) {
         (Some(existing), false) => existing.clone(),
@@ -610,7 +635,7 @@ async fn run_register(
     let local = enrollment::local_record(uid.as_str()).await?;
     let source = match local.as_ref().and_then(|record| record.enrollment.active_source()) {
         Some(source) => source.clone(),
-        None => accepted_source(&resolution)?,
+        None => accepted_source(&resolution, None)?,
     };
     let name = local
         .as_ref()

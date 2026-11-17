@@ -640,6 +640,138 @@ async fn e2e_wa1_catalog_api_create_read_list() {
     assert_eq!(refusal_status(&read_by_b), 404, "{read_by_b}");
 }
 
+/// WA2b: a workspace names its project materializer when it is enrolled, the
+/// hosted server records it under its forced row-level security and the request
+/// login's column grant (`source_materializer`), the catalog answers it, and a
+/// later enrollment that names none clears it. The real `ah workspace enroll
+/// --materializer`, the real REST client and the real hosted PostgreSQL.
+/// @tag wa2b
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_wa2b_hosted_enrollment_records_the_materializer_it_names() {
+    use ah_rest_api_contract::{EnrollWorkspaceRequest, WorkspaceSourceRef};
+
+    let mut log = FailureLog::new(
+        "wa1-catalog",
+        "e2e_wa2b_hosted_enrollment_records_the_materializer_it_names",
+    );
+    let server = HostedServer::start(&log_dir()).await;
+    let org = server.create_org("materializer-org").await;
+    let team = server.create_team(&org, "team").await;
+    let admin = server.member("admin", &org, &team, "team_admin").await;
+    let (fixture, revision) = relaxing_workspace();
+    let checkout = fixture.root.clone();
+    let machine = Machine::new(&fixture.base, "dev");
+
+    // The CLI refuses a malformed id before it reaches the server.
+    let malformed = machine.ah(
+        &checkout,
+        Some(&admin),
+        &[
+            "workspace",
+            "enroll",
+            "--materializer",
+            "Not An Id",
+            "--remote-server",
+            &server.base_url,
+        ],
+        &mut log,
+    );
+    assert!(
+        !malformed.status.success(),
+        "a malformed materializer id is refused"
+    );
+    assert!(
+        declared_identity(&checkout).is_none(),
+        "a refused enrollment changes nothing"
+    );
+
+    machine.ah_ok(
+        &checkout,
+        Some(&admin),
+        &[
+            "workspace",
+            "enroll",
+            "--materializer",
+            "reprobuild",
+            "--remote-server",
+            &server.base_url,
+        ],
+        &mut log,
+    );
+    let (uid, _) = declared_identity(&checkout).expect("enroll writes the identity");
+    let recorded = |uid: String| {
+        let seed = server.seed.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT source_materializer FROM workspaces WHERE uid = $1",
+            )
+            .bind(uid)
+            .fetch_one(&seed)
+            .await
+            .expect("read the recorded materializer")
+        }
+    };
+    let in_database = recorded(uid.clone()).await;
+    let answered = server.client(&admin).get_workspace(&uid).await.expect("read the workspace");
+    let source = answered.enrollment.source.clone().expect("an enrolled workspace has a source");
+
+    // The server refuses an id that is not one, whoever asks.
+    let bad = server
+        .client(&admin)
+        .enroll_workspace(
+            &uid,
+            &EnrollWorkspaceRequest {
+                name: "ws".to_string(),
+                source: WorkspaceSourceRef {
+                    kind: "root".to_string(),
+                    repository: Some(".".to_string()),
+                    path: Some(WORKSPACE_FILE_PATH.to_string()),
+                    materializer: Some("Not An Id".to_string()),
+                },
+                revision: Some(revision.clone()),
+            },
+        )
+        .await
+        .expect_err("a malformed materializer id is refused by the server");
+    // A later enrollment that names none clears the choice.
+    server
+        .client(&admin)
+        .enroll_workspace(
+            &uid,
+            &EnrollWorkspaceRequest {
+                name: "ws".to_string(),
+                source: WorkspaceSourceRef {
+                    kind: "root".to_string(),
+                    repository: Some(".".to_string()),
+                    path: Some(WORKSPACE_FILE_PATH.to_string()),
+                    materializer: None,
+                },
+                revision: Some(revision),
+            },
+        )
+        .await
+        .expect("enroll again without a materializer");
+    let cleared = recorded(uid.clone()).await;
+    server.stop().await;
+
+    assert_eq!(
+        in_database.as_deref(),
+        Some("reprobuild"),
+        "the column holds the named id"
+    );
+    assert_eq!(
+        source.materializer.as_deref(),
+        Some("reprobuild"),
+        "the catalog answers the materializer the workspace names"
+    );
+    assert_eq!(refusal_status(&bad), 400, "{bad}");
+    assert_eq!(
+        cleared, None,
+        "a later enrollment replaces the named materializer"
+    );
+}
+
 /// A workspace checkout whose root source commits a workspace file that sets
 /// keys restricted to configured tiers; returns the fixture and the commit.
 fn relaxing_workspace() -> (WorkspaceFixture, String) {

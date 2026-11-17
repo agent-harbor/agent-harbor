@@ -85,6 +85,11 @@ impl WorkspaceDirectory for CatalogWorkspaces<'_> {
             id: found.uid.clone(),
             name: found.name.clone(),
             source,
+            materializer: found
+                .enrollment
+                .source
+                .as_ref()
+                .and_then(|source| source.materializer.clone()),
         })
     }
 }

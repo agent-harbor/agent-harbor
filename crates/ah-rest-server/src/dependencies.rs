@@ -278,9 +278,9 @@ const REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES: &str = "last_seen
 /// `WORKSPACES_REQUEST_COLUMN_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
 const REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES: &str = "DELETE,INSERT,SELECT";
 const REAL_HOSTED_WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "enrolled_at:UPDATE,\
-     enrolled_by:UPDATE,enrollment_state:UPDATE,source_kind:UPDATE,source_path:UPDATE,\
-     source_repository:UPDATE,source_revision:UPDATE,team_id:UPDATE,unenrolled_at:UPDATE,\
-     unenrolled_by:UPDATE";
+     enrolled_by:UPDATE,enrollment_state:UPDATE,source_kind:UPDATE,source_materializer:UPDATE,\
+     source_path:UPDATE,source_repository:UPDATE,source_revision:UPDATE,team_id:UPDATE,\
+     unenrolled_at:UPDATE,unenrolled_by:UPDATE";
 const REAL_HOSTED_WORKSPACES_REQUEST_SEQUENCE_PRIVILEGES: &str = "USAGE";
 
 /// Product request-store adapter for the platform's signed PostgreSQL org
