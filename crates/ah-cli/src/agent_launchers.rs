@@ -4119,6 +4119,9 @@ impl AgentLaunch {
             // Set below, from the foreground registration's daemon start.
             daemon_unreachable_after: None,
             terminal_status: None,
+            // The live viewer's version item and popup name this binary's
+            // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
+            ah_version: Some(crate::version::long_version_string()),
             passthrough: false,
             cmd: None,
             // The runner serves its viewers a follower socket whose snapshot

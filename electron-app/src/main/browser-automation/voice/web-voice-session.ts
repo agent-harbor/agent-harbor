@@ -16,7 +16,7 @@
  * is read from cookies, storage or network traffic (the spec's non-goals).
  */
 
-import type { Frame } from 'playwright';
+import type { Frame, Locator } from 'playwright';
 import type { ChatCapabilities } from '../adapters/types.js';
 import {
   type TapSnapshot,
@@ -116,11 +116,26 @@ export interface VoiceModeProbe {
   tapInstalled: boolean;
 }
 
-/** The first of `candidates` visible in `frame` now, or null. */
-async function firstVisible(frame: Frame, candidates: string[]): Promise<string | null> {
+/**
+ * The first element matching `selector` that is visible, as a locator.
+ *
+ * Not `locator(selector).first()`: a provider page can keep a hidden twin of
+ * a control ahead of the one shown. On 2026-11-17 chatgpt.com's voice mode
+ * had two `[role="textbox"][aria-label="Type"]` boxes, the first hidden
+ * (VMP-M7 probe-click report), so `.first().isVisible()` said "no composer"
+ * while the box was on screen. Playwright's `filter({ visible: true })`
+ * (https://playwright.dev/docs/api/class-locator#locator-filter) keeps only
+ * the shown matches.
+ */
+export function visibleMatch(frame: Frame, selector: string): Locator {
+  return frame.locator(selector).filter({ visible: true }).first();
+}
+
+/** The first of `candidates` with a visible match in `frame` now, or null. */
+export async function firstVisible(frame: Frame, candidates: string[]): Promise<string | null> {
   for (const sel of candidates) {
     try {
-      if (await frame.locator(sel).first().isVisible()) return sel;
+      if (await visibleMatch(frame, sel).isVisible()) return sel;
     } catch {
       // An invalid selector for this engine is just not a match.
     }
@@ -169,7 +184,7 @@ export async function dismissOverlays(frame: Frame, candidates: string[]): Promi
   for (const sel of candidates) {
     if (GATE_CONTROL_WORDS.test(sel)) continue;
     try {
-      const loc = frame.locator(sel).first();
+      const loc = visibleMatch(frame, sel);
       if (await loc.isVisible()) {
         const label = `${(await loc.getAttribute('aria-label')) ?? ''} ${(await loc.innerText()) ?? ''}`;
         if (GATE_CONTROL_WORDS.test(label)) continue;
@@ -281,7 +296,7 @@ export class PageVoiceSession implements WebVoiceSession {
       }
       await new Promise(r => setTimeout(r, 100));
     }
-    await frame.locator(control).first().click();
+    await visibleMatch(frame, control).click();
     return new PageVoiceSession(frame, controls, control, Date.now(), opts);
   }
 
@@ -389,7 +404,7 @@ export class PageVoiceSession implements WebVoiceSession {
     this.stopped = true;
     try {
       const control = await firstVisible(this.frame, this.controls.stop);
-      if (control) await this.frame.locator(control).first().click({ timeout: 2000 });
+      if (control) await visibleMatch(this.frame, control).click({ timeout: 2000 });
     } catch {
       // The page may already be closing; the browser is closed after this.
     }

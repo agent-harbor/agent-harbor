@@ -1,0 +1,12 @@
+{
+  "method": "panels/register",
+  "params": {
+    "pluginId": "promotion-monitor",
+    "panel": {
+      "id": "promotions",
+      "title": "Promotions",
+      "minSize": { "w": 40, "h": 3 },
+      "span": "row"
+    }
+  }
+}

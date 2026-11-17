@@ -100,3 +100,36 @@
 
   - Search: =grep -ril dangling issues/= on origin/agents (2026-11-16)
     found no issue about the declarations.
+
+* 2026-11-17: Claude Code 2.1.312 and 2.1.322 close a dangling call themselves
+
+  Claude Code is declared =DropDanglingCall= on the evidence of 2.1.77
+  ("drops silently, no trace in API request"). Measured on 2026-11-17 for
+  the M2 P9a registry entry =claude/native_cli@2.1.322=, against
+  =llm-api-proxy test-server= with =tests/scenarios/session/claude_code_resume.yaml=:
+
+  1. =claude -p --session-id <uuid>= ran one turn in an isolated
+     =HOME=/=CLAUDE_CONFIG_DIR=, writing
+     =$CLAUDE_CONFIG_DIR/projects/<slug>/<uuid>.jsonl=.
+  2. One assistant entry was appended to that transcript, a =tool_use=
+     (=id= =toolu_DANGLING6d1f=, a =Bash= call) that no =tool_result=
+     answers.
+  3. =claude -p --resume <uuid> -- Continue= resumed it.
+
+  The resumed request carried the call, answered by a =tool_result= Claude
+  Code wrote into the transcript itself (=is_error: true=):
+
+  #+begin_example
+  3 assistant {"type": "tool_use", "id": "toolu_DANGLING6d1f", "name": "Bash", ...}
+  4 user {"type": "tool_result", "content": "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. Check whether it took effect before relying on it or running it again.]", "is_error": true, "tool_use_id": "toolu_DANGLING6d1f"}
+  #+end_example
+
+  =/nix/store/1dz3vjlqynv0qrhr8ym9fn8kflzwnkcd-claude-code-2.1.312= (the
+  registry's other tested Claude version) gave the same request, and both
+  releases' =.claude-wrapped= contain that text. So Claude Code no longer
+  drops a dangling call; it closes the call itself, which is
+  =SynthesizeAbortedResult= in the domain enum's terms. The M2 production
+  writer still drops it, as the declaration says, so the resumed request
+  never holds the call: the native resume history matrix's Claude cell
+  checks the writer, not the agent. The 2.1.322 entry keeps the declared
+  behavior and leaves its evidence undeclared, naming this measurement.

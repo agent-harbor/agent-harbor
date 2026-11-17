@@ -636,6 +636,10 @@ converts. The import audit counts every step in this table as `ignored`.
   to an execution of its own, named after the step type (`run_command`,
   `code_action`), with `args` `{"initiated_by": "user"}`. On m4 every one
   of the 166 IDE tool steps without a call was of this kind.
+- **`BROWSER_SUBAGENT`** (`content`, the browser sub-agent's report;
+  `source` `MODEL`) is the result of the `browser_subagent` call of the
+  planner step before it, paired like any other result step (FSA2m,
+  m1-mini: 2 sessions, before which it was `Unknown`).
 - **`INVOKE_SUBAGENT`** is the result of the `invoke_subagent` call. From a
   store it also names the conversations the dispatch started
   (`results[].conversation_id`, `conversation_id`): the result's text ends

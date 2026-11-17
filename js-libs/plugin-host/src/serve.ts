@@ -205,6 +205,9 @@ async function main(): Promise<void> {
           viewer: 'fixed-viewer',
           html: frame.html ?? '',
           morph: 'outer',
+          // The browser never sees the manifest: the panel's placement hint
+          // travels on each of its frames (PF-AREQ1).
+          ...(frame.span ? { span: frame.span } : {}),
         },
         routingFor(pluginId, origin),
       );

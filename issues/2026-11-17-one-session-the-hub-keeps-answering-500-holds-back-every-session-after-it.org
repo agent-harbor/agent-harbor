@@ -1,0 +1,61 @@
+#+TITLE: One session the hub keeps answering 500 holds back every session sorted after it, so a fleet host's later sessions reached the hub 37 hours late
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: nixos-ci-bare-001, release 0.6.17 per-user daemon (started 2026-11-15 12:58Z); the fleet hub on macbook-2012 at pin 21 (0957d4d60c) until 2026-11-17 02:48Z, then pin 22 (5176e8f358)
+  :area: crates/ah-server/src/direct_upstream.rs (the per-server worker's pass, =Pass::Retry=)
+  :spec: specs/Auto-Daemonization.md § AD-AREQ5, § AHR streaming upstream
+  :END:
+
+* Observed
+
+  The manager reported =nixos-ci-bare-001:land-queue@agent-upgrades= (session
+  =a7648901-…=, live since 2026-11-14) missing from the hub. Its outbox for
+  the hub stood at ={"acked":0}= from 2026-11-15 13:05Z, when the daemon
+  logged it owed, until 2026-11-17 03:46Z, when it was registered at last;
+  it is on the hub now. The recording was always readable (42,920 records).
+
+  The daemon's log shows why. From 2026-11-15 13:01Z the pin-21 hub answered
+  every =recording/append= of session =83459ce5-…= (at =acked=13411=) with
+  =500 Internal Server Error=. The worker retries a =5xx=, but its pass
+  =break=s at the first session that must be retried, and the pass walks
+  the sessions in id order. For the next 37 hours every session the daemon
+  registered with the hub had an id at or below =83459ce5=; no session sorted
+  after it (=a7648901= among them) was registered or uploaded. The failure
+  is logged once per streak, so the log shows only two
+  =upstream_session_upload_failed= lines in that time. After the hub
+  restarted onto pin 22 at 02:48Z it accepted =83459ce5='s appends, and the
+  backlog drained: 219 registrations and 195 finalizations in the next hour,
+  =a7648901= at 03:46Z.
+
+* Expected
+
+  AD-AREQ5: a server "down, slow or refusing delays nothing that goes to
+  another". The same holds within one server: an answer about one session
+  says nothing about the others, and the server is up. Only a server that
+  cannot be reached at all should stop the pass, since every session would
+  fail alike.
+
+* Fix
+
+  =pay_session= tells the two kinds of failure apart. A =5xx= the server gave
+  about this session (any but =502=, =503=, =504=) is =Pass::RetrySession=:
+  the session waits out a backoff of its own (doubling up to the upstream's
+  =max_backoff=) and the pass goes on to the next session. A connection that
+  fails or times out, and =502=, =503= or =504= (which a server or its proxy
+  gives every request alike), is =Pass::Retry= and stops the pass as before.
+  AD-AREQ5 says so. Tests in =crates/ah-server/tests/direct_upstream_m20.rs=:
+  =a_session_the_server_keeps_answering_5xx_does_not_hold_back_the_sessions_after_it=
+  (new) and =a_live_session_is_claimed_though_an_earlier_sessions_upload_keeps_failing=
+  (now on =503=, so it still guards the claim loop).
+
+  Not covered: a session whose append keeps timing out on a server that
+  otherwise answers still stops every pass.
+
+* Not investigated
+
+  Why the pin-21 hub answered =500= to that one session's appends; its log
+  for 2026-11-15 13:01Z onwards on macbook-2012 would say. Pin 22 accepts
+  them.
