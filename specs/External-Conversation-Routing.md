@@ -1462,10 +1462,10 @@ recorded on the new conversation and shown with it.
 A trigger word at the very start of the message skips the router (☐ Proposed;
 open for the operator):
 
-| Trigger | Forces | Removed from the message |
-| --- | --- | --- |
-| The Manager's name followed by a comma (the voice leader keyword, `[voice.desktop] leader`, e.g. `Vega,`), or `@manager` | Manager conversation | yes |
-| A web chat service sigil, `@claude`, `@chatgpt`, `@gemini`, `@grok` (as in the launcher's Chat mode), or `@chat` | Web chat (to that service, or the default services) | the sigil stays as the launcher keeps it |
+| Trigger                                                                                                                  | Forces                                              | Removed from the message                 |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------- |
+| The Manager's name followed by a comma (the voice leader keyword, `[voice.desktop] leader`, e.g. `Vega,`), or `@manager` | Manager conversation                                | yes                                      |
+| A web chat service sigil, `@claude`, `@chatgpt`, `@gemini`, `@grok` (as in the launcher's Chat mode), or `@chat`         | Web chat (to that service, or the default services) | the sigil stays as the launcher keeps it |
 
 A trigger word is matched only as the first token, exactly, so a message that
 mentions `@claude` later is not forced. The Advanced Launch Task dialog's **Send

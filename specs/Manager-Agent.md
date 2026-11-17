@@ -1,8 +1,10 @@
 ---
 title: Manager Agent
 status: Draft
-last_updated: 2026-10-27
+last_updated: 2026-11-18
 ---
+
+<!-- cspell:ignore jornal makese reivewed shoudl -->
 
 # Manager Agent
 
@@ -612,19 +614,19 @@ provisional id until approval assigns the next free number in its namespace.
 
 An AREQ is in exactly one stage at a time:
 
-| Stage | Means | Computed from |
-| --- | --- | --- |
-| `proposed` | A Manager proposed it; the operator has not approved it | a proposal record, or a heading tagged `[status:proposed]` (a distilled AREQ under `post-hoc-review` included, ☐ Open) |
-| `approved` | The operator approved it (as worded, or after rewording) | `[status:approved]` on the heading, and the approval in its record |
-| `planned` | A milestones file plans its delivery | a milestone whose `*** Spec Changes` or requirement list cites the id |
-| `implemented` | Every milestone citing it is complete | those milestones' `:status: completed` |
-| `reviewed` | Their review passed | the milestones' review records ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)) |
-| `merged into agents` | The completing commits reached the integration branch | reachability from the repo's `unstable` role branch |
-| `landed on mainline` | They reached the mainline (`dev`) | reachability from the `mainline` role branch |
-| `shipped` | They are in a release | reachability from a release tag |
-| `rejected` | The operator rejected it | the record (a proposal) or `[status:rejected]` |
-| `superseded` | Another AREQ replaced it | `[status:superseded by <ID>]` |
-| `withdrawn` | Its proposer retracted it before approval | the record |
+| Stage                | Means                                                    | Computed from                                                                                                          |
+| -------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `proposed`           | A Manager proposed it; the operator has not approved it  | a proposal record, or a heading tagged `[status:proposed]` (a distilled AREQ under `post-hoc-review` included, ☐ Open) |
+| `approved`           | The operator approved it (as worded, or after rewording) | `[status:approved]` on the heading, and the approval in its record                                                     |
+| `planned`            | A milestones file plans its delivery                     | a milestone whose `*** Spec Changes` or requirement list cites the id                                                  |
+| `implemented`        | Every milestone citing it is complete                    | those milestones' `:status: completed`                                                                                 |
+| `reviewed`           | Their review passed                                      | the milestones' review records ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md))                      |
+| `merged into agents` | The completing commits reached the integration branch    | reachability from the repo's `unstable` role branch                                                                    |
+| `landed on mainline` | They reached the mainline (`dev`)                        | reachability from the `mainline` role branch                                                                           |
+| `shipped`            | They are in a release                                    | reachability from a release tag                                                                                        |
+| `rejected`           | The operator rejected it                                 | the record (a proposal) or `[status:rejected]`                                                                         |
+| `superseded`         | Another AREQ replaced it                                 | `[status:superseded by <ID>]`                                                                                          |
+| `withdrawn`          | Its proposer retracted it before approval                | the record                                                                                                             |
 
 The stages from `proposed` to `shipped` are the operator's ("These AREQs go from
 proposed to approved to planned to implemented, reivewed, merged into agents,
@@ -724,7 +726,7 @@ of such a fork, after the seed, says:
 - its summary, when one was written (FM-AREQ48), and its last
   `manager.conversation-kickoff-turns` turns inline (default 6);
 - how to read the rest: `ah agent conversation history <CONVERSATION>
-  [--turns <N>] [--since <TIME>]`, and `ah session transcript` for the fork
+[--turns <N>] [--since <TIME>]`, and `ah session transcript` for the fork
   that served a given turn;
 - the AREQs proposed in it and their stages (FM-AREQ41).
 

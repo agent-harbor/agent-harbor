@@ -4,6 +4,8 @@ status: Draft
 last_updated: 2026-11-18
 ---
 
+<!-- cspell:ignore assocaited milsetone -->
+
 # Task Details Review Sidebar
 
 > **Status:** ☐ Proposed; partly implemented. The changes-sidebar extension of 2026-11-18
