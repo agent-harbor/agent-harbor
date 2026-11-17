@@ -1584,12 +1584,118 @@
     submodule-side fix would also move the promotion's frozen cut, which the
     spec forbids. Recorded for the operator as its own item instead.
 
-** Sequencing: this commit is held, on purpose
+** Sequencing: held, then pushed when the reason to hold expired
 
-   The change cannot take effect without a push, and a push cancels the
-   in-flight draw and re-runs all ten contexts. Pushing it *alone* would spend
-   a full fleet draw to go from 8 of 10 to 9 of 10, because
-   =Build package | x86_64-linux= is five-for-five failed and nothing in this
-   commit touches it. So the commit is held to be pushed *together with* the
-   =--cores= change at =scripts/nix-pkg-build.sh:337=, so that one draw can
-   reach 10 of 10. That decision is still the operator's.
+   The change cannot take effect without a push, and a push re-runs all ten
+   contexts. The first plan was to hold it and push it *together with* the
+   =--cores= change at =scripts/nix-pkg-build.sh:337=, so one draw could reach
+   10 of 10 instead of 9.
+
+   *Two facts then changed the answer, and it was pushed as =04fff77e17=.*
+
+   1. *Nothing was in flight any more.* The whole reason to hold a commit on
+      this repository is =cancel-in-progress: true= -- a push throws away a
+      running draw. Once every check on the head had resolved, a push
+      discarded nothing, and the hold was protecting nothing.
+   2. *A draw is the only way to learn anything more about areq2* (below).
+      =8ec1a95dd2=, which collects the log root the =ah-cli= suites write to,
+      is in this branch but was *not* in the head of the one draw where areq2
+      actually ran. So the next draw is the first that can say why it hangs,
+      and it cannot be reproduced locally: it passes on darwin and the hang is
+      in the linux-only recipe.
+
+   The accepted cost is one more =Build package | x86_64-linux= failure --
+   the sixth -- because a push re-runs every job and the =--cores= change is
+   not mine to make. *Best case for this draw is 9 of 10, not 10.*
+
+* Three of my own readings of =Rust tests= were wrong, and the gate is narrower than I said
+
+  Recorded because each was the same mistake as the timezone one: a figure
+  read without checking the frame it was measured in.
+
+** The wall-time table above compares suite summaries, not job verdicts
+
+   =686.672s / 22142 passed= is one nextest *Summary* line inside the linux
+   job. The *job* was =failure= at 177 min. All three linux jobs failed; the
+   progression "all pass -> 11 red -> 1 red" is true of the unit shard and
+   false of the shard job, which is what the required check actually reads.
+
+   The eleven suites, in order, with where each job stopped:
+
+   | # | suite            | draw A (job 132820056346) | attempt 2 (job 133704755256) |
+   |---+------------------+---------------------------+------------------------------|
+   | 1 | 197 tests        | 40.054s pass              | 35.085s pass                 |
+   | 2 | 10 tests         | 12.887s pass              | 8.285s pass                  |
+   | 3 | 169 tests        | 664.568s pass             | 671.078s pass                |
+   | 4 | 27 tests         | 3.737s pass               | 4.003s pass                  |
+   | 5 | 157 tests        | 150.376s pass             | 164.162s pass                |
+   | 6 | 2 tests          | 13.328s pass              | 11.571s pass                 |
+   | 7 | 58 tests         | 0.746s pass               | 0.417s pass                  |
+   | 8 | 94 tests         | 30.847s pass              | 30.439s pass                 |
+   | 9 | 22142 unit shard | 686.672s *pass*           | 902.925s *FAIL* (1 timeout)  |
+   |10 | 7 tests          | 30.640s pass              | *never ran*                  |
+   |11 | 75 tests         | 1233.050s *FAIL*          | *never ran*                  |
+
+   So the sha1 fix is *necessary and may not be sufficient*: it unblocks the
+   job into suites 10 and 11, and suite 11 is the one that failed in the only
+   draw that reached it.
+
+** "areq2 passed on both shards" was wrong: on linux it has never passed
+
+   It passed on *darwin*. On linux it has executed *once* in three draws --
+   draw A -- and hung. Attempts 1 and 2 both died at the unit shard (suite 9)
+   before suite 11 was reached, so there was no linux execution to pass. What
+   I read as a pass was the absence of a failure from a suite that never ran.
+
+   : TIMEOUT [ 600.007s] (26/75) ah-cli::recorder_daemon_channel
+   :   tmux_areq2_view_first_content_under_1s_private_tmux
+
+   600.007 is a bound hit exactly -- =[profile.single]='s 600 s -- not a
+   duration. The test's own waits total 120 s (=read_pty= 60 s, warm view
+   30 s, measured view 30 s); =wait_for_session_id()=, the =session prompt=
+   =.output()= and =stop_daemon()= are *unbounded*, so nextest's kill is the
+   only thing bounding the test. JUnit from that run carries no panic and no
+   output, only:
+
+   : test tmux_areq2_view_first_content_under_1s_private_tmux
+   :   has been running for over 60 seconds
+
+   And draw A's head did *not* contain =8ec1a95dd2=, the commit that collects
+   the fourth log root where those 40 =ah-cli= suites write -- which is why
+   the artifact has 936 files and not one of them mentions areq2. That commit
+   *is* in this branch, so the next draw to reach suite 11 is the first that
+   can produce the log.
+
+** =Rust tests= is narrower than the shard list suggests, and windows is not in it
+
+   The gate job is =rust-tests= (=ci.yml:1159=): =needs: [test,
+   commercial-platform-pg, sandbox-isolation]=. =Rust tests | windows-x64= is
+   a *separate job* (=ci.yml:1896=), not a leg of the =test= matrix
+   (=ci.yml:384=), so it is *not* in that list.
+
+   This matters twice. It means the windows shard cannot block the promotion
+   -- and it means I had been watching the wrong thing when I called the
+   windows result a blocker.
+
+   Attempt 2's three dependencies:
+
+   | dependency                          | result                           |
+   |-------------------------------------+----------------------------------|
+   | =Sandbox isolation \vert x86_64-linux=    | success (110 min)          |
+   | =Commercial platform Postgres tests= | success (95 min)                |
+   | =Rust tests \vert aarch64-darwin=         | success (57 min)           |
+   | =Rust tests \vert x86_64-linux=           | failure, *one* =##[error]= |
+
+   That one error is =exit code 100= from the unit shard. So the gate had
+   exactly one cause, and =04fff77e17= addresses exactly it.
+
+** The windows shard is still burning four hours a draw for no verdict
+
+   Not a blocker, but not free either: =cancelled= at *241 min* on attempt 2
+   (=garm-oyucuocz7t9b=, 02:16:02Z to 06:17:17Z), =241 min= on attempt 1
+   (=garm-uxyoubu0zh7n=), and =240 min= on run 43714181191. Three draws, two
+   runners, the same number -- =timeout-minutes: 240= being hit, not variance.
+
+   A job that never reports and costs four hours of a scarce windows runner
+   every draw is worth someone's attention; it is recorded as an operator item
+   rather than acted on, because it gates nothing in this promotion.
