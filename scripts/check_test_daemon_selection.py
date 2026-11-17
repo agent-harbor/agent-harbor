@@ -230,7 +230,26 @@ def check_nextest(root: Path) -> list[str]:
     return errors
 
 
-def _run_cargo_shim(root: Path, *arguments: str) -> str:
+#: Hand-typed spellings of `cargo test`: the subcommand after a `+toolchain`
+#: selector and after cargo's global options, each of which the shim must
+#: recognise (https://doc.rust-lang.org/cargo/commands/cargo.html#options).
+CARGO_TEST_SPELLINGS = (
+    ("test", "-p", "x"),
+    ("t",),
+    ("+nightly", "test"),
+    ("-q", "test"),
+    ("-vv", "--frozen", "test"),
+    ("--color", "always", "test"),
+    ("--color=always", "test"),
+    ("--config", "build.jobs=4", "-Z", "unstable-options", "test"),
+    ("-C", "crates", "test"),
+)
+#: Commands that are not tests, including ones whose option values spell a
+#: test word, so a scan that stops at the first bare word is caught too.
+CARGO_NON_TEST_SPELLINGS = (("build",), ("+nightly", "build"), ("--color", "test", "build"))
+
+
+def _run_cargo_shim(root: Path, *arguments: str, guard: bool = True) -> str:
     """Run `dev-bin/cargo` against a stand-in cargo that reports AH_DEV_MODE."""
 
     with tempfile.TemporaryDirectory() as scratch:
@@ -238,10 +257,12 @@ def _run_cargo_shim(root: Path, *arguments: str) -> str:
         fake.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${AH_DEV_MODE-<unset>}"\n', encoding="utf-8")
         fake.chmod(0o755)
         env = _env_without_selection() | {
-            "AH_TEST_RESOURCE_GUARD": "1",
             "PATH": f"{scratch}{os.pathsep}{os.environ.get('PATH', '')}",
             "CARGO_HOME": scratch,
         }
+        env.pop("AH_TEST_RESOURCE_GUARD", None)
+        if guard:
+            env["AH_TEST_RESOURCE_GUARD"] = "1"
         result = subprocess.run(
             ["bash", str(root / "dev-bin" / "cargo"), *arguments],
             env=env,
@@ -255,17 +276,44 @@ def _run_cargo_shim(root: Path, *arguments: str) -> str:
 def check_cargo_shims(root: Path) -> list[str]:
     errors = []
     if sys.platform != "win32":
-        seen = _run_cargo_shim(root, "test", "-p", "x")
-        if seen != "1":
-            errors.append(f"dev-bin/cargo: an admitted `cargo test` runs with {VAR}={seen!r}, not '1'")
-        seen = _run_cargo_shim(root, "build")
-        if seen != "<unset>":
-            errors.append(f"dev-bin/cargo: `cargo build` runs with {VAR}={seen!r}; only tests may select it")
+        for spelling in CARGO_TEST_SPELLINGS:
+            command = " ".join(("cargo", *spelling))
+            seen = _run_cargo_shim(root, *spelling)
+            if seen != "1":
+                errors.append(f"dev-bin/cargo: an admitted `{command}` runs with {VAR}={seen!r}, not '1'")
+            seen = _run_cargo_shim(root, *spelling, guard=False)
+            if not seen.startswith("<exit 1"):
+                errors.append(
+                    f"dev-bin/cargo: `{command}` without AH_TEST_RESOURCE_GUARD=1 was not refused "
+                    f"(the stand-in cargo saw {VAR}={seen!r})"
+                )
+        for spelling in CARGO_NON_TEST_SPELLINGS:
+            command = " ".join(("cargo", *spelling))
+            seen = _run_cargo_shim(root, *spelling)
+            if seen != "<unset>":
+                errors.append(f"dev-bin/cargo: `{command}` runs with {VAR}={seen!r}; only tests may select it")
     windows = root / "dev-bin" / "cargo.cmd"
     text = windows.read_text(encoding="utf-8") if windows.is_file() else ""
     block = re.search(r"^:block\s*$(.*?)^:forward\s*$", text, re.MULTILINE | re.DOTALL)
     if not block or not re.search(r'set\s+"?AH_DEV_MODE=1"?', block.group(1), re.IGNORECASE):
         errors.append(f"dev-bin/cargo.cmd: an admitted `cargo test` does not set {VAR}=1")
+    # cmd.exe cannot run here, so the Windows shim's subcommand scan is read:
+    # the intercept must test the scanned subcommand, not `%~1`, and the scan
+    # must step over a `+toolchain` selector, options and option values.
+    intercept = re.findall(r'^if /I "([^"]*)"=="t(?:est)?"\s+goto :block', text, re.MULTILINE | re.IGNORECASE)
+    scan = re.search(r"^:ah_subcommand\s*$(.*?)^:block\s*$", text, re.MULTILINE | re.DOTALL)
+    scan_body = scan.group(1) if scan else ""
+    if (
+        sorted(intercept) != ["%AH_CARGO_SUBCOMMAND%"] * 2
+        or "call :ah_subcommand %*" not in text
+        or '"+"' not in scan_body
+        or '"-"' not in scan_body
+        or not all(f'"{flag}"' in scan_body for flag in ("--color", "--config", "-C", "-Z"))
+    ):
+        errors.append(
+            "dev-bin/cargo.cmd: `cargo test` is intercepted only as the first word, so "
+            "`cargo +toolchain test` or `cargo -q test` would run without the test snapshots daemon"
+        )
     return errors
 
 
