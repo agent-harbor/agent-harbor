@@ -1071,6 +1071,14 @@ After using the page on the real fleet the operator called it "very user-unfrien
 
 ##### Review Sidebar
 
+☐ Amended (operator, 2026-11-18): the sidebar's categories, scopes and actions are owned by
+[Task-Details-Review-Sidebar.md → The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar)
+(`RS-AREQ9`..`RS-AREQ14`): **AREQs** becomes the first tab, with proposed AREQs from the whole
+workspace, one-click Approve and Reword, and the undelivered inventory; the scope follows the
+page (a Manager conversation groups by the branches its Manager created, a branch session by
+milestone or commit); and a "Needs you" strip lists the feedback requests to act on. Where the
+table below differs, that spec wins.
+
 ☐ Proposed (2026-10-21; extended 2026-10-27 per `FM-AREQ10` and `FM-AREQ29`). A reviewer of
 agent work cares about its parts in a fixed order of importance: authoritative requirements
 (`AREQ`s) and wide-blast-radius governance/behavior changes first, general spec changes next,
