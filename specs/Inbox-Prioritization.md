@@ -540,6 +540,20 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   kept per session, hydrated from the session's history (store and recording) the
   first time the inbox reads it and then fed each live event: the store's, and
   for a recorded session the events the daemon's recording aggregator writes.
+  Hydration decodes whole recordings, so the first read after a start is slow
+  on a server with many sessions: the hub's (4.6k sessions) took about five
+  minutes on 2026-11-17, while the clients showed it as empty
+  (`issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org`).
+  A session that one read is hydrating is not loaded again for its wait by
+  another read, which waits for that load instead. ☐ Replacing the
+  replay with a wait state kept per session at ingest is proposed in
+  `DESIGN-persisted-wait-state` (under review).
+  So the clients never show a pending or failed read as an empty inbox. The
+  WebUI's bell says "Loading the inbox… N s" until the first order arrives
+  (and while a re-read takes longer than 3 s), and explains a long wait. A
+  failed read is shown with its reason and a Retry button.
+  `ah inbox list` prints `still loading the inbox (N s)` on stderr
+  ([CLI/inbox.md](CLI/inbox.md)).
 - **Kinds.** A question whose options carry ACP permission kinds is a permission
   gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
   any other question or a pending-question refinement is a blocked question; a
