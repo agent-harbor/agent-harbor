@@ -1462,6 +1462,130 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 names.request
             ),
         ),
+        // Public-Telemetry-Badges M3: the chat-platform installs are class R
+        // (forced RLS; request SELECT/INSERT/UPDATE, never DELETE; USAGE
+        // alone on the id sequence their inserts draw from).
+        (
+            "chat_org_installs",
+            "ALTER TABLE public.chat_org_installs NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.chat_org_installs FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "GRANT DELETE ON TABLE public.chat_org_installs TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.chat_org_installs FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "REVOKE USAGE ON SEQUENCE public.chat_org_installs_id_seq FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT USAGE ON SEQUENCE public.chat_org_installs_id_seq TO {}",
+                names.request
+            ),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "GRANT SELECT ON SEQUENCE public.chat_org_installs_id_seq TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT ON SEQUENCE public.chat_org_installs_id_seq FROM {}",
+                names.request
+            ),
+        ),
+        // FSA12: the chat history's sync state is class R with the
+        // RESTRICTIVE owner policy (`ah_history_owner`) for the request role.
+        // Unforced, without the owner policy, with it PERMISSIVE (OR-ed into
+        // the floor, so every member of the organization reads every row),
+        // scoped to PUBLIC, with a widened predicate, or with a TRUNCATE
+        // grant, the relation refuses the boot.
+        (
+            "chat_sync_conversations",
+            "ALTER TABLE public.chat_sync_conversations NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.chat_sync_conversations FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "chat_accounts",
+            "DROP POLICY ah_history_owner ON public.chat_accounts".to_string(),
+            format!(
+                "CREATE POLICY ah_history_owner ON public.chat_accounts AS RESTRICTIVE FOR ALL \
+                 TO {request} USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                request = names.request,
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "chat_sync_listings",
+            format!(
+                "DROP POLICY ah_history_owner ON public.chat_sync_listings; \
+                 CREATE POLICY ah_history_owner ON public.chat_sync_listings AS PERMISSIVE \
+                 FOR ALL TO {request} USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                request = names.request,
+                sec = names.sec_schema
+            ),
+            format!(
+                "DROP POLICY ah_history_owner ON public.chat_sync_listings; \
+                 CREATE POLICY ah_history_owner ON public.chat_sync_listings AS RESTRICTIVE \
+                 FOR ALL TO {request} USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                request = names.request,
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "chat_backfill_cursors",
+            format!(
+                "DROP POLICY ah_history_owner ON public.chat_backfill_cursors; \
+                 CREATE POLICY ah_history_owner ON public.chat_backfill_cursors AS RESTRICTIVE \
+                 FOR ALL TO PUBLIC USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "DROP POLICY ah_history_owner ON public.chat_backfill_cursors; \
+                 CREATE POLICY ah_history_owner ON public.chat_backfill_cursors AS RESTRICTIVE \
+                 FOR ALL TO {request} USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                request = names.request,
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "chat_sync_account_throttle",
+            format!(
+                "ALTER POLICY ah_history_owner ON public.chat_sync_account_throttle \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.chat_sync_account_throttle \
+                 USING (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "chat_session_aliases",
+            format!(
+                "GRANT TRUNCATE ON TABLE public.chat_session_aliases TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE TRUNCATE ON TABLE public.chat_session_aliases FROM {}",
+                names.request
+            ),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (
@@ -5221,6 +5345,235 @@ async fn hosted_connector_proposals_are_unserved_and_tenant_floored() {
         );
     }
     assert_eq!(restored_error, None, "the reverted catalog must boot");
+}
+
+/// FSA12 (`specs/Hosted-Tenant-Isolation.md`, "Planned: tenant-scoped history
+/// (FSA12)"): the cross-tenant and cross-member negative tests of the chat
+/// history's seven sync-state relations, through the real request login.
+///
+/// One row of every relation is seeded for each of three members, with the
+/// same natural key: `a1` and `a2` of organization A, `b1` of organization B.
+/// Then, signed with the platform's real context functions:
+///
+/// * a request signed for an organization and a member reads that member's
+///   rows only: not the other member's of its organization, not the other
+///   organization's (also not when it claims a member id of the other
+///   organization), and nothing at all signed for the organization alone or
+///   not signed;
+/// * it cannot write a row for another organization, or for another member
+///   of its own, and an unfiltered UPDATE or DELETE reaches its own row only;
+/// * the real hosted boot accepts the converged posture (the drift refusals
+///   are in `hosted_server_refuses_drifted_signed_request_tenant_relation`).
+#[tokio::test]
+async fn hosted_chat_history_sync_state_is_isolated_per_tenant_and_member() {
+    let mut log = FailureLog::new("chat-history-sync-state-tenant-and-member");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_sync_state_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let members = [
+        ("a1", org_a.clone(), "user-fsa12-a1".to_string()),
+        ("a2", org_a.clone(), "user-fsa12-a2".to_string()),
+        ("b1", org_b.clone(), "user-fsa12-b1".to_string()),
+    ];
+    let key = "id:user-Ex4mpleAcc0untIdFsa12000b";
+    let insert = |relation: &str, org: &str, owner: &str| -> String {
+        match relation {
+            "chat_backfill_cursors" => format!(
+                "INSERT INTO public.chat_backfill_cursors (provider, profile_name, org_id, \
+                 owner_user_id) VALUES ('chatgpt', 'profile-1', '{org}', '{owner}')"
+            ),
+            "chat_sync_conversations" => format!(
+                "INSERT INTO public.chat_sync_conversations (provider, account_key, \
+                 provider_conversation_id, body_state, org_id, owner_user_id) \
+                 VALUES ('chatgpt', '{key}', 'conv-1', 'discovered', '{org}', '{owner}')"
+            ),
+            "chat_sync_listings" => format!(
+                "INSERT INTO public.chat_sync_listings (provider, account_key, \
+                 provider_conversation_id, profile_name, account_context, context_rank, \
+                 last_listed_at, org_id, owner_user_id) VALUES ('chatgpt', '{key}', 'conv-1', \
+                 'profile-1', 'personal', 0, '0', '{org}', '{owner}')"
+            ),
+            "chat_sync_accounts" => format!(
+                "INSERT INTO public.chat_sync_accounts (provider, account_key, account_context, \
+                 org_id, owner_user_id) VALUES ('chatgpt', '{key}', 'personal', '{org}', \
+                 '{owner}')"
+            ),
+            "chat_sync_account_throttle" => format!(
+                "INSERT INTO public.chat_sync_account_throttle (provider, account_key, updated_at, \
+                 org_id, owner_user_id) VALUES ('chatgpt', '{key}', '0', '{org}', '{owner}')"
+            ),
+            "chat_accounts" => format!(
+                "INSERT INTO public.chat_accounts (provider, account_key, provider_account_id, \
+                 first_seen_at, org_id, owner_user_id) VALUES ('chatgpt', '{key}', \
+                 'user-Ex4mpleAcc0untIdFsa12000b', '0', '{org}', '{owner}')"
+            ),
+            "chat_session_aliases" => format!(
+                "INSERT INTO public.chat_session_aliases (old_session_id, session_id, merged_at, \
+                 org_id, owner_user_id) VALUES ('old-1', 'new-1', '0', '{org}', '{owner}')"
+            ),
+            other => panic!("no fixture row for {other}"),
+        }
+    };
+    // The fixture superuser seeds one row per member (it bypasses row
+    // security), in the listing's foreign-key order.
+    let admin = admin_pool(&db_url).await;
+    for relation in ah_local_db::SYNC_STATE_TABLES {
+        for (_, org, owner) in &members {
+            sqlx::raw_sql(&insert(relation, org, owner))
+                .execute(&admin)
+                .await
+                .unwrap_or_else(|error| panic!("seed {relation}: {error}"));
+        }
+    }
+    let label_of = |org: &str, owner: &str| -> String {
+        members.iter().find(|(_, o, u)| o == org && u == owner).map_or_else(
+            || format!("other:{owner}"),
+            |(label, _, _)| (*label).to_string(),
+        )
+    };
+
+    let signer = test_support::org_context_signer_for_names(&names);
+    ensure_drivers();
+    let request = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    // (case, organization, member)
+    let signings: [(&str, Option<&str>, Option<&str>); 6] = [
+        ("a1", Some(org_a.as_str()), Some("user-fsa12-a1")),
+        ("a2", Some(org_a.as_str()), Some("user-fsa12-a2")),
+        ("b1", Some(org_b.as_str()), Some("user-fsa12-b1")),
+        (
+            "org-b-claiming-a1",
+            Some(org_b.as_str()),
+            Some("user-fsa12-a1"),
+        ),
+        ("org-a-only", Some(org_a.as_str()), None),
+        ("unsigned", None, None),
+    ];
+    let outcome = |result: Result<sqlx::any::AnyQueryResult, sqlx::Error>| -> String {
+        match result {
+            Ok(done) => format!("ok:{}", done.rows_affected()),
+            Err(error) if error.to_string().contains("row-level security") => {
+                "rls-denied".to_string()
+            }
+            Err(error) => format!("error:{error}"),
+        }
+    };
+    let mut observed = Vec::new();
+    for relation in ah_local_db::SYNC_STATE_TABLES {
+        let mut reads = Vec::new();
+        for (case, org, user) in signings {
+            let mut transaction = request.begin().await.expect("begin request probe");
+            if let Some(org) = org {
+                ah_platform_api::security::set_org_context(&mut transaction, &signer, org)
+                    .await
+                    .expect("sign the organization");
+            }
+            if let Some(user) = user {
+                ah_platform_api::security::set_user_context(&mut transaction, &signer, user)
+                    .await
+                    .expect("sign the member");
+            }
+            let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+                "SELECT org_id, owner_user_id FROM public.{relation} ORDER BY 1, 2"
+            ))
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap_or_else(|error| panic!("read {relation} as {case}: {error}"));
+            transaction.rollback().await.expect("rollback");
+            let labels: Vec<String> = rows.iter().map(|(o, u)| label_of(o, u)).collect();
+            reads.push(format!("{case}={labels:?}"));
+        }
+        observed.push(format!("{relation} reads {}", reads.join(" ")));
+
+        // Writes signed for a1.
+        let mut writes = Vec::new();
+        for (name, statement) in [
+            ("insert for b1", insert(relation, &org_b, "user-fsa12-b1")),
+            ("insert for a2", insert(relation, &org_a, "user-fsa12-a2")),
+            (
+                "insert for org-b as a1",
+                insert(relation, &org_b, "user-fsa12-a1"),
+            ),
+            (
+                "give own row to a2",
+                format!("UPDATE public.{relation} SET owner_user_id = 'user-fsa12-a2'"),
+            ),
+            (
+                "update",
+                format!("UPDATE public.{relation} SET org_id = org_id"),
+            ),
+            ("delete", format!("DELETE FROM public.{relation}")),
+        ] {
+            let mut transaction = request.begin().await.expect("begin write probe");
+            ah_platform_api::security::set_org_context(&mut transaction, &signer, &org_a)
+                .await
+                .expect("sign organization A");
+            ah_platform_api::security::set_user_context(&mut transaction, &signer, "user-fsa12-a1")
+                .await
+                .expect("sign a1");
+            let result = sqlx::query(&statement).execute(&mut *transaction).await;
+            let _ = transaction.rollback().await;
+            writes.push(format!("{name}={}", outcome(result)));
+        }
+        observed.push(format!("{relation} writes as a1 {}", writes.join(" ")));
+    }
+    request.close().await;
+    let mut seeded = Vec::new();
+    for relation in ah_local_db::SYNC_STATE_TABLES {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM public.{relation}"))
+            .fetch_one(&admin)
+            .await
+            .expect("count");
+        seeded.push(format!("{relation}={rows}"));
+    }
+    admin.close().await;
+    log.record(format!("observed={observed:#?} seeded_after={seeded:?}"));
+
+    let clean = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let clean_error = clean.as_ref().err().map(ToString::to_string);
+    drop(clean);
+    log.record(format!("clean_boot={clean_error:?}"));
+    fixture.release().await;
+
+    let mut expected = Vec::new();
+    for relation in ah_local_db::SYNC_STATE_TABLES {
+        expected.push(format!(
+            "{relation} reads a1=[\"a1\"] a2=[\"a2\"] b1=[\"b1\"] org-b-claiming-a1=[] \
+             org-a-only=[] unsigned=[]"
+        ));
+        expected.push(format!(
+            "{relation} writes as a1 insert for b1=rls-denied insert for a2=rls-denied \
+             insert for org-b as a1=rls-denied give own row to a2=rls-denied update=ok:1 \
+             delete=ok:1"
+        ));
+    }
+    assert_eq!(
+        observed, expected,
+        "each member reaches its own sync state only, in its own organization"
+    );
+    assert!(
+        seeded.iter().all(|count| count.ends_with("=3")),
+        "every probe was rolled back: {seeded:?}"
+    );
+    assert_eq!(clean_error, None, "the converged posture must boot");
 }
 
 // ============================================================================

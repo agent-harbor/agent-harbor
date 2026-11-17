@@ -1,0 +1,47 @@
+#+TITLE: The dev shell pins Claude Code 2.1.322, outside the registry's tested Claude range
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 0795c02510 (origin/agents), merged into the M2 P8 branch of the Agent Session Supervision plan
+  :area: crates/ah-recovery-capability/src/registry.rs (Claude Code's native-CLI entry), flake pin of Claude Code
+  :END:
+
+* Observed
+
+  =cffd334524= ("chore(nix): pin the dev shell's Claude Code to 2.1.322")
+  moved the dev shell's =claude= from 2.1.312 to 2.1.322. Claude Code's
+  native-CLI registry entry still declares
+  =VersionRange::tested("2.1.312", "2.1.312")=, and no entry covers 2.1.322.
+
+  On the merge of origin/agents 0795c02510, the Claude cell of
+  =test_session_supervision_native_resume_history_matrix= fails before it
+  imports anything, as the matrix requires for an untested version:
+
+  #+begin_example
+  GAP Claude version_outside_range: version 2.1.322 is outside the tested range of claude/native_cli@2.1.312..=2.1.312
+  #+end_example
+
+  Admission (§6, SS-7) likewise refuses every Claude Code recovery on the
+  dev shell's binary, since it selects no entry for 2.1.322.
+
+* Expected
+
+  Agent-Session-Supervision.md §6 admits a recovery only for a version an
+  entry was tested on. A pinned agent version and the registry's tested
+  range move together: either the bump adds an entry for 2.1.322, measured
+  and proven by the matrix cell on that binary, or the pin stays at a
+  tested version.
+
+  Proposed: measure 2.1.322 with the matrix cell and the registry's
+  declared probes, and add an entry for it (a registry migration), or
+  revert the pin until that is done.
+
+* Related
+
+  - Search: =grep -il 2.1.322 issues/= on origin/agents (2026-11-16) finds
+    issues about other effects of the bump, none about the registry range.
+  - The M2 P8 review ran the Claude cell with =claude= 2.1.312 from the Nix
+    store prepended to =PATH=, so that the cell checks the dangling-call
+    handling on the tested version.

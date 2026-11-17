@@ -10,11 +10,10 @@
 
 * Observed
 
-  Operator, 2026-11-15: the Claude account =simeon-paunov= (a Pro plan) had its payment method
+  Operator, 2026-11-15: the Claude account =account-A= (a Pro plan) had its payment method
   expire and was not renewed for a while; it was somehow marked disabled in the vault, with no
-  reason recorded. The account =zahary-karadjov-agent-harbor-dev= is suspended now for the same
-  reason (an expired payment). (The coordinator corrected the name: =zahary-agent-harbor-dev= is
-  a different, healthy account.)
+  reason recorded. The account =account-B= is suspended now for the same
+  reason (an expired payment).
 
   What the code records today (read from =origin/agents= @ 313934a0ae; nothing was run against a
   live vault or provider):
@@ -67,13 +66,13 @@
 
 * Evidence
 
-  - =zahary-karadjov-agent-harbor-dev= (2026-11-15, read-only): the hub's =ah credentials status=
+  - =account-B= (2026-11-15, read-only): the hub's =ah credentials status=
     (run on macbook-2012) lists it as registry =active=, weekly 45% resetting in 1d1h, available
     "now", its data "14h26m proxy (stale)". Prometheus carries its series, last weekly sample
     2026-11-15 06:57 at 0.45 (the frozen reading), =limited= 0, and =healthy= 0 at the last sample
     (08:42). So the suspension surfaces only as a health flag with the cause unrecorded, while the
     status line reads as an ordinary available account.
-  - =simeon-paunov=: in neither the registry listing nor Prometheus now; its series stopped on
+  - =account-A=: in neither the registry listing nor Prometheus now; its series stopped on
     2026-11-08 after weekly utilization 1.0. The operator says it was marked disabled in the vault;
     that mark could not be inspected (no vault read was made), so its stored form and reason are
     unverified.

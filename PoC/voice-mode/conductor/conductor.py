@@ -381,8 +381,7 @@ class Conductor:
     async def barge_in(self):
         now = time.time()
         tag, played = self.player.flush()
-        for request in self.requests:
-            request["cancel"] = True  # cancel it as soon as it starts
+        self._supersede_requests(lambda request: True)
         self.deferred.clear()  # its audio is committed; the new turn's response covers it
         rid = self.active or tag
         resp = self.responses.get(rid)
@@ -409,6 +408,24 @@ class Conductor:
         elif self.requests:
             self.tl.event("interrupted: the talker's pending response will be cancelled", now)
         self.quiet_since = now
+
+    def _supersede_requests(self, which):
+        """The user speaks again: the requests not yet started that `which`
+        picks are not to be answered. A talker that answers them anyway
+        (Realtime: every response.create gets a response) keeps them queued,
+        marked to be cancelled as soon as each starts, so its responses still
+        pair with their requests in order. One that does not
+        (Gemini Live: talker.answers_superseded_requests False) gets every
+        unstarted request dropped, since the next activityStart drops them all
+        on its side too; kept, the first would claim the reply to a later turn
+        and cancel it. Returns whether `which` picked any."""
+        picked = [r for r in self.requests if which(r)]
+        if self.talker.answers_superseded_requests:
+            for request in picked:
+                request["cancel"] = True  # cancelled as soon as the talker starts it
+        else:
+            self.requests.clear()
+        return bool(picked)
 
     async def _turn_complete(self, now, how):
         p = self.detector.last_probability
@@ -473,10 +490,8 @@ class Conductor:
         rec = {"provisional_end": t.get("turn_end"), "retracted": now, "how": how,
                "lag": now - t["turn_end"] if t.get("turn_end") else None, "p": self.detector.last_probability}
         state = "none"
-        for request in self.requests:
-            if request.get("turn") == n and request["kind"] == "reply":
-                request["cancel"] = True  # cancelled as soon as the talker starts it
-                state = "requested"
+        if self._supersede_requests(lambda request: request.get("turn") == n and request["kind"] == "reply"):
+            state = "requested"
         for request in [r for r in self.deferred if r.get("turn") == n and r["kind"] == "reply"]:
             self.deferred.remove(request)  # never asked for: nothing to cancel
             state = "deferred"

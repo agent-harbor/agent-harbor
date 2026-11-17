@@ -1,0 +1,42 @@
+#+TITLE: hosted_rls_boot::hosted_badge_relations_are_reachable_only_through_the_badge_service_role overflows its test thread's stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ ad46d9264b6f (`session-archive`, origin/agents)
+  :area: crates/ah-rest-server/tests/hosted_rls_boot.rs (test hosted_badge_relations_are_reachable_only_through_the_badge_service_role)
+  :END:
+
+* Observed
+
+  Linux x86_64 (gpu-server-002), debug build (=CARGO_PROFILE_DEV_DEBUG=0=),
+  the unmodified tree at ad46d9264b6f, run alone with
+  =just test-rust-package-focused ah-rest-server --test hosted_rls_boot -E 'test(hosted_badge_relations_are_reachable_only_through_the_badge_service_role)'=:
+
+  #+begin_example
+  thread 'hosted_badge_relations_are_reachable_only_through_the_badge_service_role' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  (test aborted with signal 6: SIGABRT)
+  #+end_example
+
+  about 7 to 12 s in, after its permission-denied probes of the badge
+  relations. =hosted_connector_proposals_are_unserved_and_tenant_floored=
+  aborts the same way when run alone on the same tree (about 10 s in). In a run of the whole =hosted_rls_boot= binary the abort skips
+  the test's =HostedFixture= release, and every later hosted test of the run
+  then fails at =hosted_rls_boot.rs:248= with "one-shot product + platform
+  migration: PlatformMigration" (32 of 35 in one run), so one overflow reads
+  as dozens of failures. Found while reviewing FSA12's SDS3-independent part;
+  the same tree with FSA12 applied behaves the same for both tests.
+
+* Expected
+
+  The test completes in a debug build. =2d0402799= fixed this class of
+  overflow elsewhere by boxing the server start-up futures so the test
+  thread's 2 MiB stack is not spent on them.
+
+* Related
+
+  - =issues/2026-11-13-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org=
+  - =issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=

@@ -475,6 +475,19 @@ remote cannot be read, the hook lets the push go on. prek runs the hooks for
 the first ref of a push only, so in a push of several refs the others are
 not checked.
 
+### Pre-push: the landing queue is landing on agents
+
+A direct push to `agents` can fail in seconds, before the lint, with
+`the landing queue is landing on agents; retry in N min`. While the landing
+queue gates a batch, it keeps a hold ref on the remote
+(`refs/landing/hold/<instance>/<started>-<expires>`), and `remote-tip-current`
+fails a direct push to `agents` instead of letting it race the queue's gate
+(metacraft-dev-guidelines `policies/agents-landing-queue.md` §3.9). Wait and
+push again: the hold is released as soon as the queue's push finishes, and
+counts for at most 30 minutes. A hold whose queue died lapses within 3
+minutes, and pushes to any other branch are never held. If your branch is
+registered with the queue, push the branch instead: that lands it.
+
 ### Pre-push: a retry reuses the pass it lost the race with
 
 On a busy branch another session often lands a push while the 30-minute

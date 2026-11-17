@@ -245,9 +245,9 @@ pub async fn revoke(
     super::chat_install_access::require_install(&state, &tenant, "zulip", id).await?;
     state
         .chat_org_installs
-        .revoke(id)
+        .revoke_in_org(tenant.org_id().as_str(), id)
         .await
-        .map_err(|e| ServerError::Internal(format!("chat_org_installs.revoke: {e}")))?;
+        .map_err(|e| ServerError::Internal(format!("chat_org_installs.revoke_in_org: {e}")))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

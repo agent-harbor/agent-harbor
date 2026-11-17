@@ -17,7 +17,22 @@
 //! * on PostgreSQL the backfill restores FORCE row-level security where it
 //!   was set;
 //! * the down migration removes the column and the triggers and keeps every
-//!   session row, and the upgrade applies again after it.
+//!   session row, and the upgrade applies again after it;
+//! * on PostgreSQL, the forward path for conversions (milestone FSA10b): the
+//!   `ah-migrate` data step `RecordingGenerations::backfill_postgres` changes
+//!   nothing on rows the migration's backfill already converted, converts a
+//!   marked row written with triggers suppressed (`session_replication_role =
+//!   replica`, as logical replication's apply and `pg_restore
+//!   --disable-triggers` write rows, so the compatibility trigger never ran),
+//!   restores FORCE exactly where it was set, and converts nothing on a second
+//!   run.
+//!
+//! The data step under the hosted migration login, which FORCE binds,
+//! through `ah-migrate` itself, is
+//! `ah-rest-server/tests/draft_store_request_role_pg.rs`
+//! (`ah_migrate_converts_marked_sessions_under_the_restricted_migration_login`);
+//! here the cluster administrator runs it, so FORCE is checked as catalog
+//! state only.
 //!
 //! # Mocks
 //!
@@ -146,6 +161,89 @@ async fn has_generation_column(pool: &sqlx::AnyPool, backend: Backend) -> bool {
     };
     let count: i64 = sqlx::query_scalar(sql).fetch_one(pool).await.expect("columns");
     count == 1
+}
+
+/// `(relname, relforcerowsecurity)` of `sessions` and `imported_sessions`.
+async fn force_flags(pool: &sqlx::AnyPool) -> Vec<(String, bool)> {
+    sqlx::query_as(
+        "SELECT relname::text, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid IN ('sessions'::regclass, 'imported_sessions'::regclass) \
+         ORDER BY relname",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the FORCE flags")
+}
+
+/// Run the PostgreSQL data step on a connection of its own to `url` and
+/// return how many sessions it converted.
+async fn run_data_step(url: &str) -> u64 {
+    use sqlx::Connection as _;
+
+    let mut connection = sqlx::PgConnection::connect(url).await.expect("connect for the data step");
+    let converted = ah_local_db::RecordingGenerations::backfill_postgres(&mut connection)
+        .await
+        .expect("the recording generation data step");
+    connection.close().await.expect("close the data step connection");
+    converted
+}
+
+/// The `ah-migrate` data step after the migration (FSA10b): idempotent over
+/// the rows the migration converted, and the path that converts a marked row
+/// the compatibility trigger never saw.
+async fn exercise_data_step(log: &mut TestLog, pool: &sqlx::AnyPool, url: &str) {
+    let migrated = properties(pool).await;
+    assert_eq!(
+        run_data_step(url).await,
+        0,
+        "the data step changes nothing the migration converted"
+    );
+    assert_eq!(properties(pool).await, migrated, "rows unchanged");
+
+    // A marked session written with triggers suppressed, as logical
+    // replication's apply or `pg_restore --disable-triggers` write it.
+    sqlx::raw_sql(
+        "BEGIN; \
+         SET LOCAL session_replication_role = replica; \
+         INSERT INTO sessions (id, org_id, status, started_at, imported) \
+           VALUES ('e-replicated', CAST('0000000a-0000-4000-8000-0000000fa510' AS UUID), \
+                   'completed', '2026-11-07T00:00:00Z', 1); \
+         COMMIT;",
+    )
+    .execute(pool)
+    .await
+    .expect("write a marked session with triggers suppressed");
+    insert_import(pool, Backend::Postgres, "e-replicated", 4).await;
+    let before = properties(pool).await;
+    assert!(
+        before.contains(&("e-replicated".to_string(), 1, None)),
+        "negative control: no trigger converted the replicated row: {before:?}"
+    );
+
+    let converted = run_data_step(url).await;
+    log.record(format!("Postgres: the data step converted {converted}"));
+    assert_eq!(
+        converted, 1,
+        "the data step converts the one unconverted row"
+    );
+    let after = properties(pool).await;
+    let mut expected = migrated.clone();
+    expected.push(("e-replicated".to_string(), 1, Some(4)));
+    assert_eq!(after, expected, "it takes its import's generation");
+    assert_eq!(
+        force_flags(pool).await,
+        vec![
+            ("imported_sessions".to_string(), false),
+            ("sessions".to_string(), true),
+        ],
+        "the data step restores FORCE exactly where it was set"
+    );
+    assert_eq!(run_data_step(url).await, 0, "a second run converts nothing");
+    assert_eq!(
+        properties(pool).await,
+        after,
+        "a second run changes nothing"
+    );
 }
 
 async fn exercise(log: &mut TestLog, pool: &sqlx::AnyPool, backend: Backend) {
@@ -303,6 +401,7 @@ fn postgres_url() -> String {
 struct FreshPostgres {
     admin: sqlx::AnyPool,
     database: String,
+    url: String,
     pool: sqlx::AnyPool,
 }
 
@@ -332,6 +431,7 @@ impl FreshPostgres {
         Self {
             admin,
             database,
+            url: database_url,
             pool,
         }
     }
@@ -357,5 +457,6 @@ async fn the_imported_marker_converts_to_the_recording_generation_on_both_backen
 
     let postgres = FreshPostgres::create().await;
     exercise(&mut log, &postgres.pool, Backend::Postgres).await;
+    exercise_data_step(&mut log, &postgres.pool, &postgres.url).await;
     postgres.drop_database().await;
 }

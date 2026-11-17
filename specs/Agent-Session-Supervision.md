@@ -937,7 +937,10 @@ capability reports:
   thinking (Codex keeps it only as a display event); Grok Build keeps it.
   Gemini CLI and Qwen Code also merge a turn's assistant text into one model
   message ahead of its tool calls, so text that followed a tool result is
-  seen before it.
+  seen before it. A writer that drops a dangling tool call loses it
+  (`dangling_tool_call`; see "Dangling tool calls" below);
+- how the production writer handles a dangling tool call
+  (`DanglingCallHandling`).
 
 | Agent                                  | Mode                 | Result                                                                                                                |
 | -------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------- |
@@ -983,6 +986,46 @@ stays limited to those two.
 AntiGravity is refused because `agy` resumes only from its own
 `conversations/<id>.db`. `replay` is offered by no agent.
 
+**Dangling tool calls.** A recorded tool call whose result the recording
+does not hold is a dangling call: the session stopped, or its turn was
+interrupted, while the tool ran. The AHR reader keeps it with a reserved "no
+result" marker, never as an empty successful result
+([Fleet Session Archive](Fleet-Session-Archive.md) §5, "Read"). Presenting a
+call that never finished as one that succeeded would change the semantics of
+the recorded context, which the default context policy forbids without an
+approval. Every production writer honours the marker as the target agent's
+`dangling_tool_calls` declaration in its registry entry says, and never
+writes a successful result for the call:
+
+- an agent that drops a dangling call itself (`DropDanglingCall`): the writer
+  drops it, and reports the loss;
+- an agent that answers it with an aborted result
+  (`SynthesizeAbortedResult`), or whose session a dangling call corrupts
+  (`SessionCorrupts`): the writer closes the call with the result the agent
+  itself records for an interrupted call, in its own format;
+- an agent with no declared behavior (`NotApplicable`): the writer closes the
+  call in the agent's own interrupted form when a source (the agent's
+  specification, its source code, or the installed release's bundle)
+  establishes that form; otherwise it drops the call and reports the loss.
+  The operator confirmed this rule on 2026-11-17.
+
+| Agent       | Declared                  | Writer  | What the writer writes, and its source                                                                                                                                                                    |
+| ----------- | ------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | `DropDanglingCall`        | dropped | nothing (Claude Code 2.1.77, observed with the real binary)                                                                                                                                               |
+| goose       | `DropDanglingCall`        | dropped | nothing (goose removes every unanswered `toolRequest` before a request: `fix_tool_calling`)                                                                                                               |
+| AntiGravity | `DropDanglingCall`        | dropped | nothing (the registry's declaration names no version or method)                                                                                                                                           |
+| Codex       | `SynthesizeAbortedResult` | closed  | a `function_call_output` of `aborted`, the output Codex's history normalization gives such a call (`ensure_call_outputs_present`)                                                                         |
+| opencode    | `SessionCorrupts`         | closed  | the tool part in state `error` with `Tool execution aborted` and `metadata.interrupted`, as opencode 1.14.31 closes a call its turn ended before (`SessionProcessor.cleanup`)                             |
+| Gemini CLI  | `NotApplicable`           | closed  | the tool call with status `cancelled` and the `functionResponse` error `[Operation Cancelled] Operation cancelled.`, as Gemini CLI 0.40.1 records a cancelled call (`ToolExecutor.createCancelledResult`) |
+| Qwen Code   | `NotApplicable`           | closed  | a `tool_result` record whose `functionResponse` error is Qwen Code's orphaned-call repair text, as Qwen Code 0.23.4 answers an unanswered call on resume (`repairOrphanedToolUseTurns`)                   |
+| Grok Build  | `NotApplicable`           | dropped | nothing: no source establishes Grok Build's interrupted form                                                                                                                                              |
+
+A closed call is preserved; a dropped one is a loss of the writer, so a
+`structured_context` import that drops one is lossy under the default
+context policy. The operator decided this handling, including the
+`NotApplicable` rule and the table above, provisionally on 2026-11-15, and
+may change it.
+
 Each import reports its coverage (`AhrReadCoverage`, in
 `crates/ah-cli/src/session_file_cmd.rs`) and the digest of what it wrote:
 
@@ -991,6 +1034,8 @@ Each import reports its coverage (`AhrReadCoverage`, in
 - the raw native records an imported AHR carries;
 - the tool results paired with their call by `tool_execution_id`, and those
   whose call is not in the recording;
+- the dangling tool calls, and how the target's writer handled them
+  (`dropped` or `closed_as_interrupted`);
 - the events of the history the target's writer loses, by loss, and the
   tool names it renames;
 - whether the import is lossless: only when nothing was left out, by the

@@ -261,6 +261,8 @@ build_package() {
   local SCRIPTS_DIR="${PROJECT_ROOT}/packaging/nfpm/scripts"
   local LAUNCHER_DIR="${PROJECT_ROOT}/packaging/nfpm/launchers"
   local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
+  # APR-AREQ6: the polkit action that confirms the person on Linux.
+  local POLKIT_DIR="${PROJECT_ROOT}/packaging/linux/polkit"
   # M3: ah-lib standard library directory
   local AHLIB_DIR="${PROJECT_ROOT}/ah-lib"
   # M2: Electron app and desktop entry directories.
@@ -301,6 +303,7 @@ build_package() {
     -e "s|\${SCRIPTS_DIR}|${SCRIPTS_DIR}|g" \
     -e "s|\${LAUNCHER_DIR}|${LAUNCHER_DIR}|g" \
     -e "s|\${SYSTEMD_DIR}|${SYSTEMD_DIR}|g" \
+    -e "s|\${POLKIT_DIR}|${POLKIT_DIR}|g" \
     -e "s|\${AHLIB_DIR}|${AHLIB_DIR}|g" \
     -e "s|\${ELECTRON_DIR}|${ELECTRON_DIR}|g" \
     -e "s|\${DESKTOP_DIR}|${DESKTOP_DIR}|g" \

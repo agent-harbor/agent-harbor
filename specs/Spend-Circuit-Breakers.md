@@ -663,6 +663,21 @@ scope, window and unit, the `delta`, the `new_limit`, `approved_by` and `reason`
 is in the contract, and round B emits it. Round A does not stop the agent process
 of a paused session.
 
+**M5 status (round B).** The pause is one conditional write of the session's
+status, from any status that has not ended. It never overwrites a status
+another writer set between the coordinator's read and its write. A trip
+decided against a ceiling that an approval raised since (a refused turn
+racing the approval) pauses nothing. The coordinator finds an override of
+the trip's window at or after the trip, and the Smart Inbox fold ignores a
+trip of the same window below the ceiling a `BudgetOverrideApproved` raised.
+The recorder writes one `BudgetCircuitBreakerTripped` per ceiling (scope,
+window, unit and the limit in force) and window epoch. The agent's refused
+retries while it is paused write no further trip events. Whether the agent
+process of a paused session is retired, as a parked rate-limit wait's is, or
+kept idle, as an `AwaitingInput` session's is, is an open operator question.
+Round B keeps the round A behaviour (the process is kept) and wakes it as
+§ "Authority Check and Audit Trail" describes.
+
 ### Smart Inbox Escalation & Notification Routing
 
 When a session or campaign enters `PausedByBudget`:
@@ -730,7 +745,11 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    workspace (no `[org]`), whose operator holds every grant and is prompted by the
    inbox item; a chain in which nobody covers the top-up; and a server with no
    notification store. The approve-budget surfaces of round B decide; the page
-   expects no response.
+   expects no response. Round B: the page goes out once per pause, whoever it
+   went to. The coordinator looks the episode's idempotency key up across
+   every recipient, so a second sibling's trip does not page the next person
+   in the chain when the first approver's envelope filled in between. An
+   approval retracts the open page.
 
 ### Resuming via CLI, REST, and WebUI
 
@@ -755,6 +774,24 @@ Grammar for `<delta>`:
 - `$<amount>` or `<amount>usd`: absolute new USD ceiling (must be strictly greater
   than current `spent`).
 - `+<count>t`, `+<count>k-tokens`, `+<count>M-tokens`: additive token top-up.
+
+**M5 status (round B).** The CLI parses the delta into the REST body
+`{ "unit": "usd" | "tokens", "mode": "add" | "set", "amount", "reason"? }`
+(`ApproveBudgetRequest::from_delta`), with amounts in the ledger's integers.
+Dollar amounts take at most six decimals and are read as exact decimals;
+`k` and `M` counts may carry decimals that resolve to whole tokens; `usd` is
+case-insensitive. A zero amount, an absolute token ceiling, or anything else
+is refused before a request is sent. The top-up must be in the tripped
+ceiling's unit. An absolute ceiling must be above both the spend and the
+ceiling in force, and is recorded as the difference. Without
+`--approve-budget`, `ah session resume <id>` on a `paused_by_budget` session
+refuses and names the flag, and the server refuses the plain resume the same
+way (`409 session_paused_by_budget`). `--cascade` is not implemented: the
+grammar above mentions it, but what "an ancestor ceiling that would
+otherwise immediately re-trip" is topped up by, and what "when only one
+ceiling is bound" means, are not settled. Without it a resumed session whose
+other ceiling also stands at its threshold is paused again on that ceiling,
+which is its own item and page.
 
 #### Authority Check and Audit Trail
 
@@ -782,6 +819,90 @@ a single database transaction:
      scope) from `PausedByBudget` to `Running`, emits
      `SessionEvent::BudgetOverrideApproved` and `SessionEvent::SessionResumed`, and
      wakes the waiting agent / loop driver.
+
+**M5 status (round B).** `POST /api/v1/sessions/{id}/approve-budget` approves
+the ceiling the session is paused on, which is the pause in its timeline
+(`BudgetCircuitBreakerTripped`). `POST /api/v1/tasks/{taskId}/approve-budget`
+approves the one ceiling the task's paused sessions stand on, and refuses
+with `409 spend_approval_ambiguous` when they stand on more than one. A
+session that is not paused is `409 not_paused_by_budget`. A refusal has its
+own body, `{ "error": <code>, "detail", "nextApprover"?: { "role", "people" } }`.
+
+1. _Principal._ The approver is the authenticated account: a signed token's
+   subject, the hosted principal, or the user a per-user API key maps to.
+   The cooperative `X-User-Id` header and SDK tokens authenticate nobody
+   here. In a solo workspace (no `[org]`) on the single-user daemon, the
+   operator is a caller that authenticated with an API key or a signed
+   token, or an unauthenticated caller of the default tenant that presents
+   the local approver credential (`X-AH-Proposal-Approver`, the credential
+   of [Department-SaaS-Connectors.md](Department-SaaS-Connectors.md)
+   § "Approval Proposals"). On a hosted server with no `[org]`, only a
+   member whose live organization role is owner or operator approves: no
+   other member holds `spend.approve` there, as a role-less principal holds
+   no grant in the grantee resolver. The requesting agent reaches the same API
+   unauthenticated and cannot read that credential, so it cannot approve
+   its own budget. `ah session resume --approve-budget` presents the
+   credential when it targets this machine's daemon, as
+   `ah proposals approve` does. With `[org]`, the account must be a person of the
+   organization (`ah-user-ids`) who holds `spend.approve` and has an
+   `[org.spend]` envelope (`403 spend_approval_forbidden` otherwise). A fixed
+   envelope covers a USD top-up only. A token top-up has no USD amount, so
+   only an unlimited envelope covers it (`MonthlyUsd::covers(None)`), and
+   any other envelope answers `403 spend_envelope_exceeded`. The next role
+   named is the one after the caller's level in the `spend.approve` chain,
+   or the chain's first role for a caller outside it.
+2. _The transaction._ The ledger part of the approval is one database
+   transaction (`SpendLedgerStore::approve_budget`). It writes the
+   `spend_budget_overrides` row first, then checks three things. First, no
+   other top-up of the same window was approved since the trip
+   (`409 spend_pause_already_approved`), so two approvers racing each other
+   do not raise the ceiling twice. Second, the approver's USD approvals
+   since the start of the calendar month (UTC), this one included, are
+   within the envelope (`403 spend_envelope_exceeded`). Third, the window's
+   committed spend is below the raised ceiling's hard threshold,
+   `spent * 100 < (limit + delta) * hard_limit_percent`
+   (`422 spend_top_up_invalid`). That is the trip rule of
+   `ah_llm_cost::SpendEnforcer`, which is `spent < new_effective_ceiling` at
+   the default `hard_limit_percent` of 100. A failed check rolls the row
+   back. On success the window's `breaker_tripped_at_ms` is cleared, so a
+   later turn that reaches the raised ceiling arms the breaker and signals
+   again. Approvals of one organization are serialized: by a
+   transaction-scoped advisory lock on PostgreSQL, and by the insert being
+   the first statement on SQLite. The table has no `new_ceiling` column.
+   The new ceiling is derived (the trip's limit plus the delta) and carried
+   in `BudgetOverrideApproved.new_limit` and the response.
+3. _The effective ceiling._ No ceiling is stored as a number. Every
+   `SpendGate`, which is the proxies' turn gate, the dispatch gate and the
+   Manager's turn gate, adds the approved top-ups of each limit's window
+   (`spend_budget_overrides`, keyed like the rollup row) to the policy's cap
+   before it decides (`SpendGate::effective_limits`).
+   `GET /api/v1/tasks/{taskId}/budget` reports the raised ceilings too. A top-up
+   applies to one window instance. A top-up of today's `daily` window is
+   not one of tomorrow's.
+4. _Resume._ The session transitions follow the commit. They are not in
+   the ledger transaction, because the session row belongs to the session
+   store. Every session of the organization paused on the same ceiling (the
+   same `pause_key` as the Smart Inbox item) leaves `paused_by_budget` in one
+   conditional write. It then gets `BudgetOverrideApproved`, which releases
+   its inbox item, and `SessionResumed` (deliverer `human`). The open page
+   of the pause is retracted. A session that is no longer paused when its
+   turn comes (it was stopped meanwhile) is left as it is and reported.
+5. _Wake._ A session whose agent process is live goes `running`, and its
+   agent is handed a system continuation through the same delivery route a
+   follow-up prompt takes. A session with no live process, for example after
+   a daemon restart while it was paused, goes `paused` and is resumed
+   through the dormant continuation, as a parked rate-limit wait is. It is
+   `running` once that process starts, and that path records its own
+   `SessionResumed`. A server that runs no agent processes sets `running`
+   and wakes nothing, because the session's next turn is admitted. The
+   response lists each resumed session with its status and whether it was
+   woken.
+
+A message delivered to a `paused_by_budget` session, a Manager decision for
+one, and a plain `POST /sessions/{id}/resume` are refused with
+`409 session_paused_by_budget`. The reply says that only an approval
+resumes the session, and how to approve. Releasing the pause another way
+would start a turn that the gate refuses again.
 
 ---
 

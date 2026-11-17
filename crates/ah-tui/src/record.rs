@@ -3275,6 +3275,41 @@ fn session_event_from_spend_signal(
     }
 }
 
+/// Keeps one `BudgetCircuitBreakerTripped` per tripped ceiling and window
+/// epoch in a session's recording (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`").
+///
+/// While the session is paused, every retry its agent makes is refused by the
+/// turn gate, and every refusal raises the breaker signal again. Only the
+/// first is a pause: the others would append the same trip to the timeline
+/// and hand the server's coordinator the same pause once per retry. The key
+/// is the ceiling (scope, window, unit and the limit in force, which an
+/// approval raises) and the start of the window the trip fell in, so a trip
+/// after an approval, or in the next calendar window, is written. Other
+/// events pass.
+#[derive(Debug, Default)]
+struct BudgetTripDedupe {
+    written: std::collections::HashSet<String>,
+}
+
+impl BudgetTripDedupe {
+    /// Whether `event` is to be written: `false` for a trip already written.
+    fn admits(&mut self, event: &SessionEvent) -> bool {
+        let SessionEvent::BudgetCircuitBreakerTripped(trip) = event else {
+            return true;
+        };
+        let pause = trip.budget_pause();
+        let window_start = ah_domain_types::spend::SpendWindowKind::parse(&pause.window)
+            .map_or(0, |window| {
+                window.window_start_ms(i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX))
+            });
+        self.written.insert(format!(
+            "{}|{}|{}|{}|{}",
+            pause.scope, pause.window, pause.unit, window_start, pause.limit_value
+        ))
+    }
+}
+
 /// The Class 1 publisher a session-silence incident is delivered through,
 /// wrapped so it can ride on [`RecordArgs`] beside the anti-halting setup.
 ///
@@ -11611,6 +11646,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 let mut seen_tool_use_ids = std::collections::HashSet::<String>::new();
                 let mut seen_modifying_tool_use_ids = std::collections::HashSet::<String>::new();
                 let mut seen_tool_result_ids = std::collections::HashSet::<String>::new();
+                // One trip event per tripped ceiling and window epoch.
+                let mut budget_trips = BudgetTripDedupe::default();
                 // Trace log for debugging snapshot correlation
                 let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
                 let mut trace_idx: u32 = 0;
@@ -11845,7 +11882,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 .send(session_event_from_rate_limit_absorbed(&data));
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
-                            if let Some(event) = session_event_from_spend_signal(&data) {
+                            if let Some(event) = session_event_from_spend_signal(&data)
+                                .filter(|event| budget_trips.admits(event))
+                            {
                                 let _ = llm_request_event_tx.send(event);
                             }
                         }
@@ -13541,14 +13580,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                     }
                                     Event::Paste(text) => {
-                                        // The command palette's search takes a paste, and
-                                        // one after the leader is discarded
+                                        // An open status-row popup drops a paste
+                                        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ11),
+                                        // the command palette's search takes one, and one
+                                        // after the leader is discarded
                                         // (`specs/ah-agent-record.md` §6.0.5).
                                         let taken_by_leader = switchable.handle_live_paste(&text);
                                         let activity_shown = switchable.active().is_activity();
                                         let view_model = switchable.native_mut();
                                         if taken_by_leader {
-                                            debug!("Paste taken by the command palette or leader mode");
+                                            debug!("Paste taken by a status-row popup, the command palette or leader mode");
                                         } else if activity_shown {
                                             // The Agent Activity view has no composer and
                                             // keys there never reach the agent.
@@ -22306,6 +22347,27 @@ mod spend_signal_tests {
             }
             other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_refused_retry_writes_no_second_trip_for_the_same_ceiling() {
+        let mut dedupe = BudgetTripDedupe::default();
+        let trip = |limit: u64, at_ms: u64| {
+            let mut tripped = signal(1);
+            tripped.limit = limit;
+            tripped.spent = 300_400;
+            tripped.recorded_at_ms = at_ms;
+            session_event_from_spend_signal(&tripped).expect("a trip event")
+        };
+        assert!(dedupe.admits(&trip(300_000, 1_800_000_000_999)));
+        // The agent's retries are refused against the same ceiling.
+        assert!(!dedupe.admits(&trip(300_000, 1_800_000_001_999)));
+        assert!(!dedupe.admits(&trip(300_000, 1_800_000_060_000)));
+        // An approval raised the ceiling: a trip of the raised one is new.
+        assert!(dedupe.admits(&trip(400_000, 1_800_000_120_000)));
+        // Warnings are never held back.
+        assert!(dedupe.admits(&session_event_from_spend_signal(&signal(0)).expect("a warning")));
+        assert!(dedupe.admits(&session_event_from_spend_signal(&signal(0)).expect("a warning")));
     }
 
     #[test]

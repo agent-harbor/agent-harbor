@@ -173,15 +173,24 @@ is asked about anything.**
 2. **the basename of `argv[0]`**, consulted only when the image named
    neither.
    A multi-call binary is dispatched by the name it was invoked under, and
-   **this is how every `find` the agent runs reaches the veto**: Claude Code's
-   Bash tool does not run the host's `find`. Its shell snapshot shadows `find`
-   with a function that execs the Claude Code binary itself with `ARGV0=bfs`,
-   so the image is `.claude-wrapped` and the only word that says "this is a
-   `find`" is `argv[0]`. Keyed on the image alone, no `ExecCheckRequest` was
-   sent for any `find` the agent ran — including `find <dir> -delete`, the
-   first shape this section names — and there was no second exec to fall back
-   on, because `bfs` implements `-delete` in-process. The measurement, with
-   the Claude Code version, is in
+   **this is how a `find` performed by a shell reaches the veto**: a shell
+   that has sourced Claude Code's snapshot runs `find` through a function
+   that execs the Claude Code binary itself with `ARGV0=bfs`, so the image is
+   `.claude-wrapped` and the only word that says "this is a `find`" is
+   `argv[0]`. Keyed on the image alone no `ExecCheckRequest` is sent for it,
+   which is why `argv[0]` is consulted at all.
+
+   **The agent's own `find` does not reach the veto, because it performs no
+   exec.** A `find` the agent issues through its Bash tool is serviced on
+   Claude Code's internal search path: it draws `Searched for N pattern`,
+   execs nothing at all, and implements `-delete` as an in-process
+   `unlinkat`. There is no exec for an exec-time check to judge and no second
+   exec to fall back on, so the veto is not the layer that governs it. What
+   governs it is the filesystem — the sandbox where the path lies outside the
+   session's read-write area, and otherwise the end-of-session review of what
+   changed (S6). A path the removal policy forbids while the sandbox permits
+   it therefore has no layer in front of it; that gap is milestone S7. The
+   measurement, with the Claude Code version, is in
    [Claude-Code-Safety-Prompts.md](3rd-Party-Agents/Claude-Code-Safety-Prompts.md)
    § "The `find` the agent actually runs".
 

@@ -1605,6 +1605,14 @@
 
             # M2: Install ah-lib standard library
             cp -r ${ah-lib-path} $out/share/agent-harbor/ah-lib
+            ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+              # APR-AREQ6: the polkit action through which the daemon asks the
+              # person to confirm it is them deciding an approval request
+              # (ah_user_presence::polkit). polkit reads the actions of the
+              # packages in a NixOS system's environment.systemPackages.
+              install -Dm0644 ${../packaging/linux/polkit/org.agentharbor.approval.policy} \
+                $out/share/polkit-1/actions/org.agentharbor.approval.policy
+            ''}
           '';
 
       # The release-channel `agent-harbor` (specs/Local-State-Channels.md
