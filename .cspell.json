@@ -1670,6 +1670,8 @@
     "mklink",
     "mknod",
     "mksh",
+    "DEEPBIND",
+    "dlmopen",
     "mkstemp",
     "mkstemps",
     "mktemp",
