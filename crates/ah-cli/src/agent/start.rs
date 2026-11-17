@@ -2839,22 +2839,9 @@ fn egress_agent_software(
     if agent_software != AgentSoftware::Acp {
         return agent_software;
     }
-    let Some(program) = acp_agent_cmd.and_then(|cmd| cmd.split_whitespace().next()) else {
-        return agent_software;
-    };
-    let binary = Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or(program);
-    match binary {
-        b if b.starts_with("claude") => AgentSoftware::Claude,
-        b if b.starts_with("codex") => AgentSoftware::Codex,
-        b if b.starts_with("gemini") => AgentSoftware::Gemini,
-        b if b.starts_with("opencode") => AgentSoftware::Opencode,
-        b if b.starts_with("goose") => AgentSoftware::Goose,
-        b if b.starts_with("grok") => AgentSoftware::Grok,
-        b if b.starts_with("qwen") => AgentSoftware::Qwen,
-        // `agy acp`, the Antigravity CLI's ACP mode.
-        b if b.starts_with("agy") => AgentSoftware::AntiGravity,
-        _ => agent_software,
-    }
+    acp_agent_cmd
+        .and_then(crate::agent_launchers::acp_adapter_agent_software)
+        .unwrap_or(agent_software)
 }
 
 /// EG3: assemble the sandbox's deny-by-default base egress allowlist.
