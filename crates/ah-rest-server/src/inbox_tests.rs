@@ -1170,6 +1170,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         entered_at: time(entered),
         question: None,
         cache_warmth: None,
+        budget: None,
         server: None,
     }
 }
@@ -1288,5 +1289,100 @@ fn test_fleet_inbox_merge_order() {
             server: "hub".to_string(),
             reason: "not reachable now: connecting".to_string()
         }]
+    );
+}
+
+/// A budget trip at `at(offset)` plus `extra_ms`.
+fn budget_trip(offset: u64, extra_ms: u64) -> SessionEvent {
+    SessionEvent::BudgetCircuitBreakerTripped(
+        ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+            "campaign",
+            "per_campaign",
+            "usd",
+            10_000_000,
+            10_040_000,
+            100,
+            at(offset) + extra_ms,
+        ),
+    )
+}
+
+/// A budget pause (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause") is
+/// what the session waits on from its trip, with the trip's metadata and
+/// millisecond start. The in-flight turn's tool calls, the recorder's
+/// published `working` state and a stop do not release it; a budget approval
+/// does, and so does a resume. A second trip keeps the first's start.
+#[test]
+fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
+    let tool = SessionEvent::tool_use(
+        "Bash".to_string(),
+        "ls".to_string(),
+        "toolu_1".to_string(),
+        ah_rest_api_contract::SessionToolStatus::Started,
+        at(11),
+    );
+    let working = SessionEvent::SessionActivityObservation(
+        ah_rest_api_contract::SessionActivityObservationEvent {
+            name: ah_agent_activity::STATE_EVENT.as_bytes().to_vec(),
+            payload: br#"{"state":"working"}"#.to_vec(),
+            timestamp: at(12),
+        },
+    );
+    let stopped = SessionEvent::status(ah_rest_api_contract::SessionStatus::Stopped, at(13));
+    let events = vec![
+        budget_trip(10, 250),
+        tool,
+        working,
+        stopped,
+        budget_trip(14, 0),
+    ];
+    let fold = WaitFold::of(&events);
+    let waiting = fold.waiting().expect("the pause holds");
+    assert_eq!(waiting.kind, Kind::BudgetApprovalRequired);
+    assert_eq!(
+        waiting.since,
+        DateTime::from_timestamp_millis(i64::try_from(at(10) + 250).expect("time")).expect("time")
+    );
+    let pause = waiting.budget.as_ref().expect("the pause metadata");
+    assert_eq!(
+        (pause.limit_value, pause.spent_value),
+        (10_000_000, 10_040_000)
+    );
+    assert_eq!(pause.tripped_at_ms, at(10) + 250);
+
+    let approved = SessionEvent::BudgetOverrideApproved(
+        ah_rest_api_contract::SessionBudgetOverrideApprovedEvent {
+            override_id: b"ovr-1".to_vec(),
+            scope: b"campaign".to_vec(),
+            window: b"per_campaign".to_vec(),
+            unit: b"usd".to_vec(),
+            delta: 2_540_000,
+            new_limit: 12_540_000,
+            approved_by: b"zahary".to_vec(),
+            reason: Vec::new(),
+            timestamp: at(20) / 1000,
+        },
+    );
+    let mut released = events.clone();
+    released.push(approved);
+    assert!(
+        WaitFold::of(&released).waiting().is_none(),
+        "an approval releases it"
+    );
+    let mut resumed = events;
+    resumed.push(SessionEvent::session_resumed(
+        SessionDeliverer::Human,
+        at(20),
+    ));
+    assert!(
+        WaitFold::of(&resumed).waiting().is_none(),
+        "a resume releases it"
+    );
+    // A cancellation dismisses it, as it dismisses every wait.
+    let cancelled = WaitFold::of(&[budget_trip(10, 0)]);
+    assert!(
+        cancelled
+            .waiting_in(Some(&ah_rest_api_contract::SessionStatus::Cancelled))
+            .is_none()
     );
 }

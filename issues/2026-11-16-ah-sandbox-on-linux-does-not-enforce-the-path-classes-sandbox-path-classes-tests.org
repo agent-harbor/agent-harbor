@@ -1,0 +1,55 @@
+#+TITLE: ah sandbox on Linux does not enforce the path classes its tests require
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor nsp-wa3 (73c084c77d4), host nixos-ci-bare-003
+  :area: crates/ah-cli/src/sandbox.rs, crates/ah-cli/tests/sandbox_path_classes.rs, specs/Sandboxing/Local-Sandboxing-on-Linux.md
+  :END:
+
+* Observed
+
+  With this checkout's snapshots daemon running and its socket passed in
+  =AH_FS_SNAPSHOTS_DAEMON_SOCKET=, =ah sandbox --fs-snapshots
+  agentharborfs-fuse= works on Linux, and
+  =crates/ah-cli/tests/sandbox_path_classes.rs= runs instead of skipping:
+  4 passed, 5 failed (=just test-rust-package-focused ah-cli --test
+  sandbox_path_classes=, exit 100, 2026-11-16 03:42):
+
+  - =blacklisted_path_denies_read_and_does_not_leak_contents=: a
+    =--blacklist= file outside the workspace reads =READ_OK= with its
+    contents.
+  - =test_parked_directory_is_hidden_on_every_platform= (WA3): a
+    =--blacklist= =.ah-parked= directory inside the workspace is readable
+    and listable.
+  - =drive_wide_default_deny_blocks_writes_outside_workspace=: a write to an
+    unrelated host directory succeeds.
+  - =readonly_passthrough_reads_succeed_writes_denied=: a write to a
+    read-only class path succeeds.
+  - =overlay_cache_reads_host_data_writes_stay_session_local=: an overlay
+    write reaches the host directory.
+
+  The tests run =ah sandbox= without =--static=. On Linux the blacklist,
+  read-only view and default-deny writes are specified for static mode
+  ([[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]]
+  § 5.4 / 5.4.1), while the same document lists this file as asserting the
+  path-class invariants end-to-end. These failures were hidden until now
+  because the tests skipped whenever the provider was unavailable, which
+  was every Linux run without a per-checkout daemon socket reachable from
+  the test's temporary workspace.
+
+  Separately, =ah sandbox= resolves the development daemon socket from its
+  current directory, so a test that runs it from a temporary workspace finds
+  no daemon unless =AH_FS_SNAPSHOTS_DAEMON_SOCKET= is set; the recipes do
+  not set it.
+
+* Expected
+
+  Either =ah sandbox= on Linux enforces =--blacklist=, read-only and
+  overlay classes and default-deny writes in its default mode (as the
+  cross-platform contract of =sandbox_path_classes.rs= states), or the
+  Linux runs of these tests request the mode that enforces them and the
+  spec says which. A =--blacklist= that is silently ignored must not be
+  possible: the launch either enforces it or refuses. WA3's
+  =test_parked_directory_is_hidden_on_every_platform= stays failing on
+  Linux until this is settled.

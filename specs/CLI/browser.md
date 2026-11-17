@@ -55,6 +55,50 @@ OPTIONS
 The record fields and the export shape are specified in
 [Browser-Command.md § Handing the page to a person](../Browser-Automation/Browser-Command.md#handing-the-page-to-a-person).
 
+A script's `ah.solveCaptcha(opts)` hands a captcha to the configured solver
+provider (`[captcha-solver]`, none by default) only for an agent session that
+holds the captcha capability, on a site in mode `agent`, while the provider's
+monthly cap has room; otherwise it hands the page to the person as
+`ah.requestHumanAttention` does, and those handoffs are listed here too. See
+[Browser-Command.md § Solving a captcha](../Browser-Automation/Browser-Command.md#solving-a-captcha).
+
+#### ah browser real-sites
+
+```text
+ah browser real-sites [--site ID]... [--output-dir DIR] [--json]
+just browser-real-sites [ARGS...]
+
+DESCRIPTION
+  The live real-site suite (BRW-AREQ1): a read-only flow (start page, a GET
+  search, N result pages) against each site of the operator's suite file,
+  each site classified pass, challenge or block, with a per-site report that
+  holds statuses, timings and counts but no page content. Opt-in; never run
+  in CI: refused when CI or GITHUB_ACTIONS is set, and inside an agent
+  session.
+
+  The site list is read from browser-real-sites.toml in the user's
+  configuration only: $AH_HOME/ when AH_HOME is set, else the directory of
+  the user configuration file, else $XDG_CONFIG_HOME/agent-harbor/ (or
+  ~/.config/agent-harbor/). There is no repository default; a missing file is
+  an error naming the paths looked at.
+
+OPTIONS
+  --site <ID>          Only this site of the suite file (repeatable)
+  --output-dir <DIR>   Report directory (default: $AH_HOME/browser-real-sites/
+                       reports/<time>/, or <local data dir>/agent-harbor/
+                       browser-real-sites/reports/<time>/)
+  --json               Print the report as JSON instead of the summary
+
+EXIT STATUS
+  0  every site was classified (a challenge or a block is a valid outcome)
+  3  a site's outcome is error (the report is still written)
+  1  refused (CI, agent session, no suite file, an invalid file)
+```
+
+The file format, the flow, the classification rules and the report are
+specified in
+[Browser-Command.md § The real-site suite](../Browser-Automation/Browser-Command.md#the-real-site-suite).
+
 ### ah browser-profiles
 
 ```text

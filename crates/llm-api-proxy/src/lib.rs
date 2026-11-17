@@ -51,6 +51,9 @@ pub mod openai_responses_types;
 pub mod otel;
 pub mod overload;
 pub mod pattern_backstop;
+/// The Manager forks' prefix-normalization stage (`FM-AREQ37`): a production
+/// part of the proxy, off unless a launch enables it.
+pub mod prefix_normalization;
 pub mod proxy;
 pub mod proxy_admin;
 /// RAR5: the wait-out policy, client hold limits, session binding and the

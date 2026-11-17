@@ -19,6 +19,15 @@ test-support = []
 name = "inspect_ahr"
 path = "../../tests/tools/inspect_ahr.rs"
 
+# A measurement program, not a test: it prints what the annotation stage costs
+# per PTY chunk and per event (run with `cargo bench -p ah-recorder --bench
+# annotation_cost`) and asserts nothing about time, so it is kept out of the
+# test run.
+[[bench]]
+name = "annotation_cost"
+harness = false
+test = false
+
 [dependencies]
 ah-proc-contain = { workspace = true }
 ah-process-output = { workspace = true }
@@ -93,6 +102,10 @@ ah-command-trace-server = { workspace = true }
 # OTLP collector received, and configures its exporter from a
 # `[telemetry.otel]` table.
 ah-config-types = { workspace = true }
+# `benches/annotation_cost.rs` measures the clickable-identifier annotation
+# stage on this crate's vt100 model against a full-size fixture registry
+# (specs/Clickable-Identifiers.md § "Measurements").
+ah-identifiers = { workspace = true, features = ["fixtures"] }
 ah-otel = { workspace = true, features = ["test-support"] }
 ah-passthrough-protocol = { workspace = true }
 ah-safety-harness = { workspace = true }

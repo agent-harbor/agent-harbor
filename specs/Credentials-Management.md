@@ -1961,9 +1961,12 @@ replaceable.
     load fallback, where two or more admitted candidates hold at least 10% unspent weekly quota and
     their weekly resets differ by at least 6 hours, the session goes to the candidate with the
     earliest reset, the remainder being bindings that admission or the cap blocked at that
-    candidate; (b) by the `MAS-AREQ3` measure, the unspent weekly quota at the window's end summed
-    over the backtest's completed windows is at most half its baseline; (c) the 5-hour limit rate
-    stays within the bound of `MAS-AREQ2`; (d) the average number of live sessions per
+    candidate; (b) by the `MAS-AREQ3` measure, both of: the unspent weekly quota at the window's
+    end summed over the backtest's completed windows is at most half its baseline (`FM-23` at most
+    0.5); and the completed windows that ended with more than 5% unspent and were never limited
+    number at most half the baseline's 4 of 47, so at most 2 (manager correction 2026-11-16; the 7
+    of 47 below counts every never-limited window below 100%); (c) the 5-hour limit rate stays
+    within the bound of `MAS-AREQ2`; (d) the average number of live sessions per
     account-hour of an account with under one day to its weekly reset and unspent quota is at
     least twice that of an account with four to seven days left.
   - _Baseline_ (the fleet, 2026-11-14; from the proxy's Prometheus series
@@ -3049,6 +3052,50 @@ analytics, and this estimate is labelled as one wherever it is shown.
   has one, else its longest window with an estimate. An account with no estimate (no prior row and
   no measurement) or no plan price has no plan cost; an API-key account's plan cost is its
   API-equivalent cost.
+
+  **As implemented (M6, 2026-11-15).** The estimate is `ah_account_limits::plan_cost`
+  (pure: readings and served usage in, estimate out) and the priors load in
+  `ah_llm_cost::plan_priors`. The section left these decisions open; M6 makes them:
+  - _Fit._ An increment is the span between two consecutive readings of one window
+    with the same reset, and its served usage is the dollars completed in `(start,
+end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
+    the increments' $\Delta u / D$ (percentage points per API-equivalent dollar) and
+    $K = 100/\beta$. Without an intercept, drain cannot hide in one.
+  - _Class and mode weighting._ An increment calibrates a series only when that
+    (class, mode) series is the window's sole served traffic in it. An increment with
+    two series is excluded and counted as `mixed`. A served request whose model is in no
+    described class (a Claude Sonnet, say) is still window traffic: it is the class `other`,
+    so an increment it shares with a described class is `mixed`, not drain.
+    `[weights]` derives a prior for a class without a row; it does not weight the measurement.
+  - _Background drain._ The drain rate is the median $\Delta u / \Delta t$ over
+    increments with no served traffic (at least 3 are needed). An increment whose drain
+    is at least half its movement, or with no movement, is excluded and counted; the
+    rest have the drain subtracted before the fit.
+  - _Spread._ The spread is the standard error of the median: $1.2533\,\sigma_\beta /
+    \sqrt{n}$ with $\sigma_\beta$ the IQR divided by 1.349, in USD. The log-scale
+    $\sigma_m$ is the spread divided by $\hat K$, floored at 0.01 so that identical
+    increments do not claim certainty.
+  - _Steps._ A step is a full day of usable increments whose $\hat K$ differs from
+    that of the segment before by more than $z_{99}$ times the combined log-scale spread
+    of the two estimates. The segment restarts at the step, and the step is recorded
+    with both levels. (The segment's band alone flagged noise on a constant $K$.)
+  - _Prior-only interval._ $e^{\mu \pm 1.645 \sigma_0}$ with $\sigma_0$ from the logs of
+    the 5th and 95th percentiles. It is symmetric in log space about the median, so it
+    equals (low, high) only when the percentiles are log-symmetric.
+  - _Month._ A month is 30.45 days: weekly is 4.35 windows, a 5-hour window 146.16.
+  - _Mix rescale: not implemented._ The price table gives no meter weight per token
+    kind and the rows give no numeric cache share (issue
+    `issues/2026-11-15-the-plan-prior-mix-rescale-has-no-meter-weight-per-token-kind.org`).
+    A prior is used without that rescale until the operator settles this.
+
+**Claude plan rows (approved by the operator, relayed by the manager, 2026-11-15).** An
+account's recorded Claude plan tier picks its prior row: `pro` is Claude Pro; `max_5x` and
+`default_claude_max_5x` are Claude Max; `max_20x`, `default_claude_max_20x` and `ultra` are Claude
+Ultra. A bare `max` with no other evidence is priced as Claude Max and is marked as an assumed tier
+on every surface that shows the figure (the CLI, the REST field and the WebUI), so a reader knows it
+is inferred. Labels other than these are left unpriced. Open question, for the operator: which row
+(if any) each further stable `plan_tier` label takes; until it is decided those accounts have no
+plan cost. The rule is `ah_llm_cost::plan_priors::claude_plan_for`.
 
 The prior table's main rows (`version = "2026-11-04.1"`; weekly windows, median and 90% range,
 API-equivalent USD; month = week × 4.35; the file has the 5-hour rows, mixes, notes and sources):

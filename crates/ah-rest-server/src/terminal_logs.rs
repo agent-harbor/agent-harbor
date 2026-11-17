@@ -30,8 +30,10 @@ use ah_recorder::{AhrEvent, InMemoryLineIndex, TerminalState};
 use ah_rest_api_contract::{LogEntry, LogLevel};
 use chrono::{DateTime, Utc};
 
-/// The scrollback the replay keeps, as the recording RPCs do.
-const SCROLLBACK_LINES: usize = 1_000_000;
+/// The scrollback the replay keeps: the replay cap, so the logs carry the
+/// output of a long session from its start (specs/ah-agent-record.md
+/// section 7.7).
+const SCROLLBACK_LINES: usize = ah_recorder::REPLAY_SCROLLBACK_LINES;
 
 /// How often (in recording time) the screen is sampled for newly painted
 /// lines. Recorders write one record per PTY read, often a few bytes; sampling

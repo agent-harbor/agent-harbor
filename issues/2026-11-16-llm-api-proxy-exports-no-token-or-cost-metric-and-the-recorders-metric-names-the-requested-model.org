@@ -1,0 +1,97 @@
+#+TITLE: llm-api-proxy exports no token or cost metric, and the recorder's metric names the requested model
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 45a1b0231a (agents); read from the source, not measured
+  :area: crates/llm-api-proxy/src/metrics/mod.rs (export_llm_span), crates/ah-analytics/src/otel.rs (SessionMetricsBridge), crates/llm-api-proxy/src/mitm.rs and main.rs (where LlmApiCallData.model is taken)
+  :END:
+
+* Observed
+
+  Two gaps between the proxy's LLM spans and the token and cost metrics.
+
+  1. *The proxy records no metric of its own.* =gen_ai.client.token.usage=
+     and =ah.llm.cost.usd= are recorded in exactly one place,
+     =SessionMetricsBridge::observe_llm_request()=
+     (=crates/ah-analytics/src/otel.rs:167-219=, the =record_metric_in= calls
+     at lines 199 and 217). The only production owner of a
+     =SessionMetricsBridge= is the recorder
+     (=crates/ah-recorder/src/telemetry.rs:363= and =:414=), which feeds it
+     the =LlmRequest= events it records. =crates/llm-api-proxy/src= and
+     =crates/ah-active-proxy/src= call no =record_metric= at all;
+     =export_llm_span()= (=crates/llm-api-proxy/src/metrics/mod.rs:647=)
+     puts the usage and cost on the =gen_ai.chat= / =gen_ai.responses= span
+     only. So a proxy that serves traffic outside a recorded =ah= session
+     (a standalone =llm-api-proxy=, a remote proxy host, a capture whose
+     recorder is not exporting) exports LLM spans with usage and cost but no
+     token or cost metric points.
+
+  2. *The two signals price different models.* The span prices the model
+     that served the request: =export_llm_span()= takes
+     =identity.model.as_deref().or(exchange.request_model)=
+     (=crates/llm-api-proxy/src/metrics/mod.rs:688=, documented at 637-639
+     as "priced on the served model (the requested one when the response
+     names none)") and also sets =gen_ai.response.model= (line 661). The
+     metric uses =SessionLlmRequestEvent.model=, labels it
+     =gen_ai.request.model= and prices it
+     (=crates/ah-analytics/src/otel.rs:176=, =:188=, =:210=). That field is
+     the *requested* model: the transparent capture fills
+     =LlmApiCallData.model= from the request body's =model= (or
+     =response.model= of a WebSocket =response.create=, or the request path)
+     in =llm_api_call_data_with()= (=crates/llm-api-proxy/src/mitm.rs:7514-7527=),
+     the forward proxy from =payload.get("model")=
+     (=crates/llm-api-proxy/src/main.rs:11482= and =:11580=), and the recorder
+     copies it unchanged (=session_event_from_llm_api_call()=,
+     =crates/ah-tui/src/record.rs:3979-3980=). When a provider serves an
+     alias or a different snapshot than requested (=claude-sonnet-4-5= ->
+     a dated id, an OpenAI alias -> its pinned model), the span's
+     =ah.cost.usd= and the metric's =ah.llm.cost.usd= can differ for the same
+     request, and an alias the price table does not name exports no metric
+     cost at all while the span is priced.
+
+  Related, found while checking the same table: the third proxy-side metric
+  it lists, =gen_ai.client.operation.duration= with =ah.wait_phase=, is
+  recorded nowhere either. =WaitPhase::as_str()=
+  (=crates/llm-api-proxy/src/metrics/mod.rs:294-300=) names the attribute
+  values for it, but no =record_metric= call for that instrument exists in
+  =crates/*/src= and =ah_otel::semconv= declares no such instrument.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "OpenTelemetry Metrics":
+  "=crates/ah-analytics= and =crates/llm-api-proxy= export the following OTel
+  metrics", with =gen_ai.client.token.usage=, =gen_ai.client.operation.duration=
+  and =ah.llm.cost.usd= in the table. The same section's derivation text
+  then describes only the =ah-analytics= bridge fed by the recorder, so the
+  spec contradicts itself on who exports these metrics. It says nothing about
+  which model the metric's cost uses; § "LLM Generation Spans" says the span
+  is priced on the served model. Not specified for the metric. Proposed: the
+  same request is priced on the same model in both signals (the served one),
+  and the metric carries =gen_ai.response.model= when the response names it.
+
+* Evidence
+
+  Inferred from the source at the commit above; nothing was run. The
+  absence of a proxy-side metric: =grep -rn 'record_metric' crates/*/src
+  --include=*.rs= lists only =crates/ah-otel=, =crates/ah-analytics/src/otel.rs=
+  and =crates/ah-analytics/src/prevented_halts.rs=. The requested-model path:
+  the files and lines cited under Observed.
+
+* Suggested direction
+
+  Either the proxy records the two metrics from the exchange it already
+  prices in =export_llm_span()= (and the recorder stops, or records only
+  for exchanges no exporting proxy saw, so a recorded session is not counted
+  twice), or the spec narrows the metrics' exporter to =ah-analytics= and
+  states that unrecorded proxy traffic yields spans only. For the model,
+  carrying the served model on =LlmApiCallData= alongside the requested one
+  lets the recorder's bridge price what the span prices.
+
+* Related
+
+  - =specs/OpenTelemetry-Observability-Export.md= § "OpenTelemetry Metrics",
+    § "LLM Generation Spans"
+  - =milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org=
+    M3 (the analytics bridge for these metrics)

@@ -910,6 +910,7 @@ impl MitmInterceptor {
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
                 manager_feed: None,
+                prefix_normalization: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
                 context_holder: None,
             },
@@ -996,6 +997,7 @@ impl MitmInterceptor {
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
                 manager_feed: None,
+                prefix_normalization: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
                 context_holder: None,
             },
@@ -1022,6 +1024,17 @@ impl MitmInterceptor {
     #[must_use]
     pub(crate) fn with_manager_feed(mut self, stage: Arc<crate::manager_feed::FeedStage>) -> Self {
         self.context.manager_feed = Some(stage);
+        self
+    }
+
+    /// Rewrite the Manager forks' unstable prefix details back to their
+    /// baseline's, as `stage` says ([`crate::prefix_normalization`]).
+    #[must_use]
+    pub(crate) fn with_prefix_normalization(
+        mut self,
+        stage: Arc<crate::prefix_normalization::PrefixNormalizer>,
+    ) -> Self {
+        self.context.prefix_normalization = Some(stage);
         self
     }
 
@@ -1208,6 +1221,20 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn with_manager_feed(mut self, stage: Arc<crate::manager_feed::FeedStage>) -> Self {
         self.interceptor = self.interceptor.with_manager_feed(stage);
+        self
+    }
+
+    /// Enable the Manager forks' prefix-normalization stage for this session
+    /// (`specs/Active-Proxy.md` § "Prefix normalization (Manager forks)"):
+    /// the details its spec names are rewritten back to the baseline's before
+    /// a request is forwarded, each rewrite recorded in the stage's ledger.
+    /// Without it no request is rewritten.
+    #[must_use]
+    pub fn with_prefix_normalization(
+        mut self,
+        stage: Arc<crate::prefix_normalization::PrefixNormalizer>,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_prefix_normalization(stage);
         self
     }
 
@@ -1517,6 +1544,11 @@ struct MitmProxyContext {
     /// `specs/Active-Proxy.md` § "Journal-feed turns"), when the launcher
     /// enabled it for this session ([`TlsMitmProxy::with_manager_feed`]).
     manager_feed: Option<Arc<crate::manager_feed::FeedStage>>,
+    /// The Manager forks' prefix-normalization stage
+    /// ([`crate::prefix_normalization`]; `specs/Active-Proxy.md` § "Prefix
+    /// normalization"), when the launcher enabled it for this session
+    /// ([`TlsMitmProxy::with_prefix_normalization`]).
+    prefix_normalization: Option<Arc<crate::prefix_normalization::PrefixNormalizer>>,
     /// Refuse a request whose upstream URL leaves its route's origin (an
     /// absolute-form or scheme-relative target). Set only by the remote
     /// proxy, whose clients are other devices; the local listener keeps its
@@ -1612,6 +1644,14 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// [`UpstreamRequestHooks::observe_agent_request`], so an answered feed
     /// turn is still observed. The default has none.
     fn manager_feed(&self) -> Option<Arc<crate::manager_feed::FeedStage>> {
+        None
+    }
+
+    /// The prefix-normalization stage of the connection's session
+    /// (`specs/Active-Proxy.md` § "Prefix normalization"), which the remote
+    /// proxy keeps on its capture session. Applied after secret shielding and
+    /// before the Manager feed stage. The default has none.
+    fn prefix_normalization(&self) -> Option<Arc<crate::prefix_normalization::PrefixNormalizer>> {
         None
     }
 
@@ -3164,6 +3204,16 @@ where
             return Ok(());
         }
     };
+    // FM-AREQ37: a Manager fork's unstable prefix details are rewritten back
+    // to its baseline's, after shielding so the ledger and the provider see
+    // the same bytes, and before the feed stage reads the body.
+    let request_body = apply_prefix_normalization(
+        &context,
+        &request.method,
+        &request.target,
+        &request.headers,
+        request_body,
+    );
     // FM-AREQ36: a Manager baseline's journal-feed turn is answered here,
     // after shielding so that a warm call sends the provider exactly what a
     // forwarded request would carry.
@@ -3245,6 +3295,9 @@ where
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let model = mitm_request_model(&request_body);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
+            if let Some(tx) = context.event_tx.as_ref() {
+                crate::spend_gate::send_signals(tx, &refusal.signals);
+            }
             crate::spend_gate::write_http11_refusal(stream, &refusal).await?;
             return Ok(());
         }
@@ -3622,6 +3675,9 @@ async fn handle_h2_request(
             return Ok(());
         }
     };
+    // FM-AREQ37: see the HTTP/1.1 path.
+    let request_body =
+        apply_prefix_normalization(&context, &method, target, &request_headers, request_body);
     // FM-AREQ36: see the HTTP/1.1 path.
     let request_body = match apply_manager_feed_stage(
         &context,
@@ -3709,6 +3765,9 @@ async fn handle_h2_request(
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let model = mitm_request_model(&request_body);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
+            if let Some(tx) = context.event_tx.as_ref() {
+                crate::spend_gate::send_signals(tx, &refusal.signals);
+            }
             send_h2_spend_refusal(respond, &refusal).await?;
             return Ok(());
         }
@@ -4181,6 +4240,9 @@ where
                     if websocket_response_create(&message) {
                         let model = mitm_request_model(&websocket_payload_bytes(&message));
                         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
+                            if let Some(tx) = context.event_tx.as_ref() {
+                                crate::spend_gate::send_signals(tx, &refusal.signals);
+                            }
                             let error = refusal
                                 .body
                                 .get("error")
@@ -6809,6 +6871,72 @@ fn reencode_request_body(
             }
         },
     }
+}
+
+/// The Manager forks' prefix-normalization stage (`FM-AREQ37`,
+/// [`crate::prefix_normalization`]): the body with the rules of the session's
+/// spec applied, or the body as sent when the session has no stage, the
+/// request is not a `POST`, its body cannot be decoded and parsed, no rule
+/// applies, or the rewrite cannot be recorded in the stage's ledger (a rewrite
+/// that cannot be audited is not made). The decision reads only the body's
+/// shape (`specs/Active-Proxy.md` § "Prefix normalization").
+fn apply_prefix_normalization(
+    context: &MitmProxyContext,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> Vec<u8> {
+    // The local wrapper's stage, else the fleet proxy's capture session's.
+    let Some(stage) = context
+        .prefix_normalization
+        .clone()
+        .or_else(|| context.upstream_hooks.as_ref().and_then(|hooks| hooks.prefix_normalization()))
+    else {
+        return body;
+    };
+    if !method.eq_ignore_ascii_case("POST") {
+        return body;
+    }
+    let parsed = decode_request_body(headers, &body)
+        .and_then(|(codec, decoded)| Some((codec, serde_json::from_slice(&decoded).ok()?)));
+    let Some((codec, mut payload)) = parsed else {
+        return body;
+    };
+    let outcome = stage.normalize(&mut payload);
+    // Encoded before it is recorded: the ledger names only a rewrite that is
+    // forwarded.
+    let rewritten = if outcome.changed() {
+        let encoded =
+            serde_json::to_vec(&payload).map_err(anyhow::Error::from).and_then(
+                |plain| match codec {
+                    None => Ok(plain),
+                    Some(codec) => codec.encode(&plain).map_err(anyhow::Error::from),
+                },
+            );
+        match encoded {
+            Ok(encoded) => Some(encoded),
+            Err(error) => {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation = "prefix_normalization",
+                    "forwarding the request as sent: the rewrite cannot be encoded: {error:#}"
+                );
+                return body;
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(error) = stage.record(target, &outcome) {
+        tracing::warn!(
+            component = "llm-api-proxy",
+            operation = "prefix_normalization",
+            "forwarding the request as sent: the rewrite cannot be recorded: {error:#}"
+        );
+        return body;
+    }
+    rewritten.unwrap_or(body)
 }
 
 /// What the Manager feed stage decided for one request.
@@ -9697,6 +9825,7 @@ mod tests {
             account_cache: AccountCacheCapture::default(),
             monitor_bootstrap: None,
             manager_feed: None,
+            prefix_normalization: None,
             pin_upstream_origin: false,
             tunnel_host: None,
             spend_gate: None,
@@ -9942,6 +10071,7 @@ mod tests {
             account_cache: AccountCacheCapture::default(),
             monitor_bootstrap: None,
             manager_feed: None,
+            prefix_normalization: None,
             pin_upstream_origin: false,
             tunnel_host: None,
             spend_gate: None,
@@ -12783,6 +12913,7 @@ data: [DONE]
             account_cache: AccountCacheCapture::default(),
             monitor_bootstrap: None,
             manager_feed: None,
+            prefix_normalization: None,
             pin_upstream_origin: false,
             tunnel_host: None,
             spend_gate: None,

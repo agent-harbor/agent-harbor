@@ -18,6 +18,11 @@ Doubles, and why each is justified:
   that a key goes only in the header and never in the URL (VMP-M8), and that
   no header is sent without a key. Only the handshake is under test there, so
   no recorded exchange is needed; the key is a fixed non-secret string.
+- test_a_split_turn_gets_the_reply_to_its_last_part runs the real Conductor
+  on that mock with test_conductor's ScriptedDetector and FakeSTT (their
+  justification is test_conductor.py's header: exact turn boundaries, no
+  transcription under test). The mock answers only the last activity of a
+  split turn, as Gemini Live did in the 2026-11-16 bench (VMP-M8).
 """
 
 import asyncio
@@ -78,6 +83,10 @@ async def test_setup_turn_and_transcript():
     assert setup["systemInstruction"]["parts"][0]["text"] == "be brief"
     assert setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
     assert "outputAudioTranscription" in setup
+    # The conductor records talker.session in its report (meta.talker_session): the setup, never the
+    # instructions (VMP-M8: a Gemini run failed with AttributeError when GeminiTalker had no session).
+    assert talker.session == {"model": setup["model"], "voice": "Kore", "response_modalities": ["AUDIO"]}
+    assert "be brief" not in json.dumps(talker.session)
 
     await talker.begin_user_audio()
     await talker.append(b"\x00\x00" * 320)
@@ -176,3 +185,61 @@ async def test_no_key_sends_no_key_header(monkeypatch):
     assert "setup" in received[1]
     await talker.close()
     server.close()
+
+
+async def test_a_split_turn_gets_the_reply_to_its_last_part():
+    """A turn split at a pause (activityEnd, then activityStart as the user goes
+    on): Gemini Live answers only the last part. The conductor must pair that
+    reply with the last part's request, not cancel it as the first part's
+    stale reply (VMP-M8, 2026-11-16: the bench's long utterance got no audible
+    reply until this was fixed)."""
+    import io
+
+    from audio_io import FRAME_BYTES, ClockOutput
+    from brain_client import FakeBrainClient
+    from conductor import Conductor, parse_args
+    from test_conductor import FakeSTT, ScriptedDetector, until
+    from timeline import Timeline
+
+    async def script(ws, received):
+        received.append(json.loads(await ws.recv()))
+        await ws.send(json.dumps({"setupComplete": {}}))
+        ends = 0
+        while ends < 2:  # nothing is answered before the second part ends
+            m = json.loads(await ws.recv())
+            received.append(m)
+            ends += "activityEnd" in m.get("realtimeInput", {})
+        loud = base64.b64encode((3000).to_bytes(2, "little", signed=True) * 2400).decode()  # audible, 0.1 s
+        await ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": loud}}]}}}))
+        await ws.send(json.dumps({"serverContent": {"outputTranscription": {"text": "Sure."}}}))
+        await ws.send(json.dumps({"serverContent": {"turnComplete": True}}))
+        await ws.wait_closed()
+
+    server, url, received = await mock_server(script)
+    talker = GeminiTalker(instructions="x", url=url)
+    await talker.connect()
+    tl = Timeline(out=io.StringIO())
+    args = parse_args(["--input-wav", "x.wav", "--brain", "none"])
+    c = Conductor(args, talker, FakeSTT(["look at the conductor", "and tell me"]), FakeBrainClient([], delay=0.0),
+                  tl, ScriptedDetector({0: "start", 20: "end", 25: "start", 45: "end"}))
+    clock = ClockOutput(c.player)
+    clock.start()
+    task = asyncio.create_task(c.talker_loop())
+    try:
+        for _ in range(60):
+            await c.on_frame(bytes(FRAME_BYTES))
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["stage"] == "talker_first_audible_audio" for e in c.log), "an audible reply")
+    finally:
+        clock.stop()
+        task.cancel()
+        await talker.close()
+        server.close()
+    created = [e for e in c.log if e["stage"] == "talker_response_created"]
+    assert [(e["turn"], e["kind"]) for e in created] == [(2, "reply")]
+    # The adapter dropped the first part's id too: the reply carries the second part's, and none is left over.
+    assert created[0]["response_id"] == "gemini-resp-2" and not talker._expected
+    assert not c.cancelled and not c.requests
+    audible = [e for e in c.log if e["stage"] == "talker_first_audible_audio"]
+    assert [e["turn"] for e in audible] == [2]
+    assert not any("cut off" in line for _, line in tl.events)

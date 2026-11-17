@@ -67,3 +67,87 @@
   supported way to run these tests), which makes this a defect in how the
   recorded launch or the relay handles an outer shim, or whether the test
   harness should clear the outer session's command-trace environment.
+
+* Findings (2026-11-16): the cause is the session's older shim, reused by the recorder
+
+  Read from agent-harbor @ =45a1b0231a= (=origin/agents=); the installed shim
+  measured on nixos-ci-bare-002 is agent-harbor-cli 0.6.17
+  (=/nix/store/v35zcz736cp6731bbhvgnyp0f46980dd-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=).
+  The causal chain is inferred from the code and from the fix commit below; no
+  test was run for this finding.
+
+  1. The outer session's shim cannot be shed by the test run. Its propagation
+     rebuilds every child's environment from the values latched at load
+     (=crates/stackable-hooks/src/auto_propagation.rs=, the doc comment of the
+     child-environment builder: "keeps =env -i=, =env -u LD_PRELOAD= ... from
+     producing a child that has lost the hooks"), and the leave marker
+     =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION= is ignored in an armed process
+     (same file, =LEAVE_MARKER= / =HONOUR_LEAVE_MARKER=; the session sets
+     =AH_SAFETY_EXEC_VETO_SOCKET=). Measured from this host's agent shell:
+     =env -u AH_CMDTRACE_SOCKET -u POSIX_SPAWN_USEVFORK -u LD_PRELOAD sh -c 'echo …'=
+     still prints all three variables, and the =unset= of
+     =scripts/run-test-suite.sh= (=_session_ah_vars=) has the same non-effect.
+     So the test's =ah= daemon and its recorders run with the 0.6.17 shim
+     loaded.
+  2. The recorder hands its agent the shim already loaded in its process, not
+     the tree's (=crates/ah-tui/src/record.rs= =find_command_trace_shim_lib=,
+     order "2. The shim already loaded into this process"). That is the
+     operator's 2026-11-05 decision recorded in
+     =specs/Command-Execution-Tracing.md= § "Several copies of the shim" ("the
+     child runs the outer session's shim version").
+  3. The tree's recorder finds the tree's =ah-command-relay= beside its own
+     executable (=crates/ah-agents/src/command_trace_bridge/relay_takeover.rs=
+     =find_relay_binary=) and sets =AH_ANTI_HALT_TAKEOVER= / =AH_COMMAND_RELAY=
+     for its agent, which turns relaying on in whatever shim is loaded
+     (=crates/ah-command-trace-shim/src/command_relay.rs= =RelayConfig::from_env=).
+  4. The recorder starts its agent through the command supervisor, a re-exec of
+     =/proc/self/exe __ah-supervise-command-tree …=
+     (=crates/ah-proc-contain/src/command_supervisor.rs=, the
+     =Ok("/proc/self/exe".into())= path). b8e52efaff (2026-11-13, "do not
+     interpose on the command supervisor re-exec") taught the shim not to relay
+     that spawn (=ah_command_trace_proto::command_relay::is_command_supervisor=,
+     used by =interposes_on=). Its message describes this exact failure: "The
+     relay then ran /proc/self/exe, which is the relay itself, and exited 126".
+     The 0.6.17 shim predates it: =grep -c -a __ah-supervise-command-tree= on
+     the installed =libah_command_trace_shim.so= prints =0=. The relay then
+     parses the supervisor's argument vector, finds no =--exec=, writes
+     "ah-command-relay: expected `--exec <program> -- <argv...>`"
+     (=crates/ah-command-relay/src/relay.rs= =main=) and exits 126, so the
+     agent never starts.
+
+  Without an outer shim the recorder process has no shim at all, so its
+  supervisor spawn is never hooked; that is why the 2026-11-08 run without
+  =LD_PRELOAD= passed.
+
+  *Further tests with this cause.* Every ah-cli test that runs =ah agent
+  record= from an agent session whose installed shim predates b8e52efaff:
+
+  - =daemon_rest::agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart=:
+    its PTY stream carries the relay's line instead of the agent's output (the
+    row "=daemon_rest= recorder and reconcile" of
+    =issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org=).
+  - =daemon_hot_upgrade_m3::*= scenarios: each runner is
+    =ah agent record … -- bash -lc <script>= (=spawn_runner_with_options=), so
+    a relayed supervisor ends the session early and
+    =assert_contiguous_events= fails with "event count must be exact"
+    (=crates/ah-cli/tests/daemon_hot_upgrade_m3.rs:816=). Inferred from the
+    reported message; not re-run.
+
+  *Not this cause.* =daemon_rest::session_list_reconciles_running_recordings_after_daemon_restart=
+  starts no recorder (it serves the daemon in-process and waits for the
+  session to go =stopped= after the 12 s adoption grace), and
+  =fleet_connect_m2_e2e::e2e_daemon_stop_marks_executor_offline_promptly=
+  records no agent (=ah login=, then a daemon stop). Neither reaches a
+  supervisor spawn, so their failures need their own diagnosis; the
+  2026-11-13 baseline issue lists both as undiagnosed.
+
+  *Expected.* Not specified. Proposed: a test that drives the recorded launch
+  either proves it runs with the tree's own shim (=AH_CMDTRACE_SHIM_PATH=, step
+  1 of the lookup, names the built shim) or is documented as exercising the
+  host session's shim version. As things stand, these tests measure the
+  installed release, and they go green on this host once the installed
+  agent-harbor carries b8e52efaff, with no change to the tree.
+
+  Reproduce (from an agent session on a host whose installed agent-harbor
+  predates b8e52efaff):
+  =env -u LD_PRELOAD nix develop .#default --command just test-rust-package-focused ah-cli -E 'test(agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart)'=.

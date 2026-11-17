@@ -29,6 +29,7 @@ use std::time::Instant;
 
 use ah_plugin_protocol::messages::SlotUpsertParams;
 use ah_plugin_protocol::relay::HostStatePayload;
+use ah_plugin_protocol::sanitize_terminal_text;
 use ah_plugin_protocol::slot::{
     SlotUpdateCap, StatusBarWidget, StatusWidgetAction, ThemeRole, status_bar_widget_name,
 };
@@ -61,6 +62,9 @@ pub struct ContributedWidgets {
     widgets: BTreeMap<String, StatusBarWidget>,
     /// The update cap of each plugin.
     caps: HashMap<String, SlotUpdateCap>,
+    /// Each panel's manifest title, by contribution id
+    /// (`<plugin-id>:<panel-id>`), from the host's latest `hello`.
+    panel_titles: BTreeMap<String, String>,
 }
 
 impl ContributedWidgets {
@@ -89,6 +93,21 @@ impl ContributedWidgets {
                 })
                 .collect(),
         );
+        // The host sanitizes the titles; the viewer sanitizes them again, as
+        // it does every other plugin text it draws, so a host that relays a
+        // title unsanitized cannot put a control sequence in the popup's
+        // border. A title that sanitizes to nothing is absent (the panel id
+        // titles the popup).
+        self.panel_titles = state
+            .plugins
+            .iter()
+            .flat_map(|plugin| {
+                plugin.panel_titles.iter().filter_map(move |(panel, title)| {
+                    let title = sanitize_terminal_text(title).trim().to_string();
+                    (!title.is_empty()).then(|| (format!("{}:{panel}", plugin.id), title))
+                })
+            })
+            .collect();
         if !state.up {
             self.widgets.clear();
         }
@@ -159,6 +178,18 @@ impl ContributedWidgets {
         Some(format!("{plugin}:{panel_id}"))
     }
 
+    /// The title of the panel `contribution_id` (`<plugin-id>:<panel-id>`)
+    /// for its popup: the panel's `title` from its plugin's manifest, or its
+    /// id when it has none (§ Contributed widgets).
+    pub fn panel_title(&self, contribution_id: &str) -> String {
+        self.panel_titles.get(contribution_id).cloned().unwrap_or_else(|| {
+            contribution_id
+                .split_once(':')
+                .map_or(contribution_id, |(_, panel)| panel)
+                .to_string()
+        })
+    }
+
     /// The row name of a slot contribution id (`<plugin-id>:<slot-id>`).
     pub fn name_of(contribution_id: &str) -> Option<String> {
         status_bar_widget_name(contribution_id)
@@ -190,6 +221,7 @@ mod tests {
             plugins: vec![HostPlugin {
                 id: "ci-status".to_string(),
                 status_bar_widgets: widgets.iter().map(|w| w.to_string()).collect(),
+                panel_titles: Default::default(),
             }],
         }
     }
@@ -249,6 +281,29 @@ mod tests {
             widgets.shown("ci-status.ci").is_none(),
             "a restarted host's plugin has not answered yet"
         );
+    }
+
+    /// A panel popup is titled with the panel's manifest title, and with its
+    /// id when the manifest gives it none (§ Contributed widgets).
+    #[test]
+    fn a_panel_is_titled_from_its_manifest_or_by_its_id() {
+        let mut widgets = ContributedWidgets::connected();
+        let mut state = up(&["ci"]);
+        state.plugins[0].panel_titles.insert(
+            "ci-detail".to_string(),
+            "CI \u{1b}[31mruns\u{7}".to_string(),
+        );
+        state.plugins[0]
+            .panel_titles
+            .insert("blank".to_string(), " \u{1b}[0m ".to_string());
+        widgets.apply_host_state(&state);
+        assert_eq!(
+            widgets.panel_title("ci-status:ci-detail"),
+            "CI runs",
+            "sanitized by the viewer as well as the host"
+        );
+        assert_eq!(widgets.panel_title("ci-status:blank"), "blank");
+        assert_eq!(widgets.panel_title("ci-status:untitled"), "untitled");
     }
 
     #[test]

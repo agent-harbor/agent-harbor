@@ -1,0 +1,72 @@
+#+TITLE: SVSB-AREQ11 does not say whether the status row's view-switcher sub-menu is a status-row popup
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 17588a8f99 (status-bar)
+  :area: specs/Session-Viewer-Status-Bar.md (SVSB-AREQ11, § Popups), specs/ah-agent-record.md §6.0.2 (the view switcher), crates/ah-tui/src/switchable.rs (open_view_switcher_submenu, VIEW_SWITCHER_OVERLAY_ID)
+  :END:
+
+* Observed
+
+  SVSB-AREQ11 (approved by the operator 2026-11-15) says every popup that the
+  status row or its leader-mode row opens is the one shared status-row popup.
+  § Popups lists those popups (the cost popup, the context breakdown, the
+  account popup, the version popup, a contributed widget's panel popup) and
+  the dialogs that are not status-row popups (the Share popup, the
+  recorded-changes modal, the command palette, the account picker).
+
+  The status row opens one more popup that neither list names: the view
+  switcher's sub-menu. While the session viewer has more than its two
+  primary views (an opened file, a tool-execution follower pane), the row's
+  left end draws the switcher (=⧉ <view> ▾=), and a click on it opens a
+  sub-menu "expanding upward" over the pane content
+  (ah-agent-record.md §6.0.2, "the status bar carries a view switcher …
+  clicking the switcher opens a sub-menu (an =ah-mux-ah= popup) listing the
+  session's primary views and each opened file"). In the code it is the
+  compositor's floating menu overlay =VIEW_SWITCHER_OVERLAY_ID=, built by
+  =ViewSwitcher::build_submenu= and opened by
+  =SwitchableSession::open_view_switcher_submenu=.
+
+  Unlike the status-row popups it is a selection menu: its rows are items
+  that =Up=, =Down= and =Enter= select and activate, which is the shared
+  popup's scrolling keys used another way, and it is drawn by the
+  compositor's menu overlay rather than as content in a frame.
+
+* Expected
+
+  Not specified. Proposed: the sub-menu is not a status-row popup. It is a
+  selection menu like the account picker and the command palette, which
+  § Popups already names among the dialogs that are not status-row popups,
+  so § Popups names it there too. M15a
+  (milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org) moves the
+  context breakdown, the cost popup and the panel popup onto the shared
+  popup and leaves the view-switcher sub-menu as it is until the operator
+  decides.
+
+* Evidence
+
+  - =specs/Session-Viewer-Status-Bar.md= SVSB-AREQ11 and § Popups.
+  - =specs/ah-agent-record.md= §6.0.2, the view switcher paragraph, and
+    "Layered rendering".
+  - =crates/ah-tui/src/switchable.rs=: =draw_switcher_chrome=,
+    =open_view_switcher_submenu=, =refresh_view_switcher_submenu=.
+
+* Suggested direction
+
+  Two choices, for the operator:
+
+  1. Not a status-row popup (the proposal above): § Popups lists it with the
+     dialogs. Nothing in the code changes; its frame, placement and keys stay
+     the compositor menu's, so it does not share the popups' frame or their
+     click-outside rule by construction.
+  2. A status-row popup: the shared popup gains selectable rows (a selected
+     row, with =Up= and =Down= moving the selection instead of scrolling, and
+     =Enter= activating it), and the sub-menu moves onto it. It then behaves
+     like the other popups, at the cost of a second key mode in the shared
+     popup.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, M15a.

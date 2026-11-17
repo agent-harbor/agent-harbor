@@ -484,7 +484,7 @@ Measured with `just probe-agent-credential-switch-versions` (every pinned versio
 
 | Versions          | native-file, 529   | native-file, 401   | native-file, next turn |
 | ----------------- | ------------------ | ------------------ | ---------------------- |
-| 2.1.140 – 2.1.316 | kept A (4 retries) | B on the 1st retry | B                      |
+| 2.1.140 – 2.1.322 | kept A (4 retries) | B on the 1st retry | B                      |
 
 | Versions | second-session-login, 529 | second-session-login, 401 | second-session-login, next turn | programmatic, 529  | programmatic, 401  | programmatic, next turn | ui-login, 529          | ui-login, 401                               |
 | -------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ---------------------- | ------------------------------------------- |
@@ -492,7 +492,7 @@ Measured with `just probe-agent-credential-switch-versions` (every pinned versio
 | 2.1.300  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries)     | kept A (1 retry), turn failed (refreshed A) |
 | 2.1.312  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | no retry (turn failed) | no retry (turn failed)                      |
 
-Measured 2026-10-26, 2026-11-03 (2.1.287 – 2.1.316 and the methods of 2.1.312).
+Measured 2026-10-26, 2026-11-03 (2.1.287 – 2.1.316 and the methods of 2.1.312), 2026-11-16 (2.1.322).
 
 **What the runs show:**
 

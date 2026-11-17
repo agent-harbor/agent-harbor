@@ -152,3 +152,13 @@
   =origin/agents= commits that followed =92b767f0abb=. The commit that
   introduced it among them was not found, and neither test was run on a tree that
   contains =7238462249f=.
+
+* Additional evidence, 2026-11-16 (=4840fd2ce3=, AQ9 review)
+
+  =account_limits_api e2e_mock_account_limits_routes_are_absent_from_the_real_server=
+  aborts with "has overflowed its stack" (SIGABRT) in the full
+  =just test-rust-package ah-rest-server= run of the AQ9 branch merged with
+  =origin/agents=, and again when run alone with
+  =just test-rust-package-focused ah-rest-server --test account_limits_api= on
+  =4840fd2ce3= (an =origin/agents= ancestor 15 commits behind its tip, without
+  the AQ9 work), after 26 s. So it is not the AQ9 change.

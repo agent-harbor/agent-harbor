@@ -142,8 +142,8 @@ pub enum ExpectedEventRequest {
     LlmUsageTiming(LlmUsageTimingData),
     /// A spend circuit-breaker signal of the session
     /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the recorder writes
-    /// `SessionEvent::SpendWarning` for a soft threshold. The breaker-armed kind
-    /// is carried but has no session event until M5.
+    /// `SessionEvent::SpendWarning` for a soft threshold and
+    /// `SessionEvent::BudgetCircuitBreakerTripped` for a tripped breaker.
     /// Appended last so the SSZ union indices of the earlier variants are
     /// unchanged. The proxy's copy of this enum carries the same layout.
     SpendSignal(SpendSignalData),

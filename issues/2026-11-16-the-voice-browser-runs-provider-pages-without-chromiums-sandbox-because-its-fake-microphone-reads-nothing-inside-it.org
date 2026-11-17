@@ -1,0 +1,65 @@
+#+TITLE: The browser voice backend runs provider pages without Chromium's sandbox, because its fake microphone reads nothing inside it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor =agents= =496c47535= with the Q16 launch-posture change (VMP-M7), on m4, Playwright 1.59.1, Chrome for Testing 147 (=chromium-1217= from the dev shell's =PLAYWRIGHT_BROWSERS_PATH=)
+  :area: =electron-app/src/main/browser-automation/voice/voice-browser.ts= (=voiceBrowserLaunchOptions=), =voice/fake-microphone.ts= (=fakeMicrophoneArgs=), =electron-app/src/main/real-chromium.ts= (=launchRealChromiumContext=)
+  :END:
+
+* Observed
+
+  Playwright adds =--no-sandbox= unless a launch passes =chromiumSandbox: true=
+  (its Chromium launcher, =Chromium._innerDefaultArgs= in
+  =playwright-core/lib/server/chromium/chromium.js=, Playwright 1.59.1: "if
+  (options.chromiumSandbox !== true) chromeArguments.push('--no-sandbox')").
+  The voice browser (=voiceBrowserLaunchOptions= in =voice-browser.ts=) does
+  not pass it, for any posture, and neither does =ah ask='s real-Chromium
+  launch (=launchRealChromiumContext= in =electron-app/src/main/real-chromium.ts=). So
+  a provider page renders in renderer processes with no sandbox, running as the
+  operator, with the copy of the managed session store in the same user's
+  reach.
+
+  The voice browser cannot simply turn the sandbox on. With
+  =chromiumSandbox: true=, Chromium's fake capture device reads nothing from
+  =--use-file-for-fake-audio-capture=: the page's microphone is silent.
+  Measured on m4 on 2026-11-16: a headed persistent context, minimized, fed
+  the =say -o= question WAV padded with 2 s of silence; the peak RMS of the
+  microphone over 9 s after =getUserMedia=:
+
+  | Browser               | Sandbox | Launch to =getUserMedia= | First audible | Peak RMS |
+  |-----------------------+---------+--------------------------+---------------+----------|
+  | headed, full Chromium | on      | 0 s and 12 s             | never         | 0        |
+  | headed, full Chromium | off     | 0 s                      | 2.02 s        | 0.517    |
+  | headed, full Chromium | off     | 12 s                     | 2.03 s        | 0.520    |
+  | headless shell        | off     | 12 s                     | 2.02 s        | 0.517    |
+
+  The end-user voice turn of =browser-voice-backend.test.ts= failed in all 6
+  runs made with the sandbox on ("the page never received audible microphone
+  audio") and passed in the 3 runs without it.
+
+* Expected
+
+  specs/Voice-Backend-System.md, "macOS Prototype: Fake Capture Device and
+  In-Page Output Tap", "The browser is an ordinary end-user browser": the
+  unsandboxed launch is recorded there as an accepted security trade-off, with
+  a fix wanted. Not specified further. Proposed: a provider run keeps
+  Chromium's renderer sandbox and still gets the fake microphone's audio.
+  Candidates, none tried yet: lifting only the audio service's sandbox (a
+  =--disable-features= entry; Chromium keeps the last =--disable-features=
+  switch, so it would have to carry Playwright's own list too), or putting
+  the WAV where the sandboxed process may read it. Which process reads the
+  file under the sandbox is not established.
+
+* Evidence
+
+  The measurement script was a scratch Playwright script (not in the
+  repository): =launchPersistentContext= with the voice switches,
+  =chromiumSandbox= on or off, the window minimized over CDP, then an
+  =AnalyserNode= on the =getUserMedia= stream sampled every 20 ms for 9 s.
+
+* Related
+
+  - milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org, VMP-M7,
+    Implementation Details, "Launch posture (Q16)".

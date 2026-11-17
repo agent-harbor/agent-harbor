@@ -713,7 +713,27 @@ export type SessionStatus =
    * `stopped`, which now means only a deliberate stop; neither ends the
    * session (`specs/Session-Activity-States.md`, NI-OD5).
    */
-  | 'interrupted';
+  | 'interrupted'
+  /**
+   * A hard spend circuit-breaker paused the session; a budget approval resumes
+   * it. Not terminal. Its pause metadata is a `BudgetPauseState`
+   * (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`").
+   */
+  | 'paused_by_budget';
+
+/**
+ * The pause metadata of a `paused_by_budget` session. Amounts are the unit's
+ * integer: microdollars for `usd`, tokens for `tokens`.
+ */
+export interface BudgetPauseState {
+  trippedAtMs: number;
+  scope: string;
+  window: string;
+  unit: string;
+  limitValue: number;
+  spentValue: number;
+  suggestedTopUp: number;
+}
 
 /**
  * Starting-point selection mode exposed by REST sessions.
@@ -1144,7 +1164,8 @@ export type InboxItemKind =
   | 'permission_gate'
   | 'login_request'
   | 'approval_request'
-  | 'async_feedback';
+  | 'async_feedback'
+  | 'budget_approval_required';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1188,6 +1209,15 @@ export interface InboxItem {
   /** The question's text, for a blocked question. */
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
+  /** The budget approval of a `budget_approval_required` item. */
+  budget?: {
+    pause: BudgetPauseState;
+    campaignId?: string;
+    /** Every session paused on the cap, earliest first. */
+    pausedSessions: string[];
+    /** Seconds left at `generatedAt` before the prompt cache expires. */
+    cacheExpiresInSecs?: number;
+  };
   /**
    * The connected server the item lives on, on a daemon that merges its
    * fleet's inboxes; absent for the daemon's own items. With `id`, it
@@ -8713,6 +8743,32 @@ export interface AccountSubscriptionView {
   surfaces?: string[];
 }
 
+/**
+ * One priced plan of an account, for one model class (`GET
+ * /api/v1/account-limits/plan-worth`, AL-AREQ12). `assumed_tier` is true for
+ * a bare `max` priced as Claude Max by default; every surface shows it.
+ */
+export interface PlanWorthRow {
+  account_id: string;
+  plan: string;
+  assumed_tier: boolean;
+  model_class: string;
+  window: string;
+  plan_price_usd_month: number;
+  k_usd: number;
+  k_interval_90_usd: [number, number];
+  state: 'prior' | 'blended' | 'measured';
+  observations: number;
+  worth_month_usd: number;
+  worth_per_dollar: number | null;
+}
+
+/** The plan-worth listing with the time it was computed. */
+export interface PlanWorthList {
+  now_ms: number;
+  rows: PlanWorthRow[];
+}
+
 export interface AccountLimits {
   /** `<agent>:<name>`. */
   account_id: string;
@@ -9913,6 +9969,11 @@ export interface ApprovalPendingGrant {
   capability: string;
   /** When the step runs unless cancelled (ISO 8601). */
   runsAt: string;
+  /**
+   * The grants that cover the further categories the request requires (the
+   * `sign` grant of a lease); omitted when there are none.
+   */
+  alsoGrantIds?: string[];
 }
 
 /**
@@ -9950,6 +10011,11 @@ export interface ApprovalRequest {
   expiresAt?: string;
   decision?: ApprovalDecisionRecord;
   coveredBy?: string;
+  /**
+   * The grants that covered the further categories the request required (the
+   * `sign` grant of a lease), when no person had to; omitted when there are none.
+   */
+  alsoCoveredBy?: string[];
   pendingGrant?: ApprovalPendingGrant;
   audit: ApprovalAuditEntry[];
   links: { self: string; decision: string; withdraw: string };
@@ -9968,6 +10034,124 @@ export interface ApprovalDecisionRequest {
   editedText?: string;
   /** Required for a rejection. */
   reason?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Prepared compute orders (specs/Fleet-Balance/Compute-Remedies.md § 7,
+// FBAL-AREQ9). These mirror `crates/ah-rest-api-contract/src/compute_orders.rs`.
+// An order is raised as an approval request needing `spend.approve`, and
+// `legal.approve` too for a contract, a lease or a colocation.
+// ---------------------------------------------------------------------------
+
+/** How a recommendation adds compute. Every kind but `buy` is a contract. */
+export type AcquisitionKind = 'buy' | 'colocate' | 'lease';
+
+/** Who the order is placed with. */
+export interface Vendor {
+  name: string;
+  /** The vendor's site (a host name, e.g. `shop.vendor.example.test`). */
+  site: string;
+}
+
+/** What an executor bought by an order line reports when it enrolls. */
+export interface ExecutorExpectation {
+  os?: string;
+  arch?: string;
+  minCpuCores?: number;
+  minMemoryGib?: number;
+}
+
+/** One line an acquisition review recommends. */
+export interface RecommendedLine {
+  description: string;
+  quantity: number;
+  /** Unit price in minor units of the recommendation's currency. */
+  unitPriceMinor: number;
+  /** Where the price was read. */
+  priceSource: string;
+  /** When the price was read (`YYYY-MM-DD`). */
+  priceAsOf: string;
+  /** The machine the line adds, when it adds one. */
+  expect?: ExecutorExpectation;
+}
+
+/** An acquisition review's recommendation to buy, colocate or lease compute. */
+export interface AcquisitionRecommendation {
+  reviewId: string;
+  kind: AcquisitionKind;
+  vendor: Vendor;
+  /** ISO 4217 code in capitals. */
+  currency: string;
+  lines: RecommendedLine[];
+  /** A purchase that also signs a contract (needs `legal.approve`). */
+  contract?: boolean;
+  /** The checkout page prepared up to the payment. */
+  checkoutUrl?: string;
+  /** The vault payment method id the payment is filled from. */
+  paymentMethod?: string;
+  /** The order-confirmation page; spend-only orders with a checkout page only. */
+  confirmationUrl?: string;
+}
+
+/** One line of a prepared order. */
+export interface OrderLine {
+  description: string;
+  quantity: number;
+  unitPriceMinor: number;
+  lineTotalMinor: number;
+  priceSource: string;
+  priceAsOf: string;
+  expect?: ExecutorExpectation;
+}
+
+/** An executor that enrolled for a line of an order. */
+export interface EnrollmentMatch {
+  executorId: string;
+  /** The zero-based index of the order line it counts for. */
+  line: number;
+  at: string;
+}
+
+/** Whether the machines an order bought have enrolled. */
+export interface OrderVerification {
+  matches?: EnrollmentMatch[];
+  /** Set once every machine line has all its executors. */
+  verifiedAt?: string;
+}
+
+/** The order an approval request carries. */
+export interface PreparedOrder {
+  reviewId: string;
+  kind: AcquisitionKind;
+  vendor: Vendor;
+  currency: string;
+  lines: OrderLine[];
+  totalMinor: number;
+  /** Delivery details from the organization's acquisition document. */
+  delivery?: ApprovalDetail[];
+  /** Hosting details from the organization's acquisition document. */
+  hosting?: ApprovalDetail[];
+  /** The acquisition document's file name. */
+  document: string;
+  expiresAt: string;
+  /** The categories a person needs (`spend.approve`, and `legal.approve`). */
+  requires: string[];
+  verification?: OrderVerification;
+}
+
+/** Body of `POST /api/v1/compute-orders`. */
+export interface CreateComputeOrder {
+  recommendation: AcquisitionRecommendation;
+  /** When the order lapses (ISO 8601, in the future). */
+  expiresAt: string;
+  sessionId?: string;
+  taskId?: string;
+}
+
+/** A compute order as `POST /api/v1/compute-orders` and `GET /api/v1/compute-orders/{id}` serve it. */
+export interface ComputeOrder {
+  request: ApprovalRequest;
+  order: PreparedOrder;
 }
 
 // =============================================================================

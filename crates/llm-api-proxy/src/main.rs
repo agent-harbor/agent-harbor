@@ -1216,6 +1216,19 @@ enum Commands {
         #[arg(long = "manager-feed", value_name = "JSON")]
         manager_feed: Option<String>,
 
+        /// The Manager forks' prefix-normalization stage (`FM-AREQ37`;
+        /// specs/Active-Proxy.md § "Prefix normalization (Manager forks)"),
+        /// as the JSON of a `PrefixNormalizationSpec` the Manager host
+        /// resolved for this launch (e.g. `{"rules":["agy_conversation_id",
+        /// "agy_fork_notice"]}`). The rules it names then rewrite the
+        /// session's requests before they are forwarded, each rewrite
+        /// recorded in `<out-dir>/synthesized-turns.jsonl`. A spec that does
+        /// not parse or validate fails the launch: a Manager agent launched
+        /// without its stage would write its forks' prefixes again on every
+        /// event.
+        #[arg(long = "prefix-normalization", value_name = "JSON")]
+        prefix_normalization: Option<String>,
+
         /// The session's Active Proxy response note (Agent Notification
         /// Channel M5, the `proxy-inject` tier), as the JSON of a
         /// `ProxyNoteSpec` the launcher resolved from the agent's capability
@@ -1249,7 +1262,8 @@ enum Commands {
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "account_limits_ingest", "monitor_bootstrap", "manager_feed", "proxy_note",
+                "account_limits_ingest", "monitor_bootstrap", "manager_feed",
+                "prefix_normalization", "proxy_note",
                 "collection_mode",
             ]
         )]
@@ -1731,6 +1745,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             collection_mode,
             monitor_bootstrap,
             manager_feed,
+            prefix_normalization,
             proxy_note,
             remote_proxy,
             remote_proxy_ca,
@@ -1847,6 +1862,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 monitor_bootstrap,
                 manager_feed,
+                prefix_normalization,
                 proxy_note,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
@@ -3124,6 +3140,30 @@ fn build_manager_feed(
     Ok(std::sync::Arc::new(stage))
 }
 
+/// The session's prefix-normalization stage from `--prefix-normalization`
+/// (`FM-AREQ37`, specs/Active-Proxy.md § "Prefix normalization"), its ledger
+/// the capture directory's synthesized-turn ledger. An error fails the
+/// launch, as for `--manager-feed`: the Manager asked for the stage, and a
+/// session run without it would pay its forks' prefixes on every event.
+fn build_prefix_normalization(
+    json: &str,
+    out_dir: &FsPath,
+) -> anyhow::Result<std::sync::Arc<llm_api_proxy::prefix_normalization::PrefixNormalizer>> {
+    use anyhow::Context as _;
+    let spec: ah_domain_types::prefix_normalization::PrefixNormalizationSpec =
+        serde_json::from_str(json).context("the --prefix-normalization spec does not parse")?;
+    let ledger = llm_api_proxy::monitor_bootstrap::SynthesizedTurnLedger::open(
+        &out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+    )
+    .context("open the synthesized-turn ledger for --prefix-normalization")?;
+    let stage = llm_api_proxy::prefix_normalization::PrefixNormalizer::new(
+        spec,
+        std::sync::Arc::new(ledger),
+    )
+    .context("the --prefix-normalization spec is invalid")?;
+    Ok(std::sync::Arc::new(stage))
+}
+
 /// The session's response notes from `--proxy-note` (Agent Notification
 /// Channel M5), the ledger defaulting into the capture directory `out_dir`.
 /// `None` — logged — when the spec does not parse, does not validate, or its
@@ -3435,6 +3475,7 @@ async fn run_raw_tls_mitm_launch(
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
     manager_feed_json: Option<String>,
+    prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
@@ -4067,6 +4108,10 @@ async fn run_raw_tls_mitm_launch(
         .as_deref()
         .map(|json| build_manager_feed(json, &out_dir))
         .transpose()?;
+    let prefix_normalization = prefix_normalization_json
+        .as_deref()
+        .map(|json| build_prefix_normalization(json, &out_dir))
+        .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
@@ -4119,6 +4164,10 @@ async fn run_raw_tls_mitm_launch(
     let proxy = proxy.with_overload_policy(overload_policy);
     let proxy = match manager_feed {
         Some(stage) => proxy.with_manager_feed(stage),
+        None => proxy,
+    };
+    let proxy = match prefix_normalization {
+        Some(stage) => proxy.with_prefix_normalization(stage),
         None => proxy,
     };
     // LRC-AREQ4: this process holds the plaintext of a local session's requests,
@@ -7709,6 +7758,7 @@ async fn cursor_proxy_openai_request(
         })
         .await?;
     if let Some(tx) = &state.event_tx {
+        llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
         broadcast_llm_api_call_openai(
             response.provider_payload(),
             &request_id,
@@ -8884,6 +8934,7 @@ async fn handle_gemini_generate_content_inner(
         Ok(response) => {
             let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
             if let Some(tx) = &event_tx {
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 extract_and_broadcast_gemini_events(&gemini_payload, &request_id, tx);
             }
 
@@ -9007,6 +9058,7 @@ async fn handle_chat_completion(
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_openai_chat_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -10562,6 +10614,11 @@ async fn handle_anthropic_messages(
             // For streaming responses, SSE data contains the events; for non-streaming,
             // the payload contains the complete message with tool_use blocks.
             if let Some(tx) = event_tx.as_ref().filter(|_| !synthesized) {
+                // The spend signals of a settled or refused turn
+                // (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the
+                // recorder writes `SpendWarning` and
+                // `BudgetCircuitBreakerTripped` from them.
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                 if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -14247,6 +14304,76 @@ timeline:
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
+    }
+
+    /// `FM-AREQ37`: `--prefix-normalization` carries the Manager host's
+    /// spec, the stage records into the capture directory's ledger, and a spec
+    /// that does not parse or validate fails the launch. It cannot be combined
+    /// with `--remote-proxy`, whose relay rewrites nothing.
+    #[test]
+    fn raw_mitm_launch_builds_the_prefix_normalization_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = r#"{"rules":["agy_conversation_id","agy_fork_notice"]}"#;
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--prefix-normalization",
+            spec,
+            "--",
+            "agy",
+        ])
+        .expect("raw-tls-mitm-launch should accept --prefix-normalization");
+        let Commands::RawTlsMitmLaunch {
+            prefix_normalization,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(prefix_normalization.as_deref(), Some(spec));
+        let stage = build_prefix_normalization(spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.spec(),
+            &ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork()
+        );
+        assert!(
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+                .exists()
+        );
+        assert!(build_prefix_normalization("{not json", out_dir.path()).is_err());
+        assert!(build_prefix_normalization(r#"{"rules":[]}"#, out_dir.path()).is_err());
+        assert!(
+            build_prefix_normalization(r#"{"rules":["codex_item_id"]}"#, out_dir.path()).is_err()
+        );
+        let relay = |with_stage: bool| {
+            let mut args = vec![
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--remote-proxy",
+                "https://proxy.example:8443",
+                "--remote-proxy-ca",
+                "/tmp/ca.pem",
+                "--remote-proxy-ca-sha256",
+                "00",
+                "--remote-proxy-credential-fifo",
+                "/tmp/fifo",
+            ];
+            if with_stage {
+                args.extend(["--prefix-normalization", spec]);
+            }
+            args.extend(["--", "agy"]);
+            Cli::try_parse_from(args)
+        };
+        assert!(relay(false).is_ok(), "the relay's own arguments parse");
+        assert!(relay(true).is_err(), "the relay applies no local stage");
     }
 
     /// `FM-AREQ36`: `--manager-feed` carries the Manager host's spec, the

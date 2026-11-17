@@ -63,6 +63,11 @@ Agent Harbor can launch sessions on public clouds, AWS first (the organization h
 
 The location of a workspace's journal is out of scope for workspaces and starting points. A workspace whose repository holds a journal is a workspace at a revision (typically the tip of a branch) like any other.
 
+### NSP-AREQ11: Monorepo path subsets are focus-only in version 1
+
+In version 1, a subset or contraction that selects parts (path prefixes) of a monorepo focuses the agents on those parts but does not isolate them: the whole repository is still present in the session, and the excluded paths remain readable. Enforced isolation (the excluded paths are never fetched or readable) applies only to whole repositories. An agent that is admissible only on part of a monorepo is therefore not admitted through a path subset of it in version 1.
+_Why:_ enforcing it needs a partial clone that never fetches the excluded paths, which changes how monorepo starting points are prepared; version 1 does not take that on (developer decision, 2026-11-15). _Observed:_ a session over a monorepo path subset starts in the selected parts and reports the subset as focus-only; a session that requires enforced isolation over a path subset is refused with a reason naming this limit, never admitted with the excluded paths readable.
+
 ## Design
 
 ### Terms
@@ -134,7 +139,7 @@ The verification entries are in [the campaign's milestones](../milestones/2026-1
 
 ## Open Questions
 
-- **For the developer**: should enforced (not only focused) isolation be required for a part of a monorepo in version 1? Without it, an agent restricted to open-source repositories cannot be admitted to a monorepo whose proprietary parts are directories of one repository. Enforcing it needs a partial clone that never fetches the excluded paths, which changes how monorepo starting points are prepared.
+None. The question whether a part of a monorepo needs enforced isolation in version 1 was decided on 2026-11-15: it does not (NSP-AREQ11).
 
 ## Related Specifications
 

@@ -66,6 +66,8 @@
 //! open, and the library is handed the copy.
 
 pub mod isolation;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -1,0 +1,46 @@
+#+TITLE: A parked session on a Btrfs subvolume again fails to wake (regression of the 2026-10-30 resume fix)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 45a1b0231a0 (agents), Linux with a Btrfs test subvolume at =~/.cache/agent-harbor/btrfs_mount/test_subvol=; also failed on =origin/agents= on 2026-11-07 (Login-First Onboarding M3/M4 reviews)
+  :area: crates/ah-rest-server/tests/rate_limit_wake_resumes_own_workspace.rs, crates/ah-rest-server/src/resume_machinery.rs, crates/ah-fs-snapshots/src/btrfs.rs
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-rest-server -E 'binary(rate_limit_wake_resumes_own_workspace)' --test-threads 8=:
+
+  - =a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume=
+    fails at =rate_limit_wake_resumes_own_workspace.rs:399=: "the parked
+    session was not resumed: not woken: RateLimitWakeReport { retired: [],
+    woken: [], failed: [\"0f450b68-…\"] }; launched []". The fixture's
+    =btrfs subvolume create= succeeded (=Create subvolume '…/resume-own-3736668'=)
+    and was cleaned up afterwards.
+  - =a_parked_session_on_a_git_worktree_resumes_from_its_own_worktree= in the
+    same binary passes.
+
+  The wake reports the session in =failed= without a reason, so the report
+  does not say which step refused it. Not investigated further.
+
+  This test is the proof named by the resolved
+  =issues/2026-10-30-a-dormant-sessions-wake-up-panics-the-server-on-a-btrfs-host.org=
+  (its Resolution lists it among the Btrfs/Git resume tests), so the Btrfs
+  wake has regressed since that fix. It failed the same way on 2026-11-07 and
+  was then treated as pre-existing; this record makes it visible.
+
+* Expected
+
+  The resolved issue's resolution, and the test's own intent: a session
+  parked on a Btrfs subvolume resumes in a branch of its own subvolume, like
+  the Git-worktree case. A wake that cannot resume a session should also say
+  why in its report (=RateLimitWakeReport.failed= carries only the id).
+
+* Reproduce
+
+  #+begin_src sh
+  # needs a writable Btrfs subvolume at ~/.cache/agent-harbor/btrfs_mount/test_subvol
+  just test-rust-package-focused ah-rest-server \
+    -E 'binary(rate_limit_wake_resumes_own_workspace)' --test-threads 8
+  #+end_src

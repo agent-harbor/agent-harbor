@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -164,6 +164,15 @@ VMP-M2 baseline taken there for comparisons. In this mode:
   (`brain_bench.plan`), and may start its Claude Code sessions on m1-mini,
   one at a time, each ended after its run (Q3, decided 2026-11-07 by
   Zahary Karadjov);
+- the browser voice bench (`browser_bench.py --host-mode m1-mini`, VMP-M7;
+  the operator's answer to Q15, decided 2026-11-16 by Zahary Karadjov:
+  "accept the result as an everyday-load figure under the 2026-11-04
+  m1-mini mode, with the load recorded beside each run") makes a provider
+  run a measurement judged by `guard.EverydayThreshold`: m1-mini's 1-minute
+  load and memory pressure before and after every run, on m1-mini, no
+  limit; the sign-in and isolation conditions are unchanged. It has no
+  `--any-load` diagnostic in this mode, and its export's run table has each
+  run's load and memory pressure before and after ("Browser voice" below);
 - the bench's caches on m1-mini are kept out of Spotlight (since
   2026-11-12): a checkout's caches go under `cache.noindex/` at its root
   (`CONDUCTOR_CACHE=<checkout>/cache.noindex/conductor`,
@@ -181,7 +190,7 @@ VMP-M2 baseline taken there for comparisons. In this mode:
   the repository's `.gitignore` ignores `/cache.noindex/`;
 - the checkers take the mode explicitly (`check_results.py`,
   `check_turn_results.py`, `check_stt_prompt_results.py`,
-  `check_brain_results.py --host-mode m1-mini`)
+  `check_brain_results.py`, `check_browser_results.py --host-mode m1-mini`)
   and require the export to be m1-mini's and its markdown to say that these
   are everyday-use figures, not idle-host figures, and not comparable in
   absolute terms with the m4 VMP-M2 baseline (`guard.EVERYDAY_LABEL`); an
@@ -1146,7 +1155,12 @@ shows.
     --export results/<date>-m4-browser-grok        # a provider: a measurement (idle m4)
 ./run.sh browser --service grok --browser-profile default --any-load --repeat 3 --stamp S \
     --export results/<date>-m4-browser-grok        # diagnostic: any load, not a latency result
+./run.sh browser --service grok --browser-profile default --host-mode m1-mini --repeat 3 --stamp S \
+    --export results/<date>-m1-mini-browser-grok   # a measurement under m1-mini's everyday load
+./run.sh browser --service grok --browser-profile default --chrome --host-mode m1-mini --max-load 16 \
+    --repeat 3 --stamp S --export results/<date>-m1-mini-browser-grok   # installed Chrome, load at most 16
 python3 check_browser_results.py results/<stem>.json
+python3 check_browser_results.py --host-mode m1-mini results/<date>-m1-mini-browser-<service>.json
 ```
 
 `--service local-test` is a **functional** run against the local voice test
@@ -1160,6 +1174,42 @@ Agent Browser Profile `ah ask --browser-profile NAME` uses
 (`--browser-profile NAME`; always on a temporary copy) or `--profile-dir DIR`;
 the driver checks the page's login first and never starts voice mode on a
 signed-out page (a run without `login: authenticated` does not count).
+
+With `--host-mode m1-mini` (Q15, decided 2026-11-16 by Zahary Karadjov; "m1-mini:
+everyday-use figures" above) a provider run is a measurement under
+m1-mini's everyday load, judged by `guard.EverydayThreshold` instead of the
+idle threshold: each run must record m1-mini's 1-minute load and memory
+pressure before and after it, on m1-mini itself, and no load limit applies;
+a run without those records, or recorded on another host, is rejected. The
+bench does not wait for idle, stops (exit 3) when m1-mini's memory
+pressure is critical, and refuses `--any-load`. The export records
+`host_mode: m1-mini` and `guard.EverydayThreshold`, says these are
+everyday-use figures (`guard.EVERYDAY_LABEL`) and shows each run's load and
+memory pressure before and after in its run table.
+`check_browser_results.py --host-mode m1-mini` requires all of that; in its
+default mode it rejects an m1-mini export, and the m4 idle check is
+unchanged. An export is built from the stamp's saved runs judged again under
+its own mode (`browser_bench.judged`), so `--summarize --host-mode m1-mini`
+counts a saved run only when the m1-mini rules accept it.
+
+`--max-load L` adds one load limit to m1-mini mode. The operator decided it
+on 2026-11-17 (Zahary Karadjov) for the Grok rerun: "rerun on m1-mini under
+the guard (load at most 16)". Before each run the bench waits, polling every
+15 s and up to `--idle-wait`, until m1-mini's 1-minute load is at most L
+(exit 3 if it never is). A run whose recorded load before it is above L is
+rejected and run again. The load after a run is recorded, not limited: the
+run's own browser adds to it. The export records `max_load`, its markdown
+states the limit, and `check_browser_results.py --host-mode m1-mini`
+re-applies it to every accepted run. The option is refused outside m1-mini
+mode, where `guard.IdleThreshold` already limits the load.
+
+`--chrome` runs the provider page in the installed Google Chrome (the
+driver's `--chrome`) instead of Playwright's Chromium. Together with the
+driver's `end-user` posture (headed, offscreen window, no automation tells,
+`navigator.webdriver` false), that is the browser an end user has, as the
+operator's browser policy requires (decided 2026-11-16 by Zahary Karadjov).
+Each run records the browser binary, posture and window it had
+(`evidence.browser`, `posture`, `window`).
 
 Functional run on m4, 2026-11-03 (load 116–180, other sessions' builds):
 [results/2026-11-03-m4-browser-local.md](results/2026-11-03-m4-browser-local.md)
@@ -1182,6 +1232,142 @@ result waits for an idle m4. ChatGPT and Gemini were not run: ChatGPT shows
 the voice browser a bot-challenge page headless and its sign-in page headed,
 and Gemini shows Google's consent gate, which the voice path does not answer
 (VMP-M7).
+
+Grok on m1-mini, 2026-11-17, everyday-use figures (Q15), load at most 16.
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). They are not idle-host
+figures and are not comparable in absolute terms with the m4 VMP-M2
+baseline. The operator decided on 2026-11-17 (Zahary Karadjov): "rerun on
+m1-mini under the guard (load at most 16), replacing the overload-time
+figures", and dropped the idle-m4 Grok deliverable in favour of this
+result. The installed Google Chrome 157 (`--chrome`), `end-user` posture
+(headed, offscreen window), managed profile `default` (a copy of the
+engine's session store, `root`), `--host-mode m1-mini --max-load 16`, one
+run per bench invocation:
+[results/2026-11-17-m1-mini-browser-grok.md](results/2026-11-17-m1-mini-browser-grok.md)
+and its `.json`. All 9 cases accepted (signed in, fake microphone, no
+browser CoreAudio IO); 1-minute load 4.23–11.53 before and after the
+accepted runs, memory pressure warning or normal. End of speech → first
+audible reply: smalltalk 1.06–1.32 s (median 1.08), question 1.18–1.58 s
+(1.32), long 1.28–1.78 s (1.64). One attempt was rejected: smalltalk r1's
+first attempt took a 0.12 s sound 1.16 s before the end of speech as the
+reply (the page's transcript was still "Thinking"), so the bench now
+rejects a first audible reply that is not after the end of speech, as the
+checker's stage order already did, and the case was run again.
+
+These figures replace the 2026-11-15 ones, which were taken headless at
+m1-mini load 24.6–47.9 (smalltalk median 1.18 s, question 1.24 s, long
+1.28 s) and whose export was never landed. grok.com's voice control had
+changed on 2026-11-15 (an icon button, `aria-label="Voice mode"`,
+`data-composer-action="voice"`), and so had voice mode's text box; both
+selectors were fixed then (`adapters/grok/selectors.ts`).
+
+ChatGPT on m1-mini, 2026-11-17, everyday-use figures (Q15). Everyday-use
+figures: measured on m1-mini, the operator's desktop, under its everyday
+load (decided 2026-11-04 by Zahary Karadjov). They are not idle-host figures
+and are not comparable in absolute terms with the m4 VMP-M2 baseline. The
+operator approved this bench on 2026-11-17 (Zahary Karadjov): "the light
+ChatGPT voice bench on m1-mini, in m1-mini everyday-load mode, headless or
+minimised, one run at a time, WAV files only, no audio aloud, no
+microphone, under the load guard, nothing left running". The same setup as
+the Grok rerun above (installed Chrome, `end-user` posture, offscreen
+window, a copy of the managed profile `default`, `--host-mode m1-mini
+--max-load 16`, one run per bench invocation):
+[results/2026-11-17-m1-mini-browser-chatgpt.md](results/2026-11-17-m1-mini-browser-chatgpt.md)
+and its `.json`. chatgpt.com was signed in, showed no challenge, and
+`navigator.webdriver` was false. All 9 cases accepted at the first
+attempt (signed in, fake microphone, no browser CoreAudio IO); 1-minute
+load 4.08–8.42 before and after the runs. End of speech → first audible
+reply: smalltalk 1.32–1.72 s (median 1.58), question 2.00–3.18 s (2.96),
+long 2.22–3.00 s (2.58). Voice mode starts from the composer's "Start
+Voice" button and ends with "End Voice"; neither of the selectors written
+from the help article matched, so both were added
+(`adapters/chatgpt/selectors.ts`). The page showed no transcript during
+voice mode (`[data-message-author-role]` absent), so the replies' text is
+not recorded. The captured reply audio ran 1.06–13.38 s; without a
+transcript it is not known whether the shorter ones are whole replies or
+end at a pause the turn took as the end, so only the first audible reply
+is claimed. The typed-question side channel was not
+verified: after the spoken reply no composer was visible.
+
+## Cloud talker: Gemini Live on m1-mini (VMP-M8): everyday-use figures (2026-11-16)
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). They are not idle-host
+figures and are not comparable in absolute terms with the m4 VMP-M2 baseline.
+
+The `gemini` preset runs the conductor's Gemini Live adapter
+(`--talker gemini`, `../conductor/talkers.py` `GeminiTalker`, model
+`gemini-2.5-flash-native-audio-preview-09-2025`) over the baseline's four
+utterances. It runs only when named (never in `--preset all`), needs the
+Gemini key in the environment (`../keys/with-gemini-key`; the bench refuses
+the preset without it, and the key goes into no argv or file), and stops on
+a quota or rate refusal instead of running the next case into it. A cloud
+talker has no host of ours and reports no client count: each run records
+`guard.cloud_talker()` in their place, and the talker-host, GPU and client
+conditions do not apply to it. That holds only for a run whose configuration
+declares the cloud talker and which carries its records: a cloud record in
+any other run counts for nothing, so a gpu run keeps every gpu check.
+`check_results.py --cloud gemini` checks the export, and without `--cloud`
+it rejects a run that carries a cloud record.
+
+```bash
+../keys/with-gemini-key -- ./run.sh --preset gemini --repeat 3 --brain none --host-mode m1-mini \
+    --attempts 1 --stamp 20261116-m1-gemini2     # run one --utts U --repeat k at a time, as below
+./run.sh --summarize --preset gemini --host-mode m1-mini --stamp 20261116-m1-gemini2 \
+    --export results/2026-11-16-m1-mini-gemini-live
+python3 check_results.py results/2026-11-16-m1-mini-gemini-live.json --cloud gemini --repeat 3 --host-mode m1-mini
+```
+
+The run: a fresh m1-mini checkout of agents `187b1317f` with the cloud path
+(`.noindex`, its caches in `cache.noindex/`), 19:21-19:25 EET, one
+invocation per utterance and repeat with the desktop's load checked before
+each, STT on gpu-server-002 as in every preset (not in the reply's path):
+[results/2026-11-16-m1-mini-gemini-live.md](results/2026-11-16-m1-mini-gemini-live.md)
+and its `.json`. 12 of 12 runs accepted, each answered audibly; no quota or
+rate refusal; the check passes.
+
+End of speech → first audible reply (seconds, median / p90 / n):
+
+| utterance          | median | p90  | n   | runs             | commit sent → response.created (median) |
+| ------------------ | ------ | ---- | --- | ---------------- | --------------------------------------- |
+| smalltalk          | 2.48   | 2.70 | 3   | 1.90, 2.76, 2.48 | 1.41                                    |
+| question           | 2.06   | 2.08 | 3   | 1.86, 2.06, 2.08 | 1.23                                    |
+| long               | 2.06   | 2.53 | 3   | 2.64, 2.06, 1.68 | 1.22                                    |
+| bargein (2nd part) | 3.78   | 4.28 | 3   | 3.78, 2.50, 4.40 | 1.98                                    |
+| all                | 2.28   | 3.68 | 12  | 1.68-4.40        |                                         |
+
+Per step, from the export's breakdown (medians; single-turn utterances):
+true end → VAD pause 0.18-0.22, VAD pause → turn complete (Smart Turn)
+0.07-0.08, turn complete → commit sent 0.00, then **commit sent →
+response.created 1.22-1.41** (Gemini Live sends nothing before its reply, so
+this is the model's own wait; the steps "commit sent → committed" and
+"committed → response.created" are empty, and their sum leaves this out),
+response.created → first audible audio received 0.47-0.79, received →
+audible in playback
+0.00-0.03. Gemini stopped talking 0.32-0.34 s after the user started speaking
+over it (bargein).
+
+Load beside them (before each run): m1-mini's 1-minute load 3.4-5.2
+(median 3.8), memory pressure warning in every run (its everyday level;
+memory free 34-39 %), swap 8.8-8.9 GB and steady, feed lag at most 0.019 s.
+
+- Gemini Live is slower to the first audible reply than the gpu talker on
+  the same desktop: 2.06 s median over the nine single-turn runs against
+  1.45 s for the VMP-M3 talker on m1-mini (median over its 36 cases), almost
+  all of it in the model's 1.2-1.4 s before its first content.
+- A turn split at a pause (the long utterance, and the barge-in's "Never
+  mind" part) first got no audible reply: Gemini Live answers only the last
+  activity of a split turn, and the conductor paired that reply with the
+  first part's request and cut it off as stale. The first 12-run session
+  (`20261116-m1-gemini`, not exported to the repository) shows it: none of
+  its 6 long and barge-in runs had an audible reply, while all 6 smalltalk
+  and question runs did (one more attempt had failed at once on a
+  `GeminiTalker` without `session`, also fixed). `GeminiTalker.answers_superseded_requests` (False)
+  now makes the conductor drop such unanswered requests
+  (`Conductor._supersede_requests`), and the session above ran with that fix
+  (`../conductor/tests/test_gemini.py`,
+  `test_a_split_turn_gets_the_reply_to_its_last_part`).
 
 ## Next
 
