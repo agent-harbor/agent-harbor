@@ -265,6 +265,9 @@ pub enum SessionViewerMouseAction {
     /// Click on the cost or the spending-rate segment: open the cost popup
     /// (SVSB-AREQ6, SVSB-AREQ10).
     OpenCostPopup,
+    /// Click on the leader-mode row's version item: end leader mode and open
+    /// the version popup (SVSB-AREQ12, § The version item).
+    OpenVersionPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
@@ -292,6 +295,11 @@ pub struct LiveStatusRow {
     /// While leader mode is active: the followers that replace the whole row,
     /// in order, truncated from the right to fit.
     pub leader_followers: Option<Vec<String>>,
+    /// While leader mode is active: the version the leader-mode row's
+    /// version item shows at its right end, the local Agent Harbor version
+    /// without its build metadata (`specs/Session-Viewer-Status-Bar.md`
+    /// § The version item).
+    pub version_item: Option<String>,
     /// The inbox item count while an inbox source is attached: the `N` of the
     /// clickable `‹ N ›` segment.
     pub inbox_count: Option<usize>,

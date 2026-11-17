@@ -730,8 +730,9 @@ fn rewrite_session_path(req: &mut Request, session_id: &str, tail: &str) -> bool
 /// ambiguous one is left as sent with its candidates attached
 /// ([`AmbiguousSessionPath`]), which the session authorization layer decides
 /// after authenticating the caller, among the candidates that caller may
-/// address, so an unauthenticated caller learns nothing from it. Anything
-/// else passes unchanged and meets the route's own not-found answer.
+/// address, so an unauthenticated caller learns nothing from it. A reference
+/// naming nothing passes unchanged and meets the route's own not-found
+/// answer; one the store failed to read is answered with that failure.
 ///
 /// Single-user servers only: every request there is the default tenant's,
 /// so the reference can be resolved before the tenant middleware has run.
@@ -766,10 +767,23 @@ pub async fn resolve_session_path_reference(
             req.extensions_mut().insert(ambiguous);
         }
         Ok(_) => {}
-        // The route answers as if nothing had been resolved: its own lookup
-        // of the reference as sent meets the same database.
+        // A store that could not answer has not shown that the reference
+        // names nothing. The route still runs on the reference as sent (it
+        // may serve it without the store: a connected server's session, one
+        // held in memory, and it authenticates the caller), but its `404` is
+        // answered `503`: answering `404` there reported a session that
+        // exists as missing (`specs/REST-Service/API.md` § Get Session). The
+        // store's error stays in the log and out of the answer.
         Err(error) => {
             tracing::warn!(%error, "a session path reference could not be resolved");
+            let response = next.run(req).await;
+            if response.status() == StatusCode::NOT_FOUND {
+                return crate::error::ServerError::ServiceUnavailable(format!(
+                    "the session reference `{reference}` could not be read: the session store did not answer"
+                ))
+                .into_response();
+            }
+            return response;
         }
     }
     next.run(req).await

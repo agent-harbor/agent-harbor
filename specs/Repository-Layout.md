@@ -45,6 +45,8 @@ agent-harbor/
 │  └─ research/                  # Investigative notes (formerly specs/Research/): platform APIs, session formats, Electron packaging, …
 ├─ ah-lib/                       # Standard-library assets shipped with AH (loaded by ah-lib-loader)
 │  ├─ agents/                    # Built-in agent prompts (Manager-Agent, Implementation-Agent)
+│  │  └─ manager/                # Manager situation prompts (Distill-Operator-Message.md, Executive-Trajectory-Review.md, …)
+│  ├─ roles/                     # Role prompts and the default autonomy guide (default-autonomy.md)
 │  ├─ review-agents/             # Built-in review-agent profiles
 │  ├─ skills/                    # Reusable agent skills (Desktop-Automation, Onboard-Project-VM, …)
 │  ├─ workflows/                 # `/cmd` workflow definitions

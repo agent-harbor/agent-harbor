@@ -3238,6 +3238,8 @@ export interface WorkspaceSourceRef {
   repository?: string;
   /** Workspace file relative to that repository */
   path?: string;
+  /** The project materializer the workspace names (default: the built-in plain Git one) */
+  materializer?: string;
 }
 
 /** A workspace's enrollment record (`WorkspaceEnrollment` in the REST contract). */

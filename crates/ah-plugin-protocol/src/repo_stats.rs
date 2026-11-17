@@ -304,6 +304,7 @@ pub fn render_web_panel(report: &RepoStatsReport) -> PanelWebFrameParams {
         viewer: None,
         html,
         morph: Some("outer".to_string()),
+        span: None,
         extra: Map::new(),
     }
 }

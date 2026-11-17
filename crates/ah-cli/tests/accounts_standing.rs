@@ -928,6 +928,22 @@ fn line_of<'a>(stdout: &'a str, needle: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no line with {needle:?} in\n{stdout}"))
 }
 
+/// Where the first `count` space-separated cells of `row` start (in
+/// characters): a cell starts at the row's first character and at every
+/// non-space character after a space.
+fn column_starts(row: &str, count: usize) -> Vec<usize> {
+    let mut previous = ' ';
+    let mut starts = Vec::new();
+    for (index, character) in row.chars().enumerate() {
+        if character != ' ' && previous == ' ' {
+            starts.push(index);
+        }
+        previous = character;
+    }
+    starts.truncate(count);
+    starts
+}
+
 /// The `accounts` entry of `account_id` in `ah credentials status --json`.
 #[track_caller]
 fn status_entry<'a>(list: &'a Value, account_id: &str) -> &'a Value {
@@ -945,7 +961,11 @@ fn status_entry<'a>(list: &'a Value, account_id: &str) -> &'a Value {
 async fn test_standing_shown_by_list_show_and_json() {
     let log = TestLog::new("shown");
     let device = Device::new("asc3-s-");
-    seed_accounts(&device, &[claude("work-a"), claude("work-b")]).await;
+    seed_accounts(
+        &device,
+        &[claude("work-a"), claude("work-b"), claude("work-c")],
+    )
+    .await;
     // Both accounts have windows: work-a is held at its weekly limit for 22
     // minutes (so "in 22m"), work-b is free ("now").
     let database =
@@ -1017,6 +1037,21 @@ async fn test_standing_shown_by_list_show_and_json() {
     );
     let full = format!("{line}, by operator: {DETAIL}");
 
+    // The widest state, so the list's columns must make room for it.
+    let run = device
+        .ah(
+            &log,
+            &[
+                "accounts",
+                "disable",
+                "work-c",
+                "--reason",
+                "credential_revoked",
+            ],
+        )
+        .await;
+    assert_eq!(run.code, Some(0), "{}", run.all());
+
     // `ah accounts list`, text and JSON.
     let run = device.ah(&log, &["accounts", "list"]).await;
     assert_eq!(run.code, Some(0), "{}", run.all());
@@ -1026,6 +1061,22 @@ async fn test_standing_shown_by_list_show_and_json() {
     assert!(
         line_of(&run.stdout, "claude:work-b").contains("active"),
         "{}",
+        run.stdout
+    );
+    assert!(
+        line_of(&run.stdout, "claude:work-c").contains(" credential_revoked "),
+        "{}",
+        run.stdout
+    );
+    // The account, status and kind columns start at the same place on every
+    // row, `payment_expired` and `credential_revoked` included.
+    let columns: Vec<Vec<usize>> = ["claude:work-a", "claude:work-b", "claude:work-c"]
+        .iter()
+        .map(|account| column_starts(line_of(&run.stdout, account), 3))
+        .collect();
+    assert!(
+        columns.iter().all(|starts| starts.len() == 3 && *starts == columns[0]),
+        "misaligned columns {columns:?} in\n{}",
         run.stdout
     );
     let run = device.ah(&log, &["accounts", "list", "--json"]).await;

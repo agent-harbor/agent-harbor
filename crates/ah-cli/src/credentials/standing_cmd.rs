@@ -9,9 +9,11 @@
 //!
 //! One implementation serves both command groups. It is glue over the
 //! library API of the standing record (`ah_credentials::standing`): the
-//! record is written with `set_standing` (which also appends the audit event
-//! for a real change), sealed into the account's vault entry through the one
-//! vault write path of the record
+//! record is written with `set_standing` (`disable`) or `enable_standing`
+//! (`enable`, which decides its refusal over a live automatic read under the
+//! registry lock it writes under), each of which also appends the audit
+//! event for a real change; it is sealed into the account's vault entry
+//! through the one vault write path of the record
 //! ([`crate::credentials::vault_accounts::publish_standing`]) and shared with
 //! the hub through the one exchange
 //! ([`crate::credentials::standing_hub::share`]). Nothing here touches a
@@ -32,8 +34,8 @@ use ah_credentials::CredentialsConfig;
 use ah_credentials::registry::AccountRegistry;
 use ah_credentials::standing::{
     Sharing, StandingChange, StandingSource, StandingState, StandingWrite, describe_standing,
-    forced_over_detail, live_automatic_read, normalize_standing_detail, set_standing,
-    standing_json, standing_of,
+    enable_standing, forced_over_detail, normalize_standing_detail, set_standing, standing_json,
+    standing_of,
 };
 use ah_credentials::types::AccountStatus;
 use anyhow::Result;
@@ -377,69 +379,67 @@ async fn run(
         ));
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let previous = standing_of(&account);
-    let change = match &request {
-        Request::Disable { reason, detail } => Some(StandingChange {
-            state: *reason,
-            detail: detail.clone(),
-            source: StandingSource::Operator,
-            actor: operator_actor(),
-        }),
-        // Enabling an active account is a no-op whatever its detail says (a
-        // `forced over …` is kept until the state changes again).
-        Request::Enable { .. } if previous.is_active() => None,
+    // The library decides under the registry lock it writes under: the
+    // no-op of an enable of an active account and the refusal over a live
+    // automatic read (`enable_standing`) are decided on the record as it is
+    // when it is written, never on the copy loaded above, which an
+    // automatic source may have replaced since.
+    let written = match &request {
+        Request::Disable { reason, detail } => {
+            set_standing(
+                config,
+                &account.name,
+                account.agent,
+                StandingChange {
+                    state: *reason,
+                    detail: detail.clone(),
+                    source: StandingSource::Operator,
+                    actor: operator_actor(),
+                },
+                now_ms,
+            )
+            .await
+        }
         Request::Enable { force } => {
-            let detail = match live_automatic_read(&previous, now_ms) {
-                Some(live) if !force => {
-                    return Err(fail(
-                        json,
-                        &account_id,
-                        EXIT_REFUSED,
-                        format!(
-                            "{account_id}: the provider's latest automatic read ({} at {}) still \
-                             says {}; `enable` would be undone by the next read. Pass --force \
-                             to enable it anyway (recorded as `{}`); nothing was changed",
-                            live.source,
-                            utc_time(live.since_ms),
-                            live.state,
-                            forced_over_detail(live.state)
-                        ),
-                    ));
-                }
-                Some(live) => forced_over_detail(live.state),
-                None => String::new(),
-            };
-            Some(StandingChange {
-                state: StandingState::Active,
-                detail,
-                source: StandingSource::Operator,
-                actor: operator_actor(),
-            })
+            enable_standing(
+                config,
+                &account.name,
+                account.agent,
+                operator_actor(),
+                *force,
+                now_ms,
+            )
+            .await
         }
     };
-    let write = match change {
-        None => StandingWrite {
-            account_id: account_id.clone(),
-            current: previous.clone(),
-            previous,
-            changed: false,
-            audit_error: None,
-        },
-        Some(change) => {
-            match set_standing(config, &account.name, account.agent, change, now_ms).await {
-                Ok(write) => write,
-                Err(error @ ah_credentials::Error::AccountNotFound(_)) => {
-                    return Err(fail(json, &account_id, EXIT_USAGE, error.to_string()));
-                }
-                Err(error) => {
-                    return Err(fail(
-                        json,
-                        &account_id,
-                        EXIT_REFUSED,
-                        format!("{error}; nothing was changed"),
-                    ));
-                }
-            }
+    let write = match written {
+        Ok(write) => write,
+        Err(ah_credentials::Error::LiveAutomaticRead(live)) => {
+            return Err(fail(
+                json,
+                &account_id,
+                EXIT_REFUSED,
+                format!(
+                    "{account_id}: the provider's latest automatic read ({} at {}) still says \
+                     {}; `enable` would be undone by the next read. Pass --force to enable it \
+                     anyway (recorded as `{}`); nothing was changed",
+                    live.source,
+                    utc_time(live.since_ms),
+                    live.state,
+                    forced_over_detail(live.state)
+                ),
+            ));
+        }
+        Err(error @ ah_credentials::Error::AccountNotFound(_)) => {
+            return Err(fail(json, &account_id, EXIT_USAGE, error.to_string()));
+        }
+        Err(error) => {
+            return Err(fail(
+                json,
+                &account_id,
+                EXIT_REFUSED,
+                format!("{error}; nothing was changed"),
+            ));
         }
     };
     if let Some(error) = &write.audit_error {
