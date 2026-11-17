@@ -34,6 +34,7 @@
 //! |---------------------------------|-----------------------------------------|
 //! | `started`                       | `UserMessage` (`prompt`)                |
 //! | `assistant_message_committed`   | `AgentMessage` (`text`)                 |
+//! | `reasoning_committed`           | thinking `AgentMessage` (`text`)        |
 //! | `assistant_tool_calls_committed`| one `ToolUse` per `tool_calls[]`        |
 //! | `tool_result_batch_committed`   | one `ToolResult` per `results[]`        |
 //!
@@ -314,6 +315,15 @@ impl MuseRecordParser {
                 })
                 .into_iter()
                 .collect(),
+            // Reasoning with readable text (an encrypted-only item has a
+            // reason, `unreadable-reasoning`, in `no_event_reason`).
+            "reasoning_committed" => non_empty_str(event, "text")
+                .map(|text| SessionEntryType::AgentMessage {
+                    content: text.to_string(),
+                    is_thinking: true,
+                })
+                .into_iter()
+                .collect(),
             "assistant_tool_calls_committed" => event
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -490,7 +500,18 @@ impl MuseSessionWatcher {
             | "tool_batch.effect.started"
             | "tool_batch.effect.terminal"
             | "approval_wait.effect.started"
-            | "approval_wait.effect.terminal" => Reason::Telemetry,
+            | "approval_wait.effect.terminal"
+            // Muse 1.4.8+: the host's load and the session's resident memory
+            // when they crossed a threshold (`payload.record`: `level`,
+            // `load_avg_1m_hundredths`, `rss_tree_bytes`). Runtime telemetry,
+            // not a turn.
+            | "session.resource_pressure.observed" => Reason::Telemetry,
+            // Muse 1.4.8+: a slash command the user ran in the TUI
+            // (`payload.record.command`, the command's name only, such as
+            // `/usage`; no arguments and no reply are logged). A local UI
+            // command, like Claude Code's `system/local_command`: no model
+            // turn, so a session that only ran one holds nothing to convert.
+            "command.invoked" => Reason::UiNotice,
             "runtime.session" => return Self::runtime_session_no_event_reason(record),
             _ => return None,
         };
@@ -544,6 +565,14 @@ impl MuseSessionWatcher {
                 | "memory_reminder_child_session_linked" => Some(Reason::InjectedContext),
                 "terminal" => Some(Reason::TurnBoundary),
                 "run_fatal_error_classified" => Some(Reason::ErrorNotice),
+                // The model's reasoning item: converted when it carries
+                // readable `text`, else only the provider's encrypted body
+                // (`encrypted_content`) is there, as for Codex's and Grok's
+                // encrypted reasoning.
+                "reasoning_committed" if non_empty_str(&payload["event"], "text").is_none() => {
+                    Some(Reason::UnreadableReasoning)
+                }
+                "reasoning_committed" => None,
                 _ => None,
             },
             _ => None,
@@ -1185,6 +1214,97 @@ mod tests {
             None
         );
         assert_eq!(reason(r#"{"payload_type":"future.record"}"#), None);
+    }
+
+    /// FSA2m, m1-mini (Muse 1.4.8 and 1.4.14, invented content in the
+    /// structural shapes the audit found): a slash command run in the TUI
+    /// (`command.invoked`) and a resource-pressure sample are known records
+    /// with a reason, so a session that only ran `/usage` holds nothing but
+    /// its header (an empty session, not a conversion failure). A
+    /// `reasoning_committed` run event with only an encrypted body is
+    /// unreadable reasoning; one with text converts to thinking. Before the
+    /// fix all three were `Unknown` events.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn fsa2m_command_pressure_and_reasoning_records_are_decided() {
+        let record = |payload_type: &str, payload: Value| {
+            serde_json::json!({
+                "schema_version": 1,
+                "id": "01a00000-0000-7000-8000-000000000001",
+                "stream": {"kind": "session", "id": "01a00000-0000-7000-8000-0000000000aa"},
+                "sequence": 1,
+                "recorded_at": 1_793_117_048_208_043_u64,
+                "record_type": "event",
+                "durability": "durable",
+                "causation_id": null,
+                "payload_type": payload_type,
+                "payload_schema_version": 1,
+                "payload": payload,
+            })
+            .to_string()
+        };
+        let session = "01a00000-0000-7000-8000-0000000000aa";
+        let command = record(
+            "command.invoked",
+            serde_json::json!({"kind": "command_invoked", "record": {
+                "schema_version": 1, "session_id": session, "command": "/usage"}}),
+        );
+        let pressure = record(
+            "session.resource_pressure.observed",
+            serde_json::json!({"kind": "resource_pressure", "record": {
+                "schema_version": 1, "session_id": session, "level": "warn",
+                "load_avg_1m_hundredths": 900, "rss_tree_bytes": 1_000_000}}),
+        );
+        let reasoning = |text: &str| {
+            record(
+                "runtime.session",
+                serde_json::json!({"kind": "run", "run_id": "r", "source_run_record_id": "x",
+                    "source_run_record_sequence": 3, "event": {
+                        "kind": "reasoning_committed", "message_id": "m", "provider_item_id": "rs_1",
+                        "response_id": "resp_1", "encrypted_content": "aW52ZW50ZWQ=", "text": text}}),
+            )
+        };
+        let encrypted = reasoning("");
+        let readable = reasoning("invented reasoning summary");
+
+        let reason = |line: &str| {
+            MuseSessionWatcher::no_event_reason(&serde_json::from_str(line).expect("JSON"))
+                .map(IgnoredRecordReason::as_str)
+        };
+        assert_eq!(reason(&command), Some("ui-notice"));
+        assert_eq!(reason(&pressure), Some("telemetry"));
+        assert_eq!(reason(&encrypted), Some("unreadable-reasoning"));
+        assert_eq!(reason(&readable), None);
+
+        let mut parser = MuseRecordParser::new();
+        for line in [&command, &pressure, &encrypted] {
+            let events = parser.parse_line(0, line).expect("parse");
+            assert!(events.is_empty(), "no event, and not `Unknown`: {events:?}");
+        }
+        let events = parser.parse_line(0, &readable).expect("parse");
+        assert!(
+            matches!(&events[..], [event] if matches!(&event.entry_type,
+                SessionEntryType::AgentMessage { content, is_thinking: true }
+                    if content == "invented reasoning summary")),
+            "{events:?}"
+        );
+
+        // A session that only ran `/usage`: its header and nothing else, so
+        // a one-shot read is an empty session (Native-Session-Migration.md
+        // R2), not a refusal.
+        let header = record(
+            "runtime.session.metadata",
+            serde_json::json!({"kind": "metadata", "record": {"workspace_root": "/work/proj"}}),
+        );
+        let mut parser = MuseRecordParser::new();
+        let mut events = Vec::new();
+        for line in [&header, &command, &pressure] {
+            events.extend(parser.parse_line(0, line).expect("parse"));
+        }
+        assert!(
+            crate::session_watchers::one_shot::holds_recognized_records(&AgentType::Muse, &events),
+            "{events:?}"
+        );
     }
 
     /// Every record of both fixtures, frames' children included, converts or

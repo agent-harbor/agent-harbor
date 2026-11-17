@@ -468,9 +468,13 @@ The viewer is the agent's terminal first
   among them `Enter` (it confirms the agent's dialogs and submits its prompt),
   the arrows, `Tab`, `Ctrl+C`, `?`, the function keys and pasted text. The
   leader followed by `h` (or `?`) opens a command palette listing every Agent
-  Harbor command; the mnemonic followers `c`, `$`, `a` and `t` open the context
-  breakdown, the cost and account popups and switch to the AH TUI; the leader
-  twice writes one leader (0x1E) to the agent.
+  Harbor command; the mnemonic followers `c`, `$`, `a` and `v` open the
+  context breakdown, the cost, account and Agent Harbor versions popups, and
+  `t` switches to the AH TUI; the leader twice writes one leader (0x1E) to the
+  agent. The `.ahr` replay viewer (`ah agent replay --viewer`) of a finished
+  launch has the leader too: there it opens only the context, cost and
+  versions popups, and the replay viewer's own keys stay bare
+  ([ah-agent-record.md §6.0.5 LRK-AREQ9](../ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
 - **`Esc` is always the agent's** while the agent runs, every press, so the
   agent's own `Esc` behaviour applies: interrupt a turn, close a dialog or a
   startup review, and Claude Code's and Codex's own double-`Esc` gestures.
