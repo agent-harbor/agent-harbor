@@ -221,20 +221,43 @@ struct Retiring {
 #[derive(Default)]
 struct Live {
     forks: HashMap<String, LiveFork>,
+    /// Forks being opened, by process: made, and the baseline's lock
+    /// released, but not yet in `forks`. They keep their process as a live
+    /// fork does.
+    opening: HashMap<u64, usize>,
     retiring: Vec<Retiring>,
     /// Set by [`LongLivedAcpHost::shutdown`]: no fork is added after it.
     shut_down: bool,
 }
 
 impl Live {
-    /// Take the retired processes none of whose forks is left.
+    /// Take the retired processes none of whose forks is left, live or
+    /// being opened.
     fn take_unforked(&mut self) -> Vec<Retiring> {
-        let forks = &self.forks;
-        let (done, kept): (Vec<Retiring>, Vec<Retiring>) = std::mem::take(&mut self.retiring)
-            .into_iter()
-            .partition(|retiring| !forks.values().any(|fork| fork.process == retiring.process));
+        let (forks, opening) = (&self.forks, &self.opening);
+        let (done, kept): (Vec<Retiring>, Vec<Retiring>) =
+            std::mem::take(&mut self.retiring).into_iter().partition(|retiring| {
+                !opening.contains_key(&retiring.process)
+                    && !forks.values().any(|fork| fork.process == retiring.process)
+            });
         self.retiring = kept;
         done
+    }
+
+    /// A fork of `process` is being opened.
+    fn open(&mut self, process: u64) {
+        *self.opening.entry(process).or_insert(0) += 1;
+    }
+
+    /// A fork of `process` is no longer being opened: it is in `forks`, or
+    /// it was given up.
+    fn opened(&mut self, process: u64) {
+        if let Some(count) = self.opening.get_mut(&process) {
+            *count -= 1;
+            if *count == 0 {
+                self.opening.remove(&process);
+            }
+        }
     }
 }
 
@@ -671,21 +694,34 @@ impl ManagerSessionHost for LongLivedAcpHost {
                 return Err(error);
             }
         };
-        // The fork exists: the baseline may be fed again.
+        // The fork exists: the baseline may be fed again. Counted first, so
+        // a spawn that retires the process meanwhile does not stop it under
+        // the fork.
+        lock_live(&self.live).open(made.process);
         drop(current);
         let session = match self.recorder.open_fork(&made.manager_session, &made.acp).await {
             Ok(session) => session,
             Err(error) => {
                 close_fork(&*made.agent, &made.acp, self.feed_timeout).await;
+                let done = {
+                    let mut live = lock_live(&self.live);
+                    live.opened(made.process);
+                    live.take_unforked()
+                };
+                for retired in done {
+                    stop_retired(retired, &*self.recorder, self.feed_timeout).await;
+                }
                 return Err(error.context("could not record the Manager's fork as a session"));
             }
         };
+        let process = made.process;
         let (go, ready) = tokio::sync::oneshot::channel();
         let fork = self.run_fork(made, session.clone(), spawn.event_part.clone(), ready);
         // Refused once shutdown has drained the forks, which it does under
         // this lock, so no fork outlives it.
         let refused = {
             let mut live = lock_live(&self.live);
+            live.opened(process);
             if live.shut_down {
                 Some(fork)
             } else {

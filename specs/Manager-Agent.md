@@ -1077,8 +1077,9 @@ already drive against both agents' mocks.
   forks are in flight fails those spawns, as any failed spawn fails.
 - **Retirement waits for the forks.** A process retired for any reason (a
   timeout, a failed feed, a seed that no longer extends its baseline) is
-  stopped, and its Manager session ended, when the last of its forks ends; a
-  process with no forks is stopped at once. Every request other than a fork's
+  stopped, and its Manager session ended, when the last of its forks ends,
+  counting a fork still being opened; a process with no forks is stopped at
+  once. Every request other than a fork's
   turn (starting the process, registering, closing a fork, stopping it) is
   bounded by the feed limit, so a hung agent cannot hold up the spawns or the
   shutdown.

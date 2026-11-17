@@ -173,6 +173,9 @@ struct MemRecorder {
     sessions: Mutex<HashMap<String, MemSession>>,
     forks: AtomicUsize,
     closes: Mutex<Vec<(String, SessionStatus)>>,
+    /// When set, the next `open_fork` signals the first and waits for the
+    /// second before it opens the session.
+    open_hold: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl MemRecorder {
@@ -211,6 +214,11 @@ impl MemRecorder {
 #[async_trait]
 impl ManagerSessionRecorder for MemRecorder {
     async fn open_fork(&self, manager_session: &str, fork: &str) -> anyhow::Result<String> {
+        let hold = self.open_hold.lock().unwrap().take();
+        if let Some((reached, release)) = hold {
+            reached.notify_one();
+            release.notified().await;
+        }
         let id = format!("fork-session-{}", self.forks.fetch_add(1, Ordering::SeqCst));
         self.sessions.lock().unwrap().insert(
             id.clone(),
@@ -984,4 +992,43 @@ async fn a_fork_turn_that_fails_at_once_is_always_ended() {
         .await;
         assert!(failed.is_ok(), "fork {n} was never ended");
     }
+}
+
+/// A fork being opened, after its spawn released the baseline's lock but
+/// before it is registered, still keeps its process: a spawn that retires
+/// the process meanwhile (here a rolling restart) does not stop it under
+/// the fork.
+#[tokio::test]
+async fn a_fork_being_opened_keeps_its_retired_process() {
+    let f = fixture();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *f.recorder.open_hold.lock().unwrap() = Some((reached.clone(), release.clone()));
+    let host = &f.host;
+    let first = spawn_of("role", 1, "event A");
+    let restarted = spawn_of("new role", 1, "event B");
+    let (first, second) = tokio::join!(host.spawn(&first), async {
+        reached.notified().await;
+        let second = host.spawn(&restarted).await;
+        assert!(
+            !f.starter.agent(0).shut_down(),
+            "a fork of it is being opened"
+        );
+        release.notify_one();
+        second
+    });
+    let (first, second) = (first.expect("first"), second.expect("second"));
+    assert_eq!(reply_of(host, &first).await, "reply to event A");
+    assert_eq!(reply_of(host, &second).await, "reply to event B");
+    assert!(!f.starter.agent(0).shut_down());
+    host.end(&first).await;
+    assert!(
+        f.starter.agent(0).shut_down(),
+        "stopped when its last fork ended"
+    );
+    assert!(
+        f.recorder
+            .closes()
+            .contains(&("manager-0".to_string(), SessionStatus::Completed))
+    );
 }
