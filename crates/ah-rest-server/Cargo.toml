@@ -131,6 +131,7 @@ ah-llm-cost = { workspace = true }
 # once through the same conversion every other ledger reader uses.
 ah-llm-usage = { workspace = true }
 # Project materializers: the closure a profile preview plans (WA2/WA4).
+ah-named-starting-points = { workspace = true }
 ah-project-materializer = { workspace = true }
 # Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }

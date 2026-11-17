@@ -13,6 +13,10 @@
 //! binary. Teams, team roles and organization memberships are real rows; the
 //! server resolves every request's team and role live from them.
 //!
+//! It also carries NSP1's agreement of `ah starting-points` and the REST
+//! endpoints of named starting-point definitions, scoped by team
+//! (`e2e_nsp1_cli_and_rest_agree`).
+//!
 //! The same hosted server also carries WA4's team and tenant scoping of
 //! execution profile publication and published revisions
 //! (`e2e_wa4_hosted_publication_and_revisions_are_team_scoped`), which needs
@@ -134,6 +138,16 @@ struct HostedServer {
 
 impl HostedServer {
     async fn start(log_dir: &Path) -> Self {
+        // Boxed: the server's start-up future is large, and awaiting it
+        // inline here would add a second copy of it to the test thread's
+        // stack (a debug build overflowed it).
+        Box::pin(Self::start_with(log_dir, None)).await
+    }
+
+    /// [`Self::start`] with the server's project materializer directory
+    /// (`ServerConfig::execution.project_materializer_dir`) set, where it
+    /// plans from recorded resolution snapshots.
+    async fn start_with(log_dir: &Path, materializer_dir: Option<PathBuf>) -> Self {
         let admin_url = admin_url();
         let dbname = format!("wa1catalog_{}", uniq());
         let admin = pool(&admin_url).await;
@@ -174,7 +188,7 @@ impl HostedServer {
         .expect("make the delivery worker a restricted login");
         let worker_url = url_with_login(&url, &delivery_worker, WORKER_PASSWORD);
 
-        let config = ServerConfig {
+        let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("loopback"),
             database_path: serving_url.clone(),
             deployment_mode: DeploymentMode::MultiTenant,
@@ -198,6 +212,7 @@ impl HostedServer {
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
         };
+        config.execution.project_materializer_dir = materializer_dir;
         let server = Server::new(config).await.expect("the real hosted server boots");
         let events = server.workspace_events();
         let bound = server.bind().await.expect("bind the hosted server");
@@ -2319,5 +2334,309 @@ async fn e2e_wa4_hosted_publication_and_revisions_are_team_scoped() {
     assert_eq!(
         other_org_rows,
         vec![format!("{team_c}:{}", published.revision)]
+    );
+}
+
+/// Every directory named `snapshots` below `root`, for diagnostics.
+fn snapshot_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if entry.file_name() == "snapshots" {
+                    found.push(path.clone());
+                }
+                stack.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Store `definitions` as the `starting-points` fragment of the DB workspace
+/// layer of workspace `uid`, as the database owner (the configuration API has
+/// no generic fragment write; the server reads the fragment exactly as it
+/// reads one written through it).
+async fn set_workspace_starting_points(
+    server: &HostedServer,
+    org_id: &str,
+    uid: &str,
+    definitions: serde_json::Value,
+) {
+    let document = serde_json::json!({ "starting-points": definitions });
+    sqlx::query(
+        "INSERT INTO config_fragments \
+           (org_id, scope, scope_key, fragment_name, document, enforced, version, updated_by, \
+            updated_at) \
+         VALUES ($1, 'workspace', $2, 'starting-points', CAST($3 AS jsonb), '[]'::jsonb, 1, \
+                 'nsp1-test', '2026-11-17T00:00:00Z')",
+    )
+    .bind(org_id)
+    .bind(uid)
+    .bind(document.to_string())
+    .execute(&server.seed)
+    .await
+    .unwrap_or_else(|error| panic!("store the starting points of {uid}: {error}"));
+}
+
+/// NSP1 on the real hosted server and the real `ah`: `ah starting-points`
+/// list, show and resolve and the REST endpoints behind them
+/// (`GET /api/v1/workspaces/{id}/starting-points[/{name}[/resolution]]`)
+/// return the same non-empty definitions and descriptors for an enrolled
+/// workspace, scoped by the caller's team
+/// (`specs/Named-Starting-Points.md` § "Definition" → "Command line and
+/// REST").
+///
+/// The definitions are the workspace's DB workspace layer. The resolution is
+/// planned by the server's built-in plain Git materializer (this build's
+/// `ah __project-materializer plain-git`, through `AH_BIN`) from the snapshot
+/// `ah workspace materialize` recorded for the enrolled commit in
+/// the project materializer directory the server is configured with; the
+/// server never fetches.
+///
+/// Vacuity guard: both lists are asserted to contain the defined starting
+/// points, valid, and each resolution a non-empty closure.
+///
+/// Negative control: a member of another team receives none of them (404 on
+/// every endpoint, a failing CLI that prints none of the names).
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_nsp1_cli_and_rest_agree() {
+    use ah_rest_api_contract::{
+        NamedStartingPoint, NamedStartingPointList, NamedStartingPointResolution,
+    };
+
+    let mut log = FailureLog::new("wa1-catalog", "e2e_nsp1_cli_and_rest_agree");
+    // The in-process server starts its built-in plain Git materializer as
+    // `$AH_BIN __project-materializer plain-git`: this build's `ah`.
+    // SAFETY: nextest runs each test in its own process; set before the
+    // server or any other thread that reads the environment starts.
+    unsafe {
+        std::env::set_var("AH_BIN", env!("CARGO_BIN_EXE_ah"));
+    }
+    log.note(&format!("ah under test: {}", env!("CARGO_BIN_EXE_ah")));
+    let fixture = WorkspaceFixture::builder()
+        .member("app")
+        .member("lib")
+        .member("tool")
+        .project("web", &["app"])
+        .project("tools", &["tool"])
+        .depends_on("app", "lib")
+        .build()
+        .expect("fixture");
+    fixture.commit_membership(".agents/projects.toml").expect("membership");
+    // A committed workspace file, so the enrollment accepts a revision.
+    fixture
+        .commit_files(
+            &fixture.root,
+            &[(WORKSPACE_FILE_PATH, "# NSP1 named starting points\n")],
+            "workspace file",
+        )
+        .expect("commit the workspace file");
+    let machine = Machine::new(&fixture.base, "dev");
+    // `ah`'s project materializer directory on this machine
+    // (`ah_core::project_materializer_dir`, under XDG_DATA_HOME), which the
+    // server is configured to plan from.
+    let materializers = machine.home.join(".local/share/agent-harbor/project-materializers");
+    let server = Box::pin(HostedServer::start_with(
+        &log_dir(),
+        Some(materializers.clone()),
+    ))
+    .await;
+    let org = server.create_org("nsp1-org").await;
+    let team_a = server.create_team(&org, "team-a").await;
+    let team_b = server.create_team(&org, "team-b").await;
+    let admin = server.member("ada", &org, &team_a, "team_admin").await;
+    let bob = server.member("bob", &org, &team_b, "member").await;
+    let remote = server.base_url.clone();
+
+    machine.ah_ok(
+        &fixture.root,
+        Some(&admin),
+        &[
+            "workspace",
+            "enroll",
+            "--name",
+            "nsp1",
+            "--remote-server",
+            &remote,
+        ],
+        &mut log,
+    );
+    let (uid, _) = declared_identity(&fixture.root).expect("identity");
+    let enrolled = server.client(&admin).get_workspace(&uid).await.expect("read the workspace");
+    let revision = enrolled.enrollment.revision.clone().expect("an enrolled revision");
+    let head = fixture.git(&fixture.root, &["rev-parse", "HEAD"]).expect("HEAD");
+    assert_eq!(
+        revision, head,
+        "the enrolled revision is the checkout's HEAD"
+    );
+    // Record the snapshot of that commit, as a developer's materialization
+    // does (a dry run keeps its state in a temporary directory).
+    let destination = fixture.base.join("materialized");
+    machine.ah_ok(
+        &fixture.root,
+        Some(&admin),
+        &[
+            "workspace",
+            "materialize",
+            "--project",
+            "web",
+            &destination.display().to_string(),
+        ],
+        &mut log,
+    );
+    let recorded =
+        ah_project_materializer::snapshots::SnapshotStore::new(&materializers.join("state"))
+            .latest_for_commit("plain-git", &revision)
+            .expect("read the snapshot store");
+    assert!(
+        recorded.is_some(),
+        "vacuity: a snapshot of the enrolled commit is recorded where the server plans from \
+         ({}); snapshot stores under the machine's home: {:?}",
+        materializers.display(),
+        snapshot_dirs(&machine.home)
+    );
+
+    set_workspace_starting_points(
+        &server,
+        &org,
+        &uid,
+        serde_json::json!({
+            "web": {
+                "source": { "workspace": uid, "repositories": ["app"] },
+                "recipe": { "commands": [["make", "all"]] },
+                "cache": { "mode": "composable" }
+            },
+            "web-by-name": { "source": { "workspace": uid, "subset": "web" } }
+        }),
+    )
+    .await;
+    let names = vec!["web".to_string(), "web-by-name".to_string()];
+
+    // REST, as a member of the owning team.
+    let client = server.client(&admin);
+    let rest_list = client.list_named_starting_points(&uid).await.expect("REST list");
+    let rest_show = client.get_named_starting_point(&uid, "web").await.expect("REST show");
+    let mut rest_resolutions = Vec::new();
+    for name in &names {
+        rest_resolutions.push(
+            client
+                .resolve_named_starting_point(&uid, name)
+                .await
+                .unwrap_or_else(|error| panic!("REST resolve {name}: {error}")),
+        );
+    }
+
+    // The CLI, as the same member.
+    let cli_json = |args: &[&str], log: &mut FailureLog| -> serde_json::Value {
+        let mut full: Vec<&str> = vec!["starting-points"];
+        full.extend_from_slice(args);
+        full.extend_from_slice(&["--workspace", &uid, "--remote-server", &remote, "--json"]);
+        let stdout = machine.ah_ok(&fixture.root, Some(&admin), &full, log);
+        serde_json::from_str(&stdout).unwrap_or_else(|error| panic!("{full:?}: {error}\n{stdout}"))
+    };
+    let cli_list: NamedStartingPointList =
+        serde_json::from_value(cli_json(&["list"], &mut log)).expect("CLI list");
+    let cli_show: NamedStartingPoint =
+        serde_json::from_value(cli_json(&["show", "web"], &mut log)).expect("CLI show");
+    let mut cli_resolutions: Vec<NamedStartingPointResolution> = Vec::new();
+    for name in &names {
+        cli_resolutions.push(
+            serde_json::from_value(cli_json(&["resolve", name], &mut log)).expect("CLI resolve"),
+        );
+    }
+
+    // Another team: none of it.
+    let other = server.client(&bob);
+    let other_list = other.list_named_starting_points(&uid).await;
+    let other_show = other.get_named_starting_point(&uid, "web").await;
+    let other_resolve = other.resolve_named_starting_point(&uid, "web").await;
+    let other_cli = machine.ah(
+        &fixture.root,
+        Some(&bob),
+        &[
+            "starting-points",
+            "list",
+            "--workspace",
+            &uid,
+            "--remote-server",
+            &remote,
+            "--json",
+        ],
+        &mut log,
+    );
+    server.stop().await;
+
+    // Vacuity guard: both lists hold the defined starting points, valid.
+    let listed = |list: &NamedStartingPointList| -> Vec<String> {
+        list.starting_points.iter().map(|entry| entry.name.clone()).collect()
+    };
+    assert_eq!(listed(&rest_list), names, "{rest_list:?}");
+    assert_eq!(listed(&cli_list), names, "{cli_list:?}");
+    assert!(
+        rest_list.starting_points.iter().all(|entry| entry.valid),
+        "{rest_list:?}"
+    );
+    assert!(
+        rest_list
+            .starting_points
+            .iter()
+            .all(|entry| entry.origin_scope == "db-workspace"),
+        "{rest_list:?}"
+    );
+    // The CLI and REST agree.
+    assert_eq!(cli_list, rest_list);
+    assert_eq!(cli_show, rest_show);
+    assert_eq!(
+        rest_show.definition["source"]["repositories"],
+        serde_json::json!(["app"])
+    );
+    assert_eq!(cli_resolutions, rest_resolutions);
+    for resolution in &rest_resolutions {
+        let closure = resolution.descriptor["inputs"]["closure"].clone();
+        assert_eq!(closure, serde_json::json!(["app", "lib"]), "{resolution:?}");
+        assert_eq!(
+            resolution.descriptor["inputs"]["source"]["commit"],
+            revision.as_str()
+        );
+        assert_eq!(
+            resolution.descriptor["inputs"]["source"]["workspace"],
+            uid.as_str()
+        );
+        assert!(resolution.cache_key.starts_with("wsp1-"), "{resolution:?}");
+        assert_eq!(
+            resolution.descriptor["incidental"],
+            serde_json::json!({
+                "source_checkout": null,
+                "preparer_cache": null,
+                "materializer_executable": null
+            }),
+            "the server's own paths are not answered"
+        );
+    }
+    // The explicit selection and the subset select the same repositories,
+    // with different recipes.
+    assert_eq!(rest_resolutions[0].selected, rest_resolutions[1].selected);
+    assert_ne!(rest_resolutions[0].cache_key, rest_resolutions[1].cache_key);
+
+    // Negative control: another team receives none of them.
+    for refused in [
+        other_list.map(|_| ()),
+        other_show.map(|_| ()),
+        other_resolve.map(|_| ()),
+    ] {
+        let error = refused.expect_err("another team must not read the starting points");
+        assert_eq!(refusal_status(&error), 404, "{error}");
+    }
+    let other_stdout = String::from_utf8_lossy(&other_cli.stdout);
+    assert!(!other_cli.status.success(), "another team's CLI list fails");
+    assert!(
+        !other_stdout.contains("web-by-name") && !other_stdout.contains("\"web\""),
+        "another team's CLI prints none of them: {other_stdout}"
     );
 }

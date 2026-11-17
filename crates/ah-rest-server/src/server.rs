@@ -2386,6 +2386,19 @@ impl Server {
                 "/workspaces/:id/configuration",
                 get(handlers::workspaces::get_workspace_configuration),
             )
+            // Named starting-point definitions (NSP1): team-scoped reads
+            .route(
+                "/workspaces/:id/starting-points",
+                get(handlers::named_starting_points::list_named_starting_points),
+            )
+            .route(
+                "/workspaces/:id/starting-points/:name",
+                get(handlers::named_starting_points::get_named_starting_point),
+            )
+            .route(
+                "/workspaces/:id/starting-points/:name/resolution",
+                get(handlers::named_starting_points::resolve_named_starting_point),
+            )
             .route(
                 "/workspaces/:id/org-chart",
                 get(handlers::workspaces::get_workspace_org_chart),

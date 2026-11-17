@@ -1445,6 +1445,7 @@ dependencies = [
  "ah-migrate",
  "ah-mux",
  "ah-mux-core",
+ "ah-named-starting-points",
  "ah-native-root",
  "ah-notification-routing",
  "ah-org-context",
@@ -2644,6 +2645,7 @@ version = "0.6.17"
 dependencies = [
  "ah-config-types",
  "ah-execution-profiles",
+ "ah-named-starting-points",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
@@ -3309,6 +3311,22 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-named-starting-points"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-process-output",
+ "ah-project-materializer",
+ "hex",
+ "jsonschema 0.29.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -3997,6 +4015,7 @@ dependencies = [
  "ah-logging",
  "ah-manager-agent",
  "ah-migrate",
+ "ah-named-starting-points",
  "ah-notification-routing",
  "ah-org-context",
  "ah-otel",

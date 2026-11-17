@@ -318,6 +318,45 @@ by the enrolled commit. A recorded snapshot is verified against its content
 address when it is read. Recording is the preparer's own write, so the
 conformance suite's "`resolve` writes only to the cache" check excludes it.
 
+**Path-prefix selections (schema version 2).** ✓ Implemented by NSP1 of the
+[Named Starting Points campaign](../milestones/2026-11-13-Named-Starting-Points.milestones.org)
+([Named Starting Points](Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)).
+Within protocol version 1 the schema has a revision, `schema_version`, which
+`describe` reports (an integer; absent means 1). Schema version 2 adds
+path-prefix selections of a monorepo:
+
+- A `plan` request may carry `paths`: `{repository, prefixes}`, path prefixes of
+  **one** repository of the selection (the `repositories` subset when one is
+  given, else a member of a selected project). A prefix is relative to the
+  repository's root and `/`-separated, with no empty, `.`, `..` or `.git`
+  component.
+- The materializer answers `unknown-path` for a prefix that names no directory
+  of that repository at its pinned commit, and `unknown-repository` for a
+  repository outside the selection.
+- The closure is exactly the closure without `paths`: the whole repository is
+  materialized. The plan reports `path_selection` — the repository, the
+  prefixes and `isolation`, whose only value is `focus-only`. A path subset
+  focuses but does not isolate (Named Starting Points, NSP-AREQ11): the excluded
+  paths stay in the repository and readable, and enforced isolation applies to
+  whole repositories only.
+- The preparer (`ProjectMaterializerPreparer::plan_with_paths`) refuses to send
+  `paths` to a materializer whose `describe` reports a schema version below 2
+  (`ProjectMaterializerError::UnsupportedSchemaVersion`, naming the version it
+  reported and the version needed), and refuses a plan whose `path_selection`
+  does not answer the request, or that reports one when none was asked for.
+- The plain Git adapter reports schema version 2. Its `resolve` records each
+  repository's directories at the pinned commit in the snapshot
+  (`directories`), so `plan` checks the prefixes as a pure function of the
+  snapshot; a snapshot recorded before (without `directories`) is refused for
+  a path-prefix plan with a reason asking for it to be resolved again. A
+  snapshot of a repository with very many directories grows accordingly.
+- The conformance suite's `path-prefix-plan` check: with a materializer that
+  reports schema version 2 or more, it plans the fixture's path selection and
+  checks the focus-only `path_selection` and the unchanged closure, and that a
+  prefix the repository lacks is refused with `unknown-path`; with one that
+  reports schema version 1, it checks that the preparer refuses to send it
+  `paths` with `UnsupportedSchemaVersion` naming version 1.
+
 **Isolation of each operation.** `describe` and `plan` run in the Linux session
 sandbox (`sandbox_core::SessionSandbox`): an isolated network in which only
 `localhost` resolves, a read-only host view, and an empty scratch directory as the
@@ -561,8 +600,9 @@ is refused, `resolve` writes only to its cache and is repeatable, `plan` is pure
 (sandboxed) and deterministic and passes the shared checks with the expected
 closure, an unknown project is refused with `unknown-project`, a non-empty
 destination is refused before invocation, `materialize` matches the plan, a retry
-with the same key after a preparer restart is idempotent, and a killed
-`materialize` publishes nothing.
+with the same key after a preparer restart is idempotent, a killed
+`materialize` publishes nothing, and path-prefix selections behave as
+"Path-prefix selections" above states (`path-prefix-plan`).
 
 ### Full workspace starting points and session views
 

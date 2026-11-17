@@ -30,6 +30,7 @@ pub mod llm_proxy;
 pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
+pub mod named_starting_points;
 pub mod org;
 pub mod proposals;
 pub mod recording;
@@ -84,6 +85,7 @@ pub use login_mailboxes::{
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
 };
+pub use named_starting_points::*;
 pub use proposals::{
     CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
     ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,

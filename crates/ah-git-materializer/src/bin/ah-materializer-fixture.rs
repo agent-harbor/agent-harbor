@@ -27,6 +27,10 @@
 //! - `--fault slow-materialize`: `materialize` writes the repositories, then
 //!   sleeps for ten minutes before answering (to be killed).
 //!
+//! - `--fault old-schema-version`: `describe` reports no `schema_version`
+//!   (schema version 1), as a materializer that predates path-prefix
+//!   selections does; everything else behaves as the plain Git adapter.
+//!
 //! Confinement probes (`e2e_wa5_materializer_fetches_are_confined`): each
 //! fails its operation with a `probe:` error when the attempt fails, and lets
 //! the operation proceed when it succeeds.
@@ -137,6 +141,11 @@ impl ProjectMaterializerAdapter for Fixture {
     ) -> Result<DescribeResult, ProtocolError> {
         let mut result = GitMaterializer.describe(config, params)?;
         result.name = "fixture".to_string();
+        if self.has("old-schema-version") {
+            // A materializer that predates path-prefix selections reports
+            // no schema version (meaning 1).
+            result.schema_version = None;
+        }
         Ok(result)
     }
 
