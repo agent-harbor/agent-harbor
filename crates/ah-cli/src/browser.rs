@@ -3563,6 +3563,12 @@ fn validate_profile(
     expected_name: &str,
     profile_dir: &Path,
 ) -> Result<agent_browser_profiles::DiscoveredProfile> {
+    // Fail closed: a real-site sign-in that died while its site was widened
+    // to `agent` has its configured mode put back before anything drives
+    // the profile (Browser-Command.md § The real-site suite, Consoles).
+    crate::browser_real_sites::restore_interrupted_sign_in(profile_dir).with_context(|| {
+        format!("restoring the site modes of browser profile '{expected_name}'")
+    })?;
     let profile = agent_browser_profiles::load_profile(profile_dir)
         .with_context(|| format!("loading browser profile '{expected_name}'"))?;
     if profile.name != expected_name {

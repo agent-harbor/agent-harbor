@@ -304,7 +304,9 @@ fn unavailable_falls_back_to_the_shipped_cap_and_available_allows_the_fail_safe(
 
     // Fresh window, counts reported: the gate decides and admits all 25 (the
     // 25th fits exactly, W5's equality); the fail-safe cap then stops the
-    // placement, which is no denial.
+    // placement. The 26th would not fit the window either, so the gate
+    // denies the account at its cap, and a denial at the cap is a denial (the
+    // manager decision of 2026-11-16, SEL-T-125): the 26th slot waits.
     let available = select(
         &[candidate("c", Some(five_hour(0, 5 * HOUR)), None, 0)],
         30,
@@ -313,7 +315,11 @@ fn unavailable_falls_back_to_the_shipped_cap_and_available_allows_the_fail_safe(
     );
     assert_eq!(available.assignments.len(), 25, "{available:?}");
     assert!(available.admissions.iter().all(|a| matches!(a, SlotAdmission::Admitted { .. })));
-    assert!(available.deferred.is_none());
+    assert_eq!(
+        available.deferred.as_ref().map(|wait| wait.account_name.as_str()),
+        Some("c"),
+        "{available:?}"
+    );
     // With 1 % of the window spent the 25th no longer fits: 24 are admitted
     // and the 25th waits.
     let used = select(
@@ -679,4 +685,85 @@ proptest::proptest! {
             100 * factor,
         );
     }
+}
+
+/// The fixture of SEL-T-125: two accounts at the configured cap of 3, the
+/// fail-safe while their gates decide. `full` (95 % of its 5-hour window
+/// spent, 4 hours left, the largest overdue boost and the earliest weekly
+/// reset) is also denied by the gate; `capped` (a fresh window that resets in
+/// 30 minutes) is admitted by the gate and only at its cap.
+fn at_cap_one_denied() -> Vec<AccountCandidate> {
+    vec![
+        candidate(
+            "capped",
+            Some(five_hour(0, 30 * 60)),
+            Some(weekly(5 * 24)),
+            3,
+        ),
+        candidate(
+            "full",
+            Some(five_hour(95_000, 4 * HOUR)),
+            Some(weekly(1)),
+            3,
+        ),
+    ]
+}
+
+/// SEL-T-125 (`MAS-INV2`, `MAS-CON3`; the manager decision of 2026-11-16;
+/// MUT-106), at the local launcher's entry point
+/// (`select_assignments_admitted_with_repo_policy`): the gate tests an account
+/// at its concurrency cap too, and an at-cap account it denies is a denied
+/// account. So the no-pass rule applies: a scheduled launch waits, with the
+/// account on the denied list (which no fallback may choose from), and an
+/// interactive one is overridden onto it, the only way onto a denied account.
+/// An account that is only at its cap is no denial: alone, it leaves the
+/// caller's shipped fallback (no assignment, no wait).
+#[test]
+fn sel_t_125_an_at_cap_account_the_gate_denies_is_denied() {
+    let local = |candidates: &[AccountCandidate], class: LaunchClass| {
+        ah_credentials::select_assignments_admitted_with_repo_policy(
+            candidates,
+            1,
+            &weights(3),
+            &RotationState::default(),
+            &AgentSoftware::Claude,
+            now(),
+            None,
+            &AdmissionInputs::new(class),
+        )
+        .expect("no repository policy")
+    };
+    let fleet = at_cap_one_denied();
+
+    let scheduled = local(&fleet, LaunchClass::Scheduled);
+    let denied: Vec<&str> = scheduled.denied.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(denied, ["full"], "{scheduled:?}");
+    assert!(scheduled.assignments.is_empty(), "{scheduled:?}");
+    let wait = scheduled.deferred.as_ref().expect("nothing admitted, one denied: it waits");
+    assert_eq!(wait.account_name, "full");
+    // The denial closed the account (it has live sessions): the row is
+    // returned for the caller to keep.
+    assert!(
+        scheduled.gate_states.iter().any(|(name, row)| name == "full" && row.is_some()),
+        "{scheduled:?}"
+    );
+
+    let interactive = local(&fleet, LaunchClass::Interactive);
+    assert_eq!(names(&interactive), ["full"], "{interactive:?}");
+    assert!(
+        matches!(
+            interactive.admissions[..],
+            [SlotAdmission::Overridden { .. }]
+        ),
+        "{interactive:?}"
+    );
+
+    // Only at its cap, not denied: the shipped behaviour, the caller's
+    // fallback decides.
+    let only_capped = local(&fleet[..1], LaunchClass::Scheduled);
+    assert!(only_capped.denied.is_empty(), "{only_capped:?}");
+    assert!(
+        only_capped.assignments.is_empty() && only_capped.deferred.is_none(),
+        "{only_capped:?}"
+    );
 }

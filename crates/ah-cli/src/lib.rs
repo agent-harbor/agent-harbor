@@ -40,6 +40,7 @@ pub(crate) mod browser_host;
 pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
 pub mod browser_real_sites;
+pub mod browser_real_sites_schedule;
 pub mod browser_session;
 pub mod bundle;
 pub mod chat_history_bundle_cmd;

@@ -1,0 +1,44 @@
+#+TITLE: The plan-prior cache-mix rescale has no meter weight per token kind, so the prior cannot be rescaled to an account's mix
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: M6 (Plan-cost oracle, Credentials-Management.md § Plan cost), implementing crates/ah-llm-cost/data/plan-capacity-priors.toml
+  :area: specs/Credentials-Management.md § Plan cost ("The row's cache mix is rescaled to the account's own"); crates/ah-llm-cost/data/plan-capacity-priors.toml (cache_mix)
+  :END:
+
+* Observed
+
+  - The spec rescales a row's prior K by "the ratio of the account's API-equivalent
+    dollars per window-percent at the account's mix to that at the row's mix,
+    computed with the same price table".
+  - The price table gives dollars per token of each kind. It gives no weight of
+    each token kind on the window meter, and the spec gives none either: it says
+    cache reads are "cheap on the meter" without a figure.
+  - Each row's =cache_mix= is free text ("~92% cache reads (wokey)", "as
+    claude-pro", "unknown", "assumed ~75% cached context"). No row has a numeric
+    cache share, and "as claude-pro" and "unknown" refer to other rows or to
+    nothing.
+  - Without the meter weights the ratio cannot be computed from the price table
+    alone, and M6 does not invent them. The prior is used unrescaled until the
+    operator settles this.
+
+* Expected
+
+  A number per token kind (or a stated formula) for the window meter, and a
+  numeric cache-read share for each row, so the ratio is computable and
+  reproducible from the data file.
+
+* Options for the operator
+
+  - Give the per-kind meter weights (for example, the share of a window that one
+    cache-read token uses relative to one input token), and the numeric cache
+    share of each row. The ratio then follows from the price table.
+  - Or state that the prior is not rescaled, and that the mix difference is
+    carried by the measurement alone.
+
+* Workaround in place
+
+  M6 uses the prior unrescaled. The estimate's state does not say so yet; the
+  plan-worth listing must label that until this is settled.
