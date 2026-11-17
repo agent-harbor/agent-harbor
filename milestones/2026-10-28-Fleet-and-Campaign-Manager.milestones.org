@@ -322,7 +322,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       sections: Declarative Org-Document Schema & oq (where the bundled oq lives and how ah names it)
       summary: The bundled oq is built from the revision Cargo.lock pins for oq-core and installed in the directory of the ah executable in the Nix packages, the native Linux packages and portable tarballs (static musl), the Electron packages for Linux, macOS and Windows (resources/cli/) and the Nix-built macOS app (Contents/Resources/cli/). At start, before starting any process, ah sets AH_OQ_BIN to oq (oq.exe on Windows) beside its executable, or beside the file a symbolic link to it resolves to, when AH_OQ_BIN is unset, empty or whitespace and that file exists; every process ah starts inherits it. An operator-set AH_OQ_BIN is never replaced, even when it names a missing file; without a bundled oq nothing is set and PATH applies.
       commits: 93a7818fac5
-      approval: pending
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Packaging.md
       sections: Package Components (the oq row)
       summary: Lists oq as a package component on all platforms, bundled with ah in every package (operator decision 2026-11-15).
