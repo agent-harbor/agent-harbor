@@ -329,3 +329,240 @@ async fn migration_keeps_a_valid_pre_migration_backup() {
         "the backup still holds every conversation"
     );
 }
+
+/// A small invented Slack conversation numbered `n`, distinct in id, title and
+/// activity, for the bulk corpus.
+fn numbered(n: usize) -> ConversationTranscript {
+    let mut transcript = convo(
+        &format!("bulk-{n:05}"),
+        &format!("bulk day {n}"),
+        &format!("bulk body {n}"),
+    );
+    // Distinct activity, so the listing order is total.
+    let minute = n % 60;
+    let hour = (n / 60) % 24;
+    let day = 1 + n / (60 * 24);
+    transcript.conversation.last_activity =
+        Some(format!("2026-09-{day:02}T{hour:02}:{minute:02}:00.000Z"));
+    transcript.conversation.first_activity = transcript.conversation.last_activity.clone();
+    transcript.messages.truncate(1);
+    transcript.conversation.message_count = 1;
+    transcript
+}
+
+/// SDS3 Outstanding Task: a store larger than the `MAX_SCAN` cap of a listing
+/// migrates whole. The SDS8 listing stops at the cap, which is what the first
+/// version of the copy read; the copy now pages through every id.
+#[tokio::test]
+async fn migration_copies_a_store_larger_than_the_listing_cap() {
+    const TOTAL: usize = ah_local_db::history::MAX_SCAN + 50;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = dir.path().join("history.sqlite");
+
+    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let legacy = EncryptedHistoryStore::new(
+        EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes(MASTER_KEY),
+        )
+        .await
+        .expect("open chat store"),
+    );
+    let all: Vec<ConversationTranscript> = (0..TOTAL).map(numbered).collect();
+    for (index, page) in all.chunks(250).enumerate() {
+        let account = account();
+        legacy
+            .write_sync_page(SyncPage {
+                source: MESSAGES_SOURCE.to_string(),
+                partition: Some(account.partition()),
+                account: Some(account),
+                conversations: page.to_vec(),
+                position: Some(format!("page-{index}")),
+                complete: false,
+            })
+            .await
+            .expect("write a bulk page");
+    }
+    assert_eq!(
+        legacy.conversations(&messages_filter(), usize::MAX).await.expect("list").len(),
+        ah_local_db::history::MAX_SCAN,
+        "the SDS8 listing stops at the cap, so a copy that read it would lose the rest"
+    );
+
+    let target = Fts5HistoryStore::open(&history, SymmetricKey::from_bytes(HISTORY_KEY))
+        .await
+        .expect("open target");
+    let report = copy_conversations(&legacy, &target).await.expect("copy");
+    assert_eq!(report.copied, TOTAL as u64, "every conversation is copied");
+    assert_eq!(
+        target.conversation_count().await.expect("count"),
+        TOTAL as u64
+    );
+    // The oldest conversations, which a capped listing never reaches, arrived
+    // byte-identical.
+    let ids = legacy.conversation_ids(&messages_filter()).await.expect("ids");
+    assert_eq!(ids.len(), TOTAL);
+    for id in ids.iter().rev().take(60) {
+        let original =
+            legacy.transcript(id, &messages_filter()).await.expect("read").expect("present");
+        let copied = target.transcript(id).await.expect("read").expect("copied");
+        assert_eq!(
+            copied, original,
+            "conversation {id} is copied byte-identical"
+        );
+    }
+
+    let again = copy_conversations(&legacy, &target).await.expect("second copy");
+    assert_eq!(
+        (again.copied, again.skipped),
+        (0, TOTAL as u64),
+        "a second copy is a no-op"
+    );
+}
+
+/// The cursors move with the conversations: an adapter account's cursor,
+/// whose partition the SDS8 store keys by a keyed tag, arrives under its
+/// partition with its position; a migrated conversation keeps its id, so a
+/// later sync of it in the new store merges into it instead of adding a
+/// second copy; and a cursor of an account with no conversation, whose
+/// partition cannot be recovered from its tag, is reported as dropped.
+#[tokio::test]
+async fn migration_carries_the_cursors_and_the_adapter_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = dir.path().join("history.sqlite");
+    let (legacy, originals) = populate(&daemon).await;
+    let empty_account = SyncAccount {
+        platform: "slack".to_string(),
+        account_id: "T0EMPTY.U0EMPTY".to_string(),
+        label: None,
+    };
+    legacy
+        .write_sync_page(SyncPage {
+            source: MESSAGES_SOURCE.to_string(),
+            partition: Some(empty_account.partition()),
+            account: Some(empty_account.clone()),
+            conversations: Vec::new(),
+            position: Some("empty-p1".to_string()),
+            complete: false,
+        })
+        .await
+        .expect("write an empty page");
+
+    let target = Fts5HistoryStore::open(&history, SymmetricKey::from_bytes(HISTORY_KEY))
+        .await
+        .expect("open target");
+    let report = copy_conversations(&legacy, &target).await.expect("copy");
+    assert_eq!(report.copied, 4);
+    assert_eq!(report.cursors_copied, 1, "the account's cursor is copied");
+    assert_eq!(
+        report.cursors_dropped, 1,
+        "the empty account's cursor cannot be named"
+    );
+
+    let partition = account().partition();
+    let cursor = target
+        .sync_cursor(MESSAGES_SOURCE, Some(&partition))
+        .await
+        .expect("cursor")
+        .expect("migrated");
+    let original = legacy
+        .sync_cursor(MESSAGES_SOURCE, Some(&partition))
+        .await
+        .expect("cursor")
+        .expect("present");
+    assert_eq!(
+        cursor, original,
+        "the cursor arrives whole, position included"
+    );
+    assert_eq!(cursor.position.as_deref(), Some("p1"));
+
+    // A later sync of a migrated conversation merges into it.
+    let mut again = corpus().remove(0);
+    again.messages[1].message.body = "an edited reply about herons".to_string();
+    target
+        .write_sync_page(SyncPage {
+            source: MESSAGES_SOURCE.to_string(),
+            partition: Some(partition.clone()),
+            account: Some(account()),
+            conversations: vec![again],
+            position: Some("p2".to_string()),
+            complete: true,
+        })
+        .await
+        .expect("sync after the migration");
+    assert_eq!(
+        target.conversation_count().await.expect("count"),
+        4,
+        "the synced conversation merged into its migrated copy"
+    );
+    let heron = originals
+        .iter()
+        .find(|t| t.conversation.title == "heron wading notes")
+        .expect("heron");
+    let merged = target.transcript(&heron.conversation.id).await.expect("read").expect("present");
+    assert_eq!(
+        merged.messages[1].message.body,
+        "an edited reply about herons"
+    );
+    let advanced = target
+        .sync_cursor(MESSAGES_SOURCE, Some(&partition))
+        .await
+        .expect("cursor")
+        .expect("present");
+    assert_eq!(advanced.position.as_deref(), Some("p2"));
+    assert_eq!(
+        advanced.synced_conversations,
+        original.synced_conversations + 1
+    );
+
+    // A second copy keeps the cursor the new store advanced.
+    let second = copy_conversations(&legacy, &target).await.expect("second copy");
+    assert_eq!(second.cursors_copied, 0);
+    let kept = target
+        .sync_cursor(MESSAGES_SOURCE, Some(&partition))
+        .await
+        .expect("cursor")
+        .expect("present");
+    assert_eq!(
+        kept.position.as_deref(),
+        Some("p2"),
+        "the newer cursor wins"
+    );
+}
+
+/// A target that already mints adapter ids with another key, and holds
+/// adapter conversations, refuses to take over the legacy store's
+/// conversations, because their ids would no longer match a later sync.
+#[tokio::test]
+async fn a_target_minting_with_another_key_refuses_the_migration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = dir.path().join("history.sqlite");
+    let (legacy, _) = populate(&daemon).await;
+    let target = Fts5HistoryStore::open(&history, SymmetricKey::from_bytes(HISTORY_KEY))
+        .await
+        .expect("open target");
+    let account = account();
+    target
+        .write_sync_page(SyncPage {
+            source: MESSAGES_SOURCE.to_string(),
+            partition: Some(account.partition()),
+            account: Some(account),
+            conversations: vec![numbered(1)],
+            position: None,
+            complete: false,
+        })
+        .await
+        .expect("a sync before the migration");
+    let error = copy_conversations(&legacy, &target).await.expect_err("refused");
+    assert!(error.to_string().contains("another key"), "{error}");
+    assert_eq!(
+        target.conversation_count().await.expect("count"),
+        1,
+        "nothing copied"
+    );
+}
