@@ -8743,6 +8743,32 @@ export interface AccountSubscriptionView {
   surfaces?: string[];
 }
 
+/**
+ * One priced plan of an account, for one model class (`GET
+ * /api/v1/account-limits/plan-worth`, AL-AREQ12). `assumed_tier` is true for
+ * a bare `max` priced as Claude Max by default; every surface shows it.
+ */
+export interface PlanWorthRow {
+  account_id: string;
+  plan: string;
+  assumed_tier: boolean;
+  model_class: string;
+  window: string;
+  plan_price_usd_month: number;
+  k_usd: number;
+  k_interval_90_usd: [number, number];
+  state: 'prior' | 'blended' | 'measured';
+  observations: number;
+  worth_month_usd: number;
+  worth_per_dollar: number | null;
+}
+
+/** The plan-worth listing with the time it was computed. */
+export interface PlanWorthList {
+  now_ms: number;
+  rows: PlanWorthRow[];
+}
+
 export interface AccountLimits {
   /** `<agent>:<name>`. */
   account_id: string;
