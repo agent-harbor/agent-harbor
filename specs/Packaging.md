@@ -22,9 +22,11 @@ Agent Harbor ships on three platforms:
 
 <!-- provenance: developer -->
 
-Namespace `PKG`. These requirements record the operator's decision of 2026-11-12 on
-public release channels. They apply to every channel in
-[Public Release Channels](#public-release-channels). Later milestones cite them by ID.
+Namespace `PKG`. PKG-AREQ1 to PKG-AREQ4 record the operator's decision of 2026-11-12
+on public release channels. They apply to every channel in
+[Public Release Channels](#public-release-channels). PKG-AREQ5 records the operator's
+decision of 2026-11-17 on the macOS app's Electron runtime. Later milestones cite them
+by ID.
 
 ### Source
 
@@ -77,6 +79,32 @@ v0.4.0, so no release since then carries an Intel macOS artifact; a channel that
 implies otherwise sends users to a 404 or a broken install. _Observed by:_ a check that
 no channel's macOS entry names Intel, and that each channel's Apple Silicon wording is
 present.
+
+### PKG-AREQ5: The shipped macOS app runs on Electron 35 or newer, so it can run the workflows itself `[status:approved]`
+
+☐ Not yet implemented: the app still pins Electron 33 (Node.js 20.18) in
+`electron-app/package.json` and [`nix/macos-app.nix`](../nix/macos-app.nix).
+Operator decision of 2026-11-17, settling the choice in
+[the issue on Electron 33 and the ESM-only SDK](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+
+The macOS app that Agent Harbor ships (the electron-builder DMG and the Nix-built
+`agent-harbor-macos-app` alike) is upgraded to Electron 35 or newer, whose Node.js
+(22.14 or newer) can `require()` ES modules. The runtime probe of the automatic
+Node.js choice (`process.features.require_module`, see
+[macOS App Bundle Structure](#macos-app-bundle-structure)) is kept unchanged and then
+passes for the app, so a Mac with only the app installed and no system Node.js runs
+`ah review` and `ah exec` workflows on the app's own runtime. Explicitly rejected:
+giving the ESM-only SDK packages (`@agent-harbor/sdk`, `@agent-harbor/workflow-sdk`,
+`@agent-harbor/milestones-file`) a CommonJS entry point, and switching ah-lib to load
+them with `import()`.
+_Why:_ the bundled runtime exists so that no separate Node.js installation is needed
+([Computer-Use.md § Electron Node.js Runtime](Computer-Use/Computer-Use.md#electron-nodejs-runtime)); upgrading
+it meets the requirement the probe already tests, where the rejected options would
+remove the need for `require(esm)` and force the probe to be relaxed in the same
+change. _Observed by:_ `ELECTRON_RUN_AS_NODE=1` with the installed app's executable
+printing a Node.js version of 22.14 or newer and `process.features.require_module`
+true; the automatic choice selecting the app on a Mac with no `node` on `PATH`; and
+`ah review` and an `ah exec` workflow completing there.
 
 ## Public Release Channels
 
@@ -1065,6 +1093,9 @@ and takes the first that reports it. The Electron 33 the app pins embeds
 Node.js 20.18, which does not, so today the installed app is skipped and a
 system Node.js is required: see
 [the open issue](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+[PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
+decides the fix: the app moves to Electron 35 or newer, and the probe stays as it
+is (pending).
 Before the probe existed, finding the app (since the lookup used its real
 name) made every `ah review` and `ah exec` workflow on a Mac with the app
 installed fail with `ERR_REQUIRE_ESM` before any agent started.
@@ -1236,7 +1267,11 @@ The alternatives were rejected for these reasons:
 - **nixpkgs' `electron`.** The pinned nixpkgs ships Electron 35 to 41, while the
   app pins and is tested against 33. Building the app against a different
   Chromium/Node major than the DMG means the Nix-installed app and the
-  released app would behave differently. Fetching the upstream archive is
+  released app would behave differently. The pin to 33 is superseded by
+  [PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
+  (Electron 35 or newer, for both the DMG and this derivation); the upgrade is
+  pending. Both builds still move together, from the one `electron` version in
+  `electron-app/package.json`. Fetching the upstream archive is
   exactly what nixpkgs' own `electron-bin` does on Darwin, at the version the
   app requires.
 - **electron-builder inside the sandbox.** It downloads Electron and its
@@ -1399,7 +1434,7 @@ activation step is not implemented yet: the app starts `ah` directly from
 `Contents/Resources/cli/` (`electron-app/src/main/ah-webui-subprocess.ts`), so
 an `ah` process started from the bundle may still need files at its path.
 Quitting the app does not stop these processes. The app runs `ah webui`, which
-starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
+starts the per-user daemon (the hidden `ah daemon serve --daemon-child`, which owns
 `acp.sock`) as a detached process and then exits. By design
 ([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
 every `ah` client and exits by itself only after its idle timeout

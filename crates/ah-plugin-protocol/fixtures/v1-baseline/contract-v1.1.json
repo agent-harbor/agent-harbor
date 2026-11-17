@@ -1,0 +1,28 @@
+{
+  "protocol": "1.1",
+  "interfaces": {
+    "ci.provider": "1",
+    "forge.provider": "1"
+  },
+  "extension_points": [
+    "panel",
+    "inbox-item",
+    "activity-feed",
+    "slot"
+  ],
+  "schema_sha256": "6f75a5adbcd9c30742d8f95a140709b6fae61780be7f2fa5c9c556c2932e3d73",
+  "goldens": {
+    "contribution_event": "c3734747daef7d633244600d6a110abc7cbfd5b98f646bfab7d4b99301474df1",
+    "contribution_open": "03e76e3df063be47cb1be7f321d5293a9be24225cdcbebfe0b71fb14973ef11f",
+    "contribution_resize": "387fcc70216342cb43fbf535eadc09096b956f7ba1642263be13b17c33b749c6",
+    "hello": "a5bbd43af7f8b79b60068986f337d5de52ca8f10bf919bb778c9498f956662f1",
+    "hello_newer_minor": "07f49de7f7120a3c38ce06710f2303e472e511302337cb4b3d68a16f07425b3b",
+    "hello_slots": "54af3aa7cd7ae9c6306a86ff64d24f1cf56aea3c0fe990cf0424921259cb387c",
+    "panel_tui_frame": "5987f97a3df3c425b86357958d032a6a147e821e264486e5ebded7acb96f5d3c",
+    "panel_web_frame": "1f0bee8b05a885f8c9bf40cb6ba716d5302fdb592ceb3821ab83c417e3abf028",
+    "panel_web_frame_2": "147a75170d4bd497ed84d3f395d51c91cf24be7c01e44cc5193fc24528b41514",
+    "panels_register": "04aa78923008a622ed0c9234a00783dcaacae4cc6e54ee5c6cda965238f41f11",
+    "slot_upsert": "bf95e5f4ce6cebc3337b709952c5a206e382f4a1b486a81cb47c37c7b5a359a1",
+    "slot_upsert_hidden_link": "d15720465815e5524562fec5795c0b790b37a9a44aecbc11ffe30a814a164734"
+  }
+}

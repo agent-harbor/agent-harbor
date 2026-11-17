@@ -22,12 +22,20 @@
  */
 
 import { morphChildren, morphNode, type MorphEnv } from './morph.js';
+import { panelSpan, type PanelSpan } from './panel-span.js';
 
 /** A demuxed web frame, as carried in the SSE `data:` payload. */
 export interface WebFramePayload {
   contributionId: string;
   html: string;
   morph?: 'outer' | 'inner';
+  /**
+   * The contribution's placement hint, copied by the host from its panel
+   * declaration. `"row"` spans the box over every column of the grid the
+   * runtime lays boxes out in; a frame without it (or with a value this minor
+   * does not understand) leaves the box in one cell.
+   */
+  span?: PanelSpan;
 }
 
 /** An event the runtime forwards to the plugin (a `contribution/event`). */
@@ -109,6 +117,7 @@ export class ClientRuntime {
   applyWebFrame(payload: WebFramePayload): void {
     const box = this.boxFor(payload.contributionId);
     const mode = payload.morph ?? 'outer';
+    this.placeBox(box, panelSpan(payload));
 
     const template = this.document.createElement('template');
     template.innerHTML = payload.html;
@@ -137,6 +146,21 @@ export class ClientRuntime {
         box.textContent = '';
         box.appendChild(this.document.importNode(newRoot, true));
       }
+    }
+  }
+
+  /**
+   * Place a box in the root's grid as its latest frame asks: `"row"` spans
+   * every column (`grid-column: 1 / -1`, which in a CSS grid runs from the first
+   * to the last explicit column line, so it holds at every responsive column
+   * count; https://developer.mozilla.org/docs/Web/CSS/grid-column), and no span
+   * returns the box to the one cell the grid's auto-placement gives it.
+   */
+  private placeBox(box: HTMLElement, span: PanelSpan | undefined): void {
+    if (span === 'row') {
+      box.style.gridColumn = '1 / -1';
+    } else {
+      box.style.removeProperty('grid-column');
     }
   }
 

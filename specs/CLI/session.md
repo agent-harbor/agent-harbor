@@ -195,6 +195,11 @@ OPTIONS
   --upgrade-pending           Only running sessions with an agent upgrade pending
                               (Live-Upgrades.md § Display)
                               (with --runner-behind: only those marked both)
+  --handle <HANDLE>           Only the sessions shown with this handle: a full
+                              handle <qualifier>:<name>, or a name (@<name> or
+                              bare) in any scope
+  --manager <MANAGER>         Only the sessions whose handle's name ends in
+                              @<MANAGER> (Session-Handles.md D4)
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
   --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
@@ -216,6 +221,13 @@ SESSION IDENTIFIERS:
 
 - REST-backed session commands require an explicit `SESSION_ID`; use
   `ah session list --status running` to discover recent running sessions.
+- `--handle` and `--manager` `[status:proposed]` are the server's `handle` and
+  `manager` filters ([REST-Service/API.md § List Sessions](../REST-Service/API.md#list-sessions)),
+  so paging and the total count only the matching sessions. A server that
+  answers a session that does not match (one older than the filters) fails the
+  command, naming the filter it ignored, rather than printing an unfiltered
+  list as if it were filtered
+  ([issue](../../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)).
 - `ah session list` is bounded to 50 recent sessions by default so large
   recording stores remain inspectable from the CLI and WebUI automation. Use
   `--page`/`--per-page` for paging or `--all` for diagnostics that require the
@@ -281,13 +293,33 @@ SESSION IDENTIFIERS:
 The WebUI task feed shows the first eight characters of a session id, so a
 session id argument resolves git-style:
 
+- **The server resolves it** `[status:proposed]`. A REST-backed command
+  sends an argument that is not a full id to its target's resolver,
+  `GET /api/v1/sessions/resolve?ref=<argument>`
+  ([REST-Service/API.md § Get Session](../REST-Service/API.md#get-session)),
+  which reads an exact id, a full or short handle
+  ([Session-Handles.md](../Session-Handles.md) SH-AREQ7) and an id prefix by the
+  rules below, and the command then addresses the session by the id it
+  answers. The resolver's answer is the command's own first request, so it is
+  not bounded by a timeout of its own: a busy server is waited for as the
+  command would wait for it, and is never reported as a missing session. A
+  reference naming several sessions (`409`) fails the command, listing each
+  candidate's id and handle. One naming none (`404`) is matched against the
+  candidates the server cannot see — this machine's report store and its
+  connected servers' sessions, when the target is this machine's daemon — and
+  otherwise used as given, so the command's own not-found error names it.
+  When the resolver cannot be asked (no target, an unreachable server, an
+  error answer) the argument is used as given. A remote server older than the
+  resolver answers it `404`, so there too the argument is used as given and an
+  id prefix is not expanded
+  ([issue](../../issues/2026-11-17-ah-session-show-by-handle-hangs-on-a-loaded-hub-and-a-failed-path-resolution-answers-404.org)).
 - **An id that resolves as given is never rewritten.** The argument is first
-  looked up exactly as typed — the command's REST target is asked for it, the
-  report store for its report, this machine for its session socket — and is
-  expanded only when that lookup definitively says "not found". A server can
-  serve a session it does not list, so a longer listed id that merely starts
+  looked up exactly as typed — the resolver tries the exact id first, the
+  report store is asked for its report, this machine for its session socket —
+  and is expanded only when that lookup definitively says "not found". A server
+  can serve a session it does not list, so a longer listed id that merely starts
   with the argument must not replace it. When the lookup cannot be answered
-  (no target, an unreachable server, a timeout) the argument is used as given.
+  (no target, an unreachable server) the argument is used as given.
 - Otherwise a **unique prefix** resolves to the full id it names.
 - An **ambiguous** prefix fails, listing the matching ids (at most 10, then a
   count of the rest).
@@ -309,9 +341,10 @@ session id argument resolves git-style:
 
 Where candidates come from:
 
-- REST-backed commands list the sessions of their REST target, plus the local
-  report store when that target is this machine's daemon (a remote server's
-  sessions are not described by local reports).
+- REST-backed commands ask their REST target's resolver (above). Only when it
+  names nothing and the target is this machine's daemon do they list that
+  daemon's sessions, plus the local report store (a remote server's sessions
+  are not described by local reports).
 - `ah session report` resolves from the report store first and needs no server
   or daemon; only when no stored report matches does it consult a configured
   server or an already-running daemon, never starting one.
@@ -319,8 +352,9 @@ Where candidates come from:
   on this machine for the argument as given is used with no network call.
 - `ah agent monitor --session` resolves against the session records of the
   authenticated organization only.
-- Every candidate lookup is bounded by a short timeout, so an unreachable server
-  cannot stall a command before its normal path. When the session listing times
+- Every candidate _listing_ is bounded by a short timeout, so an unreachable
+  server cannot stall a command before its normal path. The resolver is not a
+  listing: it is the command's normal path. When the session listing times
   out or fails and the prefix then matches nothing, the command says so on
   stderr before its ordinary not-found error, so a transient outage is not
   mistaken for an unknown id:
@@ -552,14 +586,24 @@ SEE ALSO
 
 ```text
 ah session run <SESSION_ID> <PROCESS> [ARGS...]
+ah session run <SESSION_ID> [--tty] -- <COMMAND>
 
 DESCRIPTION
   Launch a process (e.g., VS Code, debugger) inside the session namespace to
   inspect the filesystem and running processes safely.
 
+  ☐ The `--` form runs a shell command line in the session's runtime context,
+  with the session's workspace as its working directory: directly for a local
+  session, inside the container or VM for a devcontainer or VM session, and on
+  the session's executor over its terminal channel for a remote one. `--tty`
+  allocates a terminal for an interactive tool. It runs with the caller's
+  rights, not under the agent's sandbox policy. This is how the session TUI's
+  workspace tools run (TUI-PRD.md "Task Window and Workspace Tools").
+
 ARGS
   PROCESS   Process to launch (e.g., vscode, debugger)
   ARGS      Arguments to pass to the process
+  COMMAND   A command line, run by the user's shell
 ```
 
 ### ah session report
@@ -2121,6 +2165,11 @@ agent rather than a reader of tables:
 reader who did not know to ask still learns that the session fanned out. A leaf
 reports `0`; a count the command could not compute reports `unknown` rather than
 `0`.
+It asks the server for those children alone, by the session's id
+(`GET /api/v1/sessions?parentSessionId=<id>`), never for the whole session list
+`[status:proposed]`. A server that does not apply that filter (it answers sessions
+that are not children) gives `unknown`
+([issue](../../issues/2026-11-17-ah-session-show-by-handle-hangs-on-a-loaded-hub-and-a-failed-path-resolution-answers-404.org)).
 
 For a session that is a **run with phases of its own** — `ah review` is the one
 today — `show` also reports the three facts `ah session report` carries, from

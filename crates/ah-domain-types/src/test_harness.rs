@@ -143,9 +143,10 @@ pub fn isolated_snapshots_socket() -> Result<std::path::PathBuf, String> {
         .unwrap_or_else(crate::workspace::get_default_socket_path);
     if is_system_wide_snapshots_socket(&socket) {
         return Err(format!(
-            "refusing to run: the snapshot daemon socket {} is the machine-wide one; run in the \
-             development environment (AH_DEV_MODE=1) or set AH_FS_SNAPSHOTS_DAEMON_SOCKET to \
-             this checkout's daemon",
+            "refusing to run: the snapshot daemon socket {} is the machine-wide one; run the test \
+             through a test entry point (`just test-*`, `cargo nextest run`), which selects \
+             this checkout's test daemon (AH_DEV_MODE=1), or set AH_FS_SNAPSHOTS_DAEMON_SOCKET \
+             to it",
             socket.display()
         ));
     }
@@ -179,7 +180,8 @@ pub fn check_zfs_mutation_under_test_with(
         return Err(format!(
             "refusing ZFS {operation} of {} under the test harness: the snapshots daemon socket \
              {} is the machine-wide one, whose daemon serves this host's real datasets. Run the \
-             test in the development environment (AH_DEV_MODE=1) or point \
+             test through a test entry point (`just test-*`, `cargo nextest run`), which \
+             selects this checkout's test daemon (AH_DEV_MODE=1), or point \
              AH_FS_SNAPSHOTS_DAEMON_SOCKET at this checkout's test daemon",
             targets.join(", "),
             socket.display()

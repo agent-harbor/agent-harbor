@@ -41,6 +41,12 @@ pub struct WorkspaceRef {
     pub name: String,
     /// The workspace source, when it is known.
     pub source: Option<WorkspaceSourceRevision>,
+    /// The project materializer the workspace names (its enrollment's
+    /// `materializer`, `specs/Workspace-Repositories.md` "Tracked branches"):
+    /// the id the closure is planned through. `None` is the built-in plain Git
+    /// materializer. A planner that has one materializer of its own (a local
+    /// preview's `--materializer`) does not read it.
+    pub materializer: Option<String>,
 }
 
 /// A workspace source revision a closure is planned for.

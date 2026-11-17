@@ -17,7 +17,7 @@
 //! A recorded `ah <agent> --non-interactive` launch registers its session with
 //! the local daemon and starts one when none answers
 //! (`crate::rest_cli::ensure_local_daemon_started` in `ah-cli`). The daemon it
-//! spawns (`ah --log-file <log> server start …`) has no idle timeout, so it
+//! spawns (`ah --log-file <log> daemon serve --daemon-child …`) has no idle timeout, so it
 //! outlives the launch, and without isolation it shares the caller's pid file,
 //! sockets and database, and logs to the caller's `daemon.log`.
 //!

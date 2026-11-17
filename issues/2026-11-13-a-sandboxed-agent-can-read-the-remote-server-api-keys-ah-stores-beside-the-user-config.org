@@ -1,4 +1,4 @@
-#+TITLE: A sandboxed agent can still read a remote-server API key written inline into the user configuration, and Agent Harbor's log (operator decisions); two key-store coverage gaps remain
+#+TITLE: A sandboxed agent can still read a remote-server API key written inline into the user configuration (decided, implementation pending); two key-store coverage gaps remain
 
 * Issue
   :PROPERTIES:
@@ -19,21 +19,27 @@
   =SENSITIVE_CREDENTIAL_DIR_NAMES=; Local-Sandboxing-on-{Linux,macOS,Windows}.md
   §5.2).
 
-* Open, for the operator to decide
+* Decided by the operator (2026-11-17)
 
-  - *Inline keys.* =ah server add --api-key= writes the key inline into the
-    user =config.toml= unless that file is a dotfiles-managed symlink. The
-    file must stay readable in the sandbox (it is a configuration layer), so
-    an inline key is readable by a sandboxed agent. Options: always store
-    the key in =keys/<name>.apikey= (a change to =run_add= and to
-    =specs/Remote-Mode.md=), or accept it. The key store beside a file that
-    only the system file's =user-config-location= key selects is not hidden
-    either (the hidden set is resolved from the environment).
+  - *Inline keys.* Decided: =ah servers add --api-key= always writes the key
+    to its own file, =keys/<name>.apikey=, in the key store beside the user
+    configuration, and never inline into =config.toml=, a dotfiles-managed
+    symlink or not; inline keys already written are migrated into =keys/=
+    files. Recorded as RMODE-AREQ1 in
+    [[file:../specs/Remote-Mode.md][specs/Remote-Mode.md]].
+    *The implementation is pending*: =run_add= still writes the key inline
+    into a plain =config.toml=, and no migration exists, so an inline key
+    stays readable by a sandboxed agent until it lands. The key store beside
+    a file that only the system file's =user-config-location= key selects is
+    not hidden either (the hidden set is resolved from the environment); that
+    stays open with the defects below.
 
-  - *Logs.* The macOS =configure_macos_launcher= grants read and write on all
-    of =~/Library/Logs=, which holds =agent-harbor.log=. The specs do not
-    classify Agent Harbor's logs as sensitive, but a workload can read and
-    rewrite them.
+  - *Logs.* Decided, and settled: =~/Library/Logs= stays read-write inside
+    the macOS sandbox, and Agent Harbor's logs are not treated as sensitive.
+    Recorded as MACSB-AREQ3 in
+    [[file:../specs/Sandboxing/Local-Sandboxing-on-macOS.md][specs/Sandboxing/Local-Sandboxing-on-macOS.md]];
+    =configure_macos_launcher= already behaves so, and nothing remains open
+    for it.
 
 * Open, defects found in the same review
 

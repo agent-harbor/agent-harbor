@@ -788,6 +788,7 @@ pub use models::{
     RequestKind,
     RuntimeRecord,
     RuntimeStore,
+    SessionHandleFilter,
     SessionListFilter,
     SessionListPage,
     SessionRecord,

@@ -263,6 +263,14 @@
           inputs'.guiassert.packages.guiassert
           inputs'.guiassert.packages.guiassert-fixture
 
+          # `repro` — Reprobuild, at the revision the `repro-pin` flake input
+          # pins (see the comment there). The Reprobuild project materializer
+          # (`crates/ah-reprobuild-materializer`, WA2b) runs it, and its tests
+          # use this one: `ws projects resolve --at`, `ws restore` and the
+          # clone-object policies need 0.2.13 or newer, and the `repro` on a
+          # developer's PATH is whatever they installed.
+          inputs.repro-pin.inputs.reprobuild.packages.${system}.default
+
           # Server management utilities for test orchestration
           pkgs.netcat # For port checking (nc command)
           pkgs.procps # For process management (pgrep, kill, etc.)
@@ -967,10 +975,16 @@
         # values env.ps1 publishes on Windows (M2).
         ${agentVersionsEnv}
 
-        # Enable dev mode for worktree-isolated daemon and database paths.
-        # This prevents conflicts when multiple git worktrees have different daemon instances.
-        # In production, AH_DEV_MODE is not set, so a single well-known path is used.
-        export AH_DEV_MODE=1
+        # AH_DEV_MODE is deliberately NOT exported here. It selects this
+        # checkout's per-worktree snapshots daemon, which is a test daemon (it
+        # serves only the test pool's dataset), and the worktree-isolated state
+        # paths. Every other `ah` started from this shell (an agent session,
+        # `ah branch create`, `ah branch exec`) must reach the user's production
+        # daemon. The test entry points select it themselves:
+        # scripts/run-test-suite.sh, the nextest resource-guard setup script,
+        # dev-bin/cargo's `cargo test` path and the test-daemon scripts
+        # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode";
+        # guarded by scripts/check_test_daemon_selection.py).
         export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
         export NIX_SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
 

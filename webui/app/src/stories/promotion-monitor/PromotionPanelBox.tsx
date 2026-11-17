@@ -13,11 +13,10 @@
  * `reduceEvent` and pushes the next `renderWeb` frame, standing
  * in for the worker round-trip.
  *
- * `span: 'row'` stretches the runtime's box over the whole grid row
- * (`grid-column: 1 / -1`), as the host would if a panel could ask for a
- * full-width placement. A panel cannot today (its manifest has `minSize`
- * only; the PMON-M0 open decision on the panel's width), so the stories use it
- * to show the table as the operator chose it; `cell` shows today's placement.
+ * `span: 'row'` puts `span: "row"` on the frames, as the plugin host does for
+ * the monitor, whose manifest declares it (PF-AREQ1); the runtime then
+ * stretches the box over the whole grid row. `cell` sends frames without
+ * `span`, the placement of a panel that declares none.
  */
 
 import { onMount } from 'solid-js';
@@ -33,7 +32,7 @@ export const PROMOTIONS_CONTRIBUTION = 'promotion-monitor:promotions';
 export interface PromotionPanelBoxProps {
   /** The panel state the frame is rendered from. */
   state: PanelState;
-  /** `row`: the box spans the grid row (a placement the host does not offer yet). */
+  /** `row`: the frames carry `span: "row"`; `cell` (the default): no `span`. */
   span?: 'cell' | 'row';
 }
 
@@ -51,6 +50,7 @@ export function PromotionPanelGrid(props: PromotionPanelBoxProps) {
         contributionId: PROMOTIONS_CONTRIBUTION,
         html: renderWeb(state),
         morph: 'outer',
+        ...(props.span === 'row' ? { span: 'row' as const } : {}),
       });
     const send = (event: RuntimeEvent): void => {
       const next = reduceEvent(state, event);
@@ -60,9 +60,6 @@ export function PromotionPanelGrid(props: PromotionPanelBoxProps) {
       }
     };
     const runtime = createRuntime({ document, root: grid, send });
-    if (props.span === 'row') {
-      runtime.boxFor(PROMOTIONS_CONTRIBUTION).style.gridColumn = '1 / -1';
-    }
     push();
   });
 

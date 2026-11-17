@@ -187,10 +187,11 @@ landed for the ZFS host-dataset leak this requirement's failure is the credentia
 — milestone HSL1, `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Tests never reach a real
 dataset"): cargo-nextest's own `NEXTEST` variable, set in every test process and inherited by any
 `ah` subprocess it drives, or the explicit `AH_TEST_HARNESS` marker `scripts/run-test-suite.sh` and
-non-Rust harnesses export. A developer's interactive dev shell (`AH_DEV_MODE=1`) is deliberately
+non-Rust harnesses export. Dev mode (`AH_DEV_MODE=1`, which the test entry points select and a
+developer may set by hand; the dev shell no longer sets it) is deliberately
 **not** one of these markers — dev mode and "running under an automated harness" are orthogonal
 facts (one names a build/runtime posture, the other names who is driving the process), and
-conflating them would fire this guard on every normal interactive `ah` invocation in a dev shell.
+conflating them would fire this guard on every interactive `ah` invocation a developer runs in dev mode.
 
 The override is a dedicated environment variable that only takes effect when set to one exact
 sentinel value — not merely present, and not a generic truthy spelling such as `"1"` or `"true"` —
@@ -251,7 +252,7 @@ directory **and** when it runs `ah credentials add`/`ah credentials import` as a
 against an ordinary-looking, unredirected `HOME` (reproduced empirically: the unpatched
 `storage_dir()`-only guard let such an invocation proceed all the way to launching the provider login
 flow and creating `$HOME/.config/agent-harbor/credentials/temp/`, exactly the incident's shape; the
-`credentials_config_for`-level refusal above closes that); a normal interactive dev-shell invocation
+`credentials_config_for`-level refusal above closes that); an interactive invocation in dev mode
 (`AH_DEV_MODE=1`, no test-harness marker) is not refused; and the invocation is not refused once the
 narrow override is set to its exact sentinel value, but remains refused when the override variable is
 set to some other, accidentally-plausible value.
