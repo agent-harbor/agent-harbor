@@ -120,6 +120,7 @@ pub mod status_popup; // The shared status-row popup every status-row popup is (
 pub mod sudo_approval_view; // Sudo-broker approval dialog rendering (M4)
 pub mod text_utils; // Text sanitization utilities for safe display
 pub mod title_box; // Shared floating title boxes
+pub mod version_popup; // The Agent Harbor versions popup (SVSB-AREQ12)
 
 pub use dashboard_view::render;
 pub use hit_test::{HitMatch, HitTestRegistry, HitZone};

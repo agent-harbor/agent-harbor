@@ -1,0 +1,191 @@
+#+TITLE: The in-VM harness never checks host RAM, and `just test-in-vm` bypasses the wrapper carrying the other resource gates, so a 16 GiB guest starts on a host with 6 GiB available and nothing refuses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 271a23bcb
+  :area: `crates/ah-harness-vm/src/test_isolation.rs`; `Justfile` (`test-in-vm`); `scripts/run-test-suite.sh`; `scripts/check-test-resource-guard.sh`
+  :END:
+
+  Two gaps, each small on its own. Together they are why **four** consecutive
+  resource failures of `e2e_claude_safety_prompts_layered` produced no gate
+  message from the harness: every one was diagnosed by a human reading
+  `free`/`df` by hand, and in each case the harness was willing to proceed.
+
+* Observed
+
+** Gap 1 --- there is no host-RAM pre-flight at all
+
+  The guest allocation is a fixed 16 GiB. `ResourceCaps::default` takes
+  `ram_mib: M34_MAX_RAM_MIB` (`test_isolation.rs:251`), and that constant is
+  `16 * 1024` (`test_isolation.rs:96`). Nothing scales it to the host and
+  nothing compares it against the host's free memory.
+
+  The harness's host-side pre-flight is storage and storage only:
+  `host_storage_budget` + `validate_host_storage_available`
+  (`test_isolation.rs:335`, `:350`), which for a focused run require 80 GiB
+  (16 GiB expected sparse growth + a 64 GiB reserve). The two capacity
+  functions beside them, `guest_capacity_requirement` and
+  `validate_guest_capacity` (`:367`, `:382`), judge the **guest's** filesystem
+  from inside it. There is no third function for host memory:
+
+  ```console
+  $ grep -c 'MemAvailable\|MemTotal\|available_memory' \
+      crates/ah-harness-vm/src/test_isolation.rs crates/ah-harness-vm/src/lib.rs
+  crates/ah-harness-vm/src/test_isolation.rs:0
+  crates/ah-harness-vm/src/lib.rs:0
+  ```
+
+  Measured on **nixos-ci-bare-004** (Linux 6.18.55, 32 cores,
+  `MemTotal: 32609104 kB` = 31.1 GiB) on 2026-11-17. The storage pre-flight
+  passed and said so ---
+  `disk-preflight: Cargo target directory=.../c6b96eb773d6e4ad free=216GiB required=20GiB`
+  --- and the run proceeded straight to
+
+  ```text
+  INFO ah_harness_vm::test_isolation: starting test-isolation run vm=ah-test-2472011
+  INFO ah_harness_vm: creating ephemeral VM instance vm=ah-test-2472011 disk_gib=160
+  ```
+
+  with **6 GiB MemAvailable and 4 GiB MemFree**, against the 16 GiB the guest
+  was about to be given, while another session held ~10.2 GiB resident (`nim`
+  3.4 G + 3.1 G, `cc1` 1.9 G + 1.8 G). The run was stopped by hand at that
+  line. Nothing in the harness had objected, and nothing would have: on a
+  31.1 GiB host the guest's fixed 16 GiB is over half of all memory, and the
+  harness does not know the number exists.
+
+** Gap 2 --- `just test-in-vm` does not go through `run-test-suite.sh`
+
+  Every other Rust test path in the repo is wrapped. `test-in-vm` is not: it is
+  a shebang recipe that calls cargo directly (`Justfile`, `test-in-vm`):
+
+  ```just
+  test-in-vm *args:
+      #!/usr/bin/env bash
+      ...
+      cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm \
+          --workspace "{{root-dir}}" --junit "$junit_path" ...
+  ```
+
+  So the host side of the capstone --- the `ah-harness-vm` build and the QEMU
+  process --- runs outside `run-test-suite.sh` and gets none of what that
+  wrapper arranges: the disk pre-flight, the worktree-specific tmux socket, the
+  optional cgroup scope, and `AH_TEST_RESOURCE_GUARD=1`, which is the only
+  thing `check-test-resource-guard.sh` keys on
+  (`check-test-resource-guard.sh:9`).
+
+  The evidence that this is a gap rather than a choice is the guard's own
+  refusal text, printed when it is invoked outside the wrapper:
+
+  ```text
+  ERROR: Tests must be run through scripts/run-test-suite.sh
+
+    This wrapper sets up cgroup memory limits (prevents OOM) and
+    worktree-specific tmux sockets (prevents cross-fire).
+  ```
+
+  It advertises OOM prevention as the reason it exists, and the one recipe that
+  boots a 16 GiB virtual machine is the recipe that does not get it.
+
+  **One honest qualification, so the fix is not oversold.** Going through the
+  wrapper would not by itself have capped memory here:
+  `AH_TEST_MEMORY_LIMIT` defaults to `none` (`run-test-suite.sh:1181`, and the
+  header at `:55`), so the cgroup scope is opt-in and off unless a caller sets
+  it. What the wrapper would reliably have supplied is the disk pre-flight, the
+  tmux socket, and the resource guard's own checks. The memory cap is a second
+  thing to turn on, not something gap 2 alone restores.
+
+* Cause
+
+  Gap 1 is an omission with a plausible history: the M34/M37 work bounded the
+  guest (vcpus, RAM, disk) and bounded host *storage*, because storage was what
+  had failed (the 2026-08-01 clean build, the 160 GiB profile). Host memory was
+  never the failing resource on the workstation-class hosts the profile was
+  written for, all of which had 125 GiB. A 31 GiB host was outside the
+  envelope, and the envelope is not checked.
+
+  Gap 2 is a consequence of `test-in-vm` needing to forward `--` arguments to
+  `cargo nextest` inside the guest without shell re-parsing, which the recipe's
+  own comment gives as the reason for the shebang form. The shebang is what
+  bypasses `set shell` --- and therefore the wrapper.
+
+* Why this is worth fixing rather than documenting
+
+  Because the failure mode is silent and it harms other sessions. A run that
+  proceeds at 6 GiB MemAvailable does not fail cleanly: it either thrashes
+  until it exceeds `--stage-timeout-mins` or the OOM reaper picks a victim, and
+  the victim is as likely to be a colleague's 10 GiB build as the VM. Three of
+  the four failures in this campaign were caught only because a human was
+  watching `free` in a polling loop; the fourth, on 2026-11-16, was an actual
+  OOM kill of the probe build.
+
+  A documented note would not help, because the people it would warn are the
+  ones already reading `df` --- the harness is what schedules the VM, and it is
+  the only thing positioned to refuse.
+
+* Why `flock` cannot cover this on its own
+
+  The fleet convention for heavy jobs on small hosts is
+  `flock /home/zahary/.promote-heavy.lock` with parallelism 4 (operator,
+  2026-11-17, recorded in the Operator Requests Ledger R58 after an
+  out-of-memory hang on a 30 GiB host).
+
+  That convention is necessary and was followed here --- the capstone held the
+  lock for its whole build and run --- and it was **still not sufficient**,
+  because a lock serialises only its participants. `fuser` showed this
+  session's `flock`/`just`/`bash` as the holders while ~10.2 GiB of `nim`/`cc1`
+  ran concurrently outside the lock. Any job that does not take the lock is
+  invisible to it, so the lock cannot be the only defence; a gate that reads
+  the actual `MemAvailable` at the moment of allocation sees that job whether
+  or not it participates.
+
+* Candidate fixes, none taken here
+
+  1. **A host-memory pre-flight beside the storage one.** A
+     `host_memory_budget` / `validate_host_memory_available` pair mirroring
+     `host_storage_budget` / `validate_host_storage_available`, requiring
+     `caps.ram_mib` plus a host reserve, read from `MemAvailable`, and exiting
+     78 (`EX_CONFIG`) with the same shape of message as the storage refusal.
+     This is the narrow fix and the one that would have refused the run above.
+     Its judgement call is the reserve: too small and it permits thrashing, too
+     large and it refuses workstation hosts that are fine.
+
+  2. **Re-check at the allocation boundary, not only at plan time.** The last
+     failure happened because conditions changed *between* launch and the guest
+     allocation: 17 GiB MemAvailable when the clone was prepared, 6 GiB twelve
+     minutes later when the VM was created. A pre-flight that only runs early
+     would have passed. Whatever gate is added should be evaluated immediately
+     before `creating ephemeral VM instance`, which is also where it can report
+     the number it saw.
+
+  3. **Route `test-in-vm` through `run-test-suite.sh`.** Keeps one wrapper for
+     every test path and restores the guard and the tmux socket. The obstacle
+     is real and is why the recipe is shaped as it is: argument forwarding past
+     `--` without shell re-parsing. A `--` -preserving wrapper invocation is
+     the work, not a one-line change, and on its own it still would not cap
+     memory (see the qualification above).
+
+  Setting `AH_TEST_MEMORY_LIMIT` in the `test-in-vm` recipe is a fourth option
+  and the weakest. It is the only one that does not involve reading the host's
+  free memory, so it cannot distinguish a host with room from a host without
+  it: a cap sized for the 16 GiB guest would be met on an idle 125 GiB host and
+  on a contended 31 GiB host alike, and the second is the case that fails. It
+  would also convert a schedulable refusal into an in-run kill, which is the
+  failure shape this issue exists to remove.
+
+* Suggested regression test
+
+  For gap 1, one unit test over the new boundary, in the style of the existing
+  `host_starvation_guard.rs` capacity tests: with `caps.ram_mib = 16384` and an
+  observed `MemAvailable` below `caps.ram_mib + reserve`,
+  `validate_host_memory_available` must return `Err`; at or above it, `Ok`.
+  That is the same testable-boundary shape `validate_host_storage_available`
+  and `validate_guest_capacity` already have, and it fails today for the honest
+  reason that the function does not exist.
+
+  For gap 2, an assertion over the `Justfile` in the spirit of the existing
+  recipe lints: every recipe that invokes `cargo nextest run` or
+  `ah-harness-vm-test` resolves through `run-test-suite.sh`. `test-in-vm` is
+  the exception today, so the test fails until the recipe is routed or the
+  exception is recorded with its reason.

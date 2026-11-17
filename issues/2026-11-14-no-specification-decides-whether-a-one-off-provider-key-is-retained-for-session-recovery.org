@@ -71,8 +71,9 @@
   =recovery_blocked= until the owner supplies the key again) and (c) (refuse a
   one-off key for any launch that needs recovery). On 2026-11-17 the operator added: a launch
   with a one-off key is refused when the vault is locked, and retaining the key
-  needs its own permit that an organisation can switch off. Still open: what
-  happens when that permit is off.
+  needs its own permit that an organisation can switch off; with the permit off
+  the launch proceeds without retention and warns that the session cannot recover
+  unattended (2026-11-17).
 
 * Agent-authored amendments approved by the operator
 
