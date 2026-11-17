@@ -218,9 +218,39 @@ for each session file:
       the registration route uses. The `session_import` scope's check of
       which executor's import a session is reads the key's `origin_node`.
     - Migration `20261107000100_sessions_recording_generation` (both
-      dialects) adds the column, gives every session marked `imported` the
-      generation of its `imported_sessions` row, leaves every other session
-      `NULL`, and changes no grant or policy. `sessions.imported`
+      dialects) adds the column with its `CHECK`, gives every session marked
+      `imported` the generation of its `imported_sessions` row (1 when the
+      row has none), leaves every other session `NULL`, and changes no grant
+      or policy. On PostgreSQL that backfill runs in a `DO` block that lifts
+      FORCE RLS on both tables for its statement and restores it, as
+      `20261027000200` does. The migration is released (`v0.6.17`) and is
+      not edited; the `dev` range check refuses its `DO` block (§8).
+    - Conversions after the migration go forward through a data step, not
+      through the migration chain (operator decisions 2026-11-12 and
+      2026-11-16, FSA10b): `RecordingGenerations::backfill_postgres`, which
+      `ah_local_db::migrate_postgres_to_current` runs after the PostgreSQL
+      migrations, on the same connection and under the same advisory lock,
+      before it returns: in the product phase of the `ah-migrate` one-shot
+      (`--phase full-current`) on a hosted database, under the migration
+      login, and on the open paths of a single-tenant PostgreSQL deployment.
+      It converts every session marked `imported` whose
+      `recording_generation` is still `NULL`, the same way as the migration,
+      so it changes nothing where the migration or the compatibility trigger
+      already converted, and nothing on a later run. It converts what neither
+      saw: a marked row written with triggers suppressed
+      (`session_replication_role = replica`, as logical replication's apply
+      and `pg_restore --disable-triggers` write rows). A converged hosted
+      database forces row-level security on `sessions` and
+      `imported_sessions`, the owner included, and the migration login
+      matches none of their policies; so, in one transaction, the step lifts
+      FORCE on each table where it is set, updates, and sets FORCE again
+      before it commits. No other session sees the relaxed state (the table
+      lock is held to the commit), as with `ah-migrate`'s
+      `adopt_unowned_resource_branches`. If the step fails, the call fails
+      and `ah-migrate` exits non-zero, so the hosted servers it gates do not
+      start; a re-run converts, and so does the session's next import
+      registration, which starts its generation.
+    - `sessions.imported`
       (`20261027000200_sessions_imported_marker`) and
       `imported_sessions.recording_generation` are no longer read or
       written by the server. They stay until a flatten: dropping a column is
@@ -233,9 +263,7 @@ for each session file:
       row, and this build's start marks `imported`, which the older build's
       projection reads. The generation value is not mirrored: an upload
       naming a generation the other build does not hold is `409`, and its
-      client registers again. On PostgreSQL the backfill lifts FORCE RLS on
-      both tables for its statement and restores it, as `20261027000200`
-      does (§8, open question on its promotion to `dev`).
+      client registers again.
   - Creating a session through `SessionStore::create_session` takes a task
     request and queues the agent for placement. Registration writes the
     `sessions` row (status `completed`, the cwd as its workspace path, the
@@ -1989,23 +2017,21 @@ names what does not exist yet and the milestone that builds it.
 
 ## 8. Open Questions
 
-- **Promoting `20261107000100_sessions_recording_generation` to `dev`
-  (FSA10).** Its PostgreSQL backfill runs in a `DO` block that lifts FORCE
-  RLS for its statement, as `20261027000200_sessions_imported_marker` did,
-  because the migration login matches none of the forced policies of a
-  converged hosted database. The `dev` range check (the `--range` mode of
+- **`20261107000100_sessions_recording_generation` and the `dev` range
+  check (FSA10, FSA10b).** The `dev` range check (the `--range` mode of
   `scripts/hooks/check-migrations-append-only.py` against `origin/dev`;
-  Database-Promotion-Gates.md, "The range check") refuses PostgreSQL `DO`
-  blocks without exception, and refuses the SQLite backfill `UPDATE` only until DBISO-M10 implements the approved backfill
-  carve-out (rule 3); those two are its only findings against this
-  migration (FSA10 review, 2026-11-07). The precedent does not carry over:
-  `20261027000200` reached `dev` and is frozen, so the check no longer
-  examines it. On `agents` no gate runs the check. Before the promotion, a
-  human decides one of: drop the PostgreSQL backfill (correct only if no
-  hosted database holds an imported session); move the backfill out of the
-  migration chain into a step that may lift FORCE (for example
-  `ah-migrate`'s convergence); or amend the range check's allow-list to
-  admit a `DO` block of this shape.
+  Database-Promotion-Gates.md, "The range check") refuses two statements of
+  this migration: the PostgreSQL `DO` block that lifts FORCE RLS for the
+  backfill (`DO ? ...` is outside the allow-list), and the SQLite backfill
+  `UPDATE`, which the approved rule 3 carve-out admits once DBISO-M10
+  implements it. The migration is in release `v0.6.17` and the fleet pin, so
+  it is not edited: by docs/Database-Migrations.md rule 6 a rewrite of a
+  migration a released `agents` build contains ships with a flatten, and
+  none can ship before DBISO-M10 (operator, 2026-11-16). The `DO` block is
+  therefore a known finding for the DBISO-M10 flatten, not fixed: the
+  flatten replaces the chain with a new genesis, which needs no `DO` block
+  for a column it creates on an empty table. Later
+  conversions use the `ah-migrate` data step (§3 "Session properties").
 - **A direct session as a projection parent (FSA10).** A direct session
   does not carry the recording-generation property (§3 "Session
   properties"), so a live sub-session that names it as `parentSessionId`

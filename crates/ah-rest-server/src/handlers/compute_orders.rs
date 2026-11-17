@@ -10,11 +10,14 @@
 //!   and the organization's compute acquisition document
 //!   ([`crate::compute_orders`]) and raise it as an approval request of
 //!   category `spend.approve` (also `legal.approve` for a contract or a lease).
-//!   The request is a payment step for the order's total: only a person holding
-//!   every required category decides it, and only a session the operator
-//!   granted the payment capability, within its caps and payees, completes a
-//!   spend-only order without one (a request that also needs `legal.approve`
-//!   is never covered by a grant).
+//!   The request is a payment step for the order's total: a person holding
+//!   every required category decides it, unless the operator granted the
+//!   session a capability for every one of them, each within its limits
+//!   (`specs/Fleet-Balance/Fleet-Economics.md`): `pay`, within its caps and
+//!   payees, for `spend.approve`, and for a contract or a lease `sign` too, for
+//!   `legal.approve`. Such an order completes on the grants after their cancel
+//!   window, audited on the request and on each grant; with `pay` alone a lease
+//!   still waits for a person.
 //! - `GET /api/v1/compute-orders/{id}`: the order, its request and whether the
 //!   machines it bought have enrolled.
 //!
@@ -79,6 +82,19 @@ async fn load_acquisition_document(state: &AppState) -> ServerResult<Acquisition
 }
 
 /// POST /api/v1/compute-orders
+#[utoipa::path(
+    post,
+    path = "/api/v1/compute-orders",
+    request_body = CreateComputeOrder,
+    responses(
+        (status = 200, description = "The prepared order and the approval request that carries it: `Pending` for a person holding every required category, or completed on the session's grants when they cover every one (`pay`, and `sign` for a contract or lease)", body = ComputeOrder),
+        (status = 400, description = "The recommendation cannot be prepared (lines, prices, dates, currency, surface)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "The caller may not raise a request for the named session or task", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "No readable compute acquisition document, or one without the delivery or hosting details the order needs", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "compute-orders"
+)]
 pub async fn create_compute_order(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -99,7 +115,8 @@ pub async fn create_compute_order(
     .map_err(ServerError::BadRequest)?;
 
     // The order is a payment step: the category a person needs is spend.approve
-    // whatever the agent says, and a contract or a lease adds legal.approve.
+    // whatever the agent says, and a contract or a lease adds legal.approve
+    // (which a session's `sign` grant covers, together with `pay`).
     let mut required = required_categories(&body.recommendation).into_iter();
     let category = required.next().unwrap_or(RequestCategory::SpendApprove);
     let request = CreateApprovalRequest {
@@ -128,6 +145,18 @@ pub async fn create_compute_order(
 }
 
 /// GET /api/v1/compute-orders/{id}
+#[utoipa::path(
+    get,
+    path = "/api/v1/compute-orders/{id}",
+    params(("id" = String, Path, description = "The id of the approval request that carries the order")),
+    responses(
+        (status = 200, description = "The order, its request and whether its machines have enrolled", body = ComputeOrder),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such request, one of another agent's task, or one that carries no compute order", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "compute-orders"
+)]
 pub async fn get_compute_order(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,

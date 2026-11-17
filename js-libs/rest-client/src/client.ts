@@ -198,6 +198,8 @@ import type {
   ApprovalRequest,
   ApprovalRequestListResponse,
   ApprovalDecisionRequest,
+  ComputeOrder,
+  CreateComputeOrder,
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
@@ -6252,6 +6254,43 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
     });
+  }
+
+  // ===========================================================================
+  // Prepared compute orders (specs/Fleet-Balance/Compute-Remedies.md § 7,
+  // FBAL-AREQ9)
+  // ===========================================================================
+
+  /**
+   * Prepares the order of an acquisition review's recommendation and raises it
+   * as an approval request (FBAL-AREQ9).
+   *
+   * Backed by `POST /api/v1/compute-orders`. The request needs `spend.approve`,
+   * and a lease, colocation or contract also needs `legal.approve`. A person
+   * holding every required category decides it, unless the session holds a
+   * grant for each: `pay` (within its caps and payees) for `spend.approve`, and
+   * `sign` for `legal.approve`; then it completes on those grants after their
+   * cancel window (`request.coveredBy`, `request.alsoCoveredBy`). With `pay`
+   * alone a lease still waits for a person. The delivery or hosting details
+   * come from the organization's acquisition document, never from the body;
+   * without that document the server answers `409`.
+   */
+  async createComputeOrder(body: CreateComputeOrder): Promise<ComputeOrder> {
+    return this.request('/compute-orders', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Reads a compute order: its approval request and whether the machines it
+   * bought have enrolled (`order.verification`).
+   *
+   * Backed by `GET /api/v1/compute-orders/{id}`, where `id` is the approval
+   * request's id; `404` when that request carries no order.
+   */
+  async getComputeOrder(id: string): Promise<ComputeOrder> {
+    return this.request(`/compute-orders/${encodeURIComponent(id)}`);
   }
 
   /**

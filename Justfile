@@ -2670,6 +2670,21 @@ test-cloud-automation-chat-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
     ./scripts/xvfb-run-test.sh node tests/tools/mock-cloud-agent-service/dist/chat-test.js
 
+# The live real-site suite (BRW-AREQ1, milestone AQ6): read-only flows against
+# the sites of the operator's own suite file (browser-real-sites.toml in the
+# user configuration, never in this repository), each site reported pass,
+# challenge or block. Opt-in and NEVER part of CI: it refuses to run when CI is
+# set, and no CI recipe or workflow may call it (the browser_real_sites test
+# checks). Needs the Electron automation host built
+# (`yarn workspace agent-harbor-gui run build:dev`).
+# See specs/Browser-Automation/Browser-Command.md § The real-site suite.
+[doc("Run the live real-site suite over the operator's site list (never in CI)")]
+[positional-arguments]
+browser-real-sites *args:
+    if [ -n "${CI:-}" ]; then echo "browser-real-sites: refusing to run with CI set; the real-site suite never runs in CI" >&2; exit 1; fi
+    if [ ! -f "{{root-dir}}/electron-app/dist-electron/index.js" ]; then echo "browser-real-sites: build the Electron automation host first: yarn workspace agent-harbor-gui run build:dev" >&2; exit 1; fi
+    cargo run -q -p ah-cli --bin ah -- browser real-sites "$@"
+
 # Run live test framework tests (M-Live-0)
 # Tests the infrastructure for live integration testing against real third-party websites.
 # Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/default/
