@@ -5,8 +5,8 @@
 //! selection sites (`specs/Credentials-Management.md` § Five-hour admission,
 //! § Integration into selection; `specs/Remote-LLM-Proxy-Account-Selection.md`
 //! step 4; `specs/Account-Selection-Test-Strategy.md` SEL-P-S10, SEL-P-S13,
-//! SEL-T-108, SEL-T-110, SEL-T-112, SEL-T-113, SEL-T-114, SEL-T-125, SEL-T-601
-//! and SEL-T-606, mutations MUT-20 and MUT-106).
+//! SEL-T-108, SEL-T-110, SEL-T-112, SEL-T-113, SEL-T-114, SEL-T-125, SEL-T-133,
+//! SEL-T-601 and SEL-T-606, mutations MUT-20, MUT-106 and MUT-113).
 //!
 //! # Test doubles
 //!
@@ -544,6 +544,130 @@ fn check_no_pass() {
     assert!(proxy_wait.retry_after_ms > 0 && proxy_wait.retry_after_ms <= 4 * HOUR * 1000);
 }
 
+/// Everything logged at WARN or above while `run` runs on this thread, as
+/// the proxy host's formatter writes it (no colours). `tracing`'s
+/// thread-local default subscriber is enough: the selection is synchronous.
+fn warnings_while<T>(run: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, run);
+    let text = String::from_utf8_lossy(
+        &captured.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+    .into_owned();
+    (value, text)
+}
+
+/// SEL-T-133 at the proxy site (the manager's answer of 2026-11-17; MUT-113):
+/// the interactive override is the documented way past the fail-safe cap,
+/// and it is never silent; a scheduled opening never passes the cap. Two
+/// accounts at the configured cap of 25 with fresh, unspent windows (5 hours
+/// left): the 26th session does not fit either window, so the gate denies
+/// both at their cap. An interactive opening is overridden onto one of them,
+/// whose 25 live sessions become 26, above the cap, and the proxy logs the
+/// override at WARN with the account and the warning; the local site places
+/// the same slot with the same outcome. A scheduled opening is bound to
+/// nothing, waits, and logs no warning. Scheduled openings taken one at a
+/// time from 22 live sessions fill each account to exactly 25 and then wait.
+fn check_the_override_above_the_cap_warns_and_scheduled_stays_within_it() {
+    let at_cap = |live: u32| {
+        Fleet::record(&[
+            Spec {
+                name: "p",
+                five_used: 0,
+                five_reset_secs: 5 * HOUR,
+                weekly_reset_hours: 6 * 24,
+                live,
+            },
+            Spec {
+                name: "q",
+                five_used: 0,
+                five_reset_secs: 5 * HOUR,
+                weekly_reset_hours: 5 * 24,
+                live,
+            },
+        ])
+    };
+    let weights = fleet_weights(PolicyWeights::default().w_overdue);
+    let fleet = at_cap(FLEET_CAP);
+
+    let interactive = site_inputs(LaunchClass::Interactive);
+    let (proxy, logged) = warnings_while(|| fleet.proxy(&weights, &interactive, None));
+    let first = proxy.ranked.first().expect("an interactive opening is never refused");
+    assert_eq!(first.reason, SelectionReason::FiveHourOverride, "{first:?}");
+    let Some(overridden @ SlotAdmission::Overridden { live_sessions, .. }) = first.admission else {
+        panic!("not overridden: {first:?}");
+    };
+    assert_eq!(
+        live_sessions, FLEET_CAP,
+        "the override binds a session above the cap"
+    );
+    let warning = overridden.warning().expect("an override carries its warning");
+    let line = logged
+        .lines()
+        .find(|line| line.contains("overriding"))
+        .unwrap_or_else(|| panic!("the override was not logged at WARN: {logged:?}"));
+    assert!(line.contains("WARN"), "{line}");
+    assert!(line.contains(&format!("account={}", first.name)), "{line}");
+    assert!(
+        line.contains("admission=\"five_hour_override\"")
+            || line.contains("admission=five_hour_override"),
+        "{line}"
+    );
+    assert!(line.contains(&warning), "{line}");
+    let local = fleet.local(&weights, &interactive, 1);
+    assert_eq!(local.assignments[0].account_name, first.name);
+    assert_eq!(local.admissions, [overridden], "site parity (SEL-P-S13)");
+
+    let scheduled = site_inputs(LaunchClass::Scheduled);
+    let (proxy, logged) = warnings_while(|| fleet.proxy(&weights, &scheduled, None));
+    assert!(
+        proxy.ranked.is_empty(),
+        "a scheduled opening passed the cap: {:?}",
+        names(&proxy.ranked)
+    );
+    assert!(proxy.deferred.is_some(), "it waits");
+    assert!(logged.is_empty(), "a wait is no override: {logged:?}");
+    let local = fleet.local(&weights, &scheduled, 1);
+    assert!(local.assignments.is_empty(), "{local:?}");
+    assert_eq!(local.deferred, proxy.deferred, "site parity of the wait");
+
+    let mut filling = at_cap(FLEET_CAP - 3);
+    for _ in 0..10 {
+        let proxy = filling.proxy(&weights, &scheduled, None);
+        let Some(first) = proxy.ranked.first() else {
+            assert!(proxy.deferred.is_some(), "an opening nothing admits waits");
+            break;
+        };
+        assert_ne!(first.reason, SelectionReason::FiveHourOverride);
+        *filling.live.entry(first.name.clone()).or_default() += 1;
+    }
+    assert!(
+        filling.live.values().all(|live| *live == FLEET_CAP),
+        "scheduled openings fill each account to the cap and no further: {:?}",
+        filling.live
+    );
+}
+
 /// SEL-T-113 (`MAS-INV5`) at both sites: an affinity binding is not gated (it
 /// leads with its own reason even on a denied account), and every binding
 /// made without admission counts as load: the proxy's live count, read from
@@ -772,6 +896,7 @@ async fn test_admission_filters_before_the_boost_at_both_sites() {
     check_a_denied_account_at_its_cap_is_never_a_fallback();
     check_cap_semantics();
     check_no_pass();
+    check_the_override_above_the_cap_warns_and_scheduled_stays_within_it();
     check_ungated_bindings_join_the_live_set();
     check_sequential_slots();
     check_proxy_answers_409().await;
