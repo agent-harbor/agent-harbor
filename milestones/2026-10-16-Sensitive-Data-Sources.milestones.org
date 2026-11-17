@@ -473,6 +473,41 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 - crates/ah-local-db/src/connection.rs - =Database::open_sqlite_path_keyed=, =sqlite_file_is_plaintext=, keyed pools
 - specs/Federated-Session-Search.md, specs/Local-Mode.md - brought up to the FTS5-in-SQLCipher design
 
+*** Decisions (2026-11-17)
+
+Answers to the blockers found while wiring, relayed by the fleet manager
+(fsa-mgr).
+
+Derived from the specs:
+- *(1) The chat-history fields move into =history.sqlite=.*
+  Sensitive-Data-Sources.md requires SDS3 to leave the query language, the
+  model and every caller unchanged, with =ah chat-history=, REST and the
+  WebUI going through the FTS5 store, and account and partition data on
+  disk only as a keyed tag or sealed. So origin, surface, profile, account
+  key, source capture and summary go into the page-encrypted
+  =history.sqlite=, and the legacy =chat_sessions= readers move onto the
+  store seam before the migration drops that table. Each step keeps
+  today's behaviour; the drop comes last.
+- *(2) SDS3 moves the daemon's foreign SQLite opens into helper
+  processes* (the OpenCode and Goose writers and forker, the
+  resumed-session sources), as =ah history read-apple-messages= works: the
+  history key must not share a process with the parse of a foreign
+  database (the SDS2 isolation condition, Sensitive-Data-Sources.md).
+- *(3a) Test harnesses inject keys.* No test reads or creates the real OS
+  keychain entry.
+
+Manager decisions (fsa-mgr; reversible by the operator):
+- *(3b) =daemon.sqlite= is converted only when no other process has it
+  open*, checked with an exclusive lock at daemon start. If a recorder
+  still holds it, the file stays plaintext, the daemon logs why, and it
+  retries at the next start. It is never converted under a live writer.
+- *(3c) Only the daemon loads the daemon key.* A process that opens
+  =daemon.sqlite= directly today reaches it through the daemon or is
+  passed the key by it. The open sites (about 50) are listed and migrated
+  step by step.
+- *(4) The history migration runs on the first history open*, not at
+  daemon start, so a keychain prompt never blocks startup.
+
 *** Outstanding Tasks
 
 - [ ] Wire the live seam: make the daemon construct =Fts5HistoryStore= over =history.sqlite= and have =EncryptedHistoryStore='s callers (=/api/v1/history/*=, =ah history=, =ah mcp history=, the history sync) read through it, then run the SDS6/SDS7/SDS8 REST and CLI regression suites to confirm observable behaviour is unchanged. — 2026-11-17: the store side is done (the whole seam, parity-tested); blocked by (a) and (b) below.
