@@ -97,6 +97,10 @@ pub enum RealCostBasis {
     /// The record does not say what served it (an agent transcript's, which
     /// carries no response headers): no real cost.
     Unknown,
+    /// Served on a subscription plan whose plan cost is estimated from the
+    /// plan-capacity oracle (`specs/Credentials-Management.md` § Plan cost):
+    /// the real cost is [`plan_real_cost`] of the estimate.
+    PlanEstimate,
 }
 
 impl RealCostBasis {
@@ -128,7 +132,7 @@ impl RealCostBasis {
     pub fn real_cost(self, api_equivalent: f64) -> Option<f64> {
         match self {
             Self::ApiKey => Some(api_equivalent),
-            Self::PlanWithoutEstimate | Self::Unknown => None,
+            Self::PlanWithoutEstimate | Self::Unknown | Self::PlanEstimate => None,
         }
     }
 
@@ -138,8 +142,57 @@ impl RealCostBasis {
             Self::ApiKey => "API key: real = API-equivalent",
             Self::PlanWithoutEstimate => "subscription: no plan cost yet",
             Self::Unknown => "account not known",
+            Self::PlanEstimate => "subscription: plan cost estimated",
         }
     }
+}
+
+/// A subscription plan's estimate, as a request's real cost needs it: the
+/// window's dollar capacity `K` and the plan's price per window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanRealCost {
+    /// `K`, API-equivalent USD of one full window (prior or measured).
+    pub k_usd: f64,
+    /// The plan's price per window: the monthly price over the windows of
+    /// the kind in a month (`plan_priors::windows_per_month`).
+    pub price_per_window_usd: f64,
+}
+
+/// The plan cost of a request: its API-equivalent cost over `K`, times the
+/// plan's price per window. `None` when `K` is not positive or an input is
+/// not a finite non-negative figure.
+pub fn plan_real_cost(api_equivalent: f64, plan: PlanRealCost) -> Option<f64> {
+    let valid = api_equivalent.is_finite()
+        && api_equivalent >= 0.0
+        && plan.k_usd.is_finite()
+        && plan.k_usd > 0.0
+        && plan.price_per_window_usd.is_finite()
+        && plan.price_per_window_usd >= 0.0;
+    valid.then(|| api_equivalent / plan.k_usd * plan.price_per_window_usd)
+}
+
+/// [`request_cost`] with the serving account's plan estimate. A request
+/// served on a subscription plan (basis `PlanWithoutEstimate`) gets the plan
+/// cost as its real cost when an estimate exists, so the first request of a
+/// plan with a prior row already has one; every other request is unchanged.
+pub fn request_cost_with_plan(
+    record: &UsageRecord,
+    table: &PriceTable,
+    plan: Option<PlanRealCost>,
+) -> RequestCost {
+    let mut cost = request_cost(record, table);
+    if cost.basis != RealCostBasis::PlanWithoutEstimate {
+        return cost;
+    }
+    let real = match (cost.api_equivalent, plan) {
+        (Some(api), Some(plan)) => plan_real_cost(api, plan),
+        _ => None,
+    };
+    if let Some(real) = real {
+        cost.real = Some(real);
+        cost.basis = RealCostBasis::PlanEstimate;
+    }
+    cost
 }
 
 /// How a request's API-equivalent cost was arrived at.

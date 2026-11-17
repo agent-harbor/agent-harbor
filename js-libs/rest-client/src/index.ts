@@ -825,6 +825,8 @@ export type {
   AccountLimitCollector,
   AccountLimitRefusedRequest,
   AccountLimits,
+  PlanWorthRow,
+  PlanWorthList,
   AccountSubscriptionView,
   AccountCredentialSummary,
   AccountRefreshing,
