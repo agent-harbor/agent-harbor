@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-04
+last_updated: 2026-11-17
 ---
 
 # Voice Channel
@@ -214,6 +214,26 @@ Manager calls use a two-layer agent shape:
 2. **Manager Thinking Assistants**: background sub-agents that gather context,
    update memory/context files, inspect active Harbor state, and report concise
    findings back to the live responder.
+
+The voice prototypes (`PoC/voice-mode/`, "Findings") built this shape as a
+talker, a brain and a conductor, and measured it:
+
+- The live responder may be a **speech-to-speech talker**: one model that
+  hears the user's audio and answers in audio, with no separate ASR or TTS
+  on its path. It must accept text inserted into its conversation (the
+  thinking assistants' findings) and report the text of what it said.
+- A **conductor** owns the microphone and speaker. It detects the end of the
+  user's turn, sends the audio to the talker and to ASR at once, keeps one
+  conversation record, gives the thinking assistant the user's words and
+  what the talker said, and inserts findings into the talker's conversation.
+- The thinking assistant never speaks to the user directly.
+
+Why: on the operator's desktop under its everyday load, the talker's first
+audible reply came 1.08-2.96 s (median) after the end of speech on every
+measured path, while an agent session took 16-94 s to its first answer to a
+workspace question without pre-fetched facts.
+
+_From the voice prototypes' findings (SP1 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 This follows the voice-agent guidance that browser/client voice agents should
 prefer WebRTC where possible, while server-side integrations can use WebSockets
