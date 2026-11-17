@@ -7,12 +7,20 @@
 //! `clear_standing` and the merge of the hub's answer in `share_standings`
 //! never lose a concurrent registry writer's update, and never have theirs
 //! lost. A refusal or a no-op leaves the file byte-for-byte unchanged, and a
-//! write keeps every byte of the file it does not change.
+//! write keeps every byte of the file it does not change. `enable_standing`
+//! (the operator's `ah accounts enable`) decides its refusal over a live
+//! automatic read under the lock it writes under, so an automatic write that
+//! lands after a caller looked is never overridden without `force`.
 //!
 //! What is real: the registries (`accounts.toml` on temp roots, written by
 //! `ah_credentials::storage::save_registry` and the standing API), the
 //! cross-process registry lock, and real concurrency (a multi-threaded
-//! runtime; `set_standing` and `share_standings` on spawned tasks).
+//! runtime; `set_standing` and `share_standings` on spawned tasks). The
+//! interleaving test of `enable_standing` takes the registry lock itself
+//! (the same `.accounts.toml.lock` advisory lock, through `fs2`, as any
+//! other registry writer does) to order an automatic write after the
+//! enable started and before it may read; that is a real writer, not a
+//! fake.
 //!
 //! # Mocks
 //!
@@ -32,9 +40,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use ah_credentials::standing::{
-    AccountStanding, AccountStandingRecord, AccountStandingsExchange, HubUnavailable, Sharing,
-    StandingChange, StandingHub, StandingSource, StandingState, clear_standing, set_standing,
-    share_standings, standing_of,
+    AccountStanding, AccountStandingRecord, AccountStandingsExchange, HubUnavailable,
+    LIVE_AUTOMATIC_READ_WINDOW, LiveAutomaticRead, STANDING_CHANGED_EVENT, Sharing, StandingChange,
+    StandingChangedEvent, StandingHub, StandingSource, StandingState, account_events_path,
+    clear_standing, enable_standing, set_standing, share_standings, standing_of,
 };
 use ah_credentials::storage::{load_registry, save_registry};
 use ah_credentials::test_utils::TestLog;
@@ -554,4 +563,262 @@ impl StandingHub for AnsweringHub {
             records: self.answer.clone(),
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// `enable_standing`: the refusal over a live automatic read
+// ---------------------------------------------------------------------------
+
+const ACTOR: &str = "test-host/tester";
+const SUSPENDED_DETAIL: &str = "billing: subscription suspended";
+
+/// What an automatic source of the provider writes (MRP16's `fault_403`).
+fn automatic_suspended() -> StandingChange {
+    StandingChange {
+        state: StandingState::Suspended,
+        detail: SUSPENDED_DETAIL.to_string(),
+        source: StandingSource::Fault403,
+        actor: String::new(),
+    }
+}
+
+/// The events of the account event log, in order (none when it does not
+/// exist yet).
+fn events(config: &CredentialsConfig) -> Vec<StandingChangedEvent> {
+    let path = account_events_path(config).expect("event log path");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("an event line"))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read the event log: {error}"),
+    }
+}
+
+/// Over a live automatic read, `enable_standing` without `force` refuses
+/// with the typed error naming the read, and writes nothing (the registry
+/// byte-for-byte, no event); with `force` it enables and records `forced
+/// over <state>` and one event. An active account is a no-op either way, and
+/// a read older than the window is cleared without `force` and with no
+/// detail.
+#[tokio::test]
+async fn standing_enable_refuses_over_a_live_automatic_read_and_force_is_recorded() {
+    let log = TestLog::new("standing_enable_live_automatic_read");
+    let (_dir, config) = registry_with(&["work"]).await;
+    let path = config.accounts_file().expect("accounts file");
+    set_standing(
+        &config,
+        "work",
+        AGENT,
+        operator(StandingState::Disabled, "paused by the owner"),
+        T0,
+    )
+    .await
+    .expect("operator disable");
+    let automatic = set_standing(&config, "work", AGENT, automatic_suspended(), T0 + 1_000)
+        .await
+        .expect("automatic read");
+    assert!(automatic.changed);
+    let before = std::fs::read_to_string(&path).expect("read");
+    let events_before = events(&config);
+    assert_eq!(events_before.len(), 2, "{events_before:?}");
+
+    let refused =
+        enable_standing(&config, "work", AGENT, ACTOR.to_string(), false, T0 + 2_000).await;
+    log.append(format!("enable without force: {refused:?}"));
+    match refused {
+        Err(Error::LiveAutomaticRead(live)) => assert_eq!(
+            live,
+            LiveAutomaticRead {
+                state: StandingState::Suspended,
+                source: StandingSource::Fault403,
+                since_ms: T0 + 1_000,
+            }
+        ),
+        other => panic!("expected the live-read refusal, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        before,
+        "the refusal writes nothing"
+    );
+    assert_eq!(events(&config), events_before, "and appends no event");
+    assert_eq!(standing(&config, "work").await, automatic.current);
+
+    let forced = enable_standing(&config, "work", AGENT, ACTOR.to_string(), true, T0 + 3_000)
+        .await
+        .expect("forced enable");
+    log.append(format!("forced: {forced:?}"));
+    assert!(forced.changed);
+    assert_eq!(forced.previous, automatic.current);
+    assert_eq!(
+        forced.current,
+        AccountStanding {
+            state: StandingState::Active,
+            detail: "forced over suspended".to_string(),
+            since_ms: T0 + 3_000,
+            source: Some(StandingSource::Operator),
+            actor: ACTOR.to_string(),
+        }
+    );
+    assert_eq!(standing(&config, "work").await, forced.current);
+    let logged = events(&config);
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    let event = &logged[2];
+    assert_eq!(event.event, STANDING_CHANGED_EVENT);
+    assert_eq!(event.account, "claude:work");
+    assert_eq!(
+        (event.from, event.to),
+        (StandingState::Suspended, StandingState::Active)
+    );
+    assert_eq!(event.source, Some(StandingSource::Operator));
+    assert_eq!(event.actor, ACTOR);
+
+    // Active already: a no-op with or without force, the forced detail kept.
+    let after_force = std::fs::read_to_string(&path).expect("read");
+    for force in [false, true] {
+        let again = enable_standing(&config, "work", AGENT, ACTOR.to_string(), force, T0 + 4_000)
+            .await
+            .expect("enable an active account");
+        assert!(!again.changed, "force = {force}");
+        assert_eq!(again.current, forced.current);
+    }
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), after_force);
+    assert_eq!(events(&config).len(), 3);
+
+    // A read older than one window no longer stands for the provider: no
+    // force needed, and no `forced over` detail.
+    let stale_at = T0 + 5_000;
+    set_standing(&config, "work", AGENT, automatic_suspended(), stale_at)
+        .await
+        .expect("automatic read");
+    let window_ms = i64::try_from(LIVE_AUTOMATIC_READ_WINDOW.as_millis()).expect("window");
+    let enabled = enable_standing(
+        &config,
+        "work",
+        AGENT,
+        ACTOR.to_string(),
+        false,
+        stale_at + window_ms + 1,
+    )
+    .await
+    .expect("enable over a stale read");
+    assert!(enabled.changed);
+    assert!(enabled.current.is_active());
+    assert_eq!(enabled.current.detail, "");
+}
+
+/// The race the refusal must close: an automatic source writes its read
+/// after `ah accounts enable` started and before it may read the record.
+/// The test holds the registry lock, starts `enable_standing` (no `force`)
+/// and waits until the enable is waiting on that lock (it holds its own
+/// descriptor of the lock file, which it opens only to wait). Only then does
+/// the automatic read land, as a writer under the lock lands it, and the lock
+/// is released. The enable must see the read and refuse, leaving the
+/// automatic record byte-for-byte.
+///
+/// A decision taken on a read made before the lock (the shape `enable` had:
+/// the CLI checked a record it loaded, then wrote under the lock) reads the
+/// operator's `disabled`, finds no live read, and overrides `suspended`: this
+/// test fails on it. The wait is on an observable state, not on time, so the
+/// interleaving is the same on every run. It reads the process's open
+/// descriptors from `/proc/self/fd`, which is why it runs on Linux only; the
+/// refusal itself is tested on every platform above.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standing_enable_decides_on_the_record_written_while_it_waited_for_the_lock() {
+    use std::path::{Path, PathBuf};
+
+    /// How many of this process's descriptors are open on `path`.
+    fn open_descriptors(path: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("list /proc/self/fd")
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target == path)
+            .count()
+    }
+
+    let log = TestLog::new("standing_enable_lock_interleaving");
+    let (_dir, config) = registry_with(&["work"]).await;
+    set_standing(
+        &config,
+        "work",
+        AGENT,
+        operator(StandingState::Disabled, "paused by the owner"),
+        T0,
+    )
+    .await
+    .expect("operator disable");
+    let path = config.accounts_file().expect("accounts file");
+    let operator_bytes = std::fs::read_to_string(&path).expect("read");
+
+    // The file as the automatic source's write leaves it, prepared on a copy
+    // of the registry: under the lock below the write must not take it again.
+    let (_scratch_dir, scratch) = registry_with(&[]).await;
+    std::fs::write(
+        scratch.accounts_file().expect("scratch file"),
+        &operator_bytes,
+    )
+    .expect("copy the registry");
+    set_standing(&scratch, "work", AGENT, automatic_suspended(), T0 + 1_000)
+        .await
+        .expect("automatic read on the copy");
+    let automatic_bytes =
+        std::fs::read_to_string(scratch.accounts_file().expect("scratch file")).expect("read");
+    assert_ne!(automatic_bytes, operator_bytes);
+
+    // The registry lock (`storage::lock_credential_file`'s sibling lock file).
+    let lock_path: PathBuf = std::fs::canonicalize(path.parent().expect("credentials dir"))
+        .expect("canonical credentials dir")
+        .join(".accounts.toml.lock");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open the lock file");
+    fs2::FileExt::lock_exclusive(&held).expect("take the registry lock");
+
+    let enabling = tokio::spawn({
+        let config = config.clone();
+        async move {
+            enable_standing(&config, "work", AGENT, ACTOR.to_string(), false, T0 + 2_000).await
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while open_descriptors(&lock_path) < 2 {
+        assert!(
+            !enabling.is_finished(),
+            "the enable finished without waiting on the registry lock"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the enable never waited on the registry lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    log.append("the enable waits on the registry lock; the automatic read lands");
+    std::fs::write(&path, &automatic_bytes).expect("the automatic write");
+    fs2::FileExt::unlock(&held).expect("release the registry lock");
+
+    let outcome = enabling.await.expect("the enable task");
+    log.append(format!("enable: {outcome:?}"));
+    assert!(
+        matches!(
+            outcome,
+            Err(Error::LiveAutomaticRead(LiveAutomaticRead {
+                state: StandingState::Suspended,
+                source: StandingSource::Fault403,
+                ..
+            }))
+        ),
+        "the enable must refuse over the read that landed while it waited: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        automatic_bytes,
+        "the automatic record is left byte-for-byte"
+    );
 }
