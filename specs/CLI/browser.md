@@ -94,7 +94,11 @@ DESCRIPTION
   `sign-in` hands a site's `sign_in_url` to the person (an inbox request
   with a remote view, as `ah.requestHumanAttention`) on the site's suite
   profile, once, for a hosting console; the suite never signs in and reports
-  a site that sends it to a sign-in page as error `sign_in_required`. Exit 0
+  a site that sends it to a sign-in page as error `sign_in_required`. Only
+  the person's form on that page may post to the site, and only while the
+  page waits on them: the run's own browser widens the site in memory, and
+  the profile's modes on disk stay as configured, so every other
+  `ah browser` command on the profile is held to them throughout. Exit 0
   when the page left the sign-in page.
 
   The site list is read from browser-real-sites.toml in the user's

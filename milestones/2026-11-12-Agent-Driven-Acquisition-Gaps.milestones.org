@@ -592,25 +592,57 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   file: crates/ah-cli/tests/browser_real_sites.rs
   status: passing 2026-11-17; same run
 - test_name: real_site_suite_console_class_after_person_login
-  description: Hermetic, real Electron host, fixture inbox. A fixture hosting console behind a fixture login: signed out, the suite reports error sign_in_required once (retries = 2) and sends no POST; ah browser real-sites sign-in hands the sign-in page to a scripted person (a login_expired inbox request); once the page waits on the person the profile on disk is already read-only again with no pending record, and the person still signs in through the remote view (one POST); after the run the profile's site entry is read-only with no pending record; the suite then passes on the persisted profile with GETs only (no sign-out, no sign-in page), two server pages read by the configured selectors with price and availability readable and captured, the price only in the private capture.
+  description: Hermetic, real Electron host, fixture inbox. A fixture hosting console behind a fixture login: signed out, the suite reports error sign_in_required once (retries = 2) and sends no POST; ah browser real-sites sign-in hands the sign-in page to a scripted person (a login_expired inbox request); the profile on disk is read-only with no pending record while the page waits on the person, and the person still signs in through the remote view (one POST, the person's; the sign-in page's own beacon, sent as it loads before the handoff, is refused); after the run the profile's site entry is read-only with no pending record; the suite then passes on the persisted profile with GETs only (no sign-out, no sign-in page), two server pages read by the configured selectors with price and availability readable and captured, the price only in the private capture.
   file: crates/ah-cli/tests/browser_handoff.rs
-  status: passing 2026-11-17; the operator_only_site_refused run above (59 of 59)
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); the run of real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode below. Mutation shown, failing it and restored: the widening in force for the whole run instead of only while the handoff waits (the beacon reached the console). First passed in the part 4c review (59 of 59)
 - test_name: real_site_sign_in_killed_mid_window_leaves_the_site_read_only
-  description: Hermetic, real Electron host. ah browser real-sites sign-in is killed (SIGKILL) right after it widened the console's site entry to agent (the profile then carries the realSitesSignInPending record), before any write-back; an agent run-script on the profile then tries to POST the console's sign-in form with the fixture credentials. Its ah browser restores the recorded configured mode first (the record's process is gone), the POST is refused (site_mode_refused) and never reaches the console, and the profile is read-only with no record left.
+  description: Hermetic, real Electron host. ah browser real-sites sign-in is killed (SIGKILL) while its page load is held at the fixture (between starting its browser and the handoff); the profile on disk never held anything but the configured read-only mode or a pending record; an agent run-script on the profile then tries to POST the console's sign-in form with the fixture credentials; the POST never reaches the console and the profile is read-only with no record.
   file: crates/ah-cli/tests/browser_handoff.rs
-  status: passing 2026-11-17 (AQ6 part 4c review); the operator_only_site_refused run above (59 of 59)
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); the run of real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode below. Mutation shown, failing it and restored: the sign-in writing the widened mode to disk (the profile widened on disk in the window)
+- test_name: real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode
+  description: Hermetic, real Electron host. The sign-in's GET of the sign-in page is held at the fixture, so the sign-in sits between starting its browser and the handoff; the profile on disk stays read-only with no pending record throughout; an agent run-script on the same profile in that window loads the sign-in page (its GET reaches the console) and is refused its POST by the site modes (nothing but GETs reach the console); the sign-in then reaches the person (a login_expired request), who declines; it fails and leaves the profile read-only.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites/)) | (kind(lib) & test(/^browser_host::/))' in a target directory of its own (another checkout's builds were overwriting the shared one's ah binary mid-run): 72 run, 71 passed; browser_handoff_timeout_and_decline_are_recorded (untouched by this change) timed out its decline under load and passed alone. Earlier full run of the same set before the durable-host test was added: 71 of 71 (browser_site_modes 9, browser_handoff 20, browser_real_sites 9, the browser_real_sites, browser_real_sites_schedule and browser_host unit tests); site-modes.test.ts 19 of 19 (Electron unit project). Mutation shown, failing it and restored: the sign-in writing the widened mode to disk (this test and the killed-sign-in test fail)
+- test_name: an_agent_handoff_cannot_ask_for_the_sign_in_widening
+  description: Hermetic, real Electron host. On the console profile (read-only), an agent script hands the sign-in page to the person with personSignIn, siteModes and driver in its ah.requestHumanAttention options; the person signs in through the remote view; the form's POST never reaches the console and the run ends SITE_MODE_REFUSED.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); same run. Mutation shown, failing it and restored: the host widening a handoff whose script options name personSignIn (the person's POST reached the console)
+- test_name: a_durable_instance_host_refuses_the_sign_in_widening
+  description: Hermetic, real Electron host. An eval sent straight to a durable instance's host with its token, the profile's own site modes, host_calls and options.personSignIn is refused INVALID_ARGUMENT before anything runs; the same eval without the option runs.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); same run. Mutation shown, failing it and the unit test browser_host::tests::an_eval_asking_for_the_sign_in_widening_is_refused, and restored: the durable host's refusal removed (the eval ran with the widening)
 - test_name: real_site_sign_in_that_never_hands_off_restores_the_mode
-  description: A sign-in whose automation host cannot start (so the page never waits on a person and the early write-back never runs) fails, and the profile ends read-only with no pending record and no POST to the console.
+  description: A sign-in whose automation host cannot start (so the page never waits on a person) fails, and the profile ends read-only with no pending record and no POST to the console.
   file: crates/ah-cli/tests/browser_handoff.rs
-  status: passing 2026-11-17 (AQ6 part 4c review); the operator_only_site_refused run above (59 of 59)
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); same run. First passed in the part 4c review (59 of 59)
 - test_name: browser_real_sites::tests::an_interrupted_sign_in_is_restored_to_the_configured_mode
-  description: Unit test of the pending sign-in record: nothing pending is left alone; a record of a running process keeps the widened mode; a record of an exited process is restored to the recorded mode and dropped; an unreadable record falls back to all read-only; the suite's profile preparation clears a record.
+  description: Unit test of the pending sign-in record an earlier version wrote (the sign-in no longer writes one): nothing pending is left alone; a record of a running process keeps the widened mode; a record of an exited process is restored to the recorded mode and dropped; an unreadable record falls back to all read-only; the suite's profile preparation clears a record.
   file: crates/ah-cli/src/browser_real_sites.rs
-  status: passing 2026-11-17 (AQ6 part 4c review); the operator_only_site_refused run above (59 of 59)
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); same run. First passed in the part 4c review (59 of 59)
 - test_name: real_site_suite_schedule_install_and_remove
   description: Into a temporary real home (_AH_TEST_HOME) with a recording stand-in for launchctl/systemctl, so nothing reaches the real supervisor: nothing is installed before install; install is refused under CI, below 1h and without --every; install --every 6h writes the unit (plutil -lint accepts the plist on macOS) running this ah binary's browser real-sites every 21600 s with AH_HOME carried over, and loads it; status reports it installed and loaded; remove unloads and deletes it; with the test home and no stand-in no tool runs; the suite file is byte-identical throughout.
   file: crates/ah-cli/tests/browser_real_sites.rs
-  status: passing 2026-11-17; same run
+  status: passing 2026-11-17; the AQ6 sign-in follow-up review run (env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & (test(/^browser_real_sites/) | test(/^browser_host/)))' in a target directory of its own: 77 run, 77 passed)
+- test_name: browser_real_sites_schedule::tests::replacing_a_systemd_schedule_restarts_its_timer
+  description: With a recording stand-in for systemctl: a first install runs daemon-reload and enable --now only; installing again with a new interval also runs restart of the timer (an active timer keeps its old elapse across daemon-reload, and enable --now does not start a running unit), and the timer holds the new interval.
+  file: crates/ah-cli/src/browser_real_sites_schedule.rs
+  status: passing 2026-11-17; the AQ6 sign-in follow-up review run (env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & (test(/^browser_real_sites/) | test(/^browser_host/)))' in a target directory of its own: 77 run, 77 passed). Mutation shown, failing it and restored: no restart on replace
+- test_name: browser_real_sites_schedule::tests::a_failed_systemd_replacement_restores_the_previous_schedule
+  description: The stand-in fails the replacement's restart: install fails saying the previous schedule is restored; both previous unit files are back byte for byte and were loaded again (daemon-reload, enable --now, restart).
+  file: crates/ah-cli/src/browser_real_sites_schedule.rs
+  status: passing 2026-11-17; same run. Mutation shown, failing it and restored: a failed replacement removing the units instead of restoring them
+- test_name: browser_real_sites_schedule::tests::a_busy_launchd_bootstrap_after_bootout_is_retried
+  description: With a stand-in for launchctl: replacing a LaunchAgent whose bootstrap fails twice with "5: Input/output error" right after the bootout retries it and loads the new plist (one bootout, three bootstraps); a failure with any other code is not retried (the second bootstrap is the restored previous plist's) and the previous interval stays installed.
+  file: crates/ah-cli/src/browser_real_sites_schedule.rs
+  status: passing 2026-11-17; same run. Mutations shown, failing it and restored: no retry of a busy bootstrap; no restore of the previous plist
+- test_name: browser_real_sites_schedule::tests::a_failed_launchd_replacement_restores_the_previous_schedule
+  description: Every bootstrap of the new plist fails busy (1 + the retries): install fails saying the previous schedule is restored, the previous plist is back byte for byte and is the last one bootstrapped; when nothing loads at all, install fails saying loading the restored schedule failed too, and the previous plist is still in place.
+  file: crates/ah-cli/src/browser_real_sites_schedule.rs
+  status: passing 2026-11-17; same run. Mutations shown, failing it and restored: no retry of a busy bootstrap; no restore of the previous plist
+- test_name: an_agent_launch_is_told_by_its_arguments_not_by_paths_containing_the_names
+  description: The daemon-hosted handoff tests' check that no Electron process descends from the agent's launch compares whole arguments by file name (claude, browser-agent, prober), so a target or checkout directory whose path merely contains one of the names is not taken for the agent (it was, failing browser_handoff_inside_a_session_goes_through_the_daemon and browser_handoff_inside_the_real_macos_agent_sandbox with a target directory under such a path).
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17; same run (and the two handoff tests above passed with the target directory that had made them fail)
 
 *** Notes
 - The handoff (2026-11-13): the script's =ah.requestHumanAttention= makes the
@@ -1051,6 +1083,57 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
     a listing's title and price text passed through to the report (JS and
     Rust both changed) (=real_site_suite_report_has_no_listing_data=:
     the sentinel found).
+  - Follow-up (2026-11-17): the review's remaining gap closed; the sign-in
+    no longer widens anything on disk. The profile keeps the configured
+    modes throughout; =sign-in= runs its script in a per-command Electron
+    host it starts itself (never a durable instance's host) and passes the
+    site to widen over that host's stdio link (=sessionEvalScript= option
+    =personSignIn=). The host accepts it only for an explicit =read-only=
+    entry of the profile, applies it only to requests of the run's own
+    windows while its =ah.requestHumanAttention= waits, and drops it when
+    the handoff settles and when the run ends; a durable instance's host
+    refuses an eval that names it, =run-script= has no flag for it and a
+    script cannot set run options. The =realSitesSignInPending= recovery
+    stays for profiles an earlier sign-in left widened. Spec:
+    Browser-Command.md § Consoles (the "remaining gap" text removed) and
+    § Site modes (the sign-in row); specs/CLI/browser.md. New tests:
+    =real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode=,
+    =an_agent_handoff_cannot_ask_for_the_sign_in_widening=,
+    =a_durable_instance_host_refuses_the_sign_in_widening=, the unit
+    =browser_host::tests::an_eval_asking_for_the_sign_in_widening_is_refused=
+    and the "sign-in widening" cases of =site-modes.test.ts=;
+    =real_site_sign_in_killed_mid_window_leaves_the_site_read_only= now
+    kills the sign-in while its page load is held at the fixture.
+    Mutations: see the verification entries of the new tests.
+  - Review (2026-11-17, independent): no way found for an agent script,
+    the page, a durable instance's token holder, a handoff's options, a
+    popup, frame or service worker to obtain the widening, or for it to
+    outlive the handoff (timeout, decline, cancel, run end, host loss); it
+    covers only the site's own explicit read-only rule. The adapted tests
+    keep or strengthen their assertions. Mutations rerun by the review,
+    each failing its test and restored: the widened mode persisted on disk
+    (the window and killed-sign-in tests), the durable host's refusal
+    bypassed at its call site (=a_durable_instance_host_refuses_the_sign_in_widening=;
+    the unit test calls the refusal function directly and so stays green
+    under that mutation), the widening taken from handoff options
+    (=an_agent_handoff_cannot_ask_for_the_sign_in_widening=), the widening
+    for the whole run (=real_site_suite_console_class_after_person_login=,
+    the beacon reached the console). The schedule's two residual risks are
+    closed: a replaced systemd timer is restarted so it re-arms with the
+    new interval, and a replaced LaunchAgent's bootstrap is retried with a
+    bounded backoff on EIO after the bootout, with the previous units
+    written back and reloaded when the replacement still cannot load (both
+    platforms); four unit tests above. Electron unit project
+    (automation-rpc, site-modes, remote-view test files, build:dev then
+    playwright --project=unit): 194 passed, 7 failed, the 7 startSession
+    cookie-priming tests of
+    =issues/2026-11-03-seven-automation-rpc-cookie-priming-tests-fail-on-macos-because-they-expect-linux-only-priming.org=.
+    =browser_handoff_timeout_and_decline_are_recorded= passed in the full
+    run and 3 of 3 alone;
+    =issues/2026-11-17-browser-handoff-timeout-and-decline-are-recorded-fails-its-decline-under-load-and-passes-alone.org=
+    records the earlier failure under load. The shared cargo target that
+    overwrote =debug/ah= mid-run:
+    =issues/2026-11-17-a-checkout-entered-from-another-checkouts-dev-shell-builds-into-that-checkouts-cargo-target-so-each-overwrites-the-others-debug-ah-mid-test.org=.
 - Open (2026-11-17, AQ6 review; BRW-AREQ1 QUESTION, narrowed by parts 4b
   and 4c to the console): BRW-AREQ1 also names "a hosting provider's
   console". Search, opening a listing, capturing it and reading its price
@@ -1061,8 +1144,14 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   a sign-in on a real site is the operator's act, outside the campaign
   rules for agents. Whether the operator signs a real console in with
   =ah browser real-sites sign-in= and adds it to the suite file, or keeps
-  the console out of scope of the live suite, is for the operator to
-  decide; AQ6 stays open until then.
+  the console out of scope of the live suite, was for the operator to
+  decide.
+  - Answered (decided 2026-11-17 by the operator, via the manager): the
+    operator will sign in once to the real hosting console with
+    =ah browser real-sites sign-in= so that the live suite covers the
+    console class before AQ6 closes. Pending: that sign-in and the live
+    suite run over the console (no agent runs anything against real
+    sites); AQ6 stays partially completed until it has passed.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:

@@ -20,7 +20,11 @@
 //!   `~/.config/systemd/user/agent-harbor-browser-real-sites.{service,timer}`,
 //!   with `OnUnitActiveSec` (systemd.timer(5),
 //!   <https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html>),
-//!   enabled with `systemctl --user enable --now`.
+//!   enabled with `systemctl --user enable --now` (and restarted when it
+//!   replaces a schedule, so the timer re-arms with the new interval).
+//!
+//! Replacing a schedule never leaves the operator without one: a load that
+//! fails puts the previous units back and loads them again ([`install`]).
 //!
 //! It is opt-in: nothing installs it but `install`, which refuses under CI
 //! and inside an agent session, as the suite does. The user's suite file is
@@ -327,6 +331,11 @@ impl Tool {
     /// Run the tool; `None` when skipped, else whether it succeeded and its
     /// combined output.
     fn run(&self, args: &[String]) -> Result<Option<(bool, String)>> {
+        Ok(self.run_coded(args)?.map(|(code, output)| (code == Some(0), output)))
+    }
+
+    /// [`Self::run`] with the exit code (`None` when a signal ended it).
+    fn run_coded(&self, args: &[String]) -> Result<Option<(Option<i32>, String)>> {
         let Tool::Program(program) = self else {
             return Ok(None);
         };
@@ -337,7 +346,15 @@ impl Tool {
             .with_context(|| format!("running {}", program.display()))?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
-        Ok(Some((output.status.success(), text.trim().to_string())))
+        Ok(Some((output.status.code(), text.trim().to_string())))
+    }
+
+    /// Run the tool and turn a failure into an error naming `what`.
+    fn run_ok(&self, args: &[String], what: &str) -> Result<()> {
+        match self.run(args)? {
+            Some((false, output)) => Err(anyhow!("{what} failed: {output}")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -388,55 +405,166 @@ fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
-/// Write the units and load them. A replaced schedule is unloaded first; a
-/// load that fails removes what was written, so nothing half-installed stays.
+/// How long `install` waits before each retry of a `launchctl bootstrap`
+/// that failed with [`LAUNCHD_BOOTSTRAP_BUSY`] right after the `bootout` of
+/// the schedule it replaces: about 6 s in all, then it gives up.
+const BOOTSTRAP_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+    Duration::from_millis(3200),
+];
+
+/// The exit status (`EIO`) and message of a `launchctl bootstrap` that runs
+/// before launchd has finished removing the job a `bootout` of the same
+/// label asked it to remove: `bootout` returns before the job is gone, and
+/// a bootstrap in that time fails with "Bootstrap failed: 5: Input/output
+/// error" though the same call succeeds a moment later (launchctl(1),
+/// "bootstrap" and "bootout",
+/// <https://keith.github.io/xcode-man-pages/launchctl.1.html>; the error
+/// codes are errno values, intro(2)).
+const LAUNCHD_BOOTSTRAP_BUSY: (i32, &str) = (5, "Input/output error");
+
+/// Write the units and load them. A failed load never leaves the operator
+/// with a broken or missing schedule: a new schedule's units are removed,
+/// and a replaced schedule's previous units are written back and loaded
+/// again, the error saying whether that worked.
 pub fn install(platform: Platform, paths: &SchedulePaths, job: &Job, tool: &Tool) -> Result<()> {
+    install_with(platform, paths, job, tool, &BOOTSTRAP_RETRY_DELAYS)
+}
+
+/// [`install`] with the waits between bootstrap retries (the tests pass
+/// none, so they do not sleep).
+fn install_with(
+    platform: Platform,
+    paths: &SchedulePaths,
+    job: &Job,
+    tool: &Tool,
+    retry_delays: &[Duration],
+) -> Result<()> {
     if euid() == 0 && *tool != Tool::Skip {
         bail!("run `schedule install` as your own user, not root: the schedule is per-user");
     }
     let files = paths.unit_files(platform);
-    match platform {
-        Platform::Launchd => {
-            if files[0].exists() {
-                // Replacing: an unload of what is not loaded fails harmlessly.
-                let _ = tool.run(&args(&[
-                    "bootout",
-                    &format!("{}/{LAUNCHD_LABEL}", gui_domain()),
-                ]));
-            }
-            write_unit(&files[0], &render_launchd(job))?;
-            let plist = files[0].to_string_lossy().into_owned();
-            if let Some((false, output)) = tool.run(&args(&["bootstrap", &gui_domain(), &plist]))? {
-                let _ = fs::remove_file(&files[0]);
-                bail!("launchctl bootstrap failed: {output}");
-            }
-        }
+    // The schedule being replaced, if any: what to put back on failure.
+    let previous: Option<Vec<String>> = files
+        .iter()
+        .map(|file| fs::read_to_string(file).ok())
+        .collect::<Option<Vec<_>>>();
+    let texts: Vec<String> = match platform {
+        Platform::Launchd => vec![render_launchd(job)],
         Platform::SystemdUser => {
             let (timer, service) = render_systemd(job);
-            write_unit(&files[1], &service)?;
-            write_unit(&files[0], &timer)?;
-            let timer_name = format!("{SYSTEMD_UNIT}.timer");
-            let loaded = tool.run(&args(&["--user", "daemon-reload"])).and_then(|r| match r {
-                Some((false, output)) => {
-                    Err(anyhow!("systemctl --user daemon-reload failed: {output}"))
-                }
-                _ => tool.run(&args(&["--user", "enable", "--now", &timer_name])),
-            });
-            let failure = match loaded {
-                Ok(Some((false, output))) => {
-                    Some(anyhow!("systemctl --user enable failed: {output}"))
-                }
-                Ok(_) => None,
-                Err(err) => Some(err),
-            };
-            if let Some(err) = failure {
-                for file in &files {
-                    let _ = fs::remove_file(file);
-                }
+            vec![timer, service]
+        }
+    };
+    let replacing = previous.is_some();
+    if platform == Platform::Launchd && replacing {
+        // launchd reads a plist only when it is bootstrapped, so the
+        // previous job goes first; an unload of what is not loaded fails
+        // harmlessly.
+        let _ = tool.run(&args(&["bootout", &launchd_service()]))?;
+    }
+    let loaded = write_units(&files, &texts).and_then(|()| match platform {
+        Platform::Launchd => bootstrap_launchd(&files[0], tool, retry_delays),
+        Platform::SystemdUser => load_systemd(tool, replacing),
+    });
+    let Err(error) = loaded else {
+        return Ok(());
+    };
+    match previous {
+        None => {
+            for file in &files {
+                let _ = fs::remove_file(file);
+            }
+            if platform == Platform::SystemdUser {
                 let _ = tool.run(&args(&["--user", "daemon-reload"]));
-                return Err(err);
+            }
+            Err(error)
+        }
+        Some(previous) => {
+            // Put the previous schedule back as it was, and load it again
+            // (launchd: it was booted out above; systemd: daemon-reload
+            // may already have read the new units).
+            let restored = write_units(&files, &previous).and_then(|()| match platform {
+                Platform::Launchd => bootstrap_launchd(&files[0], tool, retry_delays),
+                Platform::SystemdUser => load_systemd(tool, true),
+            });
+            match restored {
+                Ok(()) => Err(error.context(
+                    "the new schedule could not be loaded; the previous schedule is restored \
+                     and loaded",
+                )),
+                Err(restore) => Err(error.context(format!(
+                    "the new schedule could not be loaded, and loading the restored previous \
+                     schedule failed too ({restore:#}); its files are back in place: run \
+                     `ah browser real-sites schedule install` again"
+                ))),
             }
         }
+    }
+}
+
+/// The schedule's launchd service target (launchctl(1) "service-target").
+fn launchd_service() -> String {
+    format!("{}/{LAUNCHD_LABEL}", gui_domain())
+}
+
+/// Write `texts` to `files`, pairwise.
+fn write_units(files: &[PathBuf], texts: &[String]) -> Result<()> {
+    for (file, text) in files.iter().zip(texts) {
+        write_unit(file, text)?;
+    }
+    Ok(())
+}
+
+/// `launchctl bootstrap gui/<uid> <plist>`, retried after each of
+/// `retry_delays` while it fails with [`LAUNCHD_BOOTSTRAP_BUSY`] (a
+/// `bootout` of the same label still finishing); any other failure, or the
+/// last busy one, is the error.
+fn bootstrap_launchd(plist: &Path, tool: &Tool, retry_delays: &[Duration]) -> Result<()> {
+    let call = args(&["bootstrap", &gui_domain(), &plist.to_string_lossy()]);
+    let mut delays = retry_delays.iter();
+    loop {
+        let output = match tool.run_coded(&call)? {
+            None | Some((Some(0), _)) => return Ok(()),
+            Some((code, output)) => (code, output),
+        };
+        let busy = output.0 == Some(LAUNCHD_BOOTSTRAP_BUSY.0)
+            || output.1.contains(LAUNCHD_BOOTSTRAP_BUSY.1);
+        match delays.next() {
+            Some(delay) if busy => std::thread::sleep(*delay),
+            _ => bail!("launchctl bootstrap failed: {}", output.1),
+        }
+    }
+}
+
+/// Load the systemd user units just written: `daemon-reload` (systemd
+/// reads changed unit files only then), `enable --now` the timer, and when
+/// `replacing` an already loaded timer, `restart` it. A timer that is
+/// already active keeps the elapse time it computed from its old settings
+/// across a `daemon-reload`, and `enable --now` does not start a unit that
+/// is running; `restart` stops and starts it so it re-arms with the new
+/// interval (and starts it if it was not running). systemctl(1)
+/// "daemon-reload", "enable", "restart",
+/// <https://www.freedesktop.org/software/systemd/man/latest/systemctl.html>;
+/// systemd.timer(5) `OnUnitActiveSec`.
+fn load_systemd(tool: &Tool, replacing: bool) -> Result<()> {
+    let timer = format!("{SYSTEMD_UNIT}.timer");
+    tool.run_ok(
+        &args(&["--user", "daemon-reload"]),
+        "systemctl --user daemon-reload",
+    )?;
+    tool.run_ok(
+        &args(&["--user", "enable", "--now", &timer]),
+        "systemctl --user enable",
+    )?;
+    if replacing {
+        tool.run_ok(
+            &args(&["--user", "restart", &timer]),
+            "systemctl --user restart",
+        )?;
     }
     Ok(())
 }
@@ -447,10 +575,7 @@ pub fn remove(platform: Platform, paths: &SchedulePaths, tool: &Tool) -> Result<
     let files = paths.unit_files(platform);
     match platform {
         Platform::Launchd => {
-            let _ = tool.run(&args(&[
-                "bootout",
-                &format!("{}/{LAUNCHD_LABEL}", gui_domain()),
-            ]))?;
+            let _ = tool.run(&args(&["bootout", &launchd_service()]))?;
         }
         Platform::SystemdUser => {
             let _ = tool.run(&args(&[
@@ -481,7 +606,7 @@ pub fn status(platform: Platform, paths: &SchedulePaths, tool: &Tool) -> Result<
     let text = fs::read_to_string(&files[0]).ok();
     let installed = text.is_some();
     let probe = match platform {
-        Platform::Launchd => args(&["print", &format!("{}/{LAUNCHD_LABEL}", gui_domain())]),
+        Platform::Launchd => args(&["print", &launchd_service()]),
         Platform::SystemdUser => args(&["--user", "is-active", &format!("{SYSTEMD_UNIT}.timer")]),
     };
     let loaded = tool.run(&probe)?.map(|(ok, _)| ok);
@@ -702,6 +827,313 @@ mod tests {
             // Removing again is not an error.
             remove(platform, &paths, &Tool::Skip).unwrap();
         }
+    }
+
+    /// A stand-in for `launchctl` / `systemctl` in its own directory: it
+    /// appends each call's arguments to `calls.log` there, and fails the next
+    /// N calls of a verb (`bootstrap`, `enable`, `restart`) when `fail-<verb>`
+    /// holds N, exiting with `code-<verb>` (default 1) and printing
+    /// `msg-<verb>` (default "failed").
+    #[cfg(unix)]
+    fn stand_in(dir: &Path) -> Tool {
+        use std::os::unix::fs::PermissionsExt;
+        let tool_dir = dir.join("tool");
+        fs::create_dir_all(&tool_dir).unwrap();
+        let script = tool_dir.join("supervisor");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/calls.log"
+case " $* " in
+  *" bootstrap "*) verb=bootstrap ;;
+  *" enable "*) verb=enable ;;
+  *" restart "*) verb=restart ;;
+  *) exit 0 ;;
+esac
+if [ -f "$dir/fail-$verb" ]; then
+  n=$(cat "$dir/fail-$verb")
+  if [ "$n" -gt 0 ]; then
+    echo $((n - 1)) > "$dir/fail-$verb"
+    cat "$dir/msg-$verb" 2>/dev/null || echo failed
+    exit "$(cat "$dir/code-$verb" 2>/dev/null || echo 1)"
+  fi
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        Tool::Program(script)
+    }
+
+    /// The stand-in's calls so far, one per line, and forget them.
+    #[cfg(unix)]
+    fn take_calls(dir: &Path) -> Vec<String> {
+        let log = dir.join("tool/calls.log");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(&log);
+        calls.lines().map(str::to_string).collect()
+    }
+
+    /// Make the stand-in fail the next `times` calls of `verb`.
+    #[cfg(unix)]
+    fn fail_next(dir: &Path, verb: &str, times: u32, code: i32, message: &str) {
+        let tool_dir = dir.join("tool");
+        fs::write(tool_dir.join(format!("fail-{verb}")), times.to_string()).unwrap();
+        fs::write(tool_dir.join(format!("code-{verb}")), code.to_string()).unwrap();
+        fs::write(tool_dir.join(format!("msg-{verb}")), message).unwrap();
+    }
+
+    fn every(job: Job, secs: u64) -> Job {
+        Job {
+            every: Duration::from_secs(secs),
+            ..job
+        }
+    }
+
+    fn installed_secs(paths: &SchedulePaths, platform: Platform) -> Option<u64> {
+        status(platform, paths, &Tool::Skip).unwrap().every_secs
+    }
+
+    /// Replacing a systemd schedule re-arms its timer with the new interval:
+    /// an active timer keeps the elapse time it computed from the old one
+    /// across a `daemon-reload`, and `enable --now` does not start a running
+    /// unit, so the replacement restarts the timer. A first install does not.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_systemd_schedule_restarts_its_timer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SchedulePaths {
+            home: tmp.path().join("home"),
+            xdg_config_home: None,
+        };
+        let tool = stand_in(tmp.path());
+        let timer = format!("{SYSTEMD_UNIT}.timer");
+        install_with(Platform::SystemdUser, &paths, &job(tmp.path()), &tool, &[]).unwrap();
+        assert_eq!(
+            take_calls(tmp.path()),
+            [
+                "--user daemon-reload".to_string(),
+                format!("--user enable --now {timer}"),
+            ]
+        );
+        install_with(
+            Platform::SystemdUser,
+            &paths,
+            &every(job(tmp.path()), 12 * 3600),
+            &tool,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            take_calls(tmp.path()),
+            [
+                "--user daemon-reload".to_string(),
+                format!("--user enable --now {timer}"),
+                format!("--user restart {timer}"),
+            ]
+        );
+        assert_eq!(
+            installed_secs(&paths, Platform::SystemdUser),
+            Some(12 * 3600)
+        );
+    }
+
+    /// A systemd replacement whose load fails puts the previous units back
+    /// and loads them again, re-armed; the error says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_systemd_replacement_restores_the_previous_schedule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SchedulePaths {
+            home: tmp.path().join("home"),
+            xdg_config_home: None,
+        };
+        let tool = stand_in(tmp.path());
+        let timer = format!("{SYSTEMD_UNIT}.timer");
+        install_with(Platform::SystemdUser, &paths, &job(tmp.path()), &tool, &[]).unwrap();
+        let before: Vec<String> = paths
+            .unit_files(Platform::SystemdUser)
+            .iter()
+            .map(|f| fs::read_to_string(f).unwrap())
+            .collect();
+        take_calls(tmp.path());
+        fail_next(tmp.path(), "restart", 1, 1, "Job failed");
+        let error = install_with(
+            Platform::SystemdUser,
+            &paths,
+            &every(job(tmp.path()), 12 * 3600),
+            &tool,
+            &[],
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("previous schedule is restored"),
+            "{message}"
+        );
+        assert!(message.contains("Job failed"), "{message}");
+        let after: Vec<String> = paths
+            .unit_files(Platform::SystemdUser)
+            .iter()
+            .map(|f| fs::read_to_string(f).unwrap())
+            .collect();
+        assert_eq!(before, after, "the previous units are back byte for byte");
+        let calls = take_calls(tmp.path());
+        let restore = &calls[calls.len() - 3..];
+        assert_eq!(
+            restore,
+            [
+                "--user daemon-reload".to_string(),
+                format!("--user enable --now {timer}"),
+                format!("--user restart {timer}"),
+            ],
+            "{calls:?}"
+        );
+    }
+
+    /// A `launchctl bootstrap` that fails busy (EIO) right after the
+    /// `bootout` of the schedule it replaces is retried, and the new
+    /// schedule loads; any other failure is not retried.
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_launchd_bootstrap_after_bootout_is_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SchedulePaths {
+            home: tmp.path().join("home"),
+            xdg_config_home: None,
+        };
+        let tool = stand_in(tmp.path());
+        let delays = [Duration::ZERO; 3];
+        install_with(Platform::Launchd, &paths, &job(tmp.path()), &tool, &delays).unwrap();
+        take_calls(tmp.path());
+        fail_next(
+            tmp.path(),
+            "bootstrap",
+            2,
+            5,
+            "Bootstrap failed: 5: Input/output error",
+        );
+        install_with(
+            Platform::Launchd,
+            &paths,
+            &every(job(tmp.path()), 12 * 3600),
+            &tool,
+            &delays,
+        )
+        .unwrap();
+        let calls = take_calls(tmp.path());
+        assert!(calls[0].starts_with("bootout gui/"), "{calls:?}");
+        assert_eq!(
+            calls[1..].iter().filter(|c| c.starts_with("bootstrap gui/")).count(),
+            3,
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(installed_secs(&paths, Platform::Launchd), Some(12 * 3600));
+
+        // A failure other than the busy one is not retried (the second
+        // bootstrap is the previous schedule's, restored).
+        fail_next(
+            tmp.path(),
+            "bootstrap",
+            1,
+            1,
+            "Bootstrap failed: 1: Not permitted",
+        );
+        assert!(
+            install_with(
+                Platform::Launchd,
+                &paths,
+                &every(job(tmp.path()), 24 * 3600),
+                &tool,
+                &delays,
+            )
+            .is_err()
+        );
+        let calls = take_calls(tmp.path());
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("bootstrap gui/")).count(),
+            2,
+            "{calls:?}"
+        );
+        assert_eq!(installed_secs(&paths, Platform::Launchd), Some(12 * 3600));
+    }
+
+    /// A launchd replacement whose bootstrap still fails after the retries
+    /// does not leave the operator without a schedule: the previous plist
+    /// is written back and bootstrapped, and the error says so. When even
+    /// that fails, the previous plist stays in place and the error says to
+    /// install again.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_launchd_replacement_restores_the_previous_schedule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SchedulePaths {
+            home: tmp.path().join("home"),
+            xdg_config_home: None,
+        };
+        let tool = stand_in(tmp.path());
+        let delays = [Duration::ZERO; 2];
+        install_with(Platform::Launchd, &paths, &job(tmp.path()), &tool, &delays).unwrap();
+        let plist = paths.unit_files(Platform::Launchd)[0].clone();
+        let before = fs::read_to_string(&plist).unwrap();
+        take_calls(tmp.path());
+        // Busy on every attempt of the new plist (1 + 2 retries); the
+        // previous one then loads.
+        fail_next(
+            tmp.path(),
+            "bootstrap",
+            3,
+            5,
+            "Bootstrap failed: 5: Input/output error",
+        );
+        let error = install_with(
+            Platform::Launchd,
+            &paths,
+            &every(job(tmp.path()), 12 * 3600),
+            &tool,
+            &delays,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("previous schedule is restored"),
+            "{message}"
+        );
+        assert!(message.contains("Input/output error"), "{message}");
+        assert_eq!(fs::read_to_string(&plist).unwrap(), before);
+        let calls = take_calls(tmp.path());
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("bootstrap gui/")).count(),
+            4,
+            "{calls:?}"
+        );
+        assert!(
+            calls.last().unwrap().ends_with(&*plist.to_string_lossy()),
+            "{calls:?}"
+        );
+
+        // Nothing loads: the previous plist is still back in place.
+        fail_next(
+            tmp.path(),
+            "bootstrap",
+            100,
+            1,
+            "Bootstrap failed: 1: Not permitted",
+        );
+        let error = install_with(
+            Platform::Launchd,
+            &paths,
+            &every(job(tmp.path()), 12 * 3600),
+            &tool,
+            &delays,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("failed too"), "{message}");
+        assert_eq!(fs::read_to_string(&plist).unwrap(), before);
     }
 
     /// A tool that fails the load leaves nothing installed.

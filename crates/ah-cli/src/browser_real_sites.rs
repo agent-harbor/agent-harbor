@@ -668,15 +668,17 @@ pub fn prepare_profile(base_dir: &Path, plan: &SitePlan) -> Result<String> {
     write_profile_modes(base_dir, plan, profile_site_modes(plan), None)
 }
 
-/// The key of a profile's `metadata.json` that records an
-/// `ah browser real-sites sign-in` in progress: the owning process
-/// (`pid`, `pidStartTime`) and the site modes to put back
-/// (`restoreSiteModes`). It is written in the same file write that widens
-/// the site to `agent`, so no widened profile exists without it, and it is
-/// removed by the write that restores the configured mode. While it names a
-/// process that is not alive (the sign-in was killed, crashed, or the host
-/// went down), [`restore_interrupted_sign_in`] restores the recorded modes
-/// before `ah browser` drives the profile again.
+/// The key of a profile's `metadata.json` under which an earlier version
+/// of `ah browser real-sites sign-in` (commit 1737e24c94) recorded a
+/// sign-in in progress: the owning process (`pid`, `pidStartTime`) and the
+/// site modes to put back (`restoreSiteModes`), written together with the
+/// site widened to `agent` on disk. The sign-in no longer writes either:
+/// its widening lives only in the memory of the Electron host it starts
+/// ([`crate::browser::run_person_sign_in`]). A profile such a version left
+/// behind (the sign-in was killed, crashed, or the host went down) is still
+/// put right: while the record names a process that is not alive,
+/// [`restore_interrupted_sign_in`] restores the recorded modes before
+/// `ah browser` drives the profile again.
 pub const SIGN_IN_PENDING_KEY: &str = "realSitesSignInPending";
 
 /// The `siteModes` to fall back to when a pending sign-in's record cannot
@@ -733,22 +735,10 @@ pub fn restore_interrupted_sign_in(profile_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// The profile's site modes during `ah browser real-sites sign-in` only:
-/// the site is `agent`, so the sign-in form the person submits in the
-/// handed-off page may post. The sign-in script itself only loads the
-/// sign-in page (a GET) and waits; [`prepare_profile`] restores the
-/// configured mode right after, and [`restore_interrupted_sign_in`] does
-/// when the sign-in did not live to do it.
-pub fn sign_in_site_modes(plan: &SitePlan) -> Value {
-    site_modes_with(
-        plan,
-        FlowMode::Agent,
-        "ah browser real-sites sign-in (the person signs in)",
-    )
-}
-
 /// Write `modes` as the profile's `siteModes`, with `pending` as its
-/// [`SIGN_IN_PENDING_KEY`] record (or none), in one file write.
+/// [`SIGN_IN_PENDING_KEY`] record (or none), in one file write. Outside the
+/// tests (which write the records an earlier version left) `pending` is
+/// always `None`, so the write drops any such record.
 fn write_profile_modes(
     base_dir: &Path,
     plan: &SitePlan,
@@ -1207,99 +1197,6 @@ impl ChildRunner {
         report
     }
 
-    /// `ah browser run-script` of a sign-in: the child's diagnostics go to
-    /// the operator's terminal (they say where the handoff waits), its
-    /// envelope is read for `signed_in` only.
-    ///
-    /// `on_handoff` runs once, as soon as the sign-in script is waiting on
-    /// the person (its instance holds an idle-pause marker, which
-    /// `ah.requestHumanAttention` takes for as long as it waits). By then
-    /// the instance has bound the widened mode, so the caller can put the
-    /// configured mode back on disk: the person's form still posts through
-    /// that page, while any other `ah browser` command on the profile reads
-    /// the configured mode and is refused by the instance (its site modes
-    /// changed after it started) or runs read-only.
-    fn run_sign_in(
-        &self,
-        profile: &str,
-        script: &str,
-        limit_secs: u64,
-        mut on_handoff: impl FnMut(),
-    ) -> Result<bool> {
-        let artifacts = tempfile::tempdir().context("a scratch directory for the sign-in")?;
-        let mut child = self
-            .base_command()
-            .args([
-                "browser",
-                "run-script",
-                "--profile",
-                profile,
-                "--new",
-                "--json",
-            ])
-            .arg("--timeout")
-            .arg(limit_secs.to_string())
-            .arg("--output-dir")
-            .arg(artifacts.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("starting ah browser run-script")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(script.as_bytes())?;
-        }
-        let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let limit = Duration::from_secs(limit_secs) + CHILD_GRACE;
-        let deadline = Instant::now() + limit;
-        let mut handed_off = false;
-        loop {
-            if child.wait_timeout(SIGN_IN_POLL)?.is_some() {
-                break;
-            }
-            if !handed_off && self.handoff_waiting(profile) {
-                handed_off = true;
-                on_handoff();
-            }
-            if Instant::now() >= deadline {
-                // Our own child, by handle.
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("the sign-in did not finish in time");
-            }
-        }
-        let envelope: Value = serde_json::from_slice(&reader.join().unwrap_or_default())
-            .context("the sign-in run printed no envelope")?;
-        if let Some(code) = token(&envelope["error"]["code"]) {
-            // The operator's own terminal: the message may name the site.
-            bail!(
-                "the sign-in run failed: {code}: {}",
-                envelope["error"]["message"].as_str().unwrap_or_default()
-            );
-        }
-        Ok(envelope["result"]["payload"]["signed_in"] == true)
-    }
-
-    /// Whether an instance of `profile` has a command waiting on a person.
-    fn handoff_waiting(&self, profile: &str) -> bool {
-        let Ok(registry) =
-            ah_automation_sessions::Registry::open(ah_automation_sessions::EntityKind::Browser)
-        else {
-            return false;
-        };
-        registry.list().is_ok_and(|entities| {
-            entities
-                .iter()
-                .filter(|e| e.profile == profile)
-                .any(|e| registry.idle_paused(&e.id).unwrap_or(false))
-        })
-    }
-
     /// Stop the instances of the suite's own profile that the attempt left.
     fn kill_profile_instances(&self, profile: &str) {
         let Ok(registry) =
@@ -1471,9 +1368,6 @@ pub struct SignInArgs {
     pub json: bool,
 }
 
-/// How often a sign-in looks whether its handoff is waiting on the person.
-const SIGN_IN_POLL: Duration = Duration::from_millis(200);
-
 /// Time of a sign-in run kept for loading the page and reading the result.
 const SIGN_IN_MARGIN_SECS: u64 = 30;
 
@@ -1499,9 +1393,30 @@ ah.reportHandoffOutcome(signedIn, signedIn ? 'signed in' : 'still on the sign-in
 return { signed_in: signedIn };
 "#;
 
+/// What a sign-in runs, once its suite, site and profile are checked
+/// ([`SignInArgs::prepare`]).
+struct SignInRun {
+    profile: String,
+    /// The site whose `read-only` mode the Electron host lifts to `agent`
+    /// while the handoff waits on the person ([`sign_in_widened_site`]).
+    site: String,
+    script: String,
+    timeout: Duration,
+}
+
+/// The site a sign-in widens, in memory and while its handoff waits only:
+/// the site's own `siteModes` entry ([`profile_site_modes`]), which must be
+/// `read-only` there (the Electron host refuses any other).
+fn sign_in_widened_site(plan: &SitePlan) -> &str {
+    &plan.site
+}
+
 impl SignInArgs {
-    /// Run the sign-in; `Ok(true)` when the page left the sign-in page.
-    fn run_blocking(self) -> Result<bool> {
+    /// Check the suite, the site and the timeout, put right a profile an
+    /// interrupted sign-in of an earlier version left widened, and write
+    /// the site's configured modes: the only modes the profile ever has on
+    /// disk.
+    fn prepare(&self) -> Result<SignInRun> {
         refuse_environment()?;
         let (suite_file, suite) = load_suite()?;
         let plan = suite.sites.iter().find(|s| s.id == self.site).ok_or_else(|| {
@@ -1523,8 +1438,8 @@ impl SignInArgs {
         }
         let base_dir = agent_browser_profiles::resolve_base_dir()?;
         let profile_dir = base_dir.join(plan.profile_name());
-        // A sign-in that was interrupted earlier is put right first; one
-        // still running keeps the profile.
+        // A record an earlier version's sign-in left (commit 1737e24c94) is
+        // put right first; one whose process still runs keeps the profile.
         restore_interrupted_sign_in(&profile_dir)?;
         let metadata_path = profile_dir.join(METADATA_FILE_NAME);
         if metadata_path.is_file()
@@ -1534,25 +1449,7 @@ impl SignInArgs {
         {
             bail!("a sign-in of site {} is already running", plan.id);
         }
-        // The record that lets anything restore the configured mode if this
-        // process dies is written with the widened mode, in the same write.
-        let me = std::process::id();
-        let me_started = ah_automation_sessions::read_process_info(me)
-            .ok()
-            .flatten()
-            .map(|info| info.start_time)
-            .ok_or_else(|| anyhow!("cannot identify this process for the sign-in record"))?;
-        let pending = json!({
-            "pid": me,
-            "pidStartTime": me_started,
-            "startedAt": Utc::now().to_rfc3339(),
-            "restoreSiteModes": profile_site_modes(plan),
-        });
-        let profile =
-            write_profile_modes(&base_dir, plan, sign_in_site_modes(plan), Some(pending))?;
-        let runner = ChildRunner {
-            ah_exe: std::env::current_exe().context("locating the ah binary")?,
-        };
+        let profile = prepare_profile(&base_dir, plan)?;
         // The request expires before the run's own limit, so an unanswered
         // sign-in ends as a handoff timeout rather than a killed run.
         let cfg = json!({
@@ -1564,19 +1461,35 @@ impl SignInArgs {
             "const CFG = Object.freeze({});\n{SIGN_IN_SCRIPT}",
             serde_json::to_string(&cfg)?
         );
-        // The configured mode goes back on disk as soon as the page waits on
-        // the person (the open page keeps the widened mode it was opened
-        // with); a failure to write it is kept and reported below.
-        let mut early_restore = Ok(());
-        let outcome = runner.run_sign_in(&profile, &script, self.timeout, || {
-            early_restore = prepare_profile(&base_dir, plan).map(drop);
-        });
-        runner.kill_profile_instances(&profile);
-        // Whatever happened, the site's configured mode is back before
-        // anything else drives the profile.
-        prepare_profile(&base_dir, plan)?;
-        early_restore?;
-        outcome
+        Ok(SignInRun {
+            profile,
+            site: sign_in_widened_site(plan).to_string(),
+            script,
+            timeout: Duration::from_secs(self.timeout),
+        })
+    }
+
+    /// Run the sign-in; `Ok(true)` when the page left the sign-in page.
+    ///
+    /// The person's form may post only through the widening the run gives
+    /// the Electron host it starts itself, in memory, while the handoff
+    /// waits ([`crate::browser::run_person_sign_in`]). The profile's
+    /// `metadata.json` keeps the configured modes throughout, so any other
+    /// `ah browser` command on the profile, during the sign-in or after it,
+    /// is held to them, and a sign-in that is killed leaves nothing to put
+    /// back.
+    async fn run(self) -> Result<bool> {
+        let run = tokio::task::spawn_blocking(move || self.prepare())
+            .await
+            .context("the sign-in stopped")??;
+        let execution =
+            crate::browser::run_person_sign_in(&run.profile, &run.site, &run.script, run.timeout)
+                .await?;
+        if let Some(error) = execution.error {
+            // The operator's own terminal: the message may name the site.
+            bail!("the sign-in run failed: {}: {}", error.code, error.message);
+        }
+        Ok(execution.result.as_ref().is_some_and(|result| result["signed_in"] == true))
     }
 }
 
@@ -1599,9 +1512,7 @@ impl RealSitesArgs {
             Some(RealSitesCommand::SignIn(args)) => {
                 let site = args.site.clone();
                 let json = json || args.json;
-                let signed_in = tokio::task::spawn_blocking(move || args.run_blocking())
-                    .await
-                    .context("the sign-in stopped")??;
+                let signed_in = args.run().await?;
                 if json {
                     println!("{}", json!({ "site": site, "signed_in": signed_in }));
                 } else {
@@ -2129,13 +2040,18 @@ retries = 0
         let plan = &suite.sites[1];
         assert_eq!(plan.class, SiteClass::HostingConsole);
         assert_eq!(plan.mode, FlowMode::ReadOnly);
-        // During the sign-in only, the site's own entry lets the person's
-        // sign-in form post; everywhere else stays read-only.
-        let signing = SitePolicy::from_config(Some(&sign_in_site_modes(plan))).unwrap();
+        // The site the sign-in widens (in the Electron host's memory, while
+        // the person signs in) is the site's own entry of the profile, and
+        // that entry is read-only: the only kind the host lets a sign-in
+        // widen. Every other site stays read-only by default.
+        let modes = profile_site_modes(plan);
+        let entries = modes["sites"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{modes}");
+        assert_eq!(entries[0]["site"], sign_in_widened_site(plan));
+        assert_eq!(entries[0]["mode"], "read-only");
+        assert_eq!(modes["default"], "read-only");
         let login = Url::parse("https://auction.example.net/login").unwrap();
-        assert!(signing.permits(&login, "POST"));
-        assert!(!signing.permits(&Url::parse("https://other.example/x").unwrap(), "POST"));
-        let reading = SitePolicy::from_config(Some(&profile_site_modes(plan))).unwrap();
+        let reading = SitePolicy::from_config(Some(&modes)).unwrap();
         assert!(
             !reading.permits(&login, "POST"),
             "the suite reads the console read-only"
@@ -2191,6 +2107,18 @@ retries = 0
         child.kill().unwrap();
         child.wait().unwrap();
         (json!({ "pid": me, "pidStartTime": me_started }), dead)
+    }
+
+    /// The `siteModes` an earlier version's sign-in (commit 1737e24c94)
+    /// wrote with its [`SIGN_IN_PENDING_KEY`] record: the site `agent`.
+    /// The sign-in writes neither any more; the tests write them to show
+    /// such a profile is still put right.
+    fn sign_in_site_modes(plan: &SitePlan) -> Value {
+        site_modes_with(
+            plan,
+            FlowMode::Agent,
+            "ah browser real-sites sign-in (the person signs in)",
+        )
     }
 
     fn site_modes_of(dir: &Path) -> Value {
