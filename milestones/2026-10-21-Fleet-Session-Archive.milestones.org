@@ -6868,6 +6868,24 @@ phase's questions:
   deployments and points to it. That spec does not yet specify a lift (read
   at the platform checkout's =8ec8983a=): widening CPO.M8 to every tenant
   is an amendment made in the platform repo.
+- *Exports to OSS wait for per-tenant databases too* (operator decision,
+  2026-11-17, relayed by the fleet manager): no export path is built from
+  today's shared tables, so a commercial tenant's data moves to OSS only
+  from its own database (Tenant-Data-Moves.md).
+- *The lift amendment* is drafted in the platform repo's
+  =specs/Platform-On-Prem-Migration.md= (operator instruction, 2026-11-17),
+  as a draft awaiting approval.
+
+*Manager decisions (2026-11-17, fsa-mgr; reversible)*:
+- *Membership re-check: yes.* The member transaction
+  (=Database::begin_tenant_member_tx=) re-checks the member's active
+  membership of the organization inside the transaction, as the vault's
+  transaction (=begin_vault_tx=) does, instead of relying on the tenant
+  middleware alone.
+- *Single-user owner on PostgreSQL:* a single-user server on PostgreSQL
+  writes its configured single user as =owner_user_id=, and a migration
+  step moves existing empty-owner rows to that user. The owner rule stays
+  strict (=owner_user_id <> ''=).
 
 *** Deliverables
 - [-] Spec first (Encrypted-Chat-History-Database.md §7.1,
@@ -6893,8 +6911,11 @@ phase's questions:
   with =org_id= and =owner_user_id=, their hosted posture, the store's
   tenant and member scoping, and =open_store_for_tenant= on a single-user
   server; the content routes still =501= on a multi-tenant server.
-  Implemented 2026-11-17, not yet reviewed (Implementation Details, "Code
-  phase").
+  Implemented and reviewed 2026-11-17, landed on =agents= in
+  =26bf19f5a6c6= (Implementation Details, "Code phase").
+- [ ] The manager decisions of 2026-11-17: the member transaction re-checks
+  membership, and a single-user server on PostgreSQL writes its configured
+  user as the owner, with existing empty-owner rows migrated to it.
 - [ ] Code, after SDS3: the PostgreSQL =conversations= relation with
   full-text search, replacing =chat_sessions= and =chat_blind_index= there;
   =/api/v1/chat-history/*= and =/api/v1/history/*= served on a multi-tenant
