@@ -129,9 +129,13 @@ always the environment — fix the environment, not the test.
 
 Key environment flags:
 
-- `AH_DEV_MODE=1` — set by CI for the Rust test job; isolates daemon sockets
-  and mount points per checkout so concurrent runs don't cross-fire. Mirror
-  it locally when reproducing CI test behavior.
+- `AH_DEV_MODE=1` — selects this checkout's test snapshots daemon and isolates
+  daemon sockets, mount points and state per checkout so concurrent runs don't
+  cross-fire. Every test entry point sets it itself (`scripts/run-test-suite.sh`,
+  the nextest resource-guard setup script, `dev-bin/cargo` for `cargo test`, the
+  test-daemon and harness scripts); the dev shell deliberately does not, so an
+  `ah` you run there outside a test reaches the production daemon
+  (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
 - `CI=1` — activates the `ci-skip-tracker` skip path. Leave it **unset**
   locally so that environment-gated tests actually attempt to run (and you
   discover what's missing) rather than silently recording a skip.
@@ -259,7 +263,7 @@ hours chasing phantom bugs.
 
 CI shards the suite (3 Linux shards, 1 macOS) and gates on a single
 `Rust tests` job. To reproduce a CI shard exactly:
-`AH_DEV_MODE=1 just test-rust-shard 1 3`.
+`just test-rust-shard 1 3` (the runner selects `AH_DEV_MODE=1` itself).
 
 Some Rust tests are environment-gated through `ci-skip-tracker`
 (`skip_in_ci!`/`skip_in_ci_async!`). Locally (with `CI` unset) they attempt
