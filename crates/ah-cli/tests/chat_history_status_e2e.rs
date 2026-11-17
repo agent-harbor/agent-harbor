@@ -969,7 +969,9 @@ fn e2e_status_lists_archive_accounts_and_no_email_key_kinds() {
     device.exec(
         "UPDATE chat_sync_conversations SET body_state = 'unreadable', attempts = 5 \
          WHERE account_key = 'archived:1'; \
-         INSERT INTO chat_sync_listings VALUES ('claude', 'archived:1', 'conv-old2', 'old', \
+         INSERT INTO chat_sync_listings (provider, account_key, provider_conversation_id, \
+         profile_name, account_context, context_rank, last_listed_at) \
+         VALUES ('claude', 'archived:1', 'conv-old2', 'old', \
          'default', 0, '2026-10-01T09:00:00.000Z');",
     );
     // Two accounts (two ids) with one label.
