@@ -890,9 +890,11 @@ written (they name `destination.rs`, `relay.rs`, `escape.rs` and the registry in
    the local launch path: `llm-api-proxy` links the registry and the launch
    passes the union of its connectors' `shield_patterns` to it, as described in
    [Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy).
-   Still open: a task the REST server materializes
-   (`ah-rest-server/src/extras_consume.rs`) and a remote executor's in-VM
-   materialization do not yet carry the patterns to a proxy.
+   Every other launch path refuses a connector that declares patterns instead
+   of running it unshielded: a task the REST server launches (whether it runs
+   locally, on a remote REST executor or in a delegated VM) and a launch on a
+   remote executor (`--sandbox-type devcontainer` or `vm`). Carrying the
+   patterns to a proxy on those paths is not built.
 4. _The per-tenant host template_ `${options.<key>}` (M5); until then
    `--egress-host` records the exact tenant host.
 5. _Live provider verification_ needs a registered OAuth application per provider.
@@ -982,6 +984,29 @@ connector or tool produced it.
   LLM proxy's device relay, or no capture wrapper can be built on the host. A
   pattern that silently does not run is worse than none. A launch whose
   connectors declare none is unaffected.
+- **Paths that cannot shield refuse.** Only the local `ah <agent>` launch
+  hands the patterns to the proxy. Two paths do not, and refuse a connector
+  that declares any:
+  - _A task the REST server launches._ The server resolves and materializes
+    the task's Extensions itself and starts the agent through a launcher that
+    receives only the patterns of the Extensions it resolves on its own. The
+    executor resolves the task's set and every role's set, exactly as it
+    materializes them, before the session's workspace is provisioned and
+    before the launch is routed to the local host, a remote REST executor or a
+    delegated VM. A pattern-declaring connector fails the session with the
+    refusal in its own event record. Materialization refuses the same set
+    again, which covers a relaunch.
+  - _A remote executor_ (`--sandbox-type devcontainer` or `vm`, local or cloud
+    orchestrator). The Extension set reaches the executor as a pre-materialized
+    bundle, and nothing in the executor hands the patterns to an LLM proxy. The
+    launch is refused right after the enablement gate, before argument
+    validation and before the executor is booted, and the bundle builder
+    refuses such a set too.
+
+  Every refusal names the declaring connectors, the union of their patterns
+  and what routes the traffic around the proxy, in one shared wording
+  (`ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`).
+
 - **Tokens in tool arguments.** In a trusted-local session the agent's tool
   calls carry the restored values. In a `third_party_no_store` session the
   agent only ever holds tokens, and nothing can restore one at the
@@ -2056,6 +2081,8 @@ and M6; the triggers and the finance and marketing presets are later):
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
 - [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
+- [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`, `a_rest_task_without_shield_patterns_is_not_refused_at_launch`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor refuses a REST task whose connector declares patterns before its workspace is touched, failing the session with the refusal in its event record; the server's resolution and its consumption refuse such a connector as task set and as role set, and allow and materialize one declaring none; an Extension of the set that does not load does not hide the connector from the check
+- [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_with_a_shield_pattern_connector_is_refused`: the `ah` binary refuses a pattern-declaring connector on `--sandbox-type vm` and `devcontainer` before argument validation, and lets one declaring none past the check
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `a_tokenized_argument_is_refused_in_a_third_party_no_store_session`: in a `third_party_no_store` session a read-only or write-gated call carrying a token reaches neither the connector nor the proposal store; in a trusted-local session it is forwarded or held
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: drives the production stdio proxy (`run_proxy`, which decides on `evaluate_connector_tool`) in front of a recording stdio connector. Read-only tools reach the connector and its answers (an error included) reach the agent unchanged; forbidden tools (Stripe payouts, transfers, account deletion, a treasury connector's catch-all) and unclassified names are refused and never reach it; a write-gated tool is held, not forwarded
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_gateway_tools_list_hides_forbidden_and_unclassified_tools` (with `every_page_of_a_paginated_tools_list_is_filtered`, `only_answers_to_the_agents_tools_list_requests_are_rewritten` and `an_unparseable_tools_list_answer_fails_closed`): `tools/list` through the production proxy lists exactly the read-only and write-gated tools, each byte for byte the connector's, on every page; other connector output is relayed byte-identical; an answer that cannot be filtered becomes an error; a hidden tool is still refused when called

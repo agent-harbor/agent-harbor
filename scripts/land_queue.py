@@ -32,7 +32,7 @@ in flight, and the arrival order of candidates.
 
 Usage::
 
-    land_queue.py register --branch B --session HOST:WINDOW [--store DIR]
+    land_queue.py register --branch B --session HOST:WINDOW@MANAGER [--store DIR]
     land_queue.py close --branch B [--store DIR]
     land_queue.py status [--branch B] [--store DIR]
     land_queue.py run --checkout DIR --store DIR [--once] [options]
@@ -48,6 +48,7 @@ import argparse
 import base64
 import dataclasses
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -462,6 +463,57 @@ def _died_on_this_host(holder: str | None) -> bool:
         return False  # no /proc (macOS): a live pid counts as the holder
 
 
+def notice_operation_id(kind: str, snapshot: str, message: str) -> str:
+    """A notice's stable delivery id (§5.1): the same notice always has the same id.
+
+    The hub treats a repeated id with the same text as a retry, and answers
+    409 to one with different text, so the id is bound to the text itself.
+    Short prefixes keep it within the hub's 128 characters for any hash
+    length: ``landing.<kind>.<snapshot[:16]>.<sha256(text)[:24]>``.
+    """
+
+    digest = hashlib.sha256(message.encode("utf-8")).hexdigest()[:24]
+    return f"landing.{kind}.{snapshot[:16]}.{digest}"
+
+
+def _certainly_undelivered(said: str) -> bool:
+    """Whether a failed ``ah session prompt`` certainly delivered nothing (§5.1).
+
+    True for no transport (the server's ``structured_prompt_unavailable``
+    stop reason with the delivery ``rejected``), an unknown session
+    (``HTTP 404``) and a refused connection. Anything else (a conflict, an
+    uncertain delivery, a timeout) may hide a delivery.
+    """
+
+    if ": structured_prompt_unavailable" in said and "delivery state rejected" in said:
+        return True
+    return "(HTTP 404)" in said or "Connection refused" in said
+
+
+def _same_host(qualifier: str, host: str) -> bool:
+    """Whether a handle's qualifier names ``host``: case and any domain are ignored."""
+
+    def short(name: str) -> str:
+        return name.strip().lower().split(".", 1)[0]
+
+    return bool(qualifier.strip()) and short(qualifier) == short(host)
+
+
+def _default_daemon_socket() -> Path | None:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(runtime) / "agentharbor" / "daemon.sock" if runtime else None
+
+
+def _same_bounce(path: Path, bounce: "Bounce") -> bool:
+    """Whether ``path`` already records ``bounce``: the same reason against the same tip (§5.2)."""
+
+    try:
+        recorded = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    return recorded.get("reason") == bounce.reason and recorded.get("tried_against") == bounce.tried_against
+
+
 def find_store(start: Path) -> Path | None:
     """The workspace record store above ``start``: ``.repro/records``, else ``.repro/manifests``."""
 
@@ -661,8 +713,24 @@ class Config:
     state_dir: Path | None = None
     log_dir: Path | None = None
     metrics_path: Path | None = None
-    #: argv template for a bounce message: {host} {window} {session} {message}.
+    #: The ``ah`` command that sends bounce and landing notices (§5.1):
+    #: ``ah session prompt [--server <hub>] <handle>``. None sends none.
+    ah: list[str] | None = None
+    #: The ``ah`` server-catalog name of the fleet hub, for sessions on other hosts.
+    hub: str | None = None
+    #: This host's name, as session handles qualify it: a session whose
+    #: handle names it is told through the host's own daemon (§5.1).
+    #: Compared without case and without a domain (``_same_host``).
+    host: str = field(default_factory=socket.gethostname)
+    #: The host's daemon control socket. Only while it exists does the queue
+    #: ask ``ah daemon status`` for the daemon's REST address; it never lets
+    #: ``ah`` start a daemon inside the service (§5.1).
+    daemon_socket: Path | None = field(default_factory=lambda: _default_daemon_socket())
+    #: argv template for the tmux fallback of a session on this host only:
+    #: {host} {window} {session} {message}. Never used for another host.
     notify: list[str] | None = None
+    #: How long one ``ah`` (or fallback) invocation may take before it counts as failed.
+    notify_timeout: float = 60
     #: Records a lock for the checkout's HEAD (§3.4); None skips the per-merge
     #: records below a batch tip (the tip's record comes from the push).
     lock_command: list[str] | None = field(default_factory=lambda: ["repro", "workspace", "lock"])
@@ -1293,28 +1361,41 @@ class Queue:
         """
 
         now_iso = _iso(self.c.clock())
+        fresh: list[Merged] = []
 
         def apply() -> list[Path]:
+            # Inside the store's compare-and-swap, re-run on every retry: a
+            # landing whose registration already names this snapshot and
+            # merge was recorded by another instance (a failover) or by the
+            # run before a restart, and is not counted or announced again (§5.2).
+            fresh.clear()
             paths = []
             for m in merged:
                 reg = self.store.registration(m.candidate.branch)
                 if reg is None:
+                    fresh.append(m)
+                    continue
+                if (reg.last_landed_snapshot, reg.last_landed_merge) == (m.candidate.sha, m.merge):
                     continue
                 reg.last_landed_snapshot, reg.last_landed_merge, reg.last_landed_at = m.candidate.sha, m.merge, now_iso
                 path = self.store.root / "branches" / _branch_file(reg.branch)
                 path.write_text(reg.to_toml(), encoding="utf-8")
                 paths.append(path)
+                fresh.append(m)
             return paths
 
         names = ", ".join(m.candidate.short() for m in merged)
         self.store.write(apply, f"landing: {self.c.repo} landed {names} as {tip[:12]}")
         for m in merged:
             self.state["handled"][m.candidate.branch] = m.candidate.sha
-        self.metrics["landing_landed_total"] += len(merged)
+        if len(fresh) < len(merged):
+            self.log(f"{tip[:12]} was already recorded for " + ", ".join(m.candidate.short() for m in merged if m not in fresh) + "; not counted or announced again")
+        self.metrics["landing_landed_total"] += len(fresh)
         self.last_landed_at = self.c.clock()
         self._lock_merges([m.merge for m in merged if m.merge != tip], tip)
-        for m in merged:
-            self._send(m.candidate.session, landing_message(m, tip, gate), f"landing of {m.candidate.short()}")
+        for m in fresh:
+            self._send(m.candidate.session, landing_message(m, tip, gate), f"landing of {m.candidate.short()}",
+                       "landed", m.candidate.sha)
 
     def workspace_root(self) -> Path:
         """The reprobuild workspace that holds the queue's checkout and record store.
@@ -1376,40 +1457,137 @@ class Queue:
         if not bounces:
             return
 
+        fresh: list[Bounce] = []
+
         def apply() -> list[Path]:
+            # Inside the store's compare-and-swap, re-run on every retry: a
+            # bounce another instance already published (same snapshot,
+            # reason and tip) is not written, counted or sent again (§5.2).
+            fresh.clear()
             paths = []
             for b in bounces:
                 path = self.store.bounce_path(b.branch, b.snapshot)
+                if _same_bounce(path, b):
+                    continue
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(b.to_toml(), encoding="utf-8")
                 paths.append(path)
+                fresh.append(b)
             return paths
 
         self.store.write(apply, f"landing: {self.c.repo} bounced " + ", ".join(f"{b.branch}@{b.snapshot[:12]} ({b.reason})" for b in bounces))
         for b in bounces:
             self.state["handled"][b.branch] = b.snapshot
+        for b in fresh:
             key = f'landing_bounces_total{{reason="{b.reason}"}}'
             self.metrics[key] = self.metrics.get(key, 0) + 1
             self.log(f"bounced {b.branch}@{b.snapshot[:12]}: {b.reason}")
-            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}")
+            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}", "bounced", b.snapshot)
+        for b in bounces:
+            if b not in fresh:
+                self.log(f"{b.branch}@{b.snapshot[:12]} was already bounced ({b.reason}); not sent again")
         self._save_state()
 
-    def _send(self, session: str, message: str, what: str) -> None:
-        """Sends ``message`` to a registration's bounce address, through ``notify`` (§5)."""
+    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str) -> None:
+        """Sends ``message`` to the session a registration names, by its handle (§5.1).
 
-        if not self.c.notify or not session:
+        The registration's ``session`` starts with the session's handle,
+        ``<host>:<window>@<manager>``. A session on another host is reached
+        through the fleet hub (``ah session prompt --server <hub>``), one on
+        this host through the host's running daemon, falling back to its tmux
+        window only when no daemon can take it. Nothing goes over SSH. The
+        delivery id is :func:`notice_operation_id`, so the same notice sent
+        twice is one delivery at the hub. A failure of any kind is counted
+        and logged and never raised: the outcome the notice reports stands.
+        """
+
+        if not session or (self.c.ah is None and self.c.notify is None):
             return
         address = session.split()[0]
-        host, _, window = address.partition(":")
-        argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
+        failures: list[str] = []
         try:
-            sent = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
-            ok = sent.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
+            ok = self._deliver(address, message, notice_operation_id(kind, snapshot, message), failures)
+        except Exception as error:  # noqa: BLE001 - a notice never stops the queue (§5)
+            failures.append(f"{type(error).__name__}: {error}")
             ok = False
         if not ok:
             self.metrics["landing_notify_failures_total"] += 1
-            self.log(f"could not notify {address} of the {what}")
+            self.log(f"could not notify {address} of the {what}: " + "; ".join(failures or ["no route"]))
+
+    def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> bool:
+        host, _, window = address.partition(":")
+        local = _same_host(host, self.c.host)
+        if not local:
+            if self.c.ah is None:
+                return False
+            if not self.c.hub:
+                failures.append("no --hub is configured for a session on another host")
+                return False
+            return self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures) == "ok"
+        outcome = "unreachable"
+        if self.c.ah is not None:
+            base = self._daemon_base_url(failures)
+            if base:
+                outcome = self._prompt(["--api-base-url", base], [], address, message, operation_id, failures)
+        if outcome == "ok":
+            return True
+        # tmux only when the daemon certainly did not take it: no daemon, one
+        # that does not answer or does not know the session, or one with no
+        # transport to it. A conflict, an uncertain delivery or a timeout may
+        # hide a delivery, and typing it again would send it twice (§5.1).
+        if outcome != "unreachable" or not self.c.notify or not window:
+            return False
+        argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
+        return self._run_notifier(argv, failures)[0]
+
+    def _prompt(self, before: list[str], after: list[str], address: str, message: str, operation_id: str,
+                failures: list[str]) -> str:
+        """One ``ah session prompt``: "ok", "unreachable" (certainly not delivered) or "failed".
+
+        ``before`` holds ``ah``'s global options (``--api-base-url``),
+        ``after`` the subcommand's own (``--server`` is not global).
+        """
+
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="land-queue-notice-", suffix=".txt") as notice:
+            notice.write(message)
+            notice.flush()
+            ok, said = self._run_notifier([*self.c.ah, *before, "session", "prompt", *after, address,
+                                           "--message-file", notice.name, "--operation-id", operation_id], failures)
+        if ok:
+            return "ok"
+        return "unreachable" if _certainly_undelivered(said) else "failed"
+
+    def _daemon_base_url(self, failures: list[str]) -> str | None:
+        """The REST base URL of this host's running daemon, or None when none is running."""
+
+        if self.c.daemon_socket is None or not self.c.daemon_socket.exists():
+            failures.append("no daemon is running on this host")
+            return None
+        ok, said = self._run_notifier([*self.c.ah, "daemon", "status"], failures)
+        rest = re.search(r"^rest=(\S+)$", said, re.M) if ok else None
+        if not rest:
+            failures.append("ah daemon status names no REST address")
+            return None
+        return f"http://{rest.group(1)}"
+
+    def _run_notifier(self, argv: list[str], failures: list[str]) -> tuple[bool, str]:
+        """Runs one notice command: whether it exited 0, and what it printed. Why it failed goes to ``failures``."""
+
+        name = Path(argv[0]).name
+        try:
+            sent = subprocess.run(argv, capture_output=True, text=True, timeout=self.c.notify_timeout, check=False)
+        except subprocess.TimeoutExpired:
+            failures.append(f"{name} did not answer in {self.c.notify_timeout:.0f} s")
+            return False, ""
+        except (OSError, ValueError) as error:  # ValueError: a NUL byte in an argument
+            failures.append(f"{name}: {error}")
+            return False, ""
+        said = (sent.stdout or "") + (sent.stderr or "")
+        if sent.returncode != 0:
+            lines = said.strip().splitlines()
+            failures.append(f"{name} exited {sent.returncode}" + (f": {lines[-1][:300]}" if lines else ""))
+            return False, said
+        return True, said
 
     # -- the loop ---------------------------------------------------------------
 
@@ -1713,7 +1891,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--repo", default=REPO)
         p.add_argument("--branch", required=name != "status")
         if name == "register":
-            p.add_argument("--session", required=True, help="bounce address, <host>:<window>")
+            p.add_argument("--session", required=True, help="the session's handle, <host>:<window>@<manager>, which notices are addressed to (§5.1)")
     run = sub.add_parser("run")
     run.add_argument("--checkout", type=Path, required=True)
     run.add_argument("--store", type=Path)
@@ -1728,8 +1906,14 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--poll-seconds", type=float, default=30)
     run.add_argument("--state-dir", type=Path)
     run.add_argument("--metrics", type=Path)
+    run.add_argument("--ah", default="ah",
+                     help="the ah command that sends notices by handle (§5.1; '' sends none)")
+    run.add_argument("--hub", default=os.environ.get("AH_LANDING_HUB") or None,
+                     help="the ah server-catalog name of the fleet hub, for sessions on other hosts")
+    run.add_argument("--host", default=socket.gethostname(),
+                     help="this host's name as session handles qualify it (default: the hostname)")
     run.add_argument("--notify", default="fleet-campaign send {host} {window} {message}",
-                     help="argv template for bounce messages ('' disables)")
+                     help="argv template of the tmux fallback for a session on this host ('' disables)")
     run.add_argument("--no-lock-records", action="store_true")
     run.add_argument("--no-lease", action="store_true")
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
@@ -1776,6 +1960,9 @@ def main(argv: list[str] | None = None) -> int:
                 poll_seconds=args.poll_seconds,
                 state_dir=args.state_dir,
                 metrics_path=args.metrics,
+                ah=args.ah.split() if args.ah else None,
+                hub=args.hub,
+                host=args.host,
                 notify=args.notify.split() if args.notify else None,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,
