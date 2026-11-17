@@ -121,6 +121,25 @@
      read team sharing, so such a machine still lists as
      =owned-by-another-principal= to a teammate who may be placed on it.
 
+* Progress (2026-11-17)
+
+  The reported defect is fixed: directions 1 to 3 are done. =executor_use_entitlement= names the caller
+  with =owner_principal=, and an executor found in both the registry and
+  the gateway leases is judged against its gateway owner
+  (=list_executors_legacy=). Executor-Enrollment.md § 2.4.5 says how a
+  single-user deployment names a request with no user id and that the
+  listing's verdict does not depend on where the executor was found.
+  Tests: =test_the_single_user_owner_may_use_the_machines_it_self_enrolled=
+  (=handlers::executors=) and
+  =test_single_user_owner_may_use_its_self_enrolled_executor_in_the_fleet_listing=
+  (=crates/ah-rest-server/tests/executor_self_enroll.rs=), which lists a
+  machine of the owner's and one bound to another principal, first from the
+  gateway leases only and then also in the host registry. Both fail without
+  the fix, the second at each of its two stages. Direction 4 is
+  tracked by the 2026-11-05 teardown issue. Direction 5 (team sharing in
+  the verdict) is not done and keeps this issue open. The hub picks the
+  fix up on its next pin.
+
 * Evidence
 
   - =GET /api/v1/executors= on =http://macbook-2012.home.arpa:39030= at
