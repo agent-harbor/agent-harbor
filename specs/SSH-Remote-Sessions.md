@@ -1,7 +1,7 @@
 ---
 title: SSH Remote Sessions
 status: Draft
-last_updated: 2026-06-27
+last_updated: 2026-11-17
 ---
 
 <!-- cspell:ignore agentharborfs interpose conpty StreamLocal openpty SCM dyld pwrite pread lseek thrussh ahr cmdtrace -->
@@ -10,11 +10,14 @@ last_updated: 2026-06-27
 
 ## Authoritative Requirements
 
-Namespace `SRS`. Both requirements are operator decisions of 2026-11-11 about
-the Layer 3 real-agent matrix (§10, `crates/ah-cli/tests/remote_agent_matrix.rs`).
+Namespace `SRS`. SRS-AREQ1 and SRS-AREQ2 are operator decisions of 2026-11-11
+about the Layer 3 real-agent matrix (§10, `crates/ah-cli/tests/remote_agent_matrix.rs`).
 They settle the two "needs a decision" points of
 `issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org`
 (sections "Decision needed" and "The mock native-TUI cell", 2026-11-08).
+SRS-AREQ3 (where the Linux runs happen) and SRS-AREQ4 (the macOS trust path
+for goose and codex) are operator decisions of 2026-11-17 about the same
+matrix.
 
 ### SRS-AREQ1: The real-agent cells of the remote agent matrix go through the MITM capture path `[status:approved]`
 
@@ -29,7 +32,7 @@ those hooks. The Node connect shim honours the same variable, so a Node agent
 either; UDP and native addons are outside it. A non-Node subprocess of a Node
 agent carries the native shim, which propagates from the capture wrapper to
 every descendant. The Node shim's tests pass on macOS (m3, 2026-11-14); Linux
-not run. The in-test socket poller is in place: every real-agent cell and
+not run yet (it runs on the host SRS-AREQ3 names). The in-test socket poller is in place: every real-agent cell and
 every native-TUI cell runs its `ah agent record` chain under
 `crates/ah-cli/tests/common/socket_watcher.rs`, which samples, every 200 ms,
 the internet sockets of that process and its descendants, and of the cell's
@@ -43,10 +46,11 @@ sample that could not be taken. It polls, so a connection
 opened and closed between two samples is not seen, nor is the destination of
 an unconnected UDP `sendto(2)`: the fail-closed redirect is the primary guard
 and the poller a backstop. Its Linux path is covered by unit tests on fixture
-text only (not run on Linux yet). Not yet done: the refusal for processes
-outside both shims (the static grok, and images that drop the preload, such
-as SIP-protected macOS binaries), the macOS trust path for platform-verifier
-agents, and the per-agent runs that would extend
+text only (not run on Linux yet; SRS-AREQ3 names the host). Not yet done: the
+refusal for processes outside both shims (the static grok, and images that
+drop the preload, such as SIP-protected macOS binaries), the macOS trust path
+for platform-verifier agents (SRS-AREQ4 decides its route), and the per-agent
+runs that would extend
 `real_agent_launch_is_hermetic`. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its
@@ -78,7 +82,8 @@ names the issue.
 
 ### SRS-AREQ2: The mock native-TUI cell makes a scripted model turn `[status:approved]`
 
-◐ Implemented; passes on macOS (2026-11-14, m3), Linux not run yet. The mock
+◐ Implemented; passes on macOS (2026-11-14, m3), Linux not run yet (it runs
+on the host SRS-AREQ3 names). The mock
 is `mock-native-agent` (`crates/mock-agent/src/bin/mock-native-agent.rs`),
 launched as the codex binary inside the production capture wrapper against the
 scripted `llm-api-proxy test-server` backend; the companion negative cell
@@ -112,6 +117,85 @@ capture log holds the scripted request and its tool call; and the shim log
 shows the marker command allowed by the allowlist. The companion
 `remote_agent_matrix_native_tui_routing_is_decisive` still fails the
 positive assertions when the shim is disabled.
+
+### SRS-AREQ3: The open Linux runs of this matrix run on `nixos-ci-bare-001`, under its shared heavy-build lock `[status:approved]`
+
+☐ Not yet run. Operator decision of 2026-11-17. The Linux runs SRS-AREQ1 and
+SRS-AREQ2 still lack (the Node connect shim's tests, the socket poller's Linux
+path, the mock native-TUI cell and the real-agent cells), and the Linux
+sandbox checks of the same campaign that have not run yet, all run on `nixos-ci-bare-001`, a
+shared heavy-build host with about 31 GiB of RAM. On that host:
+
+- every cargo build or test runs under the host's shared lock, `flock
+~/.promote-heavy.lock <command>`, in the account the host gives the agent;
+- parallelism is capped at 4: `-j 4` for the build, and `--test-threads 4`
+  for libtest or `-j 4` for nextest;
+- the runs use a lean Nix shell and plain cargo, in the agent's own workspace
+  directory on the host, not a checkout another session uses;
+- a run kills only the PIDs it started, never other processes by name.
+
+The host is reached over its LAN lease address, from a session that has LAN
+access. The lease can move, so the address is not recorded in the specs or
+the tests. When the host stops answering at the address in hand, the agent
+asks the operator for the current one; it does not scan the LAN for it.
+
+Rationale: the campaign's Linux checks were not run for want of a Linux
+host that a session may load with a full cargo build. The shared lock and the
+cap of 4 keep one session's build or test run from starving the other users
+of a 31 GiB host, and plain cargo in a lean shell keeps the run from building
+what the full dev shell carries. Killing by PID and not by name keeps one
+session from ending another's run. Asking instead of scanning keeps a session
+from probing a LAN it was not pointed at.
+
+Observed when it holds: each Linux result recorded for SRS-AREQ1, SRS-AREQ2
+or the sandbox checks names `nixos-ci-bare-001` and the command it ran, which
+starts with the `flock` and carries the cap of 4; no recorded run used another
+Linux host or a scan of the LAN. The test-suite resource guidance
+([AH-Test-Resource-Profile.md](AH-Test-Resource-Profile.md)) refers here for
+this host.
+
+### SRS-AREQ4: On macOS, goose and codex reach the capture through an explicit proxy and a CA file before any SecTrust hook `[status:approved]`
+
+☐ Not yet implemented. Operator decision of 2026-11-17, on the macOS trust
+path that SRS-AREQ1 leaves open for the agents that verify TLS with the
+platform verifier (goose and codex): "A SecTrust shim hook is acceptable,
+BUT ... If the matrix cells can use the proven explicit-proxy + CA-file
+route, use that and skip the hook; build the SecTrust hook only for what that
+route cannot cover, and report which it was."
+
+The goose and codex cells of the remote agent matrix on macOS first use the
+explicit-proxy route: the cell gives the agent `HTTPS_PROXY` naming the
+capture's MITM listener and `SSL_CERT_FILE` naming the per-session CA
+(`GOOSE_CA_CERT_PATH` as well, for goose), as the credential-switching probes
+already do for both agents
+([Codex.md § Credential switching](3rd-Party-Agents/Codex.md#credential-switching),
+[Goose.md § Credential switching](3rd-Party-Agents/Goose.md#credential-switching)).
+A shim hook on the platform's `SecTrust` evaluation, trusting the per-session
+CA inside the agent process, is built only for a cell or a connection that
+route cannot carry. The work that lands records, per agent, which route its
+cells use, and why the route was not enough where the hook was built.
+
+This does not relax SRS-AREQ1's "no base-URL override". An explicit proxy is
+not a base-URL override: the agent still dials its real provider host, by
+name, and asks the proxy for a tunnel to it; the capture MITMs that request
+with the per-session CA, as the transparent connect redirect would. A
+base-URL override instead points the agent at another host, so the capture
+path is skipped. The proxy variables name the capture, never the scripted
+backend, and the fail-closed connect redirect stays on for every other
+connection the agent opens.
+
+Rationale: the explicit-proxy route is proven for both agents (the
+credential-switching probes run through it) and needs no new code in the
+command-trace shim. A `SecTrust` hook would be new interposition on a
+security API, so it is built only where the proven route falls short, and
+its scope is then the part that needs it.
+
+Observed when it holds: a passing goose or codex cell on macOS shows the
+agent's model requests to its real provider host in the capture log,
+answered by the scripted backend, with no provider base-URL variable in the
+agent's environment and no login keychain item added; and the change that
+makes it pass states, per agent, whether the cells use the explicit-proxy
+route alone or a `SecTrust` hook, and for what.
 
 ## 1. Overview
 

@@ -11,12 +11,14 @@
 # fails with EACCES on the workspace's chdir.  Idempotent: a no-op if
 # the mount is already healthy at that path.
 #
-# Unsets `AH_DEV_MODE` for daemonctl calls so the socket resolves to the
-# un-suffixed path the daemon actually binds when launched via
-# `start-ah-fs-snapshots-daemon.sh` (sudo strips `AH_DEV_MODE` from the
-# daemon's env unless the sudoers drop-in lists it in `env_keep`).
+# Talks to the checkout's per-worktree test snapshots daemon, the one
+# `start-ah-fs-snapshots-daemon.sh` starts (it computes that socket before
+# escalating), so it selects it: the dev shell does not
+# (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
 
 set -euo pipefail
+
+export AH_DEV_MODE=1
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
@@ -27,7 +29,7 @@ if ! [ -x "$DAEMONCTL" ]; then
   exit 1
 fi
 
-if ! env -u AH_DEV_MODE "$DAEMONCTL" ping >/dev/null 2>&1; then
+if ! "$DAEMONCTL" ping >/dev/null 2>&1; then
   echo "ERROR: ah-fs-snapshots-daemon not running.  Start with: just start-ah-fs-snapshots-daemon" >&2
   exit 1
 fi
@@ -36,7 +38,7 @@ WANTED="$HOME/.cache/agent-harbor/fuse_mount"
 mkdir -p "$WANTED"
 
 # `fuse status` exits with code 1 when unmounted (which is fine here).
-CURRENT="$({ env -u AH_DEV_MODE "$DAEMONCTL" fuse status --json 2>/dev/null || true; } |
+CURRENT="$({ "$DAEMONCTL" fuse status --json 2>/dev/null || true; } |
   grep -oE '"mount_point": *"[^"]*"' |
   sed 's/.*"\([^"]*\)"/\1/')"
 
@@ -46,9 +48,9 @@ if [ "$CURRENT" = "$WANTED" ]; then
 fi
 
 # Unmount whatever is there now, then mount at the bench-expected path.
-env -u AH_DEV_MODE "$DAEMONCTL" fuse unmount 2>/dev/null || true
+"$DAEMONCTL" fuse unmount 2>/dev/null || true
 sleep 0.5
-env -u AH_DEV_MODE "$DAEMONCTL" fuse mount \
+"$DAEMONCTL" fuse mount \
   --mount-point "$WANTED" \
   --allow-other \
   --backstore in-memory

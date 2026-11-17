@@ -1419,3 +1419,50 @@ the real status and a resumable flag; `PtyExit` gains a versioned signal; the
 IDE plugins show `Stopped` and `Interrupted`; a hub delete deletes the origin
 daemon's copy
 ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12)).
+
+### NI-OD8: What is inbox-worthy, and where the state is kept
+
+**Decided by the operator, 2026-11-17** (through the agent-upgrades
+manager; design: `DESIGN-persisted-wait-state.md`, approved the same day, M1
+☐ for pin 25).
+
+- **Inbox-worthiness.** The operator: "a lot of the inbox items are not
+  really inbox-worthy - a session that has paused waiting on a monitor with
+  a goal active is not something that needs input."
+  - A turn that ended while work is in flight is `waiting_on_background`,
+    not an item. Work in flight means an armed Monitor or watch, background
+    shells or tasks, background sub-agents, a scheduled wakeup or loop, or
+    an active /goal.
+  - Its turn end enters the inbox only when that work is done and nothing
+    else is pending.
+  - An explicit question (a question to the operator, a permission prompt,
+    a menu) stays an item even then.
+  - /goal is read from its banner on screen under per-version verdicts, with
+    the transcript as cross-check. Until then it is unobservable.
+- **Liveness never removes an item.** The operator: "A session that's on a
+  turn end is not necessarily dead. It may well need input. If a manager
+  agent is configured to the workspace, it's going to examine the session
+  first and it may decide to steer it or ask a question for how to proceed."
+  - NI-OD5 and [§ A question outlives its agent](#a-question-outlives-its-agent)
+    stand.
+  - A dead agent is a displayed attribute, not an exclusion.
+  - The wait state says whether the item is **with the Manager** (claimed,
+    or its evaluation still planned:
+    [Manager-Agent.md § The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler))
+    or **needs the operator**.
+- **Unobservable background work** is shown, labelled "background work not
+  observable", never hidden on a guess.
+- **Sources.** Contract-grade sources decide whenever they are conclusive:
+  the LLM proxy (in flight, stop_reason, question tool calls), the recorder
+  (processes, liveness), AH's hooks and ACP. The TUI grid, the agents' state
+  files and their transcripts only fill gaps, per agent version with a
+  verdict, and never overrule a conclusive contract signal. An unrecognized
+  screen is reported as unrecognized, never guessed; each one is recorded
+  with a text-free fingerprint for the verdict process.
+- **One persisted state** (☐ M1). The wait state is kept per session in the
+  server's database and updated at ingest, in the event's transaction. The
+  session list, the session detail and the inbox read that one row.
+  - History replay is only a background backfill, with progress.
+  - Today three copies disagree: the list's recording summary, the
+    detail's per-request replay, and the inbox's in-memory fold
+    (`issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org`).

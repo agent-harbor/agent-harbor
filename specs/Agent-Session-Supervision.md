@@ -410,6 +410,9 @@ so no adapter invents its own:
    when the vault is locked; the error asks the owner to unlock it. Retaining
    a one-off key for recovery needs its own permit, separate from the checks
    that govern the launch, which an organisation can switch off. When the
+   permit is off, the launch proceeds without retention and prints a warning
+   that the session cannot recover unattended; its recovery then reports the
+   missing-credential cause below. When the
    entry is gone or cannot be read, recovery reports the
    missing-credential cause of SS-3: it does not guess a value, and it does
    not reuse another key, such as the credential of a different account. The

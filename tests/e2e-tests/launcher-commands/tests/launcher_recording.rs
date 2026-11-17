@@ -354,7 +354,7 @@ fn muse_test_log_path() -> PathBuf {
 /// an AHR recording of the session was written whose terminal stream holds
 /// the reply.
 ///
-/// A recorded launch starts the local daemon (`ah server start`, which has no
+/// A recorded launch starts the local daemon (`ah daemon serve`, which has no
 /// idle timeout). The launch therefore runs with this test's own `HOME`
 /// (where the daemon writes `daemon.log`), database, pid file and sockets, and
 /// [`PrivateDaemonStop`] stops that daemon when the test ends, pass or fail.

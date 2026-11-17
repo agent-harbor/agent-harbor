@@ -121,7 +121,7 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Open the recorded-changes management modal                                          | `show-recorded-changes`          | Ctrl+Shift+S                                                                    |
 |                                 | Scroll the session view up three lines                                              | `scroll-up-three-lines`          | Ctrl+Up                                                                         |
 |                                 | Scroll the session view down three lines                                            | `scroll-down-three-lines`        | Ctrl+Down                                                                       |
-| **Session Viewer Views**        | Leader for Agent Harbor commands in the live recorder's native view                 | `ah-leader`                      | Ctrl+6 (0x1E; also accepted as Ctrl+Shift+6 and Ctrl+^)                         |
+| **Session Viewer Views**        | Leader for Agent Harbor commands in the live recorder and the `.ahr` replay viewer  | `ah-leader`                      | Ctrl+6 (0x1E; also accepted as Ctrl+Shift+6 and Ctrl+^)                         |
 |                                 | After the leader: open the command palette                                          | `open-command-palette`           | h                                                                               |
 |                                 | After the leader: open the context breakdown popup                                  | `show-context-breakdown`         | c                                                                               |
 |                                 | After the leader: open the session cost popup                                       | `show-cost-breakdown`            | $                                                                               |
@@ -159,8 +159,16 @@ The leader, its default (`Ctrl+6`) and why, the follower rules and the palette
 are specified in
 [`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
 (LRK-AREQ1..8); the status bar's leader caption in
-[`Session-Viewer-Status-Bar.md`](Session-Viewer-Status-Bar.md). Elsewhere (the dashboard, the post-record viewer, the Agent
-Activity view) the keys in this table are bare, as before.
+[`Session-Viewer-Status-Bar.md`](Session-Viewer-Status-Bar.md).
+
+The `.ahr` replay viewer (`ah agent replay --viewer`) has the leader too
+(LRK-AREQ9): its own keys stay bare, and after the leader only `c` (the
+context breakdown), `$` (the session cost) and `v` (the Agent Harbor
+versions) act; `Esc` or any other key leaves leader mode. `ah session attach`
+reads the leader followed by `h` or `?` (its palette), `t` or `F4` (the AH
+TUI), `F10` (close) and `v` (the Agent Harbor versions). Elsewhere (the
+dashboard, the post-record viewer, the Agent Activity view) the keys in this
+table are bare, as before.
 
 ### Emacs Key Binding Conflicts
 
