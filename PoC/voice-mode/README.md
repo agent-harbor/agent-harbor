@@ -62,10 +62,12 @@ Notes on the table:
   1.46 s, n = 1). The run was then stopped under the operator's terms,
   because with the model loaded macOS grew its swap, and nothing was
   exported. The operator accepted "not measured" as the local row (decided
-  2026-11-17 by Zahary Karadjov). Proposal SP9
-  ([findings-spec-proposals.md](findings-spec-proposals.md)) keeps the
-  measurement as a requirement before a local live responder is offered;
-  it is not approved. Earlier benches left `local` out: on m4 nothing
+  2026-11-17 by Zahary Karadjov). SP9
+  ([findings-spec-proposals.md](findings-spec-proposals.md)), approved
+  2026-11-17 by Zahary Karadjov, keeps the measurement as a requirement
+  before a local live responder is offered, in
+  [Voice-Backend-System.md](../../specs/Voice-Backend-System.md), "Local
+  Backend Guarantee". Earlier benches left `local` out: on m4 nothing
   served it (VMP-M2), and the m1-mini runs pointed `--local-talker` at a
   closed port on purpose (`ws://127.0.0.1:9`, VMP-M3).
 - **gpu, the talker's figure** is the VMP-M3 talker on m1-mini
@@ -197,9 +199,10 @@ Notes on the table:
 
 Each choice names the finding above that supports it, and the sections of
 [specs/Voice-Channel.md](../../specs/Voice-Channel.md) it affects. The
-proposed spec text, SP1-SP9, is in
-[findings-spec-proposals.md](findings-spec-proposals.md). Every proposal
-there is awaiting the operator's approval; none is approved or applied.
+spec changes drawn from it, SP1-SP9, were approved 2026-11-17 by Zahary
+Karadjov and applied to the two voice specs;
+[findings-spec-proposals.md](findings-spec-proposals.md) lists each with the
+text it replaced, the finding behind it and its commit.
 
 | Choice                                                                                                                                                                                                                                                                      | Supported by                                                                                                                                          | Voice-Channel.md sections                                                                                                                   |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -226,7 +229,9 @@ What the evidence does not decide:
   no gain without facts, and no run measured them against late with facts.
 - **How a finding should reach the user while the talker is still
   speaking**: cutting the talker's reply, keeping holding replies to one
-  sentence, or something else. None was measured.
+  sentence, or something else. None was measured. The operator chose
+  holding replies of one short sentence, so the finding follows quickly
+  without cutting anything (decided 2026-11-17 by Zahary Karadjov; SP4).
 - **How to stop the talker from inventing facts.** Only the instruction was
   tested.
 - **Turn end on real speech.** Smart Turn was measured on `say` speech only.

@@ -1,7 +1,7 @@
 ---
 title: Pre-Built Department SaaS Connectors and Extension Presets
 status: Draft
-last_updated: 2026-11-16
+last_updated: 2026-11-17
 ---
 
 # Pre-Built Department SaaS Connectors and Extension Presets
@@ -288,7 +288,8 @@ behaviour is shared by every connector:
 > **Status (M4, agent-proposed, pending human approval):** ✓ the read tools of
 > the four finance connectors and their write functions; ☐ executing an
 > approved write (M7e, decision I); ☐ webhook and polling triggers (decisions
-> L, N); ☐ the `finance-suite` preset (decision K).
+> L, N). ✓ The `finance-suite` preset and the `accounting-operations`
+> practice (decision K, § Department Preset Bundles).
 
 `ah-mcp-connector` serves the Extensions `stripe-finance` (`stripe`),
 `quickbooks-accounting` (`quickbooks`), `xero-accounting` (`xero`) and
@@ -360,8 +361,9 @@ manifests are the reference for the lists. What every finance handler does:
 > of the four marketing and CRM connectors and their write functions; ☐ the
 > Salesforce connector reaching Salesforce (the per-tenant host template, §
 > Manifest Validation Rules); ☐ executing an approved write (M7e, decision
-> I); ☐ webhook and polling triggers (decisions L, N); ☐ the
-> `marketing-suite` preset (decision K); ☐ staging drafts on a provider
+> I); ☐ webhook and polling triggers (decisions L, N); ✓ the
+> `marketing-suite` preset and the `marketing-operations` practice (decision
+> K); ☐ staging drafts on a provider
 > (decision P: they are in no tier and not offered until it is decided).
 
 `ah-mcp-connector` serves the Extensions `hubspot-crm` (`hubspot`),
@@ -1899,17 +1901,31 @@ using `depends_on` from [Enabled Practices](Enabled-Practices.md)) enable an
 entire department's connector stack at once:
 
 - `--with finance-suite` → enables `stripe-finance`, `quickbooks-accounting`,
-  `mercury-brex-treasury`, and the `accounting-operations` practice.
+  `xero-accounting`, `mercury-brex-treasury`, and the `accounting-operations`
+  practice.
 - `--with marketing-suite` → enables `hubspot-crm`,
   `google-analytics-search-console`, `cms-social-publisher`, and the
   `marketing-operations` practice.
 - `--with legal-suite` → enables `docusign-pandadoc-legal`,
   `google-workspace-docs`, and `notion-knowledge`.
 
-✓ `legal-suite` is packaged (M6, agent-proposed, pending human approval):
-its `depends_on` is exactly those three connectors. `finance-suite` and
-`marketing-suite` wait on operator decision K (their practices exist as no
-Extension).
+A preset's `depends_on` is exactly its list above, in that order: the
+connectors in catalog order, then the practice. The two practices are the
+built-in practice Extensions `accounting-operations` and
+`marketing-operations` of
+[Enabled Practices](Enabled-Practices.md#the-department-operating-practices),
+each wrapping its operating-loop skill. They are the practices the workspace
+templates bundle, so packaging them also resolves those templates' practice
+setup hints. A preset never names an Extension that is not packaged, because
+§ `--with` Selection item 2 refuses one.
+
+✓ All three presets are packaged (`legal-suite` in M6; `finance-suite` and
+`marketing-suite` in M4 and M5 by operator decision K of 2026-11-15; the
+section's text is agent-proposed, pending human approval). Until credential
+brokering (M7d), a launch that enables `finance-suite` or `marketing-suite`
+is refused under operator decision C, because each includes a credentialed
+write-gated connector; `--without` cannot avoid that, since a preset whose
+member was removed is refused (§ `--with` Selection item 3).
 
 ## CLI, REST, and WebUI Surface
 
@@ -1944,10 +1960,10 @@ the built-ins) and the same expansion
 1. **Expansion.** A requested `saas-connector` or `department-preset` Extension
    brings its **transitive `depends_on` closure**: `--with finance-suite`
    selects `finance-suite`, `stripe-finance`, `quickbooks-accounting`,
-   `mercury-brex-treasury` and the `accounting-operations` practice, and
-   whatever those depend on in turn. The result is deterministic (the requested
-   references in the order given, then dependencies depth first, each manifest's
-   `depends_on` in declaration order), deduplicated by Extension name (an
+   `xero-accounting`, `mercury-brex-treasury` and the `accounting-operations`
+   practice, and whatever those depend on in turn. The result is deterministic
+   (the requested references in the order given, then dependencies depth
+   first, each manifest's `depends_on` in declaration order), deduplicated by Extension name (an
    explicitly requested reference such as `stripe-finance@1.2.0` wins over the
    bare dependency name) and cycle-safe (a name already visited is not expanded
    again). `--with` of any other Extension is not expanded: its unmet
@@ -1979,11 +1995,10 @@ the built-ins) and the same expansion
 
 The four finance connectors (M4), the four marketing and CRM connectors
 (M5) and the three legal and knowledge connectors (M6) are packaged as
-built-in Extensions, and so is the `legal-suite` preset, whose dependencies
-are exactly the three legal connectors (the `finance-suite` and
-`marketing-suite` presets wait on decision K, because their practices exist
-as no Extension). Until then `--with` works for any installed Extension of
-those categories.
+built-in Extensions, and so are the three presets of § Department Preset
+Bundles with the two practices they depend on. `--with` also works for any
+installed Extension of those categories, and an installed Extension shadows
+the built-in of the same name.
 
 ### WebUI Surface
 
@@ -2055,7 +2070,7 @@ Feedback** actions (decision Q).
 ## Implementation
 
 Delivered so far (M0 to M3, and the decision-independent parts of M4, M5
-and M6; the triggers and the finance and marketing presets are later):
+and M6, and the department presets; the triggers are later):
 
 - Manifest schema, validation and `--with` selection: [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs), [`crates/ah-extensions/src/with_selection.rs`](../crates/ah-extensions/src/with_selection.rs)
 - The exact-host rule shared by the manifest and the broker: [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs)
@@ -2071,6 +2086,7 @@ and M6; the triggers and the finance and marketing presets are later):
 - The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
 - The marketing and CRM connectors (M5): `hubspot.rs`, `salesforce.rs` (bounded SOQL), `google_analytics.rs` (CTR anomaly detection) and `cms_social.rs` (local preview) in the same directory, with the shared JSON client `JsonApi` in `support.rs`; the packages: [`ah-lib/extensions/hubspot-crm/`](../ah-lib/extensions/hubspot-crm/), [`salesforce-crm/`](../ah-lib/extensions/salesforce-crm/), [`google-analytics-search-console/`](../ah-lib/extensions/google-analytics-search-console/), [`cms-social-publisher/`](../ah-lib/extensions/cms-social-publisher/)
 - The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
+- The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
@@ -2098,11 +2114,11 @@ and M6; the triggers and the finance and marketing presets are later):
 - [`finance_connectors.rs`](../crates/ah-mcp-connector/tests/finance_connectors.rs): each finance connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode, calls each read endpoint with the bearer credential and normalises the answer; a write tool is never executed and a missing credential sends nothing
 - [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs): each write function sends exactly the approved request with the idempotency key, and refuses (sending nothing) a non-USD charge, an unbalanced entry or a draft whose lines do not sum to the approved total
 - [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs): the production gateway proxy with the packaged `stripe-finance` policy in front of the binary passes a read, refuses a payout and holds a refund as a `spend.approve` proposal on a real server
-- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `finance_connector_tests`: the four packages validate, the treasury connector has no write tier, write tools route to `spend.approve` with their amount fields, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C)
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `finance_connector_tests`: the four packages validate, the treasury connector has no write tier, write tools route to `spend.approve` with their amount fields, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C); `test_accounting_operations_practice_wraps_the_skill` and `test_with_finance_suite_expands_to_the_practice_and_four_connectors`: the practice is an opt-in `practice` whose one skill is `Accounting-Operations.md`, and `--with finance-suite` selects exactly the preset, the four connectors and the practice, whose launch decision C refuses
 - [`marketing_connectors.rs`](../crates/ah-mcp-connector/tests/marketing_connectors.rs): each marketing and CRM connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode, reaches each read endpoint with its own bearer credential and normalises the answer (pipeline summary, CTR regressions, local preview sending nothing); the Salesforce connector sends nothing; a write tool is never executed, a staging-draft tool is listed in no mode and never run (decision P), and a missing credential sends nothing
 - [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs): each write function sends exactly the approved request and returns its idempotency key, refusals send nothing, and the bounded Salesforce reads run in process
 - [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes a read, refuses a deletion and an unclassified staging draft, and holds a publication as a `publication.approve` proposal on a real server
-- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C)
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C); `test_marketing_operations_practice_wraps_the_skill` and `test_with_marketing_suite_expands_to_the_practice_and_its_connectors`: the same for `Marketing-Operations.md` and `--with marketing-suite` (three connectors and the practice)
 - [`legal_connectors.rs`](../crates/ah-mcp-connector/tests/legal_connectors.rs): each legal and knowledge connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode; Google Docs come back as Markdown with suggestions and comment threads, Notion pages as a Markdown mirror, PandaDoc documents as contract records; the clause diff and DocuSign send nothing; the decision-O tools are listed in no mode and never run; a missing credential sends nothing
 - [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
