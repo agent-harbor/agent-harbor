@@ -60,6 +60,19 @@ brain starts, so a limit already hit stops the bench before its first
 measured turn. Exit codes: 0 done, 2 another bench holds the lock, 3 the
 hosts did not become ready (or m1-mini's memory pressure turned critical),
 4 a run was rejected --attempts times, 5 the provider's usage limit.
+
+With --cloud gemini (VMP-M11, Q2, decided 2026-11-17 by Zahary Karadjov:
+the brain's answer spoken on the cloud path) the conversation's talker is
+Gemini Live (the conductor's --talker gemini, the key from
+../keys/with-gemini-key, as bench.py --preset gemini) instead of the gpu
+talker; STT stays --stt. As in bench.py's cloud preset, a cloud talker has
+no host of ours and no client count: each run declares it in its
+configuration (`config.path`, guard.cloud_spec_of) and records
+guard.cloud_talker() where the talker host's load and health would be, and
+guard's thresholds then check only those records. The bench refuses to
+start without GEMINI_API_KEY. The export records the talker (`cloud`) and
+the cases it ran (`cases`: --variants × --utts), and check_brain_results.py
+--cloud gemini --variants ... checks exactly those.
 """
 
 # cspell:ignore utts getloadavg ncpu
@@ -275,8 +288,13 @@ def limit_reason(limit):
     return f"the provider refused the brain's turn for its usage limit{resets}: {limit['message']!r}"
 
 
+def talker_of(args):
+    """The conductor's --talker: the cloud talker's spec with --cloud (guard.CLOUD_TALKERS), else --gpu-talker."""
+    return getattr(args, "cloud", None) or args.gpu_talker
+
+
 def conductor_argv(early, utt, report, brain_url, args):
-    argv = ["conductor.py", "--talker", args.gpu_talker, "--stt", args.stt, "--stt-model", args.stt_model,
+    argv = ["conductor.py", "--talker", talker_of(args), "--stt", args.stt, "--stt-model", args.stt_model,
             "--report-json", str(report), "--output-wav", str(report.with_suffix(".wav")),
             "--talker-prefill", "commit", "--vad-stop-secs", "0.2", "--max-wait", str(args.max_wait),
             "--stt-partials", str(PARTIALS), "--brain", brain_url, "--input-wav", str(wav_of(utt))]
@@ -296,6 +314,10 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
     record = {"name": name, "variant": variant, "utt": utt, "repeat": k, "load_before": before,
               "server_before": server_before, "talker_health_before": health_before, "rc": None,
               "expected": expected_answer(utt, args.workspace), "brain_agent_argv": brain_agent_argv(args)}
+    cloud = getattr(args, "cloud", None)
+    if cloud:
+        # The run declares its cloud talker, so guard judges it as one (guard.cloud_spec_of).
+        record["config"] = {"path": cloud}
     trace = []
     warm_limit = None
     try:
@@ -333,7 +355,7 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
         finally:
             stop_brain(proc)
     record["load_after"] = guard.host_load()
-    record["server_after"] = guard.server_load(args.talker_ssh)
+    record["server_after"] = guard.cloud_talker(cloud) if cloud else guard.server_load(args.talker_ssh)
     wav = report.with_suffix(".wav")
     if wav.exists():
         wav.unlink()
@@ -470,7 +492,14 @@ def bench_runs(args):
     env = dict(os.environ, CONDUCTOR_CACHE=str(bench.CACHE), HF_HOME=str(bench.CACHE / "hf"),
                HF_HUB_DISABLE_TELEMETRY="1", PYTHONUNBUFFERED="1")
     threshold = threshold_of(args)
-    bench.wait_for_talker(args.gpu_talker)
+    talker = talker_of(args)
+    if talker in guard.CLOUD_TALKERS:
+        # A cloud talker is not probed (no host or /health of ours); it needs its key.
+        if talker == "gemini" and not (os.environ.get("GEMINI_API_KEY") or "").strip():
+            raise SystemExit("--cloud gemini needs the Gemini key in the environment: run the bench under "
+                             "../keys/with-gemini-key -- (../keys/README.md)")
+    else:
+        bench.wait_for_talker(talker)
     done = accepted_runs(args.out, args.stamp)
     everyday = isinstance(threshold, guard.EverydayThreshold)
     for variant, utt, k in plan(args.repeat, cases_of(args), alternate=everyday):
@@ -479,7 +508,7 @@ def bench_runs(args):
             continue
         for attempt in range(last_attempt(args.out, name) + 1, last_attempt(args.out, name) + args.attempts + 1):
             try:
-                ready = bench.wait_until_idle(args, args.gpu_talker, threshold)
+                ready = bench.wait_until_idle(args, talker, threshold)
             except bench.HostsBusy as e:
                 print(f"BLOCKED: {e}", flush=True)
                 return 3
@@ -519,8 +548,10 @@ def reject(out, name, attempt):
 
 
 def cases_of(args):
-    variants = args.variants.split(",") if args.variants else list(VARIANTS)
-    utts = args.utts.split(",") if args.utts else list(UTTERANCES)
+    variants = getattr(args, "variants", None)
+    utts = getattr(args, "utts", None)
+    variants = variants.split(",") if variants else list(VARIANTS)
+    utts = utts.split(",") if utts else list(UTTERANCES)
     for v in variants:
         if v not in VARIANTS:
             raise SystemExit(f"unknown variant {v!r}; --list shows them")
@@ -585,7 +616,7 @@ def run_line(name, data):
             "brain_start_secs": b.get("brain_start_secs"), "expected": b["expected"],
             "brain_trace": data.get("brain_trace", []), "brain_requests": data.get("brain_requests", []),
             "utterance": (data.get("utterances") or [None])[0], "brain_agent_argv": b.get("brain_agent_argv"),
-            "measured": measure(data, data.get("brain_trace", []), b["expected"])}
+            "config": b.get("config"), "measured": measure(data, data.get("brain_trace", []), b["expected"])}
 
 
 def export(args, stem):
@@ -610,7 +641,8 @@ def export(args, stem):
                                                     for v, (e, f) in VARIANTS.items()},
             "partials_secs": PARTIALS, "repeat": args.repeat, "threshold": threshold_of(args).as_dict(),
             "host_mode": bench.host_mode_of(threshold_of(args)),
-            "load_control": control, **brain_route(args), "runs": runs, "rejected": rejected,
+            "load_control": control, "cloud": getattr(args, "cloud", None),
+            "cases": [list(c) for c in cases_of(args)], **brain_route(args), "runs": runs, "rejected": rejected,
             "summary": summary(runs)}
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
@@ -678,6 +710,12 @@ def markdown(body):
     if everyday:
         lines += [f"**{guard.EVERYDAY_LABEL}**", ""]
     lines += ["## Validity", ""]
+    if body.get("cloud"):
+        lines += [f"- Talker: the cloud talker {body['cloud']} ({guard.CLOUD_TALKERS.get(body['cloud'])}; "
+                  "brain_bench.py --cloud): no talker host or client count of ours, so each run records "
+                  "guard.cloud_talker() in their place and the talker host's load column reads –. STT: "
+                  "gpu-server-002, as with the gpu talker; its load is not recorded on this path.",
+                  f"- Cases: {', '.join(f'{v}/{u}' for v, u in body.get('cases') or [])}."]
     if everyday:
         server = [r["server_before"]["loadavg"][0] for r in body["runs"] if (r.get("server_before") or {}).get("loadavg")]
         lines += [f"- Conductor host {body['host']} (m1-mini everyday mode, guard.EverydayThreshold): every run's "
@@ -718,7 +756,8 @@ def markdown(body):
     lines += table_rows(body)
     if everyday:
         lines += ["", "## Runs", "", "In the order they ran.", "",
-                  "| run | m1-mini load before/after | memory pressure before/after | gpu-server-002 load before/after "
+                  "| run | m1-mini load before/after | memory pressure before/after | "
+                  f"{'talker host (cloud: none)' if body.get('cloud') else 'gpu-server-002'} load before/after "
                   "| first useful | first note | sent | note |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- |"]
         for r in sorted(body["runs"], key=lambda r: r["load_before"].get("at") or 0):
@@ -761,6 +800,9 @@ def main():
                     help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
                          "guard.EverydayThreshold; the variants alternate within each repeat)")
     ap.add_argument("--gpu-talker", default=bench.GPU_TALKER)
+    ap.add_argument("--cloud", choices=sorted(guard.CLOUD_TALKERS),
+                    help="talk through this cloud talker (conductor --talker gemini; the key from "
+                         "../keys/with-gemini-key) instead of --gpu-talker")
     ap.add_argument("--stt", default=bench.GPU_STT)
     ap.add_argument("--stt-model", default=bench.STT_MODEL)
     ap.add_argument("--workspace", type=Path, default=WORKSPACE, help="the brain's --cwd (read-only)")
