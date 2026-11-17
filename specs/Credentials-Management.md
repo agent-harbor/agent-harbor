@@ -2016,7 +2016,7 @@ requirements and are not mechanisms):
 #### Added requirement: an account's standing and its reason are recorded (`MAS-AREQ8`) `[status:proposed]`
 
 `MAS-AREQ8` was added on 2026-11-15 after the operator reported two accounts the provider had
-suspended for an expired payment (`simeon-paunov`, `zahary-karadjov-agent-harbor-dev`), one of them
+suspended for an expired payment (`account-A`, `account-B`), one of them
 marked disabled in the vault with no reason, the other reading as an ordinary available account in
 the fleet view ([issue](../issues/2026-11-15-account-standing-has-no-recorded-reason.org)). It
 changes none of `MAS-AREQ1`..`MAS-AREQ7`.
@@ -2087,12 +2087,9 @@ which is design and replaceable.
     in place.
   - _Baseline_ (unverified, the fleet, 2026-11-17: the proxy's Prometheus series
     `ah_llm_proxy_account_window_utilization_ratio` has no `window="rolling_5h"` series for 8 of the 26
-    Claude accounts that report any window: `nedy-miladinov-metacraft-labs-com`,
-    `zahary-agent-harbor-com`, `zahary-agent-harbor-dev`, `zahary-gmail-com`,
-    `zahary-karadjov-blocksense-network`, `zahary-karadjov-metacraft-labs-com`,
-    `zahary-schellingpointlabs-com`, `zaharyk-gmail-com`; `ah_llm_proxy_account_live_sessions` shows
-    30, 28 and 26 live sessions for the three accounts `zahary-karadjov-blocksense-network`,
-    `zahary-karadjov-metacraft-labs-com` and `zahary-schellingpointlabs-com`, above the cap of 25 the
+    Claude accounts that report any window (the account names are private fleet data and are not recorded here);
+    `ah_llm_proxy_account_live_sessions` shows 30, 28 and 26 live sessions for three of those 8 accounts,
+    above the cap of 25 the
     fleet configures: the cause is not established and is part of the `X15` evidence; the removal of
     the 5-hour limit for verified Ultra accounts is recorded by AL48
     ([Account-Limits-Dashboard.md § Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03),
