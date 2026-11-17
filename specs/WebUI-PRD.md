@@ -1630,13 +1630,15 @@ solution. We can make it a toggle in the configuration (on by default)."
 
 ##### LECHO-AREQ2 — On by default, configurable, and toggleable per viewer
 
-- **Outcome:** local echo is on for every viewer unless the configuration key
-  `terminal-local-echo` ([Configuration.md](Configuration.md#keys)) is `false`, or the viewer
-  turns it off in the panel. The per-viewer toggle is local to that browser and changes
-  nothing for other viewers or for the agent.
+- **Outcome:** local echo is on by default for every viewer. Each viewer can turn it off in
+  the terminal panel; that choice is stored in that browser only and changes nothing for other
+  viewers or for the agent. Read-only views never predict, whatever the setting.
 - **Decision record:** operator, 2026-11-06, "We can make it a toggle in the configuration (on by default)."
-- **Observed:** the default is `true`, and a toggled-off panel writes no prediction
-  (milestone M2, `config-default-on`, `viewer-toggle-off`).
+  Operator, 2026-11-17: local echo is ON BY DEFAULT for every viewer, with a per-viewer toggle
+  in the terminal panel stored in the browser. A served `terminal-local-echo` setting (an
+  admin's fleet-wide off switch) is a later step and is not part of this milestone.
+- **Observed:** with no stored choice, a live writable panel predicts; a toggled-off panel
+  writes no prediction (milestone M2, `config-default-on`, `viewer-toggle-off`).
 
 ##### LECHO-AREQ3 — Predictions appear only when the link is slow
 
@@ -1679,14 +1681,12 @@ solution. We can make it a toggle in the configuration (on by default)."
   and the GPL code cannot be copied into it.
 - **Observed:** the notice is present in `webui/shared/src/lib/terminal-local-echo.ts`.
 
-##### Open questions (for the developer)
+##### Decisions (operator, 2026-11-17)
 
-1. **How the browser learns `terminal-local-echo`.** The key lives in the agent's
-   configuration; a browser has no access to it. The panel's default is on either way. The
-   served-settings path is to be confirmed before M2.
-2. **Threshold values.** The predictor uses 30 ms on and 15 ms off (VS Code's default,
-   with its half-threshold hysteresis). Mosh's SRTT trigger is 30 ms on and 20 ms off. Confirm
-   or choose.
+1. **Default and toggle.** On by default for every viewer, with the per-viewer toggle in the
+   panel (LECHO-AREQ2). The served `terminal-local-echo` setting is deferred.
+2. **Thresholds.** Keep VS Code's values: 30 ms on, 15 ms off, with more than five samples and
+   accuracy above 0.3 before predictions turn on. Mosh's 30/20 ms is not adopted.
 
 #### Scheduled Tasks View (PLANNED)
 
