@@ -6852,6 +6852,22 @@ phase's questions:
   =depends_on=.
 - *Visibility per member:* each member sees only their own chats; coding
   sessions follow the session search's team filter.
+- *Keys: accepted.* Per-tenant history keys on the commercial platform
+  arrive with the per-tenant database; the history-key table
+  (=tenant_history_keys=) stays dropped (Encrypted-Chat-History-Database.md
+  "Keys").
+- *=pg_trgm=: yes.* The PostgreSQL content store requires the =pg_trgm=
+  extension for substring search (Encrypted-Chat-History-Database.md "The
+  PostgreSQL content store").
+- *Moves from OSS into the hosted platform wait for per-tenant databases:*
+  no import path is built into today's shared tables (Tenant-Data-Moves.md
+  Overview, Implementation Status, Open Questions).
+- *The database lift between commercial deployments* belongs to the
+  platform repo's =specs/Platform-On-Prem-Migration.md=;
+  Tenant-Data-Moves.md covers only moves between OSS and commercial
+  deployments and points to it. That spec does not yet specify a lift (read
+  at the platform checkout's =8ec8983a=): widening CPO.M8 to every tenant
+  is an amendment made in the platform repo.
 
 *** Deliverables
 - [-] Spec first (Encrypted-Chat-History-Database.md §7.1,
@@ -6863,22 +6879,27 @@ phase's questions:
   with the forced RLS floor and a Hosted-Tenant-Isolation class entry; the
   history keys are per tenant (the daemon's master key is tenant zero's).
   Drafted 2026-11-16, revised 2026-11-17 for the operator's decisions, reviewed by an
-  agent 2026-11-17 (Implementation Details); the keys amendment awaits
-  the operator's confirmation.
+  agent 2026-11-17 (Implementation Details); the keys amendment was
+  accepted by the operator 2026-11-17.
 - [-] Spec draft, for operator approval: moving a tenant's data between an
   OSS deployment and the commercial platform (hosted or on-premise), in
   both directions. Drafted 2026-11-16 as
   [[file:../specs/Tenant-Data-Moves.md][specs/Tenant-Data-Moves.md]] (Draft — awaiting operator approval); revised
-  2026-11-17 with the database lift between commercial deployments.
-- [ ] Code, SDS3-independent (now): the sync-state tables in both dialects
+  2026-11-17 with the database lift between commercial deployments, then
+  revised again for the operator's decisions of 2026-11-17: imports into
+  the commercial platform wait for per-tenant databases, and the lift moved
+  out to the platform repo's =specs/Platform-On-Prem-Migration.md=.
+- [X] Code, SDS3-independent (now): the sync-state tables in both dialects
   with =org_id= and =owner_user_id=, their hosted posture, the store's
   tenant and member scoping, and =open_store_for_tenant= on a single-user
   server; the content routes still =501= on a multi-tenant server.
+  Implemented 2026-11-17, not yet reviewed (Implementation Details, "Code
+  phase").
 - [ ] Code, after SDS3: the PostgreSQL =conversations= relation with
   full-text search, replacing =chat_sessions= and =chat_blind_index= there;
   =/api/v1/chat-history/*= and =/api/v1/history/*= served on a multi-tenant
   server, scoped to the caller's tenant, team and own chats; the =501= of
-  =open_store_for_state= removed.
+  =open_store_for_tenant= (formerly =open_store_for_state=) removed.
 - [ ] Tests: two tenants, and two members of one tenant, on PostgreSQL never
   see each other's chat history or sync state through any route of either
   tree (replacing the =501= proof in =search_is_scoped_to_the_callers_tenant=
@@ -6886,8 +6907,11 @@ phase's questions:
 
 *** Verification
 - test_name: cargo nextest run -p ah-rest-server --test chat_history_sync_state_tenant_pg
-  description: SDS3-independent. Through the real request login, two tenants and two members of one tenant each read and write only their own sync-state rows; a write naming another tenant or member is refused by the floor or the owner policy; each new relation passes the boot posture check
-  status: pending
+  description: SDS3-independent. Through the real request login, two tenants and two members of one tenant each read and write only their own sync-state rows; a write naming another tenant or member, a copied row and a row moved by an UPDATE are refused by the floor or the owner policy; each new relation has the converged catalog posture (the real hosted boot's acceptance and its drift refusals are =hosted_rls_boot='s, below)
+  status: passing 2026-11-17 on gpu-server-002, uncommitted tree on =ad46d9264b6f=; 1 of 1 passed (run with the =ah-rest-server= lib and =hosted_rls_boot= tests below, 17 of 17)
+- test_name: cargo nextest run -p ah-rest-server --test hosted_rls_boot -E 'test(/hosted_chat_history_sync_state_is_isolated_per_tenant_and_member|hosted_server_refuses_drifted_signed_request_tenant_relation|hosted_server_boots_against_forced_rls_postgres/)'
+  description: SDS3-independent. The cross-tenant and cross-member negative tests of the seven sync-state relations through the real request login, signed with the platform's context functions; the real hosted boot accepts the converged posture and refuses each relation unforced, without its owner policy, with it PERMISSIVE, scoped to PUBLIC, with a widened predicate, or with a TRUNCATE grant
+  status: passing 2026-11-17 on gpu-server-002, uncommitted tree on =ad46d9264b6f=; 3 of 3 passed
 - test_name: cargo nextest run -p ah-cli --test session_search_server
   description: After SDS3. On a multi-tenant server every chat-history and history read route answers each caller with its tenant's coding sessions (team-scoped) and its own chats only; nothing answers 501 (=search_is_scoped_to_the_callers_tenant=, whose 501 block this replaces; the entry this replaces named =ah-rest-server --test session_search_server=, which does not exist; the suite is =ah-cli='s)
   status: pending
@@ -6918,8 +6942,8 @@ blind index SDS3 removes (operator decision 2026-11-12). Amendments:
   commercial tenant's is its database's encryption key, which needs the
   database per tenant). The 2026-11-16 =tenant_history_keys= relation is
   withdrawn: sealing rows per tenant in a shared database protects nothing
-  beside plaintext =tsvector= columns. This amendment needs the operator's
-  confirmation.
+  beside plaintext =tsvector= columns. The operator accepted this
+  amendment on 2026-11-17.
 - Fleet-Session-Archive.md §4 "Tenancy and dialect": the =501= bullet names
   its FSA12 replacement; §8 records the PostgreSQL index decision.
 - Hosted-Tenant-Isolation.md: "Planned: tenant-scoped history (FSA12)" (the
@@ -6929,7 +6953,9 @@ blind index SDS3 removes (operator decision 2026-11-12). Amendments:
   Summary and Open decisions point to it.
 - Proposed-Database-Schema.md: item 13, revised.
 - Tenant-Data-Moves.md (draft): item moves between OSS and commercial; the
-  database lift between commercial deployments; per-member identity mapping
+  database lift between commercial deployments (removed again after the
+  operator's decision of 2026-11-17, which gives the lift to the platform
+  repo's =specs/Platform-On-Prem-Migration.md=); per-member identity mapping
   (a commercial → OSS move carries exactly the exporting member's chats).
 
 Not settled by SDS3: how it derives =history.sqlite='s SQLCipher key (FSA12
@@ -6939,7 +6965,8 @@ tenant databases (Hosted-Tenant-Isolation.md Open decisions), and the owner
 of a single-user server's chats on PostgreSQL, where the CHECK refuses =''=
 (Encrypted-Chat-History-Database.md, "Visibility").
 
-Code plan (not started), SDS3-independent part:
+Code plan, SDS3-independent part (implemented 2026-11-17, "Code phase"
+below; the database-per-tenant items wait):
 - fits today's shared hosted database: forward migrations in both dialects
   for the seven sync-state tables (=org_id=, =owner_user_id=; PostgreSQL
   CHECK and keys; SQLite defaulted columns); =ah-migrate= convergence (the
@@ -6952,7 +6979,106 @@ Code plan (not started), SDS3-independent part:
   with the request's tenant and member on a single-user server, and the
   tenant passed to =index_recorded_sessions= instead of tenant zero;
 - waits for the database per tenant: per-tenant key handling, pool
-  selection by tenant, and the lift.
+  selection by tenant, and a tenant data move's import into the commercial
+  platform (the lift between commercial deployments is the platform repo's,
+  operator decision 2026-11-17).
+
+*Code phase, SDS3-independent part, 2026-11-17, gpu-server-002 (worktree
+=session-archive=, branch =session-archive= at =origin/agents=
+=ad46d9264b6f=; not committed, a review agent commits).*
+- Migration =20261117000100_chat_history_sync_state_tenancy= in both
+  dialects, pinned in the checksum manifest. SQLite: each of the seven
+  sync-state tables created when absent, in the store's shape
+  (=chat_backfill_cursors= with its HBR3 and HBR7 columns inline), then
+  =org_id= (default tenant zero) and =owner_user_id= (default =''=) added;
+  keys unchanged. PostgreSQL: the seven tables with =org_id= and
+  =owner_user_id= leading every key (the =session_id= unique key and the
+  listings' foreign key too) and the CHECKs =length(org_id) > 0= and
+  =owner_user_id <> ''=. The dev range check
+  (=--range origin/dev..<a temporary commit of the migrations> --target
+  origin/dev=) reports nothing for the new files; it still refuses the
+  earlier =agents= migrations it refused before (not this change's).
+- =ah-local-db=: =HistoryScope= (=chat_history/scope.rs=); the store
+  carries one (tenant zero's one member by default) and
+  =EncryptedChatHistoryStore::for_scope= refuses any other over SQLite
+  (=ChatHistoryError::ScopeRefused=). Every statement over the seven tables
+  in =chat_history/sync.rs=, =status.rs=, =profile_throttle.rs= and the
+  cursor statements of =chat_history.rs= names =org_id = ? AND
+  owner_user_id = ?=, and every insert writes them. =ensure_schema= adds the
+  two columns with the migration's text on an unmigrated pool.
+  =Database::begin_tenant_member_tx= and
+  =TenantTransactionContext::establish_member= (default: refuse) are the
+  signed organization-and-member transaction.
+- =ah-migrate=: the seven relations in =REQUEST_SIGNED_TENANT_TABLES=
+  (S/I/U/D) and =converge_history_owner_policy= (RESTRICTIVE
+  =ah_history_owner= for the request role). =ah-rest-server=: the same seven
+  in =REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES=, the owner policy checked
+  exactly at boot (=RelationAccess::member_owner=); the hosted context
+  adapter's =establish_member= (=set_user_context=), exposed as
+  =dependencies::platform_tenant_transaction_context=.
+- Routes: =open_store_for_tenant= replaced =open_store_for_state= (the
+  request's =TenantContext= and member; =403= for another scope over
+  SQLite, and for a multi-tenant credential that names no user); the
+  multi-tenant =501= stays, =POST /api/v1/history/sync= stays daemon-only;
+  =index_recorded_sessions= takes the store's tenant.
+- The platform guardrail needs no change: it classifies the seven forced
+  relations from the catalog. Registered the new PostgreSQL test binary in
+  the shared-pgcrypto test group (=.config/nextest.toml= and
+  =crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs=).
+- Spec amendments: Encrypted-Chat-History-Database.md (Implementation
+  Status row; "Routes": the member and the =403= refusals; "Sync state":
+  the migration, the owner policy's name, the PostgreSQL account CHECK, the
+  signed member transaction, the tables existing before the store first
+  opens, the predicates); Hosted-Tenant-Isolation.md ("Planned:
+  tenant-scoped history": landed for the seven relations, how each of the
+  four items is met, the member transaction); Fleet-Session-Archive.md §4
+  "Tenancy and dialect" (the sync-state bullet).
+- Test runs, 2026-11-17 on gpu-server-002, through
+  =just test-rust-package-focused= (the last =ah-cli= rerun through the
+  same scripts in the checkout's cached dev-shell environment, while
+  another process held the Nix store's GC lock), =CARGO_BUILD_JOBS=4=:
+  - =ah-local-db --test chat_history_sync_state --test migration_policy=:
+    9 of 9 (the new =test_sqlite_sync_state_is_tenant_zero_members_only=;
+    the HBR7 column test now also drops and re-adds the two columns; the
+    checksum manifest pin);
+  - =ah-local-db --lib --test account_limits_store=, filter
+    =test(/chat_history|browser_profile_throttle/)=: 85 of 85 (the scope
+    unit tests; the AL13 throttle test now expects the cursor table from
+    the migrations, empty);
+  - =ah-rest-server --lib --test chat_history_sync_state_tenant_pg --test
+    hosted_rls_boot=, filter on the chat history, the sync state and the
+    two boot tests: 17 of 17 (13 lib tests, the two new route tests among
+    them; =chat_history_sync_state_tenant_pg= 1; =hosted_rls_boot= 3);
+  - review rerun of the whole =hosted_rls_boot= binary with
+    =chat_history_sync_state_tenant_pg=: 34 of 34, with two tests excluded
+    because they overflow their test thread's stack on =ad46d9264b6f= with
+    or without this change
+    (=issues/2026-11-17-hosted-rls-boot-badge-relations-test-overflows-its-stack.org=).
+    Unexcluded, the first abort skips its fixture's release and every later
+    hosted test fails at =run_migration= with =PlatformMigration=;
+  - =ah-rest-server --test history_delivery=: 7 of 7;
+  - =ah-cli= =chat_history_account_key_migration_e2e=,
+    =chat_history_sync_state_e2e=, =chat_history_status_e2e=,
+    =chat_history_backfill_outcomes_e2e= and
+    =session_search_server::search_is_scoped_to_the_callers_tenant= (the
+    multi-tenant =501= proof): 35 of 37. The two failures:
+    =e2e_status_lists_archive_accounts_and_no_email_key_kinds=, whose
+    fixture inserted a =chat_sync_listings= row without a column list (now
+    named; the store and older releases always name the columns), and
+    =backfill_resumes_after_throttle=, whose run 2 must start within the
+    stand-in host's 2 s throttle window and started after it, with /home
+    down to 33 GB and other builds running (the load sensitivity HBR3's
+    review recorded). Both re-run: 2 of 2;
+  - the dev range check: nothing reported for the new migrations;
+  - not run: =cargo-test-catalog --test nextest_resource_config_tests=,
+    which builds every shared-pgcrypto target with =--no-run= (against the
+    host's disk rule); the new binary's registration there and in
+    =.config/nextest.toml= is by the same selector text.
+  - =cargo clippy -p ah-local-db -p ah-migrate -p ah-rest-server --profile
+    test --lib= with the changed test targets, and =cargo clippy -p ah-cli
+    -p cargo-test-catalog= on the three changed test targets, both
+    =-D warnings=: clean. =rustfmt --check= on every changed Rust file:
+    clean.
 
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:

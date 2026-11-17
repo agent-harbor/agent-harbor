@@ -403,6 +403,9 @@ async fn test_sync_state_merges_profile_keyed_duplicates() {
     );
 }
 
+/// FSA12's tenant and owner of every sync-state row, in the order added.
+const OWNER_COLUMNS: [&str; 2] = ["org_id", "owner_user_id"];
+
 /// The six §7.1 columns of `chat_backfill_cursors`, in the order added.
 const STATUS_COLUMNS: [&str; 6] = [
     "last_outcome_at",
@@ -430,16 +433,18 @@ async fn cursor_columns(database: &Database) -> Vec<String> {
 /// queries, the tree at `6e0365aaaf`) still reads and writes the migrated
 /// table.
 ///
-/// The HBR6 table is made by dropping the six columns from a table this
-/// release created (SQLite `ALTER TABLE … DROP COLUMN`), which leaves exactly
-/// the HBR6 column list, checked below.
+/// The HBR6 table is made by dropping the six columns, and FSA12's tenant
+/// and owner, from a table this release created (SQLite `ALTER TABLE … DROP
+/// COLUMN`), which leaves exactly the HBR6 column list, checked below. The
+/// open adds the status columns first, then the tenant and the owner, the
+/// order in which a store opened over an unmigrated pool gets them.
 #[tokio::test]
 async fn test_backfill_cursor_status_columns_added_and_old_release_opens() {
     let mut log = TestLog::new("test_backfill_cursor_status_columns_added_and_old_release_opens");
     let db = TestDb::new();
     let (database, store) = db.open().await;
     drop(store);
-    for column in STATUS_COLUMNS {
+    for column in STATUS_COLUMNS.iter().chain(OWNER_COLUMNS.iter()) {
         sqlx::query(&format!(
             "ALTER TABLE chat_backfill_cursors DROP COLUMN {column}"
         ))
@@ -497,11 +502,13 @@ async fn test_backfill_cursor_status_columns_added_and_old_release_opens() {
         .expect("write an HBR6 outcome");
     database.pool().close().await;
 
-    // Open: the six columns are added, after the HBR6 ones.
+    // Open: the six columns are added, after the HBR6 ones, then FSA12's
+    // tenant and owner.
     let (database, store) = db.open().await;
     let migrated = cursor_columns(&database).await;
     assert_eq!(migrated[..hbr6_columns.len()], hbr6_columns[..]);
-    assert_eq!(migrated[hbr6_columns.len()..], STATUS_COLUMNS);
+    let added: Vec<&str> = STATUS_COLUMNS.iter().chain(OWNER_COLUMNS.iter()).copied().collect();
+    assert_eq!(migrated[hbr6_columns.len()..], added[..]);
     let statuses = store.list_backfill_profile_statuses().await.expect("statuses");
     assert_eq!(statuses.len(), 1);
     let unrecorded = &statuses[0];
@@ -615,4 +622,291 @@ async fn test_backfill_cursor_status_columns_added_and_old_release_opens() {
         "invented old error"
     );
     log.record("status columns added idempotently; HBR6 queries read and write the table");
+}
+
+/// FSA12 (`specs/Encrypted-Chat-History-Database.md`, "Tenant-scoped history",
+/// "Sync state"; `milestones/2026-10-21-Fleet-Session-Archive.milestones.org`):
+/// on SQLite the store is tenant zero's one member's.
+///
+/// - Every sync-state table has `org_id` and `owner_user_id`, from the
+///   migration, and every row the store writes carries tenant zero and the
+///   empty owner.
+/// - A store scoped to any other tenant, or to a member of tenant zero, is
+///   refused ([`EncryptedChatHistoryStore::for_scope`]); tenant zero's one
+///   member is accepted.
+/// - The store's statements name the tenant and the owner: a row of another
+///   tenant or member copied into the file under a key of its own (SQLite
+///   has no row security, and its keys do not lead with the tenant, so two
+///   scopes' rows cannot share a key there) is neither listed nor read, and
+///   the store's writes under that key leave it unchanged.
+#[tokio::test]
+async fn test_sqlite_sync_state_is_tenant_zero_members_only() {
+    use ah_local_db::{ChatHistoryError, DEFAULT_TENANT_ID, HistoryScope, SYNC_STATE_TABLES};
+    let mut log = TestLog::new("test_sqlite_sync_state_is_tenant_zero_members_only");
+    let db = TestDb::new();
+    let (database, store) = db.open().await;
+
+    for table in SYNC_STATE_TABLES {
+        let columns = strings(
+            &database,
+            &format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"),
+        )
+        .await;
+        assert_eq!(
+            columns[columns.len() - 2..],
+            OWNER_COLUMNS,
+            "{table} ends with the tenant and the owner: {columns:?}"
+        );
+    }
+
+    // Refusals: another tenant, another member of tenant zero, both.
+    let other_tenant = "11111111-1111-4111-8111-111111111111";
+    for (org, owner) in [
+        (other_tenant, ""),
+        (DEFAULT_TENANT_ID, "user-invented-member"),
+        (other_tenant, "user-invented-member"),
+    ] {
+        let refused = store
+            .clone()
+            .for_scope(HistoryScope::new(org, owner).expect("a scope"))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("SQLite must refuse tenant {org} member {owner:?}"));
+        assert!(
+            matches!(refused, ChatHistoryError::ScopeRefused(_)),
+            "{refused:?}"
+        );
+        log.record(format!("refused {org} {owner:?}: {refused}"));
+    }
+    let store = store
+        .for_scope(HistoryScope::single_user())
+        .await
+        .expect("tenant zero's one member is the SQLite store's scope");
+    assert!(store.scope().is_single_user());
+
+    // The store's own rows carry tenant zero and the empty owner.
+    let fixture = Fixture {
+        session_id: "chatgpt:profile-a:conv-scope",
+        profile: "profile-a",
+        conversation: "conv-scope",
+        account: (AVERY_KEY, AVERY),
+        updated_at: "2026-09-02T08:00:00.000Z",
+        captured: true,
+        body: "invented scoped answer",
+    };
+    store
+        .upsert_session(&request(&fixture, "conv-scope"))
+        .await
+        .expect("write a session");
+    let at = chrono::DateTime::parse_from_rfc3339("2026-11-17T09:00:00Z")
+        .expect("time")
+        .with_timezone(&chrono::Utc);
+    store
+        .record_backfill_sweep_report(
+            "chatgpt",
+            "profile-a",
+            &BackfillOutcomeRecord {
+                outcome_at: at,
+                reason: None,
+                timeout_secs: None,
+                error: None,
+                account_key: Some(AVERY_KEY.to_string()),
+            },
+        )
+        .await
+        .expect("record a sweep");
+    for table in [
+        "chat_backfill_cursors",
+        "chat_sync_conversations",
+        "chat_accounts",
+    ] {
+        assert_eq!(
+            strings(
+                &database,
+                &format!("SELECT DISTINCT org_id || '|' || owner_user_id FROM {table}"),
+            )
+            .await,
+            [format!("{DEFAULT_TENANT_ID}|")],
+            "{table}"
+        );
+    }
+
+    // Rows of another tenant and of another member, copied in with SQL.
+    // Their keys differ from the store's own (the SQLite keys do not lead
+    // with the tenant), as two members' rows of one file could not share one.
+    for (org, owner, account, profile) in [
+        (other_tenant, "", BLAKE_KEY, "profile-b"),
+        (
+            DEFAULT_TENANT_ID,
+            "user-invented-member",
+            "id:user-Ex4mpleAcc0untId0000000c",
+            "profile-c",
+        ),
+    ] {
+        let provider_account_id = account.strip_prefix("id:").expect("an id key");
+        sqlx::query(
+            "INSERT INTO chat_accounts (provider, account_key, provider_account_id, email, \
+             first_seen_at, org_id, owner_user_id) VALUES ('chatgpt', ?, ?, ?, \
+             '2026-09-01T00:00:00Z', ?, ?)",
+        )
+        .bind(account)
+        .bind(provider_account_id)
+        .bind(BLAKE)
+        .bind(org)
+        .bind(owner)
+        .execute(database.pool())
+        .await
+        .expect("copy another scope's account in");
+        sqlx::query(
+            "INSERT INTO chat_sync_conversations (provider, account_key, provider_conversation_id, \
+             body_state, org_id, owner_user_id) VALUES ('chatgpt', ?, 'conv-foreign', 'discovered', ?, ?)",
+        )
+        .bind(account)
+        .bind(org)
+        .bind(owner)
+        .execute(database.pool())
+        .await
+        .expect("copy another scope's sync row in");
+        sqlx::query(
+            "INSERT INTO chat_sync_account_throttle (provider, account_key, throttled_until, \
+             updated_at, org_id, owner_user_id) VALUES ('chatgpt', ?, '2099-01-01T00:00:00Z', \
+             '2026-09-01T00:00:00Z', ?, ?)",
+        )
+        .bind(account)
+        .bind(org)
+        .bind(owner)
+        .execute(database.pool())
+        .await
+        .expect("copy another scope's throttle in");
+        sqlx::query(
+            "INSERT INTO chat_backfill_cursors (provider, profile_name, last_account_key, \
+             org_id, owner_user_id) VALUES ('chatgpt', ?, ?, ?, ?)",
+        )
+        .bind(profile)
+        .bind(account)
+        .bind(org)
+        .bind(owner)
+        .execute(database.pool())
+        .await
+        .expect("copy another scope's cursor in");
+        sqlx::query(
+            "INSERT INTO chat_session_aliases (old_session_id, session_id, merged_at, org_id, \
+             owner_user_id) VALUES (?, 'foreign-target', '2026-09-01T00:00:00Z', ?, ?)",
+        )
+        .bind(format!("foreign-old-{profile}"))
+        .bind(org)
+        .bind(owner)
+        .execute(database.pool())
+        .await
+        .expect("copy another scope's alias in");
+    }
+
+    let accounts = store.list_chat_accounts().await.expect("accounts");
+    assert_eq!(
+        accounts.iter().map(|a| a.account_key.as_str()).collect::<Vec<_>>(),
+        [AVERY_KEY],
+        "only the store's own account is listed"
+    );
+    let summaries = store.account_sync_summaries().await.expect("summaries");
+    assert!(
+        summaries.iter().all(|s| s.account_key == AVERY_KEY),
+        "{summaries:?}"
+    );
+    assert!(
+        store.list_account_throttles().await.expect("throttles").is_empty(),
+        "another scope's throttle window is not the store's"
+    );
+    assert_eq!(
+        store
+            .get_account_throttle("chatgpt", BLAKE_KEY)
+            .await
+            .expect("throttle")
+            .throttled_until,
+        None
+    );
+    let profiles: Vec<String> = store
+        .list_backfill_profile_statuses()
+        .await
+        .expect("statuses")
+        .into_iter()
+        .map(|s| s.profile_name)
+        .collect();
+    assert_eq!(profiles, ["profile-a"]);
+    assert_eq!(
+        store.backfill_last_account_key("chatgpt", "profile-b").await.expect("key"),
+        None
+    );
+    assert_eq!(
+        store.resolve_session_alias("foreign-old-profile-b").await.expect("alias"),
+        None,
+        "another tenant's alias does not resolve"
+    );
+    assert_eq!(
+        store.resolve_session_alias("foreign-old-profile-c").await.expect("alias"),
+        None,
+        "another member's alias does not resolve"
+    );
+    assert!(
+        store
+            .sync_status()
+            .await
+            .expect("status")
+            .iter()
+            .all(|block| block.account == AVERY_KEY),
+        "the status blocks are the store's own"
+    );
+    assert!(
+        store
+            .sync_envelope_title("chatgpt", BLAKE_KEY, "conv-foreign")
+            .await
+            .expect("envelope")
+            .is_none()
+    );
+
+    // A failure recorded for the copied conversation's key changes nothing
+    // of the copied row: the store finds no row of its own under that key.
+    store
+        .record_sync_failure(
+            "chatgpt",
+            BLAKE_KEY,
+            "conv-foreign",
+            &ah_local_db::chat_history::SyncReadFailure {
+                status: 500,
+                kind: ah_local_db::chat_history::SyncFailureKind::Server,
+            },
+            at,
+        )
+        .await
+        .expect("record a failure");
+    assert_eq!(
+        strings(
+            &database,
+            "SELECT body_state FROM chat_sync_conversations WHERE provider_conversation_id = 'conv-foreign' \
+             ORDER BY org_id, owner_user_id",
+        )
+        .await,
+        ["discovered", "discovered"],
+        "the copied rows are untouched"
+    );
+
+    // A reopen (the open-time maintenance) leaves the copied rows alone.
+    drop(store);
+    database.pool().close().await;
+    let (database, store) = db.open().await;
+    assert_eq!(
+        store.list_chat_accounts().await.expect("accounts").len(),
+        1,
+        "reopened: still only the store's own account"
+    );
+    assert_eq!(
+        count(
+            &database,
+            "SELECT COUNT(*) FROM chat_accounts WHERE owner_user_id <> '' OR org_id <> \
+             '00000000-0000-0000-0000-000000000000'",
+        )
+        .await,
+        2,
+        "the copied rows are still there, unread"
+    );
+    log.record("SQLite: other scopes refused; the store's statements name tenant zero and ''");
 }

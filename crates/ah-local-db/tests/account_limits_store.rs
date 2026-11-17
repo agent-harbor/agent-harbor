@@ -2422,9 +2422,11 @@ async fn test_local_seq_conflict_and_renumbering_on_both_backends() {
 }
 
 /// Milestone AL13: the browser collector's shared throttle accessor works on
-/// a daemon database where the chat-history store was never opened. The
-/// read finds no table and no window; an extension creates the table (the
-/// same key-free schema the store creates) and the row; a later
+/// a daemon database where the chat-history store was never opened. Since
+/// FSA12 the migrations create the cursor table
+/// (`20261117000100_chat_history_sync_state_tenancy`), empty; the test then
+/// drops it, as on a pool the migrations never ran on. The read finds no
+/// table and no window; an extension creates the table and the row; a later
 /// `EncryptedChatHistoryStore` open succeeds over it, and the backfill's own
 /// read (`get_backfill_sweep_state`) returns the extended window with the
 /// sweep columns untouched. A shorter extension never shortens a window, and
@@ -2448,11 +2450,29 @@ async fn test_browser_profile_throttle_works_before_chat_history_is_opened() {
         .try_get::<i64, _>("n")
         .expect("count")
     };
+    let row_count = || async {
+        sqlx::query("SELECT COUNT(*) AS n FROM chat_backfill_cursors")
+            .fetch_one(db.pool())
+            .await
+            .expect("count cursors")
+            .try_get::<i64, _>("n")
+            .expect("count")
+    };
     assert_eq!(
         table_count().await,
-        0,
-        "a fresh daemon database has no cursor table"
+        1,
+        "a fresh daemon database has the cursor table from its migrations"
     );
+    assert_eq!(row_count().await, 0, "and no cursor row");
+
+    // A store opened over a pool the migrations never ran on has no cursor
+    // table (the accessor still creates it there); drop the migrated one so
+    // the absent-table path stays covered.
+    sqlx::query("DROP TABLE chat_backfill_cursors")
+        .execute(db.pool())
+        .await
+        .expect("drop the migrated cursor table");
+    assert_eq!(table_count().await, 0, "the cursor table is absent");
 
     let throttle = BrowserProfileThrottle::new(db.pool());
     assert_eq!(
@@ -2466,6 +2486,7 @@ async fn test_browser_profile_throttle_works_before_chat_history_is_opened() {
     let stored = throttle.extend("cursor", "work-a-profile", until).await.expect("extend");
     assert_eq!(stored, until);
     assert_eq!(table_count().await, 1, "the extension created the table");
+    assert_eq!(row_count().await, 1, "and the row");
     assert_eq!(
         throttle.throttled_until("cursor", "work-a-profile").await.expect("read"),
         Some(until)

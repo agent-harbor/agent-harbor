@@ -89,8 +89,19 @@ pub fn refuse_debugging_port<S: AsRef<str>>(args: &[S]) -> Result<(), BrowserErr
 /// The switches every surface browser runs with, in front of the caller's own
 /// and the start page: the debugging pipe, the user-data directory, the window
 /// identity the screen-activity exclusions recognise (`window_class`, X11
-/// `WM_CLASS` / Wayland `app_id`; `None` for a headless test browser) and a
-/// quiet first run.
+/// `WM_CLASS` / Wayland `app_id`; `None` for a headless test browser), a
+/// profile that never touches the desktop keyring, and a quiet first run.
+///
+/// `--password-store=basic` keeps Chromium off the Secret Service / KWallet.
+/// Without it, a browser on a Linux desktop whose login keyring is locked asks
+/// the keyring to unlock (`org.freedesktop.Secret.Service.Unlock`, then
+/// `Prompt`) before it opens its cookie store, and every request it makes
+/// waits for the cookie store: the page connects to its server and never sends
+/// a request, unattended, until someone answers a keyring prompt (seen on
+/// home-pc, 2026-11-14, as real-Chromium tests finding no fixture elements;
+/// <https://chromium.googlesource.com/chromium/src/+/main/docs/linux/password_storage.md>).
+/// The surface's profile is the server's own and holds nothing the keyring
+/// would protect.
 pub fn surface_browser_args(
     user_data_dir: &Path,
     window_class: Option<&str>,
@@ -397,6 +408,18 @@ mod tests {
         assert!(args.contains(&"--ozone-platform=wayland".to_string()));
         assert_eq!(args.last().unwrap(), "https://shop.example.test/checkout");
         assert!(!args.iter().any(|a| a.starts_with("--remote-debugging-port")));
+    }
+
+    /// A surface browser never waits on the desktop keyring: with a locked
+    /// login keyring that wait never ends and no page loads.
+    #[test]
+    fn the_command_line_keeps_the_browser_off_the_desktop_keyring() {
+        let args =
+            surface_browser_args(Path::new("/profiles/p"), None, &[], "about:blank").unwrap();
+        assert!(
+            args.contains(&"--password-store=basic".to_string()),
+            "{args:?}"
+        );
     }
 
     #[test]

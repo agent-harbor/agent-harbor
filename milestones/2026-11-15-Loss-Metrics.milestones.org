@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account nedym-metacraft-labs-com, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
+  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account account-C, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
   :last_updated: 2026-11-17
   :current_milestone: LSM6
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 4 of 47 completed weekly windows (2026-11-02..14, 0.76 account-weeks) that ended with more than 5% unspent and were never limited (7 of the 47 ended below 100% and were never limited at any unspent share; manager's correction, 2026-11-16). This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
@@ -1009,10 +1009,10 @@
       --account claude:<name> ...=. The pin is =ai --ah-account= through Agent Harbor
       and is recorded on the window as =@account=. The knob already exists in
       =bin/fleet-campaign=. Pinned account (manager's recommendation, the operator did not
-      pick): =claude:nedym-metacraft-labs-com=, weekly reset Monday 2026-11-16 16:00 EET with
+      pick): =claude:account-C=, weekly reset Monday 2026-11-16 16:00 EET with
       about 49% unspent, a near-empty 5-hour window and the fewest live sessions of the
       Monday candidates (Prometheus 2026-11-15 08:34 EET).
     - Do not pin drivers to an account whose standing is not good (suspended, disabled, payment-expired:
-      =simeon-paunov=, =zahary-karadjov-agent-harbor-dev=); =nedym-metacraft-labs-com= is active.
+      =account-A=, =account-B=); =account-C= is active.
     - The pin does not make an account immune to its 5-hour limit; the drivers stop and
       wait on it like any session.

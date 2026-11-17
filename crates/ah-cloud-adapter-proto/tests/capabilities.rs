@@ -120,17 +120,26 @@ fn adapter_capability_bits_declared_consistently() {
             _ => {}
         }
 
-        // 6. bootstrap_supports_second_stage — bool, must be true for
-        //    the cloud-user-data carriers (AWS in particular, where
-        //    16 KiB is the binding case).
-        if matches!(
-            platform,
-            Platform::Aws | Platform::Gcp | Platform::Azure | Platform::Oci
-        ) {
+        // 6. bootstrap_supports_second_stage — bool, true for the
+        //    cloud-user-data carriers except AWS, which is in band only
+        //    with an 8 KiB limit (Cloud-VM-Bootstrap-Wire.md §3, operator
+        //    decision of 2026-11-16).
+        if matches!(platform, Platform::Gcp | Platform::Azure | Platform::Oci) {
             assert!(
                 caps.bootstrap_supports_second_stage,
                 "{}: cloud user-data adapters MUST support second stage",
                 platform.id()
+            );
+        }
+        if *platform == Platform::Aws {
+            assert!(
+                !caps.bootstrap_supports_second_stage,
+                "aws: AWS launches never use second-stage pickup"
+            );
+            assert_eq!(
+                caps.bootstrap_max_user_data_bytes,
+                8 * 1024,
+                "aws: the in-band limit is 8 KiB rendered"
             );
         }
 
