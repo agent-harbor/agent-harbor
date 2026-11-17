@@ -202,6 +202,22 @@ struct SessionTurns {
     last_completed_at: Option<SystemTime>,
 }
 
+/// `params` with each key of `meta` set in its `_meta` object, which is
+/// created when absent; the request's own `_meta` keys are kept.
+fn merge_session_meta(meta: Option<&serde_json::Map<String, Value>>, mut params: Value) -> Value {
+    if let Some(meta) = meta {
+        let entry = params
+            .as_object_mut()
+            .map(|object| object.entry("_meta").or_insert_with(|| json!({})));
+        if let Some(Value::Object(target)) = entry {
+            for (key, value) in meta {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    params
+}
+
 /// A multi-session ACP client hosting a parent session and its forks.
 pub struct AcpForkHost {
     peer: JsonRpcPeer,
@@ -212,6 +228,9 @@ pub struct AcpForkHost {
     /// See [`late_update_quiet_window`]; a field so a test can lengthen it.
     late_update_quiet: Option<Duration>,
     turns: Arc<std::sync::Mutex<HashMap<String, SessionTurns>>>,
+    /// Merged into the `_meta` of every `session/new` and `session/fork`
+    /// ([`Self::with_session_meta`]).
+    session_meta: Option<serde_json::Map<String, Value>>,
 }
 
 impl std::fmt::Debug for AcpForkHost {
@@ -270,7 +289,30 @@ impl AcpForkHost {
             request_timeout: config.request_timeout,
             late_update_quiet,
             turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_meta: None,
         })
+    }
+
+    /// This host sending `meta` as the `_meta` of every `session/new` and
+    /// `session/fork`, merged with what a fork adds itself. The Manager's
+    /// long-lived host sends claude-code-acp
+    /// `{"claudeCode":{"options":{"strictMcpConfig":true}}}`, so the
+    /// sessions see only the MCP servers it names
+    /// (`specs/Manager-Agent.md` § "The long-lived ACP agent host", `FM-AREQ38`).
+    pub fn with_session_meta(mut self, meta: serde_json::Map<String, Value>) -> Self {
+        self.session_meta = Some(meta);
+        self
+    }
+
+    /// Whether the agent's output has closed: it exited, and every request
+    /// to it fails.
+    pub fn output_closed(&self) -> bool {
+        self.peer.is_closed()
+    }
+
+    /// `params` with this host's session `_meta` merged into its `_meta`.
+    fn with_meta(&self, params: Value) -> Value {
+        merge_session_meta(self.session_meta.as_ref(), params)
     }
 
     /// The agent's capabilities from `initialize`.
@@ -300,7 +342,7 @@ impl AcpForkHost {
             .peer
             .request(
                 "session/new",
-                json!({"cwd": cwd.display().to_string(), "mcpServers": []}),
+                self.with_meta(json!({"cwd": cwd.display().to_string(), "mcpServers": []})),
                 self.request_timeout,
             )
             .await
@@ -434,7 +476,7 @@ impl AcpForkHost {
         }
         let result = self
             .peer
-            .request("session/fork", params, self.request_timeout)
+            .request("session/fork", self.with_meta(params), self.request_timeout)
             .await
             .context("ACP session/fork")?;
         let fork_id = result
@@ -775,5 +817,31 @@ done
                 "{name:?} {version:?}"
             );
         }
+    }
+
+    /// The host's session `_meta` is added to a request's `_meta`, keeping
+    /// what the request set itself (a goose fork point), and a request
+    /// without one gets one.
+    #[test]
+    fn session_meta_is_merged_into_a_requests_meta() {
+        let meta = serde_json::json!({"claudeCode": {"options": {"strictMcpConfig": true}}});
+        let meta = meta.as_object().expect("an object");
+        let plain = merge_session_meta(Some(meta), json!({"cwd": "/w", "mcpServers": []}));
+        assert_eq!(
+            plain["_meta"]["claudeCode"]["options"]["strictMcpConfig"],
+            json!(true)
+        );
+        assert_eq!(plain["mcpServers"], json!([]));
+        let fork = merge_session_meta(
+            Some(meta),
+            json!({"sessionId": "s", "_meta": {"conversationBefore": 7}}),
+        );
+        assert_eq!(fork["_meta"]["conversationBefore"], json!(7));
+        assert_eq!(
+            fork["_meta"]["claudeCode"]["options"]["strictMcpConfig"],
+            json!(true)
+        );
+        let untouched = json!({"cwd": "/w"});
+        assert_eq!(merge_session_meta(None, untouched.clone()), untouched);
     }
 }

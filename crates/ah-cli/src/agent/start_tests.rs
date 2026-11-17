@@ -8217,6 +8217,7 @@ async fn test_mcp_config_tilde_expansion() {
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        acp_stdio: false,
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
@@ -8367,6 +8368,7 @@ async fn test_mcp_config_absolute_path() {
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        acp_stdio: false,
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
@@ -11690,6 +11692,7 @@ fn vm_orch_test_args(
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        acp_stdio: false,
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
@@ -17781,5 +17784,38 @@ fn the_prefix_normalization_flag_parses_a_validated_spec() {
             Cli::try_parse_from(["ah", "--agent", "agy", "--prefix-normalization", bad]).is_err(),
             "{bad}"
         );
+    }
+}
+
+/// `--acp-stdio` hands an ACP agent's stdio to the launch's caller: it is
+/// refused without an ACP agent to hand over, with a prompt (the caller
+/// sends its own), and where the caller's pipes cannot reach (a server, a
+/// devcontainer or VM).
+#[test]
+fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
+    let cmd = Some("claude-code-acp");
+    assert!(
+        acp_stdio_launch_check(false, false, AgentSoftware::Codex, None, true, true, true).is_ok()
+    );
+    assert!(
+        acp_stdio_launch_check(true, false, AgentSoftware::Acp, cmd, false, false, false).is_ok()
+    );
+    // The long-lived ACP host's launch (feed role host) needs it.
+    assert!(
+        acp_stdio_launch_check(true, true, AgentSoftware::Acp, cmd, false, false, false).is_ok()
+    );
+    let error = acp_stdio_launch_check(false, true, AgentSoftware::Acp, cmd, false, false, false)
+        .expect_err("role host without --acp-stdio");
+    assert!(error.to_string().contains("--acp-stdio"), "{error}");
+    for (agent, acp_cmd, prompt, server, container) in [
+        (AgentSoftware::Claude, cmd, false, false, false),
+        (AgentSoftware::Acp, None, false, false, false),
+        (AgentSoftware::Acp, cmd, true, false, false),
+        (AgentSoftware::Acp, cmd, false, true, false),
+        (AgentSoftware::Acp, cmd, false, false, true),
+    ] {
+        let error = acp_stdio_launch_check(true, false, agent, acp_cmd, prompt, server, container)
+            .expect_err("refused");
+        assert!(error.to_string().contains("--acp-stdio"), "{error}");
     }
 }
