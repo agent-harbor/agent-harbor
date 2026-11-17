@@ -85,6 +85,24 @@
   the only process that holds all three inputs"). Either needs the
   developer's approval of a design amendment before the code.
 
+  Two further facts bear on the fix (checked 2026-11-17 on the CLK2 tree):
+
+  - The bridge's events are deterministic in the traced requests:
+    =convert_core_event_to_api_event= (=crates/ah-rest-server/src/executor.rs=)
+    makes a =Log= event whose timestamp is the request's =timestamp_ns=
+    (=crates/ah-agents/src/command_trace_bridge.rs= =convert_command_chunk=),
+    and the recorder's own bridge relays the same requests upstream. So the
+    recorder could make the same events, which is the "recorder produces
+    them" route, without ah serve changing what it streams.
+  - Even annotated, these events would show no mark on the WebUI timeline
+    in CLK2: the stage writes a =Log= event's batch as =IdentifierSpans= only
+    (§ "Source-map format": a =LinkSpans= reader attaches an activity batch
+    to the latest thought or command card, another event's card), and no
+    WebUI source reads =IdentifierSpans= yet (=git grep -il identifierspans
+    -- webui js-libs= finds nothing). The fix therefore also needs the WebUI
+    timeline to apply an event-text =IdentifierSpans= batch to the event its
+    =event_timestamp= names.
+
 * Related
 
   =specs/Clickable-Identifiers.md= § "Where the one filter sits", CLK-AREQ9;

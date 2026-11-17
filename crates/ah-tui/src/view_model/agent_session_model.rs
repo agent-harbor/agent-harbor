@@ -279,6 +279,14 @@ pub struct AgentSessionViewModel {
     /// modal listing every session-viewer control, with key labels sourced from
     /// the live keymap so user overrides show correctly.
     show_shortcut_help: bool,
+
+    /// The stage's marks on event text, placed on the cards that show it
+    /// (`specs/Clickable-Identifiers.md` § "Client rendering and
+    /// hit-testing").
+    event_marks: crate::view_model::event_text_marks::EventTextMarks,
+    /// Whether file marks on cards open their file on a click
+    /// (`session-viewer.click-to-open`, as for the native view).
+    click_to_open_enabled: bool,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -295,6 +303,13 @@ pub enum AgentSessionMouseAction {
     /// Footer switch affordance click — flip to the native SessionViewer TUI
     /// (Session-Viewer-UI-Extensions M2).
     SwitchUi,
+    /// Click on a file mark of the annotation stage on a card's text
+    /// (`specs/Clickable-Identifiers.md`, CLK-AREQ1): the card's row index,
+    /// the card content line it is on, and the mark's index among the marks
+    /// of that line's event text
+    /// ([`crate::view_model::event_text_marks::EventTextMarks::marks_on_line`]).
+    /// The switchable session opens it as the native view opens a file mark.
+    OpenEventMark { card: usize, line: u16, mark: u16 },
     /// Click on `N% ctx`: open the context breakdown
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3). The switchable
     /// session opens its popup; a standalone Activity view shows the same
@@ -403,6 +418,8 @@ impl AgentSessionViewModel {
             status_template: Default::default(),
             contributed_widgets: Default::default(),
             show_shortcut_help: false,
+            event_marks: Default::default(),
+            click_to_open_enabled: false,
         }
     }
 
@@ -612,6 +629,31 @@ impl AgentSessionViewModel {
                 self.selected = Some(last_idx);
             }
         }
+    }
+
+    /// Take one event of the session's wire stream for the marks on event
+    /// text: an event the stage annotates records its text, an
+    /// `IdentifierSpans` batch adds its marks (see
+    /// [`crate::view_model::event_text_marks`]). Returns whether the marks
+    /// changed.
+    pub fn observe_mark_event(&mut self, event: &ah_rest_api_contract::SessionEvent) -> bool {
+        self.event_marks.observe(event)
+    }
+
+    /// The stage's marks on event text.
+    pub fn event_marks(&self) -> &crate::view_model::event_text_marks::EventTextMarks {
+        &self.event_marks
+    }
+
+    /// Enable or disable opening file marks on cards
+    /// (`session-viewer.click-to-open`).
+    pub fn set_click_to_open_enabled(&mut self, enabled: bool) {
+        self.click_to_open_enabled = enabled;
+    }
+
+    /// Whether file marks on cards are drawn and open on a click.
+    pub fn click_to_open_enabled(&self) -> bool {
+        self.click_to_open_enabled
     }
 
     /// Process a raw SessionEvent (from ACP/SSE) and update the view model.
@@ -1559,10 +1601,10 @@ impl AgentSessionViewModel {
                 self.usage.open_context();
                 None
             }
-            // The cost popup and the contributed widgets' actions belong to
-            // the switchable session, which takes the click before the model
-            // sees it.
-            OpenCostPopup | ContributedWidget(_) => None,
+            // The cost popup, the contributed widgets' actions and the
+            // opening of a file mark belong to the switchable session, which
+            // takes the click before the model sees it.
+            OpenCostPopup | ContributedWidget(_) | OpenEventMark { .. } => None,
         }
     }
 

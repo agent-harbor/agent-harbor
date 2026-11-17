@@ -15989,6 +15989,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // Its agent's session reports name the conversation, whose
             // earlier sessions the local daemon's store holds (the lineage
             // total, LRC-AREQ2).
+            // The post-record viewer's Activity rows are the recorded
+            // terminal's text, not session events, so no event-text marks.
+            live_mark_event_rx: None,
             live_session_event_rx: match out_file.as_deref() {
                 Some(path) => recorded_usage_event_feed_with_lineage(path).await,
                 None => None,

@@ -585,6 +585,23 @@ pub fn batches_to_show<'a>(
     (links, identifiers)
 }
 
+/// The text field of a session event that the annotation stage annotates (a
+/// thought's text, a log's or an error's message, a tool result's output),
+/// or `None` for an event without one. An event-text `IdentifierSpans` batch
+/// counts characters of this text of the event its `event_timestamp` names
+/// (`specs/Clickable-Identifiers.md` § "The annotation stage"), so the stage
+/// and every viewer that places such a batch read the text here.
+pub fn annotated_event_text(event: &crate::SessionEvent) -> Option<String> {
+    let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match event {
+        crate::SessionEvent::Thought(e) => Some(lossy(&e.thought)),
+        crate::SessionEvent::Log(e) => Some(lossy(&e.message)),
+        crate::SessionEvent::Error(e) => Some(lossy(&e.message)),
+        crate::SessionEvent::ToolResult(e) => Some(lossy(&e.tool_output)),
+        _ => None,
+    }
+}
+
 /// Request body for the on-demand fallback endpoint
 /// `POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).
 ///

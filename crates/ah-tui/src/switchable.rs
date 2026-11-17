@@ -1120,6 +1120,7 @@ impl SwitchableSession {
     pub fn set_click_to_open(&mut self, enabled: bool) {
         self.click_to_open = enabled;
         self.native.click_to_open_enabled = enabled;
+        self.activity.set_click_to_open_enabled(enabled);
     }
 
     /// Whether click-to-open is enabled.
@@ -1204,6 +1205,40 @@ impl SwitchableSession {
         };
         let action = click_to_open::resolve_open(&self.open_context(), &span);
         self.apply_open_action(action)
+    }
+
+    /// Open the annotation stage's file mark that an Agent Activity card
+    /// shows (`AgentSessionMouseAction::OpenEventMark`): the `mark`-th mark
+    /// of the event-text line that content line `line` of row `card`'s card
+    /// shows. It opens through the routine a native-view file mark opens
+    /// through ([`click_to_open::resolve_open`]), so the two views open a file
+    /// the same way (CLK-AREQ1). Returns `true` when an action was taken.
+    pub fn open_event_mark(&mut self, card: usize, line: u16, mark: u16) -> bool {
+        let Some(row) = self.activity.activity().get(card) else {
+            return false;
+        };
+        let lines = crate::view::agent_session_view::card_event_lines(row);
+        let Some(Some(source)) = lines.get(line as usize) else {
+            return false;
+        };
+        let Some(mark) = self.activity.event_marks().marks_on_line(source).get(mark as usize)
+        else {
+            return false;
+        };
+        if !mark.is_file() {
+            return false;
+        }
+        let span = mark.to_link_span();
+        let action = click_to_open::resolve_open(&self.open_context(), &span);
+        self.apply_open_action(action)
+    }
+
+    /// Feed one event of the session's wire stream to the Agent Activity
+    /// model's event-text marks (see
+    /// [`crate::view_model::event_text_marks`]): events with annotated text
+    /// and the annotation stage's `IdentifierSpans` batches, in stream order.
+    pub fn feed_mark_event(&mut self, event: &ah_rest_api_contract::SessionEvent) -> bool {
+        self.activity.observe_mark_event(event)
     }
 
     /// Open a single resolved target (used after a disambiguation selection).
@@ -2336,6 +2371,13 @@ impl SwitchableSession {
                     }
                     if let AgentSessionMouseAction::ContributedWidget(index) = hit.action {
                         self.activate_contributed_widget(index, hit.rect);
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
+                    if let AgentSessionMouseAction::OpenEventMark { card, line, mark } = hit.action
+                    {
+                        // A file mark on a card's text opens the file, as a
+                        // file mark in the native view does.
+                        self.open_event_mark(card, line, mark);
                         return Ok(SwitchMouseOutcome::Composited);
                     }
                     let msg = self.activity.handle_mouse_action(hit.action);

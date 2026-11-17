@@ -1134,14 +1134,8 @@ fn hex(bytes: &[u8]) -> String {
 /// command card before it, so a batch for another event's text would land on
 /// the wrong card).
 fn event_text(event: &SessionEvent) -> Option<(String, bool)> {
-    let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    match event {
-        SessionEvent::Thought(e) => Some((lossy(&e.thought), true)),
-        SessionEvent::Log(e) => Some((lossy(&e.message), false)),
-        SessionEvent::Error(e) => Some((lossy(&e.message), false)),
-        SessionEvent::ToolResult(e) => Some((lossy(&e.tool_output), false)),
-        _ => None,
-    }
+    let text = ah_rest_api_contract::link_map::annotated_event_text(event)?;
+    Some((text, matches!(event, SessionEvent::Thought(_))))
 }
 
 /// The workspace file an event reports changed or touched.

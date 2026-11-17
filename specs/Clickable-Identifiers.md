@@ -149,7 +149,8 @@ the annotation routine; `src/registry.rs`, `src/hex_prefix.rs`, `src/exact.rs`, 
 annotation stage and the recorded spans), `crates/ah-rest-api-contract/src/link_map.rs` and
 `webui/shared/src/lib/hit-test.ts` (the two hit-test implementations),
 `crates/ah-tui/src/click_to_open.rs`, `switchable.rs` and `compositor.rs` (open decision, marks, hit
-zones, built-in views), `crates/ah-mux-ah/src/` (the side-split layout planner and the built-in
+zones, built-in views), `crates/ah-tui/src/view_model/event_text_marks.rs` and
+`view/agent_session_view.rs` (the Agent Activity view's marks on event text), `crates/ah-mux-ah/src/` (the side-split layout planner and the built-in
 multiplexer), `crates/ah-tui-multiplexer/src/` (the split routine over an outer multiplexer),
 `crates/ah-cli/src/editor_mux.rs` (`ah editor-mux`), `webui/shared/src/lib/terminal-links.ts`,
 `terminal-buffer-text.ts`, `webui/app/src/lib/terminal-smart-links.ts`,
@@ -548,6 +549,21 @@ WebAssembly is an alternative, to be adopted only if measured cheaper than the c
 - **TUI viewers**: spans draw the marks in the kind's style and register `OpenFileLink`-style hit
   zones in the `HitTestRegistry`, placed on the viewer's displayed logical lines by text as
   [Source-map format](#source-map-format) describes, with the viewer's current scroll offset.
+- **TUI Agent Activity view**: an event-text batch applies to the event whose `timestamp` is its
+  `event_timestamp`, whose text the view reads as the stage does
+  (`ah_rest_api_contract::link_map::annotated_event_text`); a batch that names a timestamp two
+  events with different texts share is not placed, because its offsets could count either text. The
+  view keeps the marks of each line of that text keyed by the line's text, because a newline
+  separates tokens, so no mark spans one, and a line's marks depend only on its text and the
+  registry: two cards that show the same line carry the same marks. A card draws a line of its
+  event's text on one content row, with its start possibly changed (a markdown bullet drawn as
+  `•`, a heading's `#`s dropped, a code line indented, a log line prefixed with its level) and its
+  end possibly cut off at the card's width. A mark is placed through the common suffix of the drawn
+  text and the line, and a mark that reaches into the changed start or the cut-off end is not
+  drawn, so a mark is never drawn on text it was not made for. A click on a file mark opens the
+  file through the open routine a file mark of the native-TUI view uses ([Opening](#opening)).
+  Spans reach the view on the session-event stream unconverted, beside the converted events the
+  cards are built from, because that conversion has no form for a span batch.
 - **WebUI xterm.js terminal**: a link provider offers the stage's spans as links, placed on the
   viewer's own grid by logical-line text; nothing is written into the byte stream.
 

@@ -303,19 +303,9 @@ impl Renderable for ContentArea {
                 // Single-style mode: render plain text with optional style.
                 // Truncate by display width to avoid slicing inside multi-byte chars.
                 let max_w = max_content_width as usize;
-                let text_width = unicode_width::UnicodeWidthStr::width(line.text.as_str());
-                let truncated: String = if text_width > max_w {
-                    let target = max_w.saturating_sub(3);
-                    let mut w = 0usize;
-                    let mut result = String::with_capacity(target + 3);
-                    for ch in line.text.chars() {
-                        let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                        if w + ch_w > target {
-                            break;
-                        }
-                        result.push(ch);
-                        w += ch_w;
-                    }
+                let kept = plain_line_kept_chars(&line.text, max_w);
+                let truncated: String = if kept < line.text.chars().count() {
+                    let mut result: String = line.text.chars().take(kept).collect();
                     result.push_str("...");
                     result
                 } else {
@@ -348,6 +338,144 @@ impl Renderable for ContentArea {
             // Right border
             draw_char_at(frame, area.x + area.width - 2, y, ' ', theme.bg);
             draw_char_at(frame, area.x + area.width - 1, y, '│', theme.border);
+        }
+    }
+}
+
+/// How many leading characters of a plain content line `text` a content row
+/// of `max_w` cells shows as they are: all of them when the text fits, and
+/// otherwise those that fit before the `...` that replaces the rest.
+fn plain_line_kept_chars(text: &str, max_w: usize) -> usize {
+    if UnicodeWidthStr::width(text) <= max_w {
+        return text.chars().count();
+    }
+    let target = max_w.saturating_sub(3);
+    let mut width = 0usize;
+    let mut kept = 0usize;
+    for ch in text.chars() {
+        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + ch_w > target {
+            break;
+        }
+        width += ch_w;
+        kept += 1;
+    }
+    kept
+}
+
+/// For each content line of the card [`format_activity_row`] draws for `row`,
+/// the line of the event's text it shows, if it shows one: a thought card's
+/// lines are the lines of its text (each drawn as parsed markdown, one
+/// content line per text line, a code fence's opening line drawn as a header
+/// that shows no text and its closing line drawn as nothing), and a tool
+/// card's second line is the output line it shows. The annotation stage's
+/// marks on those lines are placed on the card
+/// ([`crate::view_model::event_text_marks::place_marks`]).
+pub(crate) fn card_event_lines(row: &AgentActivityRow) -> Vec<Option<String>> {
+    use crate::view::card_rendering::MarkdownLine;
+    match row {
+        AgentActivityRow::AgentThought { thought } => {
+            let parsed = parse_markdown(thought);
+            let mut out = Vec::new();
+            // `parse_markdown` yields one entry per text line (`str::lines`).
+            for (parsed, text) in parsed.iter().zip(thought.lines()) {
+                match parsed {
+                    MarkdownLine::CodeBlockEnd => {}
+                    MarkdownLine::CodeBlockStart { .. } => out.push(None),
+                    _ => out.push(Some(text.to_string())),
+                }
+            }
+            if out.is_empty() {
+                // The card then shows the text as one plain line.
+                out.push(Some(thought.clone()));
+            }
+            out
+        }
+        AgentActivityRow::ToolUse { last_line, .. } => vec![None, last_line.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// The text a content line draws.
+fn content_line_text(line: &ContentLine) -> String {
+    if line.has_spans() {
+        line.spans.iter().map(|(text, _)| text.as_str()).collect()
+    } else {
+        line.text.clone()
+    }
+}
+
+/// Underline the annotation stage's file marks on the content lines of the
+/// card of row `index`, drawn in `area`, and register a hit zone for each
+/// (`AgentSessionMouseAction::OpenEventMark`), so a click opens the marked
+/// file as a click on a file mark in the native view does
+/// (`specs/Clickable-Identifiers.md` § "Client rendering and hit-testing").
+/// The marks are the stage's; this places them and recognizes nothing.
+fn draw_card_event_marks(
+    frame: &mut Frame,
+    area: Rect,
+    index: usize,
+    row: &AgentActivityRow,
+    displayed: &[String],
+    vm: &AgentSessionViewModel,
+    hits: Option<&mut HitTestRegistry<AgentSessionMouseAction>>,
+) {
+    if !vm.click_to_open_enabled() || vm.event_marks().is_empty() {
+        return;
+    }
+    let mut hits = hits;
+    // The geometry of `Card::render` and `ContentArea::render`.
+    let content_x = area.x + CARD_HORIZONTAL_PADDING + 2;
+    let content_y = area.y + CARD_HEADER_HEIGHT;
+    let content_rows =
+        area.height.saturating_sub(CARD_HEADER_HEIGHT.saturating_add(CARD_BOTTOM_HEIGHT));
+    let max_w = area.width.saturating_sub(2 * CARD_HORIZONTAL_PADDING).saturating_sub(4) as usize;
+    for (line_index, source) in card_event_lines(row).iter().enumerate() {
+        let (Some(source), Some(text)) = (source, displayed.get(line_index)) else {
+            continue;
+        };
+        if line_index as u16 >= content_rows {
+            break;
+        }
+        let marks = vm.event_marks().marks_on_line(source);
+        if marks.is_empty() {
+            continue;
+        }
+        let y = content_y + line_index as u16;
+        let shown = plain_line_kept_chars(text, max_w);
+        let widths: Vec<u16> =
+            text.chars().map(|c| UnicodeWidthChar::width(c).unwrap_or(0) as u16).collect();
+        let cell_of = |chars: usize| -> u16 { widths[..chars].iter().sum() };
+        for placed in crate::view_model::event_text_marks::place_marks(source, text, shown, marks)
+        {
+            if !marks[placed.mark].is_file() {
+                continue;
+            }
+            let x = content_x + cell_of(placed.start);
+            let x_end = content_x + cell_of(placed.end);
+            if x_end <= x {
+                continue;
+            }
+            for cx in x..x_end {
+                if let Some(cell) = frame.buffer_mut().cell_mut((cx, y)) {
+                    cell.set_style(cell.style().add_modifier(Modifier::UNDERLINED));
+                }
+            }
+            if let Some(hits) = hits.as_deref_mut() {
+                hits.register(
+                    Rect {
+                        x,
+                        y,
+                        width: x_end - x,
+                        height: 1,
+                    },
+                    AgentSessionMouseAction::OpenEventMark {
+                        card: index,
+                        line: line_index as u16,
+                        mark: placed.mark as u16,
+                    },
+                );
+            }
         }
     }
 }
@@ -1617,6 +1745,7 @@ pub fn render_agent_session(
             width: tl_center.width,
             height,
         };
+        let displayed: Vec<String> = data.content_area.lines.iter().map(content_line_text).collect();
         render_card(
             frame,
             card_area,
@@ -1641,6 +1770,15 @@ pub fn render_agent_session(
             vm.is_current_search_match(idx),
             blocked,
         );
+        draw_card_event_marks(
+            frame,
+            card_area,
+            idx,
+            &vm.activity()[idx],
+            &displayed,
+            vm,
+            hits.as_deref_mut(),
+        );
         card_positions.push((idx, card_area));
         y = y.saturating_add(height + 1);
     }
@@ -1652,6 +1790,7 @@ pub fn render_agent_session(
             AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
         );
         let data = format_activity_row(hero, theme, false, render_now);
+        let displayed: Vec<String> = data.content_area.lines.iter().map(content_line_text).collect();
         let [hero_left, hero_center_raw, hero_right] = split_with_spines(layout[2]);
         render_spine(frame, hero_left, theme);
         render_spine(frame, hero_right, theme);
@@ -1684,6 +1823,15 @@ pub fn render_agent_session(
             vm.is_search_match(hero_idx),
             vm.is_current_search_match(hero_idx),
             hero_blocked,
+        );
+        draw_card_event_marks(
+            frame,
+            hero_center,
+            hero_idx,
+            hero,
+            &displayed,
+            vm,
+            hits.as_deref_mut(),
         );
         card_positions.push((hero_idx, hero_center));
     }
@@ -1960,6 +2108,38 @@ pub fn render_agent_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each content line of a thought card is paired with the text line it
+    /// draws: one per text line, a code fence's opening line drawn as a
+    /// header that shows no text, its closing line drawn as nothing.
+    #[test]
+    fn card_event_lines_pair_each_content_line_with_its_text_line() {
+        let thought = "# Where\n- see src/a.rs\n```rust\nlet x = 1;\n```\nend src/b.rs";
+        let row = AgentActivityRow::AgentThought {
+            thought: thought.to_string(),
+        };
+        let lines = card_event_lines(&row);
+        let card = format_activity_row(&row, &Theme::default(), false, None);
+        assert_eq!(lines.len(), card.content_area.lines.len());
+        assert_eq!(
+            lines,
+            vec![
+                Some("# Where".to_string()),
+                Some("- see src/a.rs".to_string()),
+                None,
+                Some("let x = 1;".to_string()),
+                Some("end src/b.rs".to_string()),
+            ]
+        );
+        let displayed: Vec<String> = card.content_area.lines.iter().map(content_line_text).collect();
+        // The drawn text keeps each line's end, which the marks are placed by.
+        for (source, shown) in lines.iter().zip(&displayed) {
+            if let Some(source) = source {
+                let kept = source.trim_start_matches(['#', '-', ' ']);
+                assert!(shown.ends_with(kept), "{shown:?} ends with {kept:?}");
+            }
+        }
+    }
     use crate::view_model::task_execution::{InputType, PipelineSegment};
 
     /// AF-M5 / AFID-AREQ7 (specs/Activity-View-Fidelity.md): a card whose row

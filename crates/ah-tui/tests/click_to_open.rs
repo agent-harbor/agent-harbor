@@ -1132,3 +1132,172 @@ fn test_click_to_open_drop_terminates_editor_and_detached_descendant() {
         diagnostics.hint()
     );
 }
+
+// ---------------------------------------------------------------------------
+// test_click_to_open_activity_card_file_mark_opens_the_file
+// ---------------------------------------------------------------------------
+
+/// The row and column of the first cell of `needle` in a rendered frame.
+fn find_text_cell(backend: &TestBackend, needle: &str) -> Option<(u16, u16)> {
+    let buf = backend.buffer();
+    let chars: Vec<char> = needle.chars().collect();
+    for y in 0..buf.area.height {
+        let row: Vec<String> =
+            (0..buf.area.width).map(|x| buf.cell((x, y)).unwrap().symbol().to_string()).collect();
+        'cells: for x in 0..row.len() {
+            for (i, c) in chars.iter().enumerate() {
+                if row.get(x + i).map(String::as_str) != Some(c.encode_utf8(&mut [0; 4])) {
+                    continue 'cells;
+                }
+            }
+            return Some((x as u16, y));
+        }
+    }
+    None
+}
+
+/// CLK-AREQ1 in the Agent Activity view (`specs/Clickable-Identifiers.md` §
+/// "Client rendering and hit-testing"): the annotation stage's file mark on a
+/// thought's text, delivered as an event-text `IdentifierSpans` batch naming
+/// the thought, is drawn on the thought's card and a click on it opens the
+/// file through the routine a native-view file mark opens through. A path on
+/// the same card that the batch does not mark opens nothing: the view places
+/// the stage's marks and recognizes nothing itself.
+#[test]
+fn test_click_to_open_activity_card_file_mark_opens_the_file() {
+    use ah_rest_api_contract::{
+        IdentifierSpan, IdentifierTarget, SPAN_ACTIVITY, SessionEvent, SessionIdentifierSpansEvent,
+        SessionThoughtEvent,
+    };
+    use ratatui::style::Modifier;
+
+    let diagnostics = TestDiagnostics::new("activity-card-file-mark");
+    let text = "The parser is defined in src/foo.rs, not in src/bar.rs.";
+    let timestamp = 1_700_000_000_000u64;
+    let thought = SessionEvent::Thought(SessionThoughtEvent {
+        thought: text.as_bytes().to_vec(),
+        reasoning: None,
+        timestamp,
+    });
+    // The stage's batch: `src/foo.rs` (characters 25..35) names the file;
+    // `src/bar.rs` is left unmarked.
+    let batch = SessionEvent::IdentifierSpans(SessionIdentifierSpansEvent {
+        source: SPAN_ACTIVITY,
+        spans: vec![IdentifierSpan {
+            kind: SPAN_ACTIVITY,
+            start: 25,
+            end: 35,
+            id_kind: b"file".to_vec(),
+            targets: vec![IdentifierTarget {
+                key: b"file:src/foo.rs".to_vec(),
+                path: b"src/foo.rs".to_vec(),
+                exists: true,
+                line: ah_rest_api_contract::link_map::NO_POS,
+                col: ah_rest_api_contract::link_map::NO_POS,
+                ..IdentifierTarget::default()
+            }],
+        }],
+        timestamp: timestamp + 1,
+        event_timestamp: timestamp,
+        ..SessionIdentifierSpansEvent::default()
+    });
+
+    let make_session = || {
+        let native = make_native(100, 30);
+        let activity = AgentSessionViewModel::new(
+            "cto-activity",
+            Vec::new(),
+            20,
+            Settings::default(),
+            None,
+            Theme::default(),
+        );
+        let mut session = SwitchableSession::new(
+            ActiveUi::Activity,
+            native,
+            activity,
+            native_config(),
+            activity_config(),
+            Settings::default(),
+            Theme::default(),
+            true,
+        );
+        session.set_click_to_open(true);
+        session.set_outer_backend("tmux");
+        session.set_editor_placement(EditorPlacement::NewPane);
+        session.set_editor_open_command("nvim {file}");
+        session.set_workspace_root(std::env::current_dir().unwrap());
+        // As `deliver_wire_event` delivers a session's stream: the thought
+        // converted for the cards, the thought and the batch unconverted for
+        // the marks.
+        session.feed_session_event(&ah_core::session_event_from_contract(thought.clone()));
+        session.feed_mark_event(&thought);
+        session.feed_mark_event(&batch);
+        session
+    };
+
+    let mut session = make_session();
+    let terminal = render(&mut session);
+    let screen = buffer_text(terminal.backend());
+    diagnostics.record(format!("screen=\n{screen}"));
+    let (col, row) = find_text_cell(terminal.backend(), "src/foo.rs")
+        .unwrap_or_else(|| panic!("the thought card shows the path; {}", diagnostics.hint()));
+    let underlined = |x: u16, y: u16| {
+        terminal.backend().buffer().cell((x, y)).unwrap().modifier.contains(Modifier::UNDERLINED)
+    };
+    assert!(
+        (col..col + 10).all(|x| underlined(x, row)),
+        "the marked path is drawn as a mark; {}",
+        diagnostics.hint()
+    );
+    let (bar_col, bar_row) = find_text_cell(terminal.backend(), "src/bar.rs").unwrap();
+    assert!(
+        !(bar_col..bar_col + 10).any(|x| underlined(x, bar_row)),
+        "the unmarked path is not drawn as a mark; {}",
+        diagnostics.hint()
+    );
+
+    // A click on the unmarked path opens nothing.
+    let mut switch = RecordingSwitch;
+    session.handle_mouse_click(bar_col + 3, bar_row, &mut switch).unwrap();
+    assert!(
+        session.last_open().is_none(),
+        "a click on text the stage did not mark opens nothing: {:?}; {}",
+        session.last_open(),
+        diagnostics.hint()
+    );
+
+    // A click on the mark opens the file as a native-view file mark does.
+    session.handle_mouse_click(col + 3, row, &mut switch).unwrap();
+    diagnostics.record(format!("last_open={:?}", session.last_open()));
+    match session.last_open() {
+        Some(LastOpen::External {
+            backend, command, ..
+        }) => {
+            assert_eq!(backend, "tmux");
+            assert_eq!(
+                command,
+                &vec!["nvim".to_string(), "src/foo.rs".to_string()],
+                "{}",
+                diagnostics.hint()
+            );
+        }
+        other => panic!("expected the file to open, got {other:?}; {}", diagnostics.hint()),
+    }
+    assert!(session.take_pending_external_open().is_some());
+
+    // With click-to-open off, the mark is neither drawn nor opened.
+    let mut off = make_session();
+    off.set_click_to_open(false);
+    let terminal = render(&mut off);
+    let (col, row) = find_text_cell(terminal.backend(), "src/foo.rs").unwrap();
+    assert!(!(col..col + 10).any(|x| terminal
+        .backend()
+        .buffer()
+        .cell((x, row))
+        .unwrap()
+        .modifier
+        .contains(Modifier::UNDERLINED)));
+    off.handle_mouse_click(col + 3, row, &mut switch).unwrap();
+    assert!(off.last_open().is_none(), "{}", diagnostics.hint());
+}

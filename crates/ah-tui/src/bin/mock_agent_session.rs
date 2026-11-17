@@ -168,6 +168,7 @@ async fn main() -> anyhow::Result<()> {
         backlog_floor_rx: None,
         follower_updates_rx: None,
         live_session_event_rx: None,
+        live_mark_event_rx: None,
         shared_view_banner: None,
         has_native_view: true,
     };

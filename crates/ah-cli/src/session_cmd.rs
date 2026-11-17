@@ -3032,7 +3032,6 @@ async fn join_remote_share(
     read_only: bool,
     as_user: Option<String>,
 ) -> Result<()> {
-    use ah_core::session_event_from_contract;
     use ah_rest_api_contract::sharing::{GranteeIdentity, ShareMode};
     use futures_util::StreamExt;
     use std::sync::Arc;
@@ -3125,6 +3124,9 @@ async fn join_remote_share(
     let stream_session_id = session_id.clone();
     let stream_token = token.clone();
     let stream_event_tx = session_event_tx.clone();
+    // The events that carry the annotation stage's marks on event text, for
+    // the Agent Activity cards (`specs/Clickable-Identifiers.md`, CLK-AREQ1).
+    let (mark_tx, mark_rx) = crossbeam_channel::unbounded::<ah_rest_api_contract::SessionEvent>();
     let bridge = std::thread::Builder::new()
         .name("ah-session-join-share".to_string())
         .spawn(move || {
@@ -3150,9 +3152,14 @@ async fn join_remote_share(
                     match item {
                         Ok(event) => {
                             // Convert the wire contract event to the viewer's
-                            // `ah_core::SessionEvent` and forward it. A send error
-                            // means the viewer quit → stop draining.
-                            if stream_event_tx.send(session_event_from_contract(event)).is_err() {
+                            // `ah_core::SessionEvent` and forward it, and the
+                            // events carrying the stage's marks unconverted. A
+                            // send error means the viewer quit → stop draining.
+                            if !ah_tui::view_model::event_text_marks::deliver_wire_event(
+                                event,
+                                &stream_event_tx,
+                                Some(&mark_tx),
+                            ) {
                                 break;
                             }
                         }
@@ -3283,13 +3290,14 @@ async fn join_remote_share(
 
     // Build the viewer deps: read-only for view, composer-enabled for
     // suggest/drive (the composer submit routes onto `shared_input_tx`).
-    let deps = ah_tui::agent_session_loop::build_shared_view_session_deps(
+    let mut deps = ah_tui::agent_session_loop::build_shared_view_session_deps(
         &effective,
         session_event_rx,
         ah_tui::settings::Settings::default(),
         ah_tui::theme::Theme::default(),
         shared_input_tx,
     );
+    deps.live_mark_event_rx = Some(mark_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
     // Both worker threads exit when their stream ends or the viewer drops the
     // receiver / input sender; join best-effort so we don't leak them.
@@ -3570,10 +3578,14 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         fs_snapshot_mode: session_fs_snapshot_mode(&client, &args.session_id).await,
     };
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
-    let event_feed = tokio::spawn(feed_session_view_events(
+    // The events that carry the annotation stage's marks on event text, for
+    // the Agent Activity cards (`specs/Clickable-Identifiers.md`, CLK-AREQ1).
+    let (mark_tx, mark_rx) = crossbeam_channel::unbounded::<ah_rest_api_contract::SessionEvent>();
+    let event_feed = tokio::spawn(feed_session_view_events_with_marks(
         client.as_ref().clone(),
         args.session_id.clone(),
         event_tx,
+        Some(mark_tx),
     ));
 
     let mut deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
@@ -3589,6 +3601,7 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     deps.agent_display_name = agent_display_name;
     deps.status_row_facts = status_row_facts;
     deps.live_session_event_rx = Some(event_rx);
+    deps.live_mark_event_rx = Some(mark_rx);
     deps.follower_updates_rx = Some(updates_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
     // The event stream follows a live session indefinitely; the viewer is gone.
@@ -3729,6 +3742,18 @@ pub async fn feed_session_view_events(
     session_id: String,
     events: crossbeam_channel::Sender<ah_core::SessionEvent>,
 ) {
+    feed_session_view_events_with_marks(client, session_id, events, None).await;
+}
+
+/// [`feed_session_view_events`], also sending the events that carry the
+/// annotation stage's marks on event text, unconverted, on `marks`
+/// (`AgentSessionDependencies::live_mark_event_rx`).
+pub async fn feed_session_view_events_with_marks(
+    client: ah_rest_client::RestClient,
+    session_id: String,
+    events: crossbeam_channel::Sender<ah_core::SessionEvent>,
+    marks: Option<crossbeam_channel::Sender<ah_rest_api_contract::SessionEvent>>,
+) {
     let stream = match client.stream_session_events_after(&session_id, Some(0)).await {
         Ok(stream) => stream,
         Err(error) => {
@@ -3736,7 +3761,7 @@ pub async fn feed_session_view_events(
             return;
         }
     };
-    feed_session_view_event_stream(stream, &session_id, &events).await;
+    feed_session_view_event_stream_with_marks(stream, &session_id, &events, marks.as_ref()).await;
 }
 
 /// [`feed_session_view_events`] over an opened stream of `session_id`'s
@@ -3746,9 +3771,26 @@ pub async fn feed_session_view_events(
 /// the local daemon's store and sent as a `CostLineage` event. Ends when the
 /// stream does, errs, or the viewer is gone.
 pub async fn feed_session_view_event_stream<S, E>(
+    stream: S,
+    session_id: &str,
+    events: &crossbeam_channel::Sender<ah_core::SessionEvent>,
+) where
+    S: futures_util::Stream<Item = Result<ah_rest_api_contract::SessionEvent, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    feed_session_view_event_stream_with_marks(stream, session_id, events, None).await;
+}
+
+/// [`feed_session_view_event_stream`], each event delivered by
+/// [`ah_tui::view_model::event_text_marks::deliver_wire_event`]: converted on
+/// `events` (the span batches, which have no card, are not), and the events
+/// that carry the annotation stage's marks on event text also unconverted on
+/// `marks`.
+pub async fn feed_session_view_event_stream_with_marks<S, E>(
     mut stream: S,
     session_id: &str,
     events: &crossbeam_channel::Sender<ah_core::SessionEvent>,
+    marks: Option<&crossbeam_channel::Sender<ah_rest_api_contract::SessionEvent>>,
 ) where
     S: futures_util::Stream<Item = Result<ah_rest_api_contract::SessionEvent, E>> + Unpin,
     E: std::fmt::Display,
@@ -3770,7 +3812,7 @@ pub async fn feed_session_view_event_stream<S, E>(
                     }
                     resumed |= report.resumed;
                 }
-                if events.send(ah_core::session_event_from_contract(event)).is_err() {
+                if !ah_tui::view_model::event_text_marks::deliver_wire_event(event, events, marks) {
                     return;
                 }
                 if !native_ids.is_empty() && resolved_for.as_ref() != Some(&native_ids) {

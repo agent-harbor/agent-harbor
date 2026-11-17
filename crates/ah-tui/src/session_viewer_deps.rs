@@ -138,6 +138,16 @@ pub struct AgentSessionDependencies {
     /// session. Events arrive as `ah_core::SessionEvent` (the CLI bridge converts
     /// the wire contract type via `ah_core::session_event_from_contract`).
     pub live_session_event_rx: Option<crossbeam_channel::Receiver<ah_core::SessionEvent>>,
+    /// The session's wire events that carry the annotation stage's marks on
+    /// event text, in stream order: the events whose text the stage annotates
+    /// and its `IdentifierSpans` batches
+    /// ([`crate::view_model::event_text_marks::is_mark_event`]). The Agent
+    /// Activity view places the marks on its cards and opens a file mark on a
+    /// click (`specs/Clickable-Identifiers.md`, CLK-AREQ1). The bridge that
+    /// converts the stream for [`Self::live_session_event_rx`] sends them
+    /// here unconverted, because the conversion drops the batches. `None`
+    /// when the source has no wire events.
+    pub live_mark_event_rx: Option<crossbeam_channel::Receiver<ah_rest_api_contract::SessionEvent>>,
     /// Passive footer banner for a read-only shared-session view (`ah session
     /// join` S3), e.g. ` viewing shared session · view `. Rendered in the Agent
     /// Activity footer's passive-label slot (no hit zone). `None` otherwise.
@@ -181,6 +191,7 @@ impl Clone for AgentSessionDependencies {
             backlog_floor_rx: None, // Receivers cannot be cloned, so we set to None
             follower_updates_rx: None,
             live_session_event_rx: None, // Receivers cannot be cloned, so we set to None
+            live_mark_event_rx: None,
             shared_view_banner: self.shared_view_banner.clone(),
             has_native_view: self.has_native_view,
         }
@@ -222,6 +233,7 @@ impl AgentSessionDependencies {
             backlog_floor_rx: None,
             follower_updates_rx: None,
             live_session_event_rx: None,
+            live_mark_event_rx: None,
             shared_view_banner: None,
             has_native_view: true,
         }
@@ -264,6 +276,7 @@ impl AgentSessionDependencies {
             backlog_floor_rx: None,
             follower_updates_rx: None,
             live_session_event_rx: None,
+            live_mark_event_rx: None,
             shared_view_banner: None,
             has_native_view: true,
         }

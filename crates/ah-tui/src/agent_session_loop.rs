@@ -360,6 +360,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         // banner. `None` for every non-share deps; `Some` only from
         // `build_shared_view_session_deps`.
         deps.live_session_event_rx,
+        deps.live_mark_event_rx,
         deps.shared_view_banner,
         // Session-Sharing M14: follower moment index + seek RPC seam + live
         // backlog-floor updates.
@@ -463,6 +464,7 @@ pub fn build_follower_session_view_deps(
         // The caller attaches the session's structured event stream for the
         // Agent Activity view (`ah session view` does, from its REST server).
         live_session_event_rx: None,
+        live_mark_event_rx: None,
         shared_view_banner: None,
         // The follower feeds the terminal; its events feed the Activity view
         // alongside it.
@@ -569,6 +571,7 @@ pub fn build_shared_view_session_deps(
         follower_updates_rx: None,
         // The joined shared-session event stream — the sole data source here.
         live_session_event_rx: Some(session_event_rx),
+        live_mark_event_rx: None,
         // The footer banner: passive "viewing …" for a read-only view, or the
         // interactive "driving …" / "suggesting …" label for a composer join.
         shared_view_banner: Some(banner),
@@ -802,6 +805,8 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.keystroke_tx,
         params.acp_agent_name,
         params.live_session_event_rx,
+        // The on-thread launcher's sources carry no wire events.
+        None,
         params.shared_view_banner,
         // Session-Sharing M14: the on-thread Agent Activity params path is the
         // mock / non-follower launcher, which never sources moments from RPCs and
@@ -889,6 +894,9 @@ fn run_agent_activity_loop_sync(
     // `SwitchableSession::feed_session_event` (mirroring the `rx_pty_bytes` arm).
     // `None` for every non-share caller — the arm parks on a `never()` channel.
     live_session_event_rx: Option<chan::Receiver<ah_core::SessionEvent>>,
+    // The wire events carrying the annotation stage's marks on event text
+    // (`AgentSessionDependencies::live_mark_event_rx`). `None` parks the arm.
+    live_mark_event_rx: Option<chan::Receiver<ah_rest_api_contract::SessionEvent>>,
     // `ah session join` S3: passive footer banner naming the read-only shared
     // session (` viewing shared session · <mode> `). Rendered through the same
     // passive-label slot as `acp_agent_name`. `None` for every other caller.
@@ -1035,6 +1043,10 @@ fn run_agent_activity_loop_sync(
     // default above).
     let mut rx_session_event: chan::Receiver<ah_core::SessionEvent> =
         live_session_event_rx.unwrap_or_else(chan::never);
+    // The wire events carrying the annotation stage's marks on event text;
+    // `never()` when the source has none.
+    let mut rx_mark_event: chan::Receiver<ah_rest_api_contract::SessionEvent> =
+        live_mark_event_rx.unwrap_or_else(chan::never);
 
     // Input reader lives on a dedicated thread and sends to crossbeam channel.
     thread::spawn(move || {
@@ -1496,6 +1508,20 @@ fn run_agent_activity_loop_sync(
                 }
             }
 
+            recv(rx_mark_event) -> msg => {
+                match msg {
+                    Ok(ev) => {
+                        // An annotated event's text or the stage's marks on
+                        // it: the Agent Activity cards draw and open them.
+                        if session.feed_mark_event(&ev) {
+                            needs_redraw = true;
+                        }
+                    }
+                    // The source ended: park the arm (as `rx_session_event`).
+                    Err(_) => rx_mark_event = chan::never(),
+                }
+            }
+
             recv(rx_backlog_floor) -> msg => {
                 match msg {
                     Ok(floor) => {
@@ -1765,6 +1791,7 @@ async fn run_agent_activity_loop(
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
     live_session_event_rx: Option<chan::Receiver<ah_core::SessionEvent>>,
+    live_mark_event_rx: Option<chan::Receiver<ah_rest_api_contract::SessionEvent>>,
     shared_view_banner: Option<String>,
     recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
     recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
@@ -1822,6 +1849,7 @@ async fn run_agent_activity_loop(
             keystroke_tx,
             acp_agent_name,
             live_session_event_rx,
+            live_mark_event_rx,
             shared_view_banner,
             recording_moment_index,
             recording_seek_rpc,

@@ -20,15 +20,14 @@
 //!    (`click_to_open_harness --ahr`, which replays the recording and places
 //!    the recorded marks, recognizing nothing itself) in a real PTY, clicked
 //!    by text with the `tui-testing` primitives; the file's content appears;
-//! 2. **WebUI activity timeline** and 3. **WebUI terminal panel**: the
+//! 2. **Agent Activity view** of the same viewer (`--view activity`): the
+//!    recording's events become cards, the stage's marks on the message
+//!    text are placed on its card, and a click on the cited path opens the
+//!    file the same way;
+//! 3. **WebUI activity timeline** and 4. **WebUI terminal panel**: the
 //!    Playwright spec `webui/e2e-tests/tests/clickable-identifiers-recorded-session.spec.ts`,
 //!    run through `just webui-test`, hands the recorded events and PTY bytes
 //!    to the broker of the WebUI stack and clicks the path in the browser.
-//!
-//! The Agent Activity view of the terminal SessionViewer is not among them:
-//! its cards have no file links to click (`AgentSessionMouseAction` has no
-//! open action), and rendering the stage's marks there is milestone CLK8's
-//! deliverable.
 //!
 //! Every surface is attempted and its outcome logged; the test fails naming
 //! each surface where the click did not open the file. A surface is never
@@ -162,14 +161,8 @@ fn marked_texts(recording: &Recording, source: u8) -> Vec<(String, String)> {
             recording
                 .events
                 .iter()
-                .find_map(|candidate| match candidate {
-                    SessionEvent::Thought(thought)
-                        if candidate.timestamp() == batch.event_timestamp =>
-                    {
-                        Some(String::from_utf8_lossy(&thought.thought).into_owned())
-                    }
-                    _ => None,
-                })
+                .filter(|candidate| candidate.timestamp() == batch.event_timestamp)
+                .find_map(ah_rest_api_contract::link_map::annotated_event_text)
                 .unwrap_or_default()
         };
         let chars: Vec<char> = text.chars().collect();
@@ -215,15 +208,19 @@ fn check_recorded_marks(recording: &Recording) -> Result<()> {
     Ok(())
 }
 
-/// Open the recording in the native-TUI view of the real terminal
-/// SessionViewer, click the cited path and wait for the file's content.
+/// Open the recording in `view` (`native` or `activity`) of the real
+/// terminal SessionViewer, click the cited path and wait for the file's
+/// content.
 async fn click_in_session_viewer(
     viewer: &Path,
+    view: &str,
     workspace: &Path,
     ahr: &Path,
     log: &mut TestLog,
 ) -> Result<()> {
     let mut runner = TestedTerminalProgram::new(viewer.to_string_lossy().into_owned())
+        .arg("--view")
+        .arg(view)
         .arg("--workspace")
         .arg(workspace.to_string_lossy().into_owned())
         .arg("--ahr")
@@ -243,18 +240,18 @@ async fn click_in_session_viewer(
             .await
             .context("the citation is on screen")?;
         log.line(format!(
-            "[native] screen before the click:\n{}",
+            "[{view}] screen before the click:\n{}",
             runner.screen_text()
         ));
         let at = runner.click_text(CITED, 0).await.context("click the citation")?;
-        log.line(format!("[native] clicked {CITED} at {at:?}"));
+        log.line(format!("[{view}] clicked {CITED} at {at:?}"));
         runner
             .wait_for_text(FOO_CONTENT, Duration::from_secs(15))
             .await
             .context("the clicked file opened (its content is on screen)")
     }
     .await;
-    log.line(format!("[native] final screen:\n{}", runner.screen_text()));
+    log.line(format!("[{view}] final screen:\n{}", runner.screen_text()));
     // Quit the viewer; the runner reaps its PTY child when dropped.
     let _ = runner.send("q").await;
     outcome
@@ -395,10 +392,12 @@ async fn e2e_file_path_click_still_opens_on_every_surface() -> Result<()> {
     // Each surface, clicked.
     let mut outcomes: Vec<(String, Result<(), String>)> = Vec::new();
     let viewer = resolve_or_build_binary("click_to_open_harness")?;
-    let outcome = click_in_session_viewer(&viewer, workspace.path(), &ahr, &mut log)
-        .await
-        .map_err(|error| format!("{error:#}"));
-    outcomes.push(("native-TUI view".to_string(), outcome));
+    for (view, surface) in [("native", "native-TUI view"), ("activity", "Agent Activity view")] {
+        let outcome = click_in_session_viewer(&viewer, view, workspace.path(), &ahr, &mut log)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        outcomes.push((surface.to_string(), outcome));
+    }
     match run_webui_surfaces(workspace.path(), &recording, scratch.path(), &mut log) {
         Ok(webui) => outcomes.extend(webui),
         Err(error) => {
