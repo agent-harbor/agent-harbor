@@ -813,20 +813,52 @@ jobs:
           dest="target/test-logs-temp-root"
           mkdir -p "$dest"
           copied=0
-          for root in /var/tmp/.aht-* "${HOME:-/nonexistent}"/.aht-* /Users/Shared/.aht-*; do
-            [[ -d "$root" ]] || continue
+          capped=0
+          # CAREFUL (1): the per-root directory below drops the leading dot of
+          # `.aht-<hash>`. `upload-artifact` runs with
+          # `include-hidden-files: false`, which skips a hidden directory and
+          # everything under it, silently. The first run of this step copied
+          # 4000 files into `target/test-logs-temp-root/.aht-174b7f6e/...` and
+          # the upload that followed reported "there will be 157 files
+          # uploaded" -- every one of them from the other, unhidden paths
+          # (run 44090513974, job 134106945904).
+          #
+          # CAREFUL (2): newest run directory first, because these roots
+          # outlive the job. The suite roots its temp dir at
+          # `.aht-<worktree hash>/run-<pid>` and the hash is the same for
+          # every run on a persistent runner, so one root holds the logs of
+          # every run before this one. Walking the newest first means the
+          # 4000-file cap drops stale logs rather than this job's -- in the
+          # run above it collected its 4000 entirely from earlier runs,
+          # because that job died in the disk pre-flight before the suite
+          # wrote a line.
+          collect() {
+            # $1: directory to walk; $2: how deep.
+            local f rel out
             while IFS= read -r -d '' f; do
               if ((copied >= 4000)); then
-                echo "::warning::stopped collecting at 4000 files"
-                break 2
+                capped=1
+                return
               fi
               rel="${f#"$root"/}"
-              out="$dest/$(basename "$root")/$rel"
+              out="$dest/${name#.}/$rel"
               mkdir -p "$(dirname "$out")" || continue
               cp -p "$f" "$out" 2>/dev/null && copied=$((copied + 1))
-            done < <(find "$root" -type f \( -name '*.log' -o -name '*.timing' \) \
-              -size -8M -print0 2>/dev/null)
+            done < <(find "$1" -maxdepth "$2" -type f \
+              \( -name '*.log' -o -name '*.timing' \) -size -8M -print0 2>/dev/null)
+          }
+          for root in /var/tmp/.aht-* "${HOME:-/nonexistent}"/.aht-* /Users/Shared/.aht-*; do
+            ((capped)) && break
+            [[ -d "$root" ]] || continue
+            name="$(basename "$root")"
+            # `run-<pid>` never contains a space, so splitting `ls` here is safe.
+            for run in $(ls -1dt "$root"/run-* 2>/dev/null); do
+              ((capped)) && break
+              collect "$run" 20
+            done
+            ((capped)) || collect "$root" 1
           done
+          ((capped)) && echo "::warning::stopped collecting at 4000 files"
           echo "collected $copied per-test log file(s) from the suite temp root"
 
       - name: Upload test logs
