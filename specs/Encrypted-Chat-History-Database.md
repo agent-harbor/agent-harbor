@@ -6,21 +6,21 @@
 
 ## Implementation Status
 
-| Component                                                                | Status | Notes                                                                                                                                                                                               |
-| ------------------------------------------------------------------------ | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                            |
-| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                               |
-| Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); bounded keystore waits ([Keystore prompts](#keystore-prompts-and-updates))                                                                                  |
-| `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                         |
-| Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                      |
-| Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                   |
-| History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4) |
-| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
-| Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
-| History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
-| Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                      |
-| Accounts keyed by the provider's account id, email as a label            | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §4.1 (HBR8); bundle format 2 (below); the operator's stores by a one-time migration (pending)                                            |
-| Tenant-scoped history, per-member chats (tenant zero = the daemon's key) | ☐      | FSA12 ([Planned Changes](#-tenant-scoped-history-fsa12)); PostgreSQL content store: full-text search, after SDS3                                                                                    |
+| Component                                                                | Status | Notes                                                                                                                                                                                                                                            |
+| ------------------------------------------------------------------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                                                                         |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                                                                            |
+| Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); bounded keystore waits ([Keystore prompts](#keystore-prompts-and-updates))                                                                                                                               |
+| `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                                                                      |
+| Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                                                                   |
+| Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                                                                |
+| History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4)                                              |
+| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                         |
+| Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                                                              |
+| History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                                                                         |
+| Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                                                                   |
+| Accounts keyed by the provider's account id, email as a label            | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §4.1 (HBR8); bundle format 2 (below); the operator's stores by a one-time migration (pending)                                                                                         |
+| Tenant-scoped history, per-member chats (tenant zero = the daemon's key) | ⚠     | FSA12 ([Planned Changes](#-tenant-scoped-history-fsa12)): sync state scoped to the tenant and member in both dialects, its hosted posture, `open_store_for_tenant` (SDS3-independent part); the content store and multi-tenant routes after SDS3 |
 
 ## Known Defects
 
@@ -1947,7 +1947,15 @@ something this needs, the section says so.
 **Routes.**
 
 - `open_store_for_state` is replaced by opening the store for the request's
-  tenant and member.
+  tenant and member. ✓ `open_store_for_tenant`
+  (`crates/ah-rest-server/src/handlers/chat_history.rs`): the tenant is the
+  request's `TenantContext`, the member a multi-tenant REST credential's
+  platform user, and every principal of a single-user server is its one user
+  (`''`). A multi-tenant credential that names no user (an `AhSdkToken`) has
+  no member and is refused `403`. A store over SQLite refuses any scope
+  other than tenant zero's one member, also `403`
+  (`EncryptedChatHistoryStore::for_scope`). The coding sessions a request
+  indexes before it answers (`index_recorded_sessions`) are its tenant's.
 - On a single-user server every route behaves as today, as tenant zero's
   one member.
 - On a multi-tenant server, every route of `/api/v1/chat-history/*` and the
@@ -2012,20 +2020,40 @@ SDS3 moves only the conversations, their FTS5 indexes and
 `daemon.sqlite`. Each is one member's state: a provider account is
 imported by a member. Under FSA12:
 
-- On PostgreSQL a new forward migration creates each table with
-  `org_id text NOT NULL` and
+- ✓ On PostgreSQL migration `20261117000100_chat_history_sync_state_tenancy`
+  creates each table with `org_id text NOT NULL` and
   `owner_user_id text NOT NULL CHECK (owner_user_id <> '')`. They are the
-  first two columns of its primary key and of every unique key. Each table gets the forced tenant floor, the
-  owner policy, and a class R entry in the registry
+  first two columns of its primary key and of every unique key (also of
+  `chat_sync_listings`' foreign key to its conversation). `chat_accounts`'
+  SQLite `GLOB 'archived:[1-9]*'` is the anchored regular expression
+  `~ '^archived:[1-9]'` there. Each table gets the forced tenant floor, the
+  owner policy `ah_history_owner`, and a class R entry in the registry
   ([Hosted-Tenant-Isolation.md § Planned: tenant-scoped history](./Hosted-Tenant-Isolation.md#-planned-tenant-scoped-history-fsa12)).
-- On SQLite the migration of the same version creates each absent table in
+  Every statement over these tables on PostgreSQL runs in a transaction
+  signed for the organization and the member
+  (`Database::begin_tenant_member_tx`, through the tenant-context provider's
+  `establish_member`, which the hosted provider implements with the
+  platform's signed user context).
+- ✓ On SQLite the migration of the same version creates each absent table in
   the shape the store creates, as `20261028000100` did. It adds
   `org_id TEXT NOT NULL` with tenant zero as the default, and
   `owner_user_id TEXT NOT NULL DEFAULT ''`. The keys stay as they are,
   because changing a key is not backward compatible
   ([Database-Migrations.md](../docs/Database-Migrations.md) rule 8). A
   SQLite database therefore holds the sync state of tenant zero's one
-  member only, and the store refuses to write any other there.
+  member only, and the store refuses to open for any other there
+  (`EncryptedChatHistoryStore::for_scope`). Since the migration, the tables
+  exist on every daemon database, before the store first opens; a store
+  opened over an unmigrated pool still creates them, and adds the two
+  columns with the migration's text.
+- ✓ Every statement of the store over these tables names the tenant and the
+  owner (`org_id = ? AND owner_user_id = ?`, bound from the store's
+  `HistoryScope`), and every insert writes them: `chat_history/sync.rs`,
+  `status.rs`, `profile_throttle.rs` and the cursor statements of
+  `chat_history.rs`. A row of another tenant or member copied into a SQLite
+  file is therefore neither read nor changed by the store. The open-time
+  merge and seeding run before a store is scoped, for tenant zero's one
+  member, the only scope a SQLite database holds.
 - The backfill does not run on a multi-tenant server, because it needs the
   member's browser profiles (§6). There a tenant data move writes the
   tables, and the status route and the sources route read them, once the
@@ -2107,9 +2135,17 @@ has many members.
     tenants and two members of one tenant. Each sees only its own
     sync-state rows: another tenant's rows, and another member's, are
     neither read nor written. The boot posture check covers each new
-    relation.
+    relation. (`ah-rest-server` tests `chat_history_sync_state_tenant_pg`
+    and `hosted_rls_boot::hosted_chat_history_sync_state_is_isolated_per_tenant_and_member`;
+    the boot check's drift refusals in
+    `hosted_rls_boot::hosted_server_refuses_drifted_signed_request_tenant_relation`.)
   - on SQLite, a write for any tenant other than tenant zero, or any member
-    other than `''`, is refused.
+    other than `''`, is refused. (`ah-local-db` test
+    `chat_history_sync_state::test_sqlite_sync_state_is_tenant_zero_members_only`,
+    which also proves the predicates: a row of another scope copied into the
+    file is neither read nor changed; and
+    `handlers::chat_history::tests::test_sqlite_history_refuses_a_request_of_another_tenant`
+    for the route's `403`.)
   - on a multi-tenant server, every content route still answers `501`.
   - on a single-user server, the existing suites pass unchanged.
 - After SDS3 and the PostgreSQL content store: two tenants on PostgreSQL,

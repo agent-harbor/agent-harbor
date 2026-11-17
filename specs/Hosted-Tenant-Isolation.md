@@ -337,13 +337,36 @@ and `validate_real_hosted_badge_relation`, and the cross-path negative test is
 
 ### ☐ Planned: tenant-scoped history (FSA12)
 
-The registry above lists only what a `full-current` migration converges
-today. Under that posture `chat_sessions` and `chat_blind_index` hold the
+Under today's posture `chat_sessions` and `chat_blind_index` hold the
 session index, and a multi-tenant server answers the personal history
 routes `501`. FSA12 makes the history tenant-scoped, and each member's
 chats visible to that member alone
 ([Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12)).
-The relations below join the registry when their migration lands.
+
+✓ The seven sync-state relations below landed with migration
+`20261117000100_chat_history_sync_state_tenancy` (FSA12's SDS3-independent
+part) and are converged by a `full-current` migration:
+
+- `REQUEST_SIGNED_TENANT_TABLES` (`crates/ah-migrate/src/lib.rs`) gives each
+  the floor and the request grant, and `converge_history_owner_policy` its
+  owner policy, named `ah_history_owner`
+  (`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`), for every command, `USING`
+  and `WITH CHECK` alike;
+- `REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`
+  (`crates/ah-rest-server/src/dependencies.rs`) checks each at boot; the
+  owner policy is checked exactly (`RelationAccess::member_owner`): dropped,
+  PERMISSIVE, scoped to another role or with another predicate, it refuses
+  the boot;
+- the platform guardrail
+  (`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap` in
+  `platform/crates/ah-migrate-hosted/tests/migration_pg.rs`) classifies them
+  as forced from the catalog, with no list to extend;
+- the negative tests through the real request login are
+  `hosted_rls_boot::hosted_chat_history_sync_state_is_isolated_per_tenant_and_member`
+  and `chat_history_sync_state_tenant_pg`.
+
+They are listed below rather than in the registry above until the content
+relations join them after SDS3.
 
 They are shaped for [a database per tenant](#-planned-one-postgresql-database-per-tenant)
 but land first in today's shared database. Each relation:
@@ -357,6 +380,11 @@ but land first in today's shared database. Each relation:
   does) reaches only that member's rows;
 - needs no worker authority and no definer. The delivery worker, the
   gateway and the badge service hold nothing on it;
+- is reached only in a transaction signed for the organization and the
+  member, `Database::begin_tenant_member_tx`: the tenant-context provider
+  signs the organization, then the member (`establish_member`, the
+  platform's signed user context). A provider that cannot sign a member
+  refuses, so no member transaction silently runs unsigned for the member;
 - ships with the four items that
   [What counts as a tenant table](#what-counts-as-a-tenant-table) requires:
   its convergence (`REQUEST_SIGNED_TENANT_TABLES`, plus the owner policy),
