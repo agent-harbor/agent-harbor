@@ -1,0 +1,132 @@
+#+TITLE: Site Packs Milestones
+
+* Document
+:PROPERTIES:
+:next_steps: SP1 and SP2 run on home-pc after AQ10; SP3 runs on m3 after AQ7 (it needs the real-site suite and a Mac with a browser); SP4 after SP1-SP3.
+:last_updated: 2026-11-17
+:current_milestone: SP1
+:executive_summary: Package site knowledge (run-scripts, domains, login method, terms posture, health check) as site packs inside Extensions, ship global sites bundled and regional ones through the marketplace, and keep them working with scheduled health checks.
+:manager: @ah-acq-gaps-mgr
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: The library of supported web sites grows over time and stays working: an agent-written site tool becomes a reviewable, promotable site pack; global sites ship as bundled add-ons, regional sites through the marketplace; health checks catch breakage.
+:related_specs: specs/Extensions.md (Site packs, SITE-AREQ1-SITE-AREQ6), specs/Browser-Automation/Browser-Command.md (BRW-AREQ1-BRW-AREQ3, real-site suite), specs/Organizational-Context.md, specs/Scheduled-Tasks.md, ah-lib/skills/Accounting-Operations.md
+:END:
+
+The requirements are SITE-AREQ1-SITE-AREQ6 in specs/Extensions.md; this file
+plans the work and names the tests. Packs and fixtures in this repository use
+no real account data; real site lists stay in user configuration.
+
+** Executor table
+
+| Host    | Queue, in order | Why there                                      |
+|---------+-----------------+------------------------------------------------|
+| home-pc | SP1, SP2        | Extension format, trust and promotion (Linux)  |
+| m3      | SP3             | Health checks through the real-site suite (Mac) |
+| home-pc | SP4             | Bundled packs and the reuse-first skill        |
+
+* Milestones
+
+** SP1: The site-pack piece and its trust rules
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: large
+:external_prereqs: milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org AQ10
+:END:
+
+Serves SITE-AREQ1 and SITE-AREQ3.
+
+*** Deliverables
+- [ ] =[[site_packs]]= in =extension.toml= with the descriptor of SITE-AREQ1,
+  validated on install; =ah browser= runs a pack's scripts by pack and
+  script name.
+- [ ] A pack runs in a credentialed profile only when signed or when a person
+  approved that exact version; a new version needs approval again.
+- [ ] The browser host refuses origins outside the pack's declared domains.
+
+*** Verification
+- test_name: site_pack_descriptor_validated_on_install
+  description: A pack missing domains, login method, terms posture or health check is refused at install with the missing field named.
+  status: pending
+- test_name: unreviewed_pack_version_refused_in_credentialed_profile
+  description: A workspace pack runs in a credentialed profile only after a person approves that version; a changed script makes it refuse again until re-approved.
+  status: pending
+- test_name: pack_refused_outside_declared_domains
+  description: A pack script navigating to a domain it did not declare is refused by the browser host and audited.
+  status: pending
+
+** SP2: Promotion from a workspace to the organization and the marketplace
+:PROPERTIES:
+:status: planned
+:depends_on: SP1
+:complexity: medium
+:END:
+
+Serves SITE-AREQ2.
+
+*** Deliverables
+- [ ] Promote a workspace pack to the organization's set after a person's
+  review; publish to the marketplace behind =publication.approve=.
+
+*** Verification
+- test_name: workspace_pack_promotion_needs_review
+  description: Promotion of an unreviewed pack is refused; after approval it appears in the organization's set with its version history.
+  status: pending
+- test_name: pack_publish_needs_publication_approve
+  description: Publishing a pack outward raises an approval request needing publication.approve and does nothing until it is approved.
+  status: pending
+
+** SP3: Scheduled health checks and repair tasks
+:PROPERTIES:
+:status: planned
+:depends_on: SP1
+:complexity: medium
+:requires: os.macos desktop.automation
+:external_prereqs: milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org AQ6
+:END:
+
+Serves SITE-AREQ5 (and the cross-reference in BRW-AREQ1).
+
+*** Deliverables
+- [ ] The real-site suite takes its sites and flows from installed packs'
+  health checks, on a schedule, reporting pass, challenge, blocked or broken.
+- [ ] A broken pack raises an issue for its publisher, or a repair task for
+  the workspace that wrote it; blocked sites are not retried past the
+  configured bound.
+
+*** Verification
+- test_name: installed_pack_health_check_scheduled_and_reported
+  description: Installing a pack with a fixture health check schedules it; a run records pass, and a fixture change makes the next run report broken.
+  status: pending
+- test_name: broken_workspace_pack_raises_repair_task
+  description: A broken agent-written pack raises one repair task in its workspace, and the fix needs approval before it runs.
+  status: pending
+
+** SP4: Bundled global packs and reuse-first guidance
+:PROPERTIES:
+:status: planned
+:depends_on: SP1 SP2 SP3
+:complexity: medium
+:END:
+
+Serves SITE-AREQ2, SITE-AREQ4 and SITE-AREQ6.
+
+*** Deliverables
+- [ ] Bundled, disabled-by-default packs in =ah-lib/extensions/= for an initial
+  set of global sites: eBay (=operator-only=, alert-mail reading only) and at
+  least one large hosting provider's public pages, with fixtures and health
+  checks.
+- [ ] The accounting and acquisition skills tell agents to reuse before they
+  write (API or email first, then an installed pack, then the marketplace) and
+  to shape new tools as site packs.
+
+*** Verification
+- test_name: bundled_ebay_pack_defaults_operator_only
+  description: Enabling the bundled eBay pack sets the site's mode to operator-only; an agent navigation to it is refused.
+  status: pending
+- test_name: bundled_packs_disabled_until_enabled
+  description: A fresh install lists the bundled packs as available but runs none of them until a person enables one.
+  status: pending

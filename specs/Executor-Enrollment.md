@@ -675,7 +675,20 @@ It is therefore gated on a distinct verb, `executor.self_enroll` (§3.4.1),
 granted to ordinary members by default, and the resulting executor is created
 **owner-scoped**: placement only considers it for sessions whose requesting
 principal is its enrolling user, unless the user (or an admin acting on the
-tenant's policy) explicitly widens it with `ah login share --team <id>`. A
+tenant's policy) explicitly widens it with `ah login share --team <id>`. On a
+single-user deployment a request that carries no user id is the deployment
+owner: the owner key and every named per-host key (`AH_API_KEYS_DIR`)
+authenticate that way. A machine such a request self-enrolls is bound to the
+deployment's stable principal id (`single-user`); a request attributed to a
+user (a per-user API key, `X-User-Id`) binds that user, as on any deployment.
+Placement and the per-executor verdict of `GET /api/v1/executors`
+(`capabilities.entitled`, `entitlementReason`) both name a request with no
+user id on a single-user deployment as `single-user`, so the owner's own
+machine is never reported `owned-by-another-principal`. The verdict is
+decided from the owner bound on the executor's issued SVID wherever the
+listing finds the executor, in the in-memory host registry or only through its
+gateway lease. On a multi-tenant deployment a request with no user id owns
+nothing. A
 tenant that does not want personal laptops in its fleet at all revokes
 `executor.self_enroll` org-wide, and the daemon's self-enrollment then fails
 closed with a diagnostic naming the policy — it does not silently fall back to
