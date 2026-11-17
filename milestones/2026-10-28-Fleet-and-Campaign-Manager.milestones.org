@@ -59,7 +59,7 @@ Execution follows the operator's schedule below. The =:depends_on:= properties a
 | Wave 7 | `FM12` | Empirical prompt-cache probes after `FM2`, `FM4`, `FM5`, and `FM11`. |
 | Wave 8 | `FM13` | The Manager visualizer, after the spawn model works (Inbox Prioritization `M6`, which carries the Manager's evaluation path). |
 | Wave 9 | `FM14` ∥ `FM15` | Event-fork knobs (after Inbox Prioritization `M12` and `M15`), the AREQ ledger (after `FM1`). |
-| Wave 10 | `FM16` ∥ `FM17` | The changes sidebar (after `FM15`, review-sidebar `RS2`, Inbox Prioritization `M16`); Manager conversations (after `FM14`, Inbox Prioritization `M6` and `M15`). |
+| Wave 10 | `FM16` ∥ `FM17` | The changes sidebar (after `FM15`, review-sidebar `RS2`, Inbox Prioritization `M16`, the persisted =session_wait_state=, in flight on =nixos-ci-bare-002:inbox-empty2=); Manager conversations (after `FM14`, Inbox Prioritization `M6` and `M15`, the Manager session hosts, in flight on =nixos-ci-bare-003:inbox7=). Neither `M15` nor `M16` is on =agents= yet. |
 | Wave 11 | `FM18` | The WebUI home and the router, after `FM10`, `FM16` and `FM17`. |
 | Wave 12 | `FM19` | TUI parity, after `FM18`. |
 
@@ -67,10 +67,10 @@ Suggested executors for FM14..FM19 (2026-11-18, manager-ux-spec; a suggestion fo
 
 | Milestone | Suggested host | Why | Depends on | Verification |
 |-----------+----------------+-----+------------+--------------|
-| `FM14` | =nixos-ci-bare-003= | carries the Manager session hosts (Inbox Prioritization `M15`, inbox7) | Inbox `M12`, `M15` | =crates/ah-rest-server/tests/manager_event_fork_lifetime.rs=; per-agent rows at TTL 0 and two trial TTLs |
+| `FM14` | =nixos-ci-bare-003= | carries the Manager session hosts (Inbox Prioritization `M15`, in flight on inbox7) | Inbox `M12`, `M15` (in flight) | =crates/ah-rest-server/tests/manager_event_fork_lifetime.rs=; per-agent rows at TTL 0 and two trial TTLs |
 | `FM15` | =nixos-ci-bare-001= | oq and the journal schemas (`FM1`) | `FM1` | =crates/ah-areq-ledger/tests/= (rebuild equals incremental; lifecycle); =crates/ah-cli/tests/agent_areq.rs= |
-| `FM16` | =nixos-ci-bare-002= | the review-sidebar session's host (RS1..RS4) | `FM15`, `RS2`, Inbox `M16` | Playwright =review-sidebar-areqs.spec.ts=; =review_record_scopes.rs= |
-| `FM17` | =nixos-ci-bare-003= | beside the Manager hosts and `FM14` | `FM14`, Inbox `M6`, `M15` | =crates/ah-rest-server/tests/manager_conversations.rs= |
+| `FM16` | =nixos-ci-bare-002= | the review-sidebar session's host (RS1..RS4), where inbox-empty2 adds `M16` | `FM15`, `RS2`, Inbox `M16` (in flight) | Playwright =review-sidebar-areqs.spec.ts=; =review_record_scopes.rs= |
+| `FM17` | =nixos-ci-bare-003= | beside the Manager hosts and `FM14` | `FM14`, Inbox `M6`, `M15` (in flight) | =crates/ah-rest-server/tests/manager_conversations.rs= |
 | `FM18` | =nixos-ci-bare-004= | WebUI page work and the router | `FM10`, `FM16`, `FM17` | Playwright =home-conversation.spec.ts=; =conversation_router.rs=; Storybook page story |
 | `FM19` | =nixos-ci-bare-004= | follows `FM18`'s layout | `FM16`, `FM17`, `FM18` | =crates/ah-tui/tests/home_conversation_layout.rs= snapshots |
 
@@ -1623,7 +1623,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Deliverables
     - [ ] Read `manager.event-forking-ttl` and `manager.max-tokens-in-fork` (flags `--manager-event-forking-ttl`, `--manager-max-tokens-in-fork`; ENV) with the standard precedence and validation of Configuration.md.
-    - [ ] The host keeps at most one live idle fork per Manager; an event goes to it when the fork is idle, younger than the TTL and below the token limit, else to a fresh fork (which becomes the live fork); a busy fork never queues an event.
+    - [ ] The host keeps conversation sessions apart from event forks: a live back-and-forth stays in its conversation's session under =FM-AREQ27='s =conversation-stickiness-secs= at every TTL (TTL 0 reproduces the 2026-11-13 design exactly, stickiness included); a quiet conversation's next message always gets a fresh fork from the latest journal (=FM-AREQ47=). For other events, at most one live idle event fork per Manager takes the next event while younger than the TTL and below the token limit, else a fresh fork; a busy fork never queues (the last two rules are ☐ Proposed by agent-upgrades / manager-ux-spec, not the operator).
     - [ ] An event delivered to a live fork carries the journal entries appended since its seed or its previous event, before the event's prompt.
     - [ ] Every event prompt, first or later, carries the journal duty of FM-AREQ25/FM-AREQ26.
     - [ ] Per-agent measurement rows (cost per event, cache-read share) at TTL 0 and at two trial TTLs, added to § How a Manager Session Is Made.
@@ -1631,7 +1631,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 *** Verification
     - test_name: manager_event_fork_ttl_zero_is_one_fork_per_event
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
-      description: With TTL 0, three events produce three forks, each seeded from the then-latest journal.
+      description: With TTL 0, three events produce three forks, each seeded from the then-latest journal, while an operator back-and-forth within the stickiness window stays in one conversation session; after the window the next message gets a fresh fork from the latest journal.
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: With TTL 10m the same three events go to one fork.
@@ -1701,7 +1701,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/WebUI-PRD.md= (`§Review Sidebar`, cross-link only)
 
 *** Deliverables
-    - [ ] The review record gains the AREQs category and the scope grouping (branch, milestone, commit); `GET /api/v1/manager/conversations/{id}/changes` lists the branches a conversation's Manager created.
+    - [ ] The review record gains the AREQs category and the scope grouping (branch, milestone, commit); `GET /api/v1/manager/changes` lists all the active branches the workspace's Manager created through any of its conversations, sessions and campaigns (an optional `?conversation=<id>` filter is ☐ Proposed by agent-upgrades / manager-ux-spec, never the default).
     - [ ] `ReviewSidebar.tsx`: five tabs, the three AREQ blocks, the grouping control, Reword/Approve/Reject, the "Needs you" strip.
     - [ ] The TUI changes pane printing the same record with the keys of TUI-Keyboard-Shortcuts.md.
 
@@ -1713,7 +1713,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
     - test_name: review_record_scopes_by_branch_milestone_commit
       file: crates/ah-rest-server/tests/review_record_scopes.rs
-      description: A Manager conversation's record groups changes by the branches its sessions created; a branch session's record groups by milestone and by commit.
+      description: The main Manager conversation's record groups changes by every active branch the Manager created through any conversation, session or campaign (two conversations' branches both appear by default); a branch session's record groups by milestone and by commit.
       status: pending
     - test_name: needs_you_strip_reads_the_wait_state
       file: crates/ah-rest-server/tests/review_record_scopes.rs
