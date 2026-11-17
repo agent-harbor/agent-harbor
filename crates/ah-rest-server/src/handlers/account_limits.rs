@@ -88,7 +88,7 @@ use ah_rest_api_contract::{
     AccountCredentialsUpdated, AccountLimitCollector, AccountLimitEta, AccountLimitEtas,
     AccountLimitRefusedRequest, AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits,
     AccountLimitsList, AccountLimitsQuery, AccountLimitsSort, AccountLimitsView,
-    AccountLimitsViewQuery, AccountPacing, AccountResetCredits,
+    AccountLimitsViewQuery, AccountPacing, AccountResetCredits, AccountRunway, AccountRunways,
 };
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_NO_SUCH_ACCOUNT, ACCOUNT_LIMITS_REFRESH_PUSHED_EVENT, ACCOUNT_LIMITS_VIEW_LOCAL,
@@ -143,6 +143,13 @@ struct AccountRows {
     superseded_five_hour: Option<LatestWindowRow>,
     facts: Vec<CredentialFacts>,
     collectors: Vec<CollectorStateRow>,
+    /// The observations of the last 30 minutes of the account-wide
+    /// `rolling_5h` window, every device's, which the runway's burn rate
+    /// reads (AL-AREQ13, [`ah_account_limits::runway`]). Empty for a reader
+    /// that loads no history.
+    rolling_5h_samples: Vec<ah_account_limits::BurnSample>,
+    /// The same for the account-wide `weekly` window.
+    weekly_samples: Vec<ah_account_limits::BurnSample>,
     /// The credentials minted in the account, from the registry's view of
     /// the vault (decision Q90).
     vault_credentials: Vec<ah_rest_api_contract::AccountVaultCredential>,
@@ -341,6 +348,25 @@ async fn read_accounts_from(
     for status in statuses {
         add_device_status(&mut accounts, &status, registry_only);
     }
+    // AL-AREQ13: the fleet's recent observations of the two windows the
+    // runway reads, read once per account that reports the window.
+    for (account_id, rows) in accounts.iter_mut() {
+        let reports = |kind: WindowKind| {
+            rows.windows
+                .iter()
+                .any(|row| row.values.window_kind == kind && row.values.scope.is_empty())
+        };
+        let (reports_5h, reports_week) =
+            (reports(WindowKind::Rolling5h), reports(WindowKind::Weekly));
+        if reports_5h {
+            rows.rolling_5h_samples =
+                burn_samples(&store, org_id, account_id, WindowKind::Rolling5h, now).await?;
+        }
+        if reports_week {
+            rows.weekly_samples =
+                burn_samples(&store, org_id, account_id, WindowKind::Weekly, now).await?;
+        }
+    }
     for rows in accounts.values_mut() {
         rows.own_device_id = own_device_id.map(str::to_string);
         rows.weigh_later_evidence(now);
@@ -350,6 +376,45 @@ async fn read_accounts_from(
     }
     Ok(accounts)
 }
+
+/// The observations of the last [`ah_account_limits::RUNWAY_LOOKBACK_MS`] of
+/// one account-wide window, from the merged history of every device
+/// (`account_limit_observations`, AL-AREQ13), oldest first. An observation
+/// that lay in this server's future when it was stored is left out, as it
+/// never became a latest row either.
+async fn burn_samples(
+    store: &AccountLimitStore<'_>,
+    org_id: &str,
+    account_id: &str,
+    kind: WindowKind,
+    now_ms: i64,
+) -> ServerResult<Vec<ah_account_limits::BurnSample>> {
+    let key = ah_local_db::WindowKey {
+        account_id,
+        window_kind: kind,
+        scope: "",
+    };
+    let since = now_ms.saturating_sub(ah_account_limits::RUNWAY_LOOKBACK_MS);
+    // The newest rows of the range: a rate needs the recent end.
+    let page = store.history_page(org_id, key, Some(since), None, BURN_SAMPLES_MAX).await?;
+    Ok(page
+        .rows
+        .into_iter()
+        .filter(|row| !row.future_skew)
+        .filter_map(|row| {
+            let values = row.observation.values;
+            Some(ah_account_limits::BurnSample {
+                at_ms: values.observed_at_ms,
+                used_percent: values.used_percent?,
+                reset_at_ms: values.reset_at_ms,
+            })
+        })
+        .collect())
+}
+
+/// The most observations of one window the runway reads (the newest of the
+/// lookback): 30 minutes of a fleet's observations is a few hundred at most.
+const BURN_SAMPLES_MAX: i64 = 2_000;
 
 /// Add one device's pushed status (milestone AL39) to the accounts it names,
 /// each entry with the device's id. A list that does not decode (written by
@@ -821,6 +886,41 @@ fn limit_eta_view(
     }
 }
 
+/// The runways of the account-wide 5-hour and weekly windows (AL-AREQ13):
+/// the fleet's burn rate of the last 30 minutes ([`AccountRows`]'s samples)
+/// over the windows as served, by the one rule of
+/// [`ah_account_limits::runways_with`]. `None` for an account with neither
+/// window.
+fn runway_view(
+    rows: &AccountRows,
+    windows: &[AccountLimitWindow],
+    now_ms: i64,
+    five_hour_limit: FiveHourLimitState,
+) -> Option<AccountRunways> {
+    let read = ah_account_limits::runways_with(
+        &pacing_inputs(windows),
+        ah_account_limits::RunwaySamples {
+            rolling_5h: &rows.rolling_5h_samples,
+            weekly: &rows.weekly_samples,
+        },
+        now_ms,
+        five_hour_limit,
+    );
+    if read.rolling_5h.is_none() && read.weekly.is_none() {
+        return None;
+    }
+    let view = |runway: ah_account_limits::Runway| AccountRunway {
+        state: runway.state.as_str().to_string(),
+        at_ms: runway.at_ms,
+        rate_pct_per_hour: runway.rate_pct_per_hour,
+    };
+    Some(AccountRunways {
+        rolling_5h: read.rolling_5h.map(view),
+        weekly: read.weekly.map(view),
+        binding: read.binding.map(|kind| kind.as_str().to_string()),
+    })
+}
+
 /// An account's plan read by the subscription model (AL31): the family of
 /// its limit provider and its tier, known by name or kept verbatim. `None`
 /// for a provider without a modelled subscription family.
@@ -867,6 +967,9 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         // Milestone AL44: when the 5-hour and weekly windows run out at the
         // current burn rate, from the same inputs.
         limit_eta: Some(limit_eta_view(&windows, now_ms, five_hour_state)),
+        // AL-AREQ13: the near-term figure the session viewer shows, from the
+        // fleet's burn of the last 30 minutes.
+        runway: runway_view(rows, &windows, now_ms, five_hour_state),
         // Milestone AL48: the 5-hour limit and the renamed plan tier.
         five_hour_limit: rows.five_hour_limit_view(),
         plan: rows.plan_view(),

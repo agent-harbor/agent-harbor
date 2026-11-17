@@ -2034,6 +2034,8 @@ impl Server {
                 "/sessions/:id/context-breakdown",
                 get(handlers::context_breakdown::get_context_breakdown),
             )
+            // M7: the operator's account switch (`account_switch_routes`).
+            .merge(account_switch_routes())
             // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
             .route(
                 "/sessions/:id/shares",
@@ -4616,6 +4618,23 @@ fn usage_summary_routes() -> Router<AppState> {
         )
 }
 
+/// The operator-initiated account switch, relative to `/api/v1`
+/// (`specs/REST-Service/API.md` § Switch Session Account;
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § Operator-initiated switch):
+/// moves the session's LLM account now, performed by the proxy that holds its
+/// credential. Built in a function of its own, like [`usage_summary_routes`],
+/// so its router temporaries do not enlarge `build_app`'s frame, which debug
+/// builds keep close to a test thread's stack size (chained inline, this route
+/// overflowed the 2 MiB thread of every server test that starts a server from
+/// its body).
+#[inline(never)]
+fn account_switch_routes() -> Router<AppState> {
+    Router::new().route(
+        "/sessions/:id/account-switch",
+        post(handlers::account_switch::post_account_switch),
+    )
+}
+
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
 /// milestone M3): device tokens, device revocation, the proxy service token,
 /// introspection and the CA fingerprint report. Mounted on the open server
@@ -4674,6 +4693,16 @@ fn llm_proxy_routes() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(
                     ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
                 )),
+        )
+        // M7: how the hub reaches the proxy that holds a session's credential
+        // for the operator's account switch. The proxy polls and answers.
+        .route(
+            "/llm-proxy/switch-requests",
+            get(handlers::account_switch::get_switch_requests),
+        )
+        .route(
+            "/llm-proxy/switch-requests/:id",
+            post(handlers::account_switch::post_switch_answer),
         )
 }
 

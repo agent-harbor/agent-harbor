@@ -1219,6 +1219,132 @@ async fn e2e_al44_the_list_carries_each_accounts_limit_eta() {
     assert_eq!(one["limit_eta"]["weekly"]["state"], "limited", "{one}");
 }
 
+/// One observation of `account_id`'s account-wide 5-hour window from `device`,
+/// `minutes_ago` minutes before `base_ms`, as another device's collector would
+/// have stored it (the second database connection).
+async fn record_from(
+    db: &Database,
+    device: &str,
+    account_id: &str,
+    used_percent: f64,
+    reset_at_ms: i64,
+    base_ms: i64,
+    minutes_ago: i64,
+) {
+    let observed_at_ms = base_ms - minutes_ago * MINUTE_MS;
+    let mut observation = window_observation(&WindowSpec {
+        account_id,
+        agent: account_id.split(':').next().expect("agent"),
+        provider: LimitProvider::Anthropic,
+        kind: WindowKind::Rolling5h,
+        status: WindowStatus::Ok,
+        used_percent: Some(used_percent),
+        reset_at_ms: Some(reset_at_ms),
+        observed_at_ms,
+    });
+    observation.values.device_id = device.to_string();
+    AccountLimitStore::new(db.pool())
+        .record_observation(DEFAULT_TENANT_ID, &observation, None, now_ms())
+        .await
+        .expect("record an observation of the fleet");
+}
+
+/// AL-AREQ13: every account carries the runway its fleet's burn of the last 30
+/// minutes gives, read from every device's merged observations, computed by
+/// the server. The figures are worked out by hand from the observations the
+/// test writes (not by the rule under test):
+///
+/// - `claude:idle`: the 5-hour window at 20 % twenty minutes ago (one device),
+///   30 % ten minutes ago (another device) and 40 % now (the first again):
+///   10 points per 10 minutes on any pair, so the fleet's rate is 1 point a
+///   minute (60 an hour) whatever the weights, and the 60 points left take 60
+///   minutes: it exhausts one hour after the response's `now_ms`.
+/// - `gemini:api-key`: 50 % and 60 % (25 and 15 minutes ago), then the window
+///   reset (2 % five minutes ago, 4 % now): only the new window counts, 2
+///   points in 5 minutes, 24 an hour; 96 points left take 240 minutes, and
+///   the window resets in 300.
+/// - `codex:work-b` holds one observation: its rate is not known.
+/// - `claude:work-a`'s weekly window is held at its limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_al_areq13_the_list_carries_the_fleets_runway() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "al_areq13_runway");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    let base = now_ms();
+    let other_device = "dev-areq13-second-device";
+    for (device, used, minutes_ago) in [
+        (PROXY_DEVICE, 20.0, 20),
+        (other_device, 30.0, 10),
+        (PROXY_DEVICE, 40.0, 0),
+    ] {
+        record_from(
+            &server.proxy_db,
+            device,
+            "claude:idle",
+            used,
+            base + 3 * HOUR_MS,
+            base,
+            minutes_ago,
+        )
+        .await;
+    }
+    for (used, minutes_ago) in [(50.0, 25), (60.0, 15), (2.0, 5), (4.0, 0)] {
+        record_from(
+            &server.proxy_db,
+            PROXY_DEVICE,
+            "gemini:api-key",
+            used,
+            base + 5 * HOUR_MS,
+            base,
+            minutes_ago,
+        )
+        .await;
+    }
+
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    let now = list["now_ms"].as_i64().expect("now_ms");
+
+    let idle = &find(&list, "claude:idle")["runway"];
+    assert_eq!(idle["rolling_5h"]["state"], "exhausts_at", "{idle}");
+    assert_eq!(idle["rolling_5h"]["at_ms"], now + 60 * MINUTE_MS, "{idle}");
+    let rate = idle["rolling_5h"]["rate_pct_per_hour"].as_f64().expect("a rate");
+    assert!((rate - 60.0).abs() < 1e-6, "{idle}");
+    assert_eq!(idle["binding"], "rolling_5h", "{idle}");
+    assert!(idle.get("weekly").is_none(), "no weekly window: {idle}");
+
+    let reset = &find(&list, "gemini:api-key")["runway"];
+    assert_eq!(reset["rolling_5h"]["state"], "exhausts_at", "{reset}");
+    assert_eq!(
+        reset["rolling_5h"]["at_ms"],
+        now + 240 * MINUTE_MS,
+        "{reset}"
+    );
+    let rate = reset["rolling_5h"]["rate_pct_per_hour"].as_f64().expect("a rate");
+    assert!((rate - 24.0).abs() < 1e-6, "{reset}");
+
+    // One observation is no rate.
+    let unknown = &find(&list, "codex:work-b")["runway"]["rolling_5h"];
+    assert_eq!(unknown["state"], "unknown", "{unknown}");
+    assert!(unknown["rate_pct_per_hour"].is_null(), "{unknown}");
+    assert!(unknown["at_ms"].is_null(), "{unknown}");
+    assert!(find(&list, "codex:work-b")["runway"]["binding"].is_null());
+
+    // A window held at its limit is limited until its reset, whatever the rate.
+    let work_a = &find(&list, "claude:work-a");
+    assert_eq!(work_a["runway"]["weekly"]["state"], "limited", "{work_a}");
+    assert_eq!(
+        work_a["runway"]["weekly"]["at_ms"], work_a["limit_eta"]["weekly"]["at_ms"],
+        "{work_a}"
+    );
+
+    // The single-account route serves the same figures.
+    let one = get_json(&http, &server.url("/claude%3Aidle"), &auth).await;
+    assert_eq!(one["runway"]["rolling_5h"]["state"], "exhausts_at", "{one}");
+    assert_eq!(one["runway"]["binding"], "rolling_5h", "{one}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_account_limits_rest_lists_last_variant() {
     let server = start_server(None).await;

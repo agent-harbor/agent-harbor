@@ -38,6 +38,15 @@
     =pinned="), § Which account a session gets step 1, and § Runtime
     switching and wait-out.
 
+* Implemented as proposed (M7 part 1)
+
+  The proxy's operator switch (=RemoteAccounts::operator_switch=) re-binds the
+  session with the reason =Switched=, not =Named=: a chosen account is an
+  ordinary affinity, so a later limit may move the session and a further
+  Switch Account is not =409 pinned=; a strategy governs the one choice it was
+  made for. This awaits the operator's decision; if the operator wants either
+  to stick, the proxy must record it with the session.
+
 * Related
 
   - specs/Credentials-Management.md § Account picker (ACCP-AREQ2, ACCP-AREQ3)

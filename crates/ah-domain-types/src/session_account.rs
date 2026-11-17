@@ -55,6 +55,11 @@ pub enum AccountLineageReason {
     /// permitted alternate because the associated account could not be
     /// materialized on the target executor.
     ExecutorMigration,
+    /// The operator moved the session to another account before any fault
+    /// (`POST /api/v1/sessions/{id}/account-switch`,
+    /// `specs/Remote-LLM-Proxy-Account-Selection.md` § Operator-initiated
+    /// switch).
+    Operator,
 }
 
 impl AccountLineageReason {
@@ -67,6 +72,7 @@ impl AccountLineageReason {
             Self::AuthFailure => "auth_failure",
             Self::ResumeAccountUnavailable => "resume_account_unavailable",
             Self::ExecutorMigration => "executor_migration",
+            Self::Operator => "operator",
         }
     }
 
@@ -79,6 +85,7 @@ impl AccountLineageReason {
             "auth_failure" => Self::AuthFailure,
             "resume_account_unavailable" => Self::ResumeAccountUnavailable,
             "executor_migration" => Self::ExecutorMigration,
+            "operator" => Self::Operator,
             _ => return None,
         })
     }
@@ -951,6 +958,7 @@ mod tests {
             AccountLineageReason::AuthFailure,
             AccountLineageReason::ResumeAccountUnavailable,
             AccountLineageReason::ExecutorMigration,
+            AccountLineageReason::Operator,
         ] {
             assert_eq!(AccountLineageReason::parse(reason.as_str()), Some(reason));
             assert_eq!(

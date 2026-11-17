@@ -661,7 +661,7 @@ fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -
 /// when both are present, so a reading that carries counts scores exactly as
 /// it did before percentages were read. `None` when the window reports
 /// neither, which every component reads as "no telemetry".
-fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
+pub fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
     match (rl.requests_limit, rl.requests_remaining) {
         (Some(limit), Some(remaining)) if limit > 0 => {
             Some((remaining as f64 / limit as f64).clamp(0.0, 1.0))

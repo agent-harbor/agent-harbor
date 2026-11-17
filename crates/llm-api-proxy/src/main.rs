@@ -2367,6 +2367,10 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
                 server.capture_session_ended(),
             );
         }
+        // M7: the operator's account switches are queued for this proxy by the
+        // hub and polled for here, the same way (same service token, scope
+        // `llm-usage:write`).
+        server.start_switch_poller(client.clone());
         tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
         let tracker = Arc::new(llm_api_proxy::remote::CustodyTracker::new());
         let custody = tracker.snapshot(&credentials_config).await;

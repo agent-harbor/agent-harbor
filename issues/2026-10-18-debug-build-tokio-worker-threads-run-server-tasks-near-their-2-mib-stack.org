@@ -162,3 +162,17 @@
   =just test-rust-package-focused ah-rest-server --test account_limits_api= on
   =4840fd2ce3= (an =origin/agents= ancestor 15 commits behind its tip, without
   the AQ9 work), after 26 s. So it is not the AQ9 change.
+
+* Additional evidence, 2026-11-17 (=72c11a36f55=, M7 review)
+
+  The full =just test-rust-package-focused ah-rest-server= run of the M7 working
+  copy (3854 tests) has 30 aborts with "has overflowed its stack" (SIGABRT):
+  14 in =tenant_isolation=, 5 in =complete_rest_m17_feedback=, 4 in
+  =feedback_channel_symmetry=, 4 in =gw_script_action_wait=, and one each in
+  =account_limits_api=, =complete_rest_m8_branches=, =email_first_message=,
+  =ep1_session_repository_layer=, =gw_operations=, =hosted_boot_pg=,
+  =telemetry_otel_api=, =wa1_task_workspace_scope= and =wa5_admission=. Every one
+  of the 40 non-hosted failing names also fails in the same run at the base
+  commit =72c11a36f55= (a worktree on the same target directory): the M7 route
+  is built in =account_switch_routes()=, an =#[inline(never)]= function, and adds
+  no abort.

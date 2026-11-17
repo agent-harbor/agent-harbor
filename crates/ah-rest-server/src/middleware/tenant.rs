@@ -667,6 +667,14 @@ fn is_llm_proxy_service_request(method: &Method, path: &str) -> bool {
                 .strip_prefix(ah_rest_api_contract::LLM_PROXY_CONTEXT_REQUESTS_PATH)
                 .and_then(|rest| rest.strip_prefix('/'))
                 .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+        // M7: the proxy polls for the operator's account switches and answers
+        // them the same way.
+        || (method == Method::GET && path == ah_rest_api_contract::LLM_PROXY_SWITCH_REQUESTS_PATH)
+        || (method == Method::POST
+            && path
+                .strip_prefix(ah_rest_api_contract::LLM_PROXY_SWITCH_REQUESTS_PATH)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')))
 }
 
 fn is_public_sso_path(path: &str) -> bool {

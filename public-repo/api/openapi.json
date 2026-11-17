@@ -1589,6 +1589,17 @@
               }
             ]
           },
+          "runway": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunways",
+                "description": "How long until the account's windows need rotating at the rate the\nwhole fleet is using them now (`specs/Account-Limits-Dashboard.md`\nAL-AREQ13, milestone M7 of the status-row plan): the burn rate of the\nlast 30 minutes of every device's observations of each account-wide\n`rolling_5h` and `weekly` window, and the runway it gives, computed by\n`ah_account_limits::runways_with` at the response's `now_ms`. The\nsession viewer and the WebUI render what is served here and hold no\nrate rule of their own. Omitted by a server that predates it, and for\nan account with neither window."
+              }
+            ]
+          },
           "signed_in": {
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
@@ -2802,6 +2813,70 @@
           }
         }
       },
+      "AccountRunway": {
+        "type": "object",
+        "description": "One window's runway to rotation (`specs/Account-Limits-Dashboard.md`\nAL-AREQ13): where the window stands if the fleet keeps using the account\nat the rate of the last 30 minutes.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `exhausts_at`, the projected exhaustion; for `limited`, the reset\nthe limit holds until; `null` otherwise. Unix milliseconds."
+          },
+          "rate_pct_per_hour": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The fleet's burn rate of the window, in percentage points of the\nwindow per hour; `0` for `idle`, `null` while it is not known\n(`unknown`: fewer than two observations in 30 minutes)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`\n([`limit_eta_state`] spells the same five); a client reads a state it\ndoes not know as `unknown`."
+          }
+        }
+      },
+      "AccountRunways": {
+        "type": "object",
+        "description": "The runways of an account's account-wide `rolling_5h` and `weekly`\nwindows and the window that binds (AL-AREQ13).",
+        "properties": {
+          "binding": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`rolling_5h` or `weekly`: the window with the earliest `exhausts_at`;\n`null` when no window exhausts before it resets."
+          },
+          "rolling_5h": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunway",
+                "description": "The account-wide `rolling_5h` window's; omitted without one."
+              }
+            ]
+          },
+          "weekly": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunway",
+                "description": "The account-wide `weekly` window's; omitted without one."
+              }
+            ]
+          }
+        }
+      },
       "AccountSubscriptionView": {
         "type": "object",
         "description": "An account's plan as the subscription model reads it\n(`specs/Account-Limits-Dashboard.md` § \"Plans and subscriptions\", AL31):\nthe subscription family, the tier by its canonical id when the model\nknows it, and always the provider's own tier string, verbatim.",
@@ -2833,6 +2908,79 @@
               "null"
             ],
             "description": "The tier's canonical id in the subscription model's vocabulary\n(`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`\nfor a tier it does not know or no stated tier. A stable spelling:\nclients map it to a display name."
+          }
+        }
+      },
+      "AccountSwitchRefusal": {
+        "type": "object",
+        "description": "The `409` body of a refused switch.",
+        "required": [
+          "reason",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "The reason in words, for a person (the session stays on its account)."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AccountSwitchRefusalReason",
+            "description": "Why."
+          }
+        }
+      },
+      "AccountSwitchRefusalReason": {
+        "type": "string",
+        "description": "Why a switch is refused with `409`.",
+        "enum": [
+          "pinned",
+          "no_alternate",
+          "target_not_permitted"
+        ]
+      },
+      "AccountSwitchRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/sessions/{id}/account-switch`: the account to\nswitch to, or the automatic strategy that chooses it; never both, and\nneither means the default strategy `balanced`.",
+        "properties": {
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The automatic strategy that chooses the account: `balanced` (the\ndefault), `highest-limit` or `round-robin`; `auto` is accepted as an\nalias of `balanced`."
+          },
+          "target_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account to move the session to (it must be one the session's\npolicy permits and that is not limited)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AccountSwitchResponse": {
+        "type": "object",
+        "description": "The `200` answer of a switch.",
+        "required": [
+          "previous_account",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account the session's next request uses."
+          },
+          "previous_account": {
+            "type": "string",
+            "description": "The account the session was on."
+          },
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The strategy that chose `account`, when the choice was automatic\n(`auto` is answered as `balanced`); absent for a named target."
           }
         }
       },
@@ -15542,6 +15690,143 @@
               "null"
             ],
             "description": "Lowercase hex SHA-256 of that vault's identity Ed25519 public key.\nA device compares `held_accounts` with its own accounts, and hands\nlogins over, only when this is its own vault's fingerprint."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchAnswer": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/llm-proxy/switch-requests/{id}`: a result or an\nerror.",
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxySwitchError",
+                "description": "Why it was not."
+              }
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxySwitched",
+                "description": "The switch that was performed."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchError": {
+        "type": "object",
+        "description": "A switch the proxy did not perform.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`pinned`, `no_alternate`, `target_not_permitted` (the `409` reasons),\n`unknown_strategy` (the host serves no such strategy) or\n`session_unknown` (the proxy holds no such capture session); another\nvalue is a holder error."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The strategy names the host serves (`unknown_strategy`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchRequest": {
+        "type": "object",
+        "description": "One switch the hub hands a polling proxy.",
+        "required": [
+          "id",
+          "ah_session_id",
+          "capture_session_id",
+          "deadline_ms"
+        ],
+        "properties": {
+          "ah_session_id": {
+            "type": "string",
+            "description": "The Agent Harbor session."
+          },
+          "capture_session_id": {
+            "type": "string",
+            "description": "The capture session the proxy holds the binding under (the one its\nusage items named for the session)."
+          },
+          "deadline_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the ask expires (Unix ms, the hub's clock); the proxy does not\nperform it after it.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The ask's id, which the answer names."
+          },
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The strategy that chooses the account, canonical (`balanced`,\n`highest-limit`, `round-robin`); absent for a named target."
+          },
+          "target_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account to switch to; absent for an automatic choice."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchRequests": {
+        "type": "object",
+        "description": "The answer to [`LLM_PROXY_SWITCH_REQUESTS_PATH`].",
+        "required": [
+          "requests"
+        ],
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LlmProxySwitchRequest"
+            },
+            "description": "At most [`LLM_PROXY_SWITCH_REQUESTS_MAX`] switches; empty when the wait\nelapsed with none."
+          }
+        }
+      },
+      "LlmProxySwitched": {
+        "type": "object",
+        "description": "A switch that was performed.",
+        "required": [
+          "previous_account",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account its next request uses."
+          },
+          "previous_account": {
+            "type": "string",
+            "description": "The account the session was on."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account's upstream provider, when known (for the recorded event)."
           }
         },
         "additionalProperties": false
@@ -30377,6 +30662,32 @@
           "taskId": {
             "type": "string",
             "description": "The task."
+          }
+        }
+      },
+      "UnknownStrategyBody": {
+        "type": "object",
+        "description": "The `400` body of a switch that names a strategy the proxy host does not\nserve (`error` is `unknown_strategy`), or both a target and a strategy\n(`error` is `target_and_strategy`).",
+        "required": [
+          "error",
+          "message",
+          "strategies"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "`unknown_strategy` or `target_and_strategy`."
+          },
+          "message": {
+            "type": "string",
+            "description": "In words."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The strategy names the proxy host serves (`balanced`,\n`highest-limit`, `round-robin`)."
           }
         }
       },

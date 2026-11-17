@@ -269,6 +269,17 @@ Each strategy below is approved by the operator on 2026-11-12.
 | `highest-limit` | the account with the most headroom in its binding window first (ties as `balanced`); the proxy host's counterpart of the local `--accounts-strategy highest-limit`                                                                                                        |
 | `round-robin`   | the account used least recently by this proxy host's sessions first, so consecutive unnamed choices cycle (the counterpart of the local `round-robin`)                                                                                                                    |
 
+**Headroom and recency `[status:proposed]`.** A strategy reorders only the accounts the scored selection ranked: the
+accounts a hint named come first as before, the accounts the load fallback
+adds follow, and an account the cap, the limit book or the five-hour
+admission excluded stays excluded. For `highest-limit` the binding window of
+an account is the account-wide window (5-hour, weekly) with the smaller share
+still unspent, and an account with no reading ranks after every account with
+one. For `round-robin` the use of an account is the latest request of an
+open capture session of this host bound to it, and an account no open session
+of the host is bound to comes before every account that has one. Ties keep
+the scored order.
+
 The local `--accounts-strategy` values `default`, `round-robin`, `highest-limit`
 and `auto` are shipped for launches that select on the device
 ([Credentials-Management.md § Known Gaps](Credentials-Management.md#known-gaps-work-in-progress)).
@@ -284,9 +295,17 @@ How a strategy name travels:
   ([REST API § Switch Session Account](REST-Service/API.md#switch-session-account)).
 - **Launch on the proxy host:** the capture-session request carries the
   optional `selection_strategy` (a name; absent or `auto` means `balanced`), and a host that serves strategies advertises
-  the capability `selection_strategies` with the names. As for the other added
+  the capability `selection_strategies` with the names, in the `capabilities`
+  of its public `GET /.well-known/agent-harbor/health`. As for the other added
   fields ([§ The capture-session request](#the-capture-session-request)), a
-  device sends it only to a host that advertises it.
+  device sends it `[status:proposed]` only when the launch chose `highest-limit` or `round-robin`
+  (a launch of `balanced`, `auto`, a named account or no strategy sends
+  none), so such a launch is the request a host that predates strategies
+  accepts; that host refuses the field as an unknown one (`400`
+  `remote_proxy_invalid_capture_session_request`), and the device then
+  refuses the launch with `remote_proxy_unknown_strategy`, naming the strategy
+  and `balanced` as the only one served, instead of running on another
+  strategy.
 - **Launch on the device:** `--accounts-strategy NAME`, as shipped.
 
 ## Affinity
@@ -1037,7 +1056,16 @@ viewer's account popup (SVSB-AREQ7) or the WebUI's, or with
   `SessionAccountSwitched`); a request in flight finishes on the old account
   and every connection uses the new one from its next request;
 - a named session (`--account`) refuses with `409` and the reason
-  `pinned`; no permitted alternate is `409` with `no_alternate`.
+  `pinned`; no permitted alternate is `409` with `no_alternate`; a target the
+  policy does not permit is `409` with `target_not_permitted`, and so is, as
+  `[status:proposed]`, a target that is limited or unhealthy, that the host
+  does not hold, or that already is the session's account. A refused switch
+  moves nothing.
+- the proxy holds no inbound channel from the hub, so the hub queues the
+  switch and the proxy polls for it with its service token and answers it
+  ([REST API § Switch Session Account](REST-Service/API.md#switch-session-account));
+  the hub records `SessionAccountSwitched` once the proxy answers that it moved
+  the session.
 
 The first request after the switch reads no cache the old account wrote
 ([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)), so it rewrites the
