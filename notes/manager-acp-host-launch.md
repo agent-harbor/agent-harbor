@@ -36,8 +36,8 @@ ah agent start \
 
 The proxy's check, built by proxy-acp-feed2, accepts role `host` only with
 `--agent acp` whose command maps to Claude. Roles `baseline` and `fork` stay
-`--agent claude` only. On the host's side, ☐ role `host` needs `--acp-stdio`.
-That check is added once the role lands.
+`--agent claude` only. On the host's side, role `host` needs `--acp-stdio`
+(`acp_stdio_launch_check`).
 
 ## agy
 

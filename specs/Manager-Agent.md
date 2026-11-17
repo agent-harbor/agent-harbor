@@ -1047,9 +1047,8 @@ already drive against both agents' mocks.
   which runs the agent through `ah tui acp-client --stdio-bridge`, so the
   launch's stdin and stdout are the agent's ACP stream and the server's host
   is its client. The command lines are in
-  `notes/manager-acp-host-launch.md`. ☐ A `--manager-feed` of role `host`
-  needs `--acp-stdio`, refused without it once proxy-acp-feed's role `host`
-  lands. It starts with its MCP
+  `notes/manager-acp-host-launch.md`. A `--manager-feed` of role `host` needs
+  `--acp-stdio`, and is refused without it. It starts with its MCP
   servers fixed: `session/new` and `session/fork` name the Manager's servers
   (none by default) and, for claude-code-acp, carry
   `_meta.claudeCode.options.strictMcpConfig = true`; agy's equivalent is ☐ to be

@@ -24,7 +24,9 @@ use std::time::Duration;
 use ah_agents::agent_fork::acp_host::{AcpForkHost, AcpHostConfig};
 use async_trait::async_trait;
 
-use crate::manager_acp_host::{AcpTurn, ManagerAcpAgent, ManagerAcpAgentStarter, StartedAgent};
+use crate::manager_acp_host::{
+    AcpTurn, HostSessionRegistry, ManagerAcpAgent, ManagerAcpAgentStarter, StartedAgent,
+};
 
 /// How long a stopping agent is given to exit after its stdin closes,
 /// before its process group is killed.
@@ -168,6 +170,67 @@ impl ManagerAcpAgentStarter for AhAgentStartStarter {
     }
 }
 
+/// Registers the host's sessions with the proxy's feed stage, as files in
+/// the state directory of the process whose Manager session they belong
+/// to ([`AhAgentStartStarter::feed_state_dir`]), which the process's capture
+/// wrapper reads (`ah_domain_types::manager_feed::register_host_session`).
+#[derive(Debug, Clone)]
+pub struct StateDirRegistry {
+    /// [`AhAgentStartStarter::feed_state_root`].
+    pub feed_state_root: PathBuf,
+}
+
+impl StateDirRegistry {
+    async fn register(
+        &self,
+        manager_session: &str,
+        session: ah_domain_types::manager_feed::HostSession,
+    ) -> anyhow::Result<()> {
+        let state_dir = self.feed_state_root.join(manager_session);
+        // A small file written atomically: off the async runtime's threads.
+        tokio::task::spawn_blocking(move || {
+            ah_domain_types::manager_feed::register_host_session(&state_dir, &session).map_err(
+                |error| {
+                    anyhow::anyhow!(
+                        "could not register {} in {}: {error}",
+                        session.conversation(),
+                        state_dir.display()
+                    )
+                },
+            )
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the feed-stage registration panicked: {error}"))?
+    }
+}
+
+#[async_trait]
+impl HostSessionRegistry for StateDirRegistry {
+    async fn register_baseline(
+        &self,
+        manager_session: &str,
+        conversation: &str,
+    ) -> anyhow::Result<()> {
+        let session = ah_domain_types::manager_feed::HostSession::Baseline {
+            conversation: conversation.to_string(),
+        };
+        self.register(manager_session, session).await
+    }
+
+    async fn register_fork(
+        &self,
+        manager_session: &str,
+        fork: &str,
+        baseline: &str,
+    ) -> anyhow::Result<()> {
+        let session = ah_domain_types::manager_feed::HostSession::Fork {
+            conversation: fork.to_string(),
+            baseline: baseline.to_string(),
+        };
+        self.register(manager_session, session).await
+    }
+}
+
 /// Make `dir`, and its parents, readable by this user only.
 fn create_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)
@@ -301,5 +364,40 @@ mod tests {
             serde_json::json!({"claudeCode": {"options": {"strictMcpConfig": true}}})
         );
         assert!(starter(ManagerAcpAgentKind::Agy).session_meta().is_none());
+    }
+
+    /// The registry writes what the feed stage reads, in the state
+    /// directory the starter gave the process (real files, the proxy's own
+    /// reader).
+    #[tokio::test]
+    async fn registrations_land_where_the_processs_feed_stage_reads_them() {
+        use ah_domain_types::manager_feed::{HostSession, read_host_session};
+        let root = tempfile::tempdir().expect("tempdir");
+        let registry = StateDirRegistry {
+            feed_state_root: root.path().to_path_buf(),
+        };
+        let baseline = "6f9a1c2e-1111-4222-8333-944455556666";
+        let fork = "7a0b2d3f-2222-4333-9444-a55566667777";
+        let state_dir = root.path().join("m-1");
+        create_private_dir(&state_dir).expect("state dir");
+        registry.register_baseline("m-1", baseline).await.expect("baseline");
+        registry.register_fork("m-1", fork, baseline).await.expect("fork");
+        assert_eq!(
+            read_host_session(&state_dir, baseline).expect("read"),
+            Some(HostSession::Baseline {
+                conversation: baseline.to_string()
+            })
+        );
+        assert_eq!(
+            read_host_session(&state_dir, fork).expect("read"),
+            Some(HostSession::Fork {
+                conversation: fork.to_string(),
+                baseline: baseline.to_string()
+            })
+        );
+        // Another process's state directory holds none of them.
+        let other = root.path().join("m-2");
+        create_private_dir(&other).expect("other");
+        assert_eq!(read_host_session(&other, baseline).expect("read"), None);
     }
 }
