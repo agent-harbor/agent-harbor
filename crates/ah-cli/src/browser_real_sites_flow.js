@@ -7,8 +7,9 @@
 // the script sandbox, as `realSiteFlow(CFG)` called by the Rust side:
 //
 //   navigate to the start page -> search (a GET) -> open N result links,
-//   reading only each page's HTTP status and whether it is a challenge or a
-//   block page.
+//   reading each page's HTTP status and whether it is a challenge or a
+//   block page -> on each result page that is a listing, capture it and
+//   read whether its price and availability are readable.
 //
 // What this script never does, by construction: click, type, submit a form,
 // sign in, accept a banner, or send anything but a GET navigation. Every
@@ -18,9 +19,13 @@
 // unsafe request the pages themselves would send.
 //
 // What it returns holds no page content: HTTP statuses, timings, fixed
-// reason tokens, Chromium `ERR_*` error names and counts. No URL beyond the
-// start page, no title, no text: listing titles, prices and sellers must not
-// reach the report.
+// reason tokens, Chromium `ERR_*` error names, booleans and counts. No URL
+// beyond the start page, no title, no text: listing titles, prices and
+// sellers must not reach the report. The one place a listing's content goes
+// is its capture (a screenshot and a reduced snapshot: title, URL, price
+// text, availability text), written with `browser.screenshot` and
+// `browser.artifact` into the run's `--output-dir`, which the Rust side
+// points at the operator's private capture directory.
 
 /* global browser */
 
@@ -38,6 +43,22 @@ async function realSiteFlow(CFG) {
   /** Network errors that mean the site refused the connection: a block. */
   const NET_BLOCK =
     /^ERR_(CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_CLOSED|EMPTY_RESPONSE|BLOCKED_BY_RESPONSE)$/;
+
+  /** How long a configured listing selector is waited for on a page. */
+  const LISTING_WAIT_MS = 10000;
+
+  /** A sign-in page, by its path and query. */
+  const SIGN_IN =
+    /(^|[/_.?=&-])(login|log-in|signin|sign-in|logon|sso|auth|oauth|authenticate)([/_.?=&-]|$)/i;
+
+  function pathAndQuery(href) {
+    try {
+      const url = new URL(href);
+      return url.pathname + url.search;
+    } catch {
+      return '';
+    }
+  }
 
   function netErrorName(error) {
     const match = /ERR_[A-Z_]+/.exec(String((error && error.message) || ''));
@@ -166,6 +187,11 @@ async function realSiteFlow(CFG) {
     if (page.denied) return { verdict: 'block', reason: 'access_denied_page' };
     if (typeof status === 'number' && status >= 400)
       return { verdict: 'error', reason: 'http_' + status };
+    // A page the site sent to its sign-in page: the profile is not signed in
+    // (a console, before the person signed in once with
+    // `ah browser real-sites sign-in`). The flow never signs in itself.
+    if (SIGN_IN.test(pathAndQuery(page.href)) && !SIGN_IN.test(pathAndQuery(url)))
+      return { verdict: 'error', reason: 'sign_in_required' };
     return { verdict: 'ok', reason: null, consent: page.consent };
   }
 
@@ -236,6 +262,260 @@ async function realSiteFlow(CFG) {
     return out;
   })`;
 
+  // Whether the current page is a listing, and whether its price and
+  // availability are readable. Runs in the page (stringified, so it must
+  // not close over anything). Detectors, in order:
+  //
+  // 1. the site's own `listing_selector` (a CSS selector present only on a
+  //    listing page) and its `price_selector` / `availability_selector`;
+  // 2. schema.org markup (https://schema.org/Product, /Offer,
+  //    /AggregateOffer) as JSON-LD (https://json-ld.org/) or microdata
+  //    (https://html.spec.whatwg.org/multipage/microdata.html), which most
+  //    shops and many classifieds carry for search engines;
+  // 3. the site's `result_link_pattern`: a page reached through a link the
+  //    operator said is a listing link.
+  //
+  // A configured selector that finds nothing falls back to schema.org. It
+  // returns booleans and tokens for the report, and `snapshot` (the page's
+  // title, URL, price text and availability text), which only ever goes to
+  // the private capture.
+  function listingProbe(cfg) {
+    const clean = value =>
+      String(value == null ? '' : value)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 300);
+    let selectorError = false;
+    const query = selector => {
+      if (!selector) return null;
+      try {
+        return document.querySelector(selector);
+      } catch {
+        selectorError = true;
+        return null;
+      }
+    };
+    // An element's text: its `content` attribute, else its text, else (for
+    // a web component that draws into an open shadow root) the shadow
+    // root's text.
+    const textOf = el => {
+      if (!el) return '';
+      const own = clean(el.getAttribute('content') || el.textContent);
+      if (/\d/.test(own) || !el.shadowRoot) return own;
+      return clean(el.shadowRoot.textContent) || own;
+    };
+
+    // schema.org: every JSON-LD node (arrays and `@graph` flattened), then
+    // the microdata items.
+    const typeNames = node => {
+      const raw = node && node['@type'];
+      return (Array.isArray(raw) ? raw : [raw]).map(t => String(t || '').replace(/^.*[/#:]/, ''));
+    };
+    const nodes = [];
+    const walk = (value, depth) => {
+      if (!value || typeof value !== 'object' || depth > 6 || nodes.length > 500) return;
+      if (Array.isArray(value)) {
+        value.forEach(v => walk(v, depth + 1));
+        return;
+      }
+      nodes.push(value);
+      for (const key of ['@graph', 'offers', 'mainEntity', 'itemOffered', 'hasVariant']) {
+        if (value[key]) walk(value[key], depth + 1);
+      }
+    };
+    for (const script of Array.from(
+      document.querySelectorAll('script[type="application/ld+json"]'),
+    ).slice(0, 50)) {
+      try {
+        walk(JSON.parse(script.textContent || ''), 0);
+      } catch {
+        // A malformed block is not a listing signal; skip it.
+      }
+    }
+    const PRODUCT = /^(Product|ProductGroup|IndividualProduct|ProductModel|Vehicle|Car)$/;
+    const OFFER = /^(Offer|AggregateOffer)$/;
+    const products = nodes.filter(n => typeNames(n).some(t => PRODUCT.test(t)));
+    const offers = nodes.filter(n => typeNames(n).some(t => OFFER.test(t)));
+    const microItems = Array.from(document.querySelectorAll('[itemscope][itemtype]')).filter(el =>
+      /schema\.org\/(Product|ProductGroup|IndividualProduct|Offer|AggregateOffer|Vehicle|Car)\b/i.test(
+        el.getAttribute('itemtype'),
+      ),
+    );
+    const schemaListing = products.length > 0 || offers.length > 0 || microItems.length > 0;
+
+    const hasDigit = value => /\d/.test(String(value == null ? '' : value));
+    const schemaPrice = () => {
+      for (const offer of offers) {
+        for (const key of ['price', 'lowPrice', 'highPrice']) {
+          if (hasDigit(offer[key]))
+            return (
+              clean(offer[key]) + (offer.priceCurrency ? ' ' + clean(offer.priceCurrency) : '')
+            );
+        }
+        const spec = offer.priceSpecification;
+        const specs = Array.isArray(spec) ? spec : [spec];
+        for (const s of specs) if (s && hasDigit(s.price)) return clean(s.price);
+      }
+      const micro = document.querySelector('[itemprop=price], [itemprop=lowPrice]');
+      const microText = textOf(micro);
+      if (hasDigit(microText)) return microText;
+      const meta = document.querySelector(
+        'meta[property="product:price:amount"], meta[property="og:price:amount"]',
+      );
+      if (meta && hasDigit(meta.getAttribute('content')))
+        return clean(meta.getAttribute('content'));
+      return '';
+    };
+    const schemaAvailability = () => {
+      for (const offer of offers) {
+        if (offer.availability) return clean(offer.availability);
+      }
+      const micro = document.querySelector('[itemprop=availability]');
+      if (micro)
+        return clean(
+          micro.getAttribute('href') || micro.getAttribute('content') || micro.textContent,
+        );
+      const meta = document.querySelector(
+        'meta[property="product:availability"], meta[property="og:availability"]',
+      );
+      return meta ? clean(meta.getAttribute('content')) : '';
+    };
+
+    const listingEl = query(cfg.listing_selector);
+    const priceEl = query(cfg.price_selector);
+    const availabilityEl = query(cfg.availability_selector);
+    let detectedBy = null;
+    if (listingEl) detectedBy = 'selector';
+    else if (schemaListing) detectedBy = 'schema_org';
+    else if (cfg.matched_pattern) detectedBy = 'pattern';
+
+    let priceText = textOf(priceEl);
+    let priceVia = hasDigit(priceText) ? 'selector' : null;
+    if (!priceVia) {
+      priceText = schemaPrice();
+      priceVia = priceText ? 'schema_org' : null;
+    }
+    let availabilityText = textOf(availabilityEl);
+    let availabilityVia = availabilityText ? 'selector' : null;
+    if (!availabilityVia) {
+      availabilityText = schemaAvailability();
+      availabilityVia = availabilityText ? 'schema_org' : null;
+    }
+
+    // A normalized token: schema.org's ItemAvailability names
+    // (https://schema.org/ItemAvailability) first, then common shop words.
+    const lower = availabilityText.toLowerCase();
+    let availability = 'unknown';
+    if (
+      /outofstock|soldout|discontinued|out of stock|sold out|unavailable|not available|ausverkauft|vergriffen|nicht (auf lager|verf|lieferbar)|nicht mehr|épuisé|epuise|agotado/.test(
+        lower,
+      )
+    )
+      availability = 'out_of_stock';
+    else if (/preorder|presale|pre-order|vorbestell/.test(lower)) availability = 'preorder';
+    else if (/backorder|back order|on request|auf anfrage|nachbestell/.test(lower))
+      availability = 'backorder';
+    else if (/limitedavailability|limited|few left|nur noch/.test(lower)) availability = 'limited';
+    else if (
+      /instock|instoreonly|onlineonly|in stock|available|auf lager|lieferbar|verfügbar|sofort|en stock|disponible/.test(
+        lower,
+      )
+    )
+      availability = 'in_stock';
+
+    return {
+      listing: detectedBy !== null,
+      detected_by: detectedBy,
+      price_readable: priceVia !== null,
+      price_via: priceVia,
+      availability_readable: availabilityVia !== null,
+      availability_via: availabilityVia,
+      availability,
+      selector_error: selectorError,
+      snapshot: {
+        title: clean(document.title),
+        url: location.href,
+        price_text: priceText,
+        availability_text: availabilityText,
+      },
+    };
+  }
+
+  /** Probe the current page; capture it when it is a listing. */
+  async function inspectListing(index, matchedPattern) {
+    // A page may draw its listings after its DOM is ready (a catalog
+    // rendered by script): a configured listing selector is waited for, for
+    // a bounded time, before the page is judged.
+    if (CFG.listing_selector) {
+      try {
+        await browser.waitFor(CFG.listing_selector, {
+          timeout: LISTING_WAIT_MS,
+          state: 'attached',
+        });
+      } catch {
+        // Not there (or not a valid selector, which the probe reports).
+      }
+    }
+    // Likewise a price a component fills in late: a configured price
+    // selector is given the same bounded time to hold a digit.
+    if (CFG.price_selector) {
+      const priced =
+        '(() => { try { const el = document.querySelector(' +
+        JSON.stringify(CFG.price_selector) +
+        "); if (!el) return false; return /\\d/.test((el.getAttribute('content') || '') + el.textContent + (el.shadowRoot ? el.shadowRoot.textContent : '')); } catch { return true; } })()";
+      const deadline = Date.now() + LISTING_WAIT_MS;
+      while (!(await browser.evaluate(priced)) && Date.now() < deadline) await sleep(250);
+    }
+    const probe = await browser.evaluate(
+      '(' +
+        listingProbe.toString() +
+        ')(' +
+        JSON.stringify({
+          listing_selector: CFG.listing_selector,
+          price_selector: CFG.price_selector,
+          availability_selector: CFG.availability_selector,
+          matched_pattern: matchedPattern,
+        }) +
+        ')',
+    );
+    if (probe.selector_error) selector_error = true;
+    if (!probe.listing) return;
+    // Only these fields reach the report; the snapshot goes to the capture.
+    const entry = {
+      index,
+      detected_by: probe.detected_by,
+      price_readable: probe.price_readable,
+      price_via: probe.price_via,
+      availability_readable: probe.availability_readable,
+      availability_via: probe.availability_via,
+      availability: probe.availability,
+      captured: false,
+    };
+    listings.push(entry);
+    if (!CFG.capture) return;
+    const name = 'listing-' + index;
+    try {
+      await browser.screenshot(name);
+      const snapshot = Object.assign({}, probe.snapshot, {
+        availability: probe.availability,
+        detected_by: probe.detected_by,
+        price_readable: probe.price_readable,
+        availability_readable: probe.availability_readable,
+        captured_at: new Date().toISOString(),
+      });
+      await browser.artifact(
+        name + '.json',
+        JSON.stringify(snapshot, null, 2) + '\n',
+        'application/json',
+      );
+      entry.captured = true;
+    } catch (error) {
+      // A capture that fails leaves `captured` false; the Rust side counts
+      // the files actually written.
+      entry.capture_error = (error && error.code) || 'INTERNAL';
+    }
+  }
+
   async function flow() {
     let r = await visit('start', CFG.start_url);
     if (r.verdict !== 'ok') return r;
@@ -260,6 +540,14 @@ async function realSiteFlow(CFG) {
     r = await visit('search', searchUrl, { via });
     if (r.verdict !== 'ok') return r;
 
+    // A catalog that shows its listings on the results page itself (no page
+    // per listing): the results page is the listing that is read and
+    // captured, and no further page is opened.
+    if (CFG.listings_on_results) {
+      await inspectListing(0, false);
+      return judge();
+    }
+
     const links = await browser.evaluate(
       RESULT_LINKS +
         '(' +
@@ -277,15 +565,31 @@ async function realSiteFlow(CFG) {
     }
     for (const link of links.slice(0, CFG.results)) {
       await pace();
-      r = await visit('result', link, { index: results_opened });
+      const index = results_opened;
+      r = await visit('result', link, { index });
       results_opened += 1;
       if (r.verdict !== 'ok') return r;
+      await inspectListing(index, Boolean(CFG.result_link_pattern));
     }
+    return judge();
+  }
+
+  /** The verdict of a flow that loaded every page it meant to. */
+  function judge() {
+    if (selector_error) return { verdict: 'error', reason: 'invalid_selector' };
+    // BRW-AREQ1's flow is "open a listing, capture it, read its price and
+    // availability": a run that opened no listing, or none whose price and
+    // availability both read, has not shown that, so it is not a pass.
+    if (listings.length === 0) return { verdict: 'error', reason: 'no_listing_found' };
+    if (!listings.some(l => l.price_readable && l.availability_readable))
+      return { verdict: 'error', reason: 'price_or_availability_unreadable' };
     return { verdict: 'pass', reason: null };
   }
 
   let results_found = 0;
   let results_opened = 0;
+  let selector_error = false;
+  const listings = [];
   let verdict;
   try {
     verdict = await flow();
@@ -305,6 +609,7 @@ async function realSiteFlow(CFG) {
     steps,
     results_found,
     results_opened,
+    listings,
   };
 }
 
