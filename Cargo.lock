@@ -2426,6 +2426,7 @@ dependencies = [
  "chrono",
  "config-core",
  "dirs 5.0.1",
+ "dunce",
  "fs2",
  "hex",
  "libc",

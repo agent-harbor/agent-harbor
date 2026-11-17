@@ -323,6 +323,48 @@
         cp ${oq-musl}/bin/oq $out/bin/oq
       '';
 
+      # Musl-based static `ah-mcp-connector`, the built-in Department SaaS
+      # connector server, for the packages that run on a stock (non-Nix)
+      # Linux: the nfpm packages (scripts/build-lightweight-packages.sh), the
+      # portable tarballs and the Electron Linux payload
+      # (scripts/stage-electron-linux-portable-cli.sh). Each ships it beside
+      # `ah`, the only place the Connector Tool Gateway starts it from
+      # (operator decision S, specs/Department-SaaS-Connectors.md § The
+      # connector server). Its HTTP client uses rustls, so no OpenSSL is
+      # linked, and the crate's test-only `test-hooks` feature is never
+      # enabled here. Built for this host's architecture, like `oq-musl`.
+      ah-mcp-connector-musl = workspaceStaticRustPlatform.buildRustPackage {
+        pname = "ah-mcp-connector-musl";
+        version = agentHarborVersion;
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        cargoBuildFlags = [
+          "--package"
+          "ah-mcp-connector"
+          "--bin"
+          "ah-mcp-connector"
+        ];
+        doCheck = false;
+        CARGO_BUILD_TARGET = muslRustTarget;
+        CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+        meta = with pkgs.lib; {
+          description = "Agent Harbor built-in SaaS connector server (musl static build)";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-mcp-connector";
+          platforms = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
+        };
+      };
+      # `ah-mcp-connector` links no crate that carries a build channel
+      # (specs/Local-State-Channels.md § Build channels), so, like `oq`, one
+      # portable output serves both the dev and the release packages.
+      ah-mcp-connector-portable = pkgs.runCommand "ah-mcp-connector-portable" { } ''
+        mkdir -p $out/bin
+        cp ${ah-mcp-connector-musl}/bin/ah-mcp-connector $out/bin/ah-mcp-connector
+      '';
+
       # LC_RPATH to the Nix ONNX Runtime for every darwin binary that links it.
       #
       # With ORT_PREFER_DYNAMIC_LINK=1 the `ort` crate links against
@@ -945,6 +987,17 @@
           "ah-command-relay"
           "--bin"
           "ah-command-relay"
+          # The built-in Department SaaS connector server (operator decision
+          # S, specs/Department-SaaS-Connectors.md § The connector server).
+          # The Connector Tool Gateway starts a built-in connector's
+          # `ah-mcp-connector` only from beside its own executable, never from
+          # PATH, so it lands in the same `bin/`; without it every built-in
+          # connector launch is refused. Built without the crate's test-only
+          # `test-hooks` feature (only its own tests enable it).
+          "--package"
+          "ah-mcp-connector"
+          "--bin"
+          "ah-mcp-connector"
         ]
         # The Secret Service on Linux, as in `ah-binary` below.
         ++ linuxSecretServiceFeatures;
@@ -989,6 +1042,9 @@
           mkdir -p "$out/lib"
           install -m 0644 ${ah-command-trace-shim-binary}/lib/libah_command_trace_shim.* "$out/lib/"
           test -x "$out/bin/llm-api-proxy"
+          # The built-in connector server, beside `ah` (decision S; see the
+          # cargoBuildFlags above).
+          test -x "$out/bin/ah-mcp-connector"
 
           # `oq`, at the revision Cargo.lock pins for `oq-core`, beside the
           # `ah` executable (`.ah-wrapped` after the wrapProgram above). `ah`
@@ -1052,6 +1108,17 @@
           "ah-command-relay"
           "--bin"
           "ah-command-relay"
+          # The built-in Department SaaS connector server (operator decision
+          # S, specs/Department-SaaS-Connectors.md § The connector server).
+          # The Connector Tool Gateway starts a built-in connector's
+          # `ah-mcp-connector` only from beside its own executable, never from
+          # PATH, so it lands in the same `bin/`; without it every built-in
+          # connector launch is refused. Built without the crate's test-only
+          # `test-hooks` feature (only its own tests enable it).
+          "--package"
+          "ah-mcp-connector"
+          "--bin"
+          "ah-mcp-connector"
           # Transparent request capture is on by default
           # (specs/LLM-Request-Capture.md § "When capture runs"). `ah agent
           # start` looks for the capture proxy beside its own executable, and
@@ -3440,6 +3507,9 @@
         # The bundled `oq` (static musl) for the non-Nix Linux packages; it has
         # no build channel, so the release packages use this output too.
         inherit oq-portable;
+        # The built-in connector server (static musl) for the same packages,
+        # beside `ah` (decision S); no build channel either.
+        inherit ah-mcp-connector-portable;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
