@@ -784,6 +784,51 @@ jobs:
       # same directory is also the scratch root for whole materialised
       # workspaces (`wa2_workspace_materialize_e2e`), which must not be
       # uploaded.
+      # The per-test logs this suite's own failure messages point at ("test
+      # log: <path>", 16 KB in the guiassert case) are written under `$TMPDIR`,
+      # and `scripts/run-test-suite.sh` roots that OUTSIDE the workspace on
+      # purpose: macOS `sockaddr_un` stops at roughly 104 bytes and a
+      # persistent runner's workspace path already spends most of it, so the
+      # suite binds under `/Users/Shared/.aht-<hash>` (Linux: `$HOME` or
+      # `/var/tmp/.aht-<hash>`, same reason at 108 bytes). Every `path:` in the
+      # upload below is workspace-relative, so none of those logs has ever been
+      # collected. That is not a small gap: it is why
+      # `e2e_ah_drives_guiassert_fixture_over_serve` could name a log in run
+      # 44031075022 that nobody can read, and why the `areq2` timeout in run
+      # 43714181191 left nothing but nextest's bare "has been running for over
+      # 60 seconds". Copying them in is what makes the next failure
+      # diagnosable from the artifact alone, instead of costing another draw.
+      #
+      # Bounded on purpose: `*.log`/`*.timing` only, nothing above 8 MiB, and a
+      # hard stop at 4000 files, because the same root also holds whole
+      # materialised workspaces that must not be uploaded.
+      - name: Collect per-test logs from the suite's temp root
+        if: failure()
+        shell: bash
+        run: |
+          set -uo pipefail
+          # `shell: bash` runs with `-e`, and this step is best-effort: one
+          # unreadable file must not abandon the rest of the collection.
+          set +e
+          dest="target/test-logs-temp-root"
+          mkdir -p "$dest"
+          copied=0
+          for root in /var/tmp/.aht-* "${HOME:-/nonexistent}"/.aht-* /Users/Shared/.aht-*; do
+            [[ -d "$root" ]] || continue
+            while IFS= read -r -d '' f; do
+              if ((copied >= 4000)); then
+                echo "::warning::stopped collecting at 4000 files"
+                break 2
+              fi
+              rel="${f#"$root"/}"
+              out="$dest/$(basename "$root")/$rel"
+              mkdir -p "$(dirname "$out")" || continue
+              cp -p "$f" "$out" 2>/dev/null && copied=$((copied + 1))
+            done < <(find "$root" -type f \( -name '*.log' -o -name '*.timing' \) \
+              -size -8M -print0 2>/dev/null)
+          done
+          echo "collected $copied per-test log file(s) from the suite temp root"
+
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -791,6 +836,7 @@ jobs:
           name: test-logs-${{ matrix.name }}-${{ matrix.shard }}
           path: |
             target/test-logs/
+            target/test-logs-temp-root/
             target/ah-w6f/
             target/ah-report/
             target/sandbox-core-tests/
