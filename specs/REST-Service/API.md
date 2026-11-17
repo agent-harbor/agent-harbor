@@ -1377,7 +1377,7 @@ Each session object includes:
 - `handle`: (optional) The session's handle, the name it is quoted by ([Session-Handles.md](../Session-Handles.md) SH-AREQ1, SH-AREQ6): `{ "scope", "qualifier", "name", "display" }`, where `scope` is `host`, `workspace`, `project` or `org`, `qualifier` names the scope's instance (the device name for `host`), and `display` is always the full form `<qualifier>:<name>` (`nixos-ci-bare-002:webui-term-links@agent-upgrades`). A client that shows sessions of one scope only may shorten it to `@<name>`. A child session (`<parent>.<suffix>`, such as an `ah review` reviewer, whose parent is a session of the store) has no handle of its own and is shown with its parent's followed by `.<suffix>`. A session that holds a handle of its own is shown with it, so a dotted id whose head names no session (an imported `foo.bar`) shows its own handle. `"superseded": true` is present when the session no longer holds the handle (it moved to another session with `--replace`, or was claimed after the session ended), which the session keeps in its record. Absent for a session written before handles existed. Inbox items carry the same `handle` on their `session`, and the inbox `label` names a session with a handle by it (`<display> · <title>`).
 - `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
 - `failure_reason`: (optional) Why a `failed` session failed, or why an `interrupted` session's agent exited with a non-zero code no stop explains (operator decision, 2026-11-12: such an exit is `interrupted`, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), in words for a person: what `ah session show` prints as `Failure:`. An `interrupted` session carries the same field whatever lost its execution: it is the first error that execution recorded, so one lost another way shows the exit its recorder reported when it reported one (`agent exited with status 143 (SIGTERM)` after a reboot's `SIGTERM`), and none when nothing was recorded (a daemon's startup mark). Absent for every other status, and cleared where a later execution starts or the session shows it recovered: a `queued`, `provisioning`, `resuming`, `running` or `paused` status, a `session_resumed` event or a local resume attempt (the one definition of an execution's start, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), so an earlier execution's reason never explains a later one's end. It is the first error the session recorded since then: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. A tool's output is never the reason, although the daemon logs a tool's stderr at error level: a log that names the tool execution it belongs to (`tool_execution_id`) is the tool's, not the session's. An agent whose recorder reports a non-zero exit status `N` gives its session the reason `agent exited with status N`, whether the session ends `interrupted` (a crash, as above) or `failed`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. A recorder that reports no exit status (the passthrough recorder) records no such error; on a single-user server the session detail then reads the reason of a `failed` or `interrupted` session from the launch's stored report (`ah session report`), when it has one and that report was finished after the session's latest start (a resume does not rewrite the report, so a resumed session later interrupted with no error of its own does not show the earlier execution's failure). An earlier error stays the reason, because it is the more specific one.
-- `cost`: (optional; items of this list only, not `GET /api/v1/sessions/{id}`) the figure behind the compact cost chip of a task card or list row (the chip is approved by the operator on 2026-11-14; this field and its freshness are `[status:proposed]`, below): `{ "apiEquivalentMicroUsd", "realMicroUsd", "realApproximate" }`, the three fields of `cost` in [Session Usage Summary](#session-usage-summary) with their names, units and meaning (`ah_rest_api_contract::SessionListCost`), for the same usage records. It is present only when the summary's `usageSource` is `true` and the caller may read the session's usage records as [Session Usage Summary](#session-usage-summary) authorizes; otherwise it is absent and a client shows no chip. The server reads it from a per-session ledger it keeps up to date as usage records arrive, so a page of items costs no re-reading of a session's history. `[status:proposed]` It changes only when a record is counted, so it is as fresh as the list, which a client already reads again for the status of its cards, and it takes no stream and no request per card; the alternative is a coalesced `cost_updated` frame on a list-level, unpersisted SSE stream.
+- `cost`: (optional; items of this list only, not `GET /api/v1/sessions/{id}`) the figure behind the compact cost chip of a task card or list row (the chip is approved by the operator on 2026-11-14; this field and its freshness are `[status:proposed]`, below): `{ "apiEquivalentMicroUsd", "realMicroUsd", "realApproximate" }`, the three fields of `cost` in [Session Usage Summary](#session-usage-summary) with their names, units and meaning (`ah_rest_api_contract::SessionListCost`), for the same usage records. It is present only when the summary's `usageSource` is `true` and the caller may read the session's usage records as [Session Usage Summary](#session-usage-summary) authorizes; otherwise it is absent and a client shows no chip. The server reads it from a per-session ledger it keeps up to date as usage records arrive, so a page of items costs no re-reading of a session's history. `[status:proposed]` It changes only when a record is counted, so it is as fresh as the list, which a client already reads again for the status of its cards, and it takes no stream and no request per card. Its freshness between reloads is the `card` level of the session watch stream ([Session watch](#session-watch), `[status:proposed]`), which carries the same `cost` for the watched cards.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -2165,8 +2165,138 @@ one cost figure
 ([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)),
 which comes from the session list and opens no stream: each item of
 `GET /api/v1/sessions` ([List Sessions](#list-sessions)) carries a `cost`
-field. The alternative is a coalesced `cost_updated` frame on a list-level,
-unpersisted SSE stream.
+field. A card's figure changes between reloads through the `card` level of the
+session watch stream ([Session watch](#session-watch), `[status:proposed]`); a
+list-level stream of its own was rejected by the operator on 2026-11-17.
+
+<a id="session-watch"></a>
+
+##### The session watch stream `[status:proposed]`
+
+Proposed on 2026-11-17 and not approved: the operator has not decided the open
+questions at the end of this section. It is the one stream a page keeps for all
+its sessions, at a monitoring level the client chooses per session. It answers
+the operator's direction of 2026-11-17: the value is bootstrapped, then updates
+arrive; and the client and the server agree on a level per session that follows
+what is on screen. It replaces the list-field-only option and the second
+per-card stream of the card chip ([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)),
+and it carries the details page's usage summary in place of that page's own
+stream ([The usage-summary stream](#session-usage-summary-stream)).
+
+**Why one stream.** The hub is plain HTTP/1.1 on the LAN, so a browser keeps six
+connections per origin and HTTP/2 multiplexing does not apply. A stream per
+session spends those connections; one watch stream spends one, whatever the
+number of cards on screen.
+
+**Not part of the session event stream, never persisted.** As for the
+usage-summary stream: a watch's frames are derived from the session's current
+state at the moment they are sent. The server never publishes them on the
+session's event broadcaster, never passes them to the `AhrEventWriterRegistry`,
+never writes them to `events.ahr`, a session record or an export, and keeps no
+backlog. The records stay the only persisted source.
+
+**Levels.** The client chooses the level of each session; the server never does.
+
+- `card`: the session's `status`, `awaitsInput`, and `cost`, the item of
+  [`GET /api/v1/sessions`](#list-sessions) for that session without the other
+  fields. `cost` is `SessionListCost`, absent when the caller may not read the
+  usage records or the session has no usage source (the card chip shows nothing).
+- `detail`: everything `card` carries, and `summary`, the session's
+  `SessionUsageSummary` (the payload of the usage-summary stream).
+
+A sidebar or dashboard card asks for `card`; the opened details page asks for
+`detail`; a session that is not on screen is not in the set.
+
+**Creating and updating the set.**
+
+- `POST /api/v1/watches`, body `{"sessions": [{"id": "<session id>", "level": "card" | "detail"}]}`,
+  → `201` `{"watchId": "...", "expiresAfterMs": ...}` (`expiresAfterMs` is the
+  idle expiry below). Each `id` is checked as the usage-summary stream checks
+  it. A session the caller may not read and a session that does not exist are
+  both reported as `{"id": "...", "rejected": "not_found"}`, so a caller cannot
+  tell them apart. The other sessions are accepted.
+- `PUT /api/v1/watches/{watchId}`, the same body, the full desired set → `200`.
+  The server replaces the whole set and diffs it against the one it holds: a
+  session added gets a snapshot, a session removed stops, and a session whose
+  level changed gets a snapshot at the new level. Whole-set replacement makes a
+  repeated update harmless and avoids ordering races between a page's add and
+  remove requests.
+- `DELETE /api/v1/watches/{watchId}` → `204`, best effort on page unload; the
+  idle expiry covers a missed one.
+- `GET /api/v1/watches/{watchId}/events` (SSE, `text/event-stream`) opens the
+  events for the watch. A client that drops its connection reopens this route
+  with the same `watchId`.
+
+**Authorization and tenant.** A watch is bound to the credential that created
+it. Any other caller gets `404`, and no watch is shared between tenants. No
+credential gets `401`, as the other routes.
+
+**Frames.** One `event: session` per change:
+`data`: `{"sessionId": "...", "seq": n, "kind": "snapshot" | "delta", "level": "card" | "detail", "card": {...}, "summary": {...}}`,
+with `card` for `card` and `card` plus `summary` for `detail`.
+
+- A `snapshot` is the complete object at the session's level. The first frame
+  per session on every events connection is a snapshot, whatever the session is
+  doing, so a reconnect needs no reconciliation.
+- A `delta` for `card` is the complete `card` object, which is small. A `delta`
+  for `detail` carries the `summary`'s top-level fields that changed (`asOfMs`
+  always), each replacing the client's field whole, as the usage-summary stream
+  defines a change.
+- `seq` counts frames per session on one watch. It orders frames for display;
+  a client that reconnects discards its state and applies the new snapshots.
+- A `: keep-alive` comment every 15 s by default, as the usage-summary stream
+  (`watch.keep-alive-millis`, [Configuration.md](../Configuration.md)).
+
+**Coalescing and rate limits (proposed values).**
+
+- A session's frames: at most one `delta` per 2 s per session and level. A change
+  inside the interval is sent when it ends, with the figures of that moment; the
+  latest wins and none is queued. A frame equal to the last one sent is not sent.
+- Frames for all sessions of a watch found within one 250 ms window go out in one
+  write.
+- What triggers a recompute: a change of status or of `awaitsInput`, and a usage
+  record counted, for `card`; the usage-summary rules, for `detail`.
+- Limits: 200 sessions per watch, of which 8 at `detail`; 4 open watches per
+  credential; 5 `PUT`s per second per watch, above which `429` with `Retry-After`.
+  A set over a limit is refused with `400` and names the limit.
+
+**Idle expiry.** A watch whose events connection is closed and not reopened
+within `watch.idle-millis` (proposed 60 s) is dropped. Its `GET .../events` then
+answers `404` and the client creates a new watch. The stream holds no backlog.
+
+**What it replaces.** Proposed, not yet decided:
+
+- Cards: the `card` level supplies status and awaits-input for every card in the
+  watch, so a watched card needs neither a per-session event stream for them nor
+  the 30-second refresh of its status. The list refresh continues to supply list
+  membership and order (new sessions, the status filter, paging).
+- The four live slots (WDASH-AREQ1): they keep the live activity lines, the
+  session's event content, and nothing else; a card with no slot shows status
+  and cost from the watch. The open question below asks whether to retire them
+  for cards too.
+- The details page opens one watch with its session at `detail`, in place of
+  `GET /api/v1/sessions/{id}/usage-summary/stream`.
+
+**Migration of the landed details-page stream (M12a).** The usage-summary
+stream is unchanged and stays for one release, so the details page as landed
+keeps working. Its frames are the `summary` of a one-session `detail` watch,
+so the route can be kept as an alias that opens such a watch. Removal, or
+keeping the alias, is an open question. No change to the route's behaviour is
+proposed.
+
+**Open questions for the operator.**
+
+1. Do the four event-stream slots keep the cards' live activity lines, or do
+   cards show only status and cost from the watch?
+2. Limits: 200 sessions per watch, 8 at `detail`, 4 watches per credential and
+   5 `PUT`s per second. Confirm or give other values.
+3. The idle expiry: 60 s after a watch's connection closes.
+4. The list refresh: keep 30 seconds for membership and order, or change it?
+5. The usage-summary stream: keep it as an alias of a one-session `detail`
+   watch, or remove it once the details page uses the watch?
+6. The card's `cost`: send a `delta` whenever a record is counted, or only when
+   the displayed figure changes? The proposal is the second, so a card does not
+   repaint for a change the chip does not show.
 
 #### Update Session
 
