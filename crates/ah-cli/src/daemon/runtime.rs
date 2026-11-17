@@ -3152,12 +3152,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // and streamed to, every enabled `[servers.<name>]` entry over the
         // pool's one connection per server, and served to it over the
         // reverse stream. Needs the REST state (for attach and diff) and
-        // this machine's device id (the sessions' origin).
-        let reverse_stream = holds_reverse_stream(
-            acp_sock_path.as_deref(),
-            &ah_acp_bridge::default_uds_path(),
-            daemon_is_isolated(),
-        );
+        // this machine's device id (the sessions' origin). A test that stands
+        // up several machines on one host marks each machine's daemon primary
+        // explicitly (a `test-support` build only; production ignores it).
+        let reverse_stream = ah_server::direct_upstream::test_daemon_is_primary()
+            || holds_reverse_stream(
+                acp_sock_path.as_deref(),
+                &ah_acp_bridge::default_uds_path(),
+                daemon_is_isolated(),
+            );
         if !reverse_stream {
             info!(
                 "this daemon is not the machine's primary daemon; it does not hold the reverse stream to connected servers"

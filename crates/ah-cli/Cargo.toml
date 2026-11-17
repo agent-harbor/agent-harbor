@@ -825,7 +825,10 @@ ah-remote-session-daemon = { workspace = true }
 ah-screen-archive = { workspace = true }
 # GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the
 # test-support null task manager, for the thin client to talk to.
-ah-server = { workspace = true, features = ["test-support"] }
+ah-server = { workspace = true, features = [
+  "test-support",
+  "test-daemon-primary-switch",
+] }
 # `session_supervision_registry_single_source` checks the capability report
 # against the recovery capability registry.
 ah-session-supervision = { path = "../ah-session-supervision" }

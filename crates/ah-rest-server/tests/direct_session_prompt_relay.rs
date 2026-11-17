@@ -1,0 +1,355 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A prompt for a direct session is delivered by the session's origin, over
+//! the origin's reverse stream, and the hub relays the origin's answer
+//! (`specs/REST-Service/API.md` § Send Prompt to Existing Session, "A direct
+//! session"; `GET /api/v1/daemon-channel`, request kind `prompt`).
+//!
+//! The handler runs against a real single-user server state; the daemon is
+//! played by the test, which holds the origin's reverse stream through
+//! `DaemonChannels::open` and answers each request the way the daemon's
+//! `prompt_session_here` would. That stand-in is what lets these tests pin the
+//! hub's half — what it sends, what it keeps, what it answers — without a
+//! second process. The whole path (a real hub, a real host daemon and agent,
+//! the CLI through `--server`) is measured in
+//! `crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs`.
+//!
+//! Each test writes one log and prints its path and size only on failure.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use ah_local_db::TenantContext;
+use ah_rest_api_contract::{
+    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistration, PromptFrom,
+    SessionPromptRequest, SessionStatus,
+};
+use ah_rest_server::ServerConfig;
+use ah_rest_server::daemon_channel::{DaemonChannelRequest, OpenedChannel};
+use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::handlers::{direct_sessions, sessions};
+use ah_rest_server::middleware::tenant::RequestPrincipal;
+use ah_rest_server::state::AppState;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::{Extension, Json};
+
+const SESSION: &str = "direct-prompt-session";
+const ORIGIN: &str = "origin-device";
+
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-rest-direct-session-prompt-{name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let file = std::fs::File::create(&path).expect("create the test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, line: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", line.as_ref());
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// A single-user server state holding [`SESSION`] as a running direct
+/// session registered from [`ORIGIN`].
+async fn state_with_direct_session(dir: &std::path::Path) -> AppState {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: dir.join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(dir.join("recordings")),
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config).await.expect("server state");
+    let (state, _abort) = deps.into_state_with_abort_handles();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        DIRECT_SESSION_ORIGIN_HEADER,
+        HeaderValue::from_static(ORIGIN),
+    );
+    let registered = direct_sessions::register_direct_session(
+        Extension(TenantContext::default()),
+        None,
+        State(state.clone()),
+        Path(SESSION.to_string()),
+        headers,
+        Json(DirectSessionRegistration {
+            agent: Some("claude-code".to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        }),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("registration refused: {}", refusal.status()));
+    assert_eq!(registered.status(), StatusCode::CREATED);
+    state
+}
+
+fn org() -> String {
+    TenantContext::default().org_id().as_str().to_string()
+}
+
+fn request(prompt: &str, operation_id: Option<&str>) -> SessionPromptRequest {
+    SessionPromptRequest {
+        prompt: prompt.to_string(),
+        from: None,
+        operation_id: operation_id.map(str::to_string),
+    }
+}
+
+/// `POST /api/v1/sessions/{SESSION}/prompt` with `payload`, as a caller with
+/// no credential.
+async fn prompt(state: AppState, payload: SessionPromptRequest) -> Response {
+    sessions::prompt_session(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state),
+        Path(SESSION.to_string()),
+        Json(payload),
+    )
+    .await
+    .unwrap_or_else(axum::response::IntoResponse::into_response)
+}
+
+/// Take the next request off the origin's stream, which must be a `prompt`,
+/// answer it `status` with `body`, and hand back its session and request.
+async fn answer_prompt(
+    state: &AppState,
+    opened: &mut OpenedChannel,
+    status: u16,
+    body: serde_json::Value,
+) -> (String, SessionPromptRequest) {
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), opened.requests.recv())
+        .await
+        .expect("the hub asks the origin")
+        .expect("the stream stays open");
+    let DaemonChannelRequest::Prompt {
+        id,
+        session_id,
+        request,
+    } = request
+    else {
+        panic!("expected a prompt request, got {request:?}");
+    };
+    assert!(state.daemon_channels.answer_json(
+        &org(),
+        ORIGIN,
+        &id,
+        DaemonDiffAnswer { status, body }
+    ));
+    (session_id, request)
+}
+
+async fn body_json(response: Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read the response body");
+    serde_json::from_slice(&bytes).expect("a JSON body")
+}
+
+/// Whether this server's own delivery journal holds `operation_id` for
+/// [`SESSION`]. A relayed prompt must leave none: the origin owns it.
+async fn hub_journal_holds(state: &AppState, operation_id: &str) -> bool {
+    let Some(store) = state.session_store.session_delivery_store(&org()) else {
+        return false;
+    };
+    store
+        .get_for_session(operation_id, SESSION, &org())
+        .await
+        .expect("read the hub's delivery journal")
+        .is_some()
+}
+
+#[tokio::test]
+async fn a_direct_sessions_prompt_is_delivered_by_its_origin_under_an_operation_id() {
+    let mut log = TestLog::new("relayed");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+
+    // No operation id from the caller: the hub names one, so a retry after
+    // no answer can repeat the same operation.
+    let pending = tokio::spawn(prompt(state.clone(), request("hello from the hub", None)));
+    let origin_answer = serde_json::json!({
+        "sessionId": SESSION,
+        "accepted": true,
+        "operationId": "named-by-the-origin-echo",
+        "deliveryState": "delivered",
+        "aFieldThisHubDoesNotKnow": {"kept": true},
+    });
+    let (session_id, sent) = answer_prompt(&state, &mut opened, 200, origin_answer.clone()).await;
+    log.record(format!("sent: {sent:?}"));
+    assert_eq!(session_id, SESSION);
+    assert_eq!(sent.prompt, "hello from the hub");
+    let operation_id = sent.operation_id.clone().expect("the hub always names the operation");
+    assert!(!operation_id.is_empty());
+
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    log.record(format!("answered: {body}"));
+    assert_eq!(
+        body, origin_answer,
+        "the origin's answer is relayed as it is, unknown fields included"
+    );
+    assert!(
+        !hub_journal_holds(&state, &operation_id).await,
+        "the hub must not commit a relayed prompt to its own inbox"
+    );
+}
+
+#[tokio::test]
+async fn the_callers_operation_id_is_sent_and_the_origins_refusal_relayed() {
+    let mut log = TestLog::new("refusal");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+
+    let pending = tokio::spawn(prompt(
+        state.clone(),
+        request("changed text", Some("caller-op-1")),
+    ));
+    let refusal = serde_json::json!({
+        "code": "conflict",
+        "message": "stable operation id caller-op-1 was reused with different input",
+    });
+    let (_, sent) = answer_prompt(&state, &mut opened, 409, refusal.clone()).await;
+    assert_eq!(sent.operation_id.as_deref(), Some("caller-op-1"));
+
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = body_json(response).await;
+    log.record(format!("answered: {body}"));
+    assert_eq!(body, refusal);
+}
+
+#[tokio::test]
+async fn without_the_origins_stream_the_answer_names_the_operation_to_retry() {
+    let mut log = TestLog::new("unreachable");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+
+    for operation_id in [Some("caller-op-2"), None] {
+        let response = prompt(state.clone(), request("hello", operation_id)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(response).await;
+        log.record(format!("answered: {body}"));
+        assert_eq!(body["code"], "origin_unreachable");
+        let named = body["operationId"].as_str().expect("the 503 names the operation");
+        if let Some(operation_id) = operation_id {
+            assert_eq!(named, operation_id);
+        }
+        assert!(
+            !hub_journal_holds(&state, named).await,
+            "nothing is committed on the hub when the origin cannot be asked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_empty_prompt_is_refused_without_asking_the_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+
+    let response = prompt(state.clone(), request("   ", None)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        opened.requests.try_recv().is_err(),
+        "a prompt the hub refuses is never sent to the origin"
+    );
+}
+
+#[tokio::test]
+async fn an_origin_answer_that_is_not_a_prompt_response_names_the_operation_to_retry() {
+    let mut log = TestLog::new("malformed");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+
+    let pending = tokio::spawn(prompt(state.clone(), request("hello", Some("caller-op-3"))));
+    answer_prompt(&state, &mut opened, 200, serde_json::Value::Null).await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    log.record(format!("answered: {body}"));
+    assert_eq!(body["code"], "origin_malformed_answer");
+    assert_eq!(body["operationId"], "caller-op-3");
+}
+
+/// What a daemon calls for a relayed prompt never relays it again, whatever
+/// this server's own direct-session table holds: here the session is a
+/// direct one and its origin's stream is open, and nothing is sent down it.
+#[tokio::test]
+async fn delivering_here_never_relays() {
+    let mut log = TestLog::new("here");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+
+    let outcome = sessions::prompt_session_here(
+        &TenantContext::default(),
+        &RequestPrincipal(None),
+        &state,
+        SESSION.to_string(),
+        request("delivered here", Some("here-op-1")),
+    )
+    .await;
+    log.record(format!(
+        "outcome: {:?}",
+        outcome.as_ref().map(|json| &json.0)
+    ));
+    assert!(
+        opened.requests.try_recv().is_err(),
+        "delivering here must not send the prompt down the origin's stream"
+    );
+}
+
+/// The origin authorizes `from` as a local caller with no credential: an
+/// attribution only a privileged caller may assert is refused, not trusted
+/// because a server relayed it.
+#[tokio::test]
+async fn delivering_here_refuses_an_attribution_a_local_caller_may_not_assert() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+
+    let mut payload = request("on behalf of someone", Some("here-op-2"));
+    payload.from = Some(PromptFrom {
+        kind: Some("manager".to_string()),
+        on_behalf_of: Some("someone-else".to_string()),
+        display_name: None,
+    });
+    let refused = sessions::prompt_session_here(
+        &TenantContext::default(),
+        &RequestPrincipal(None),
+        &state,
+        SESSION.to_string(),
+        payload,
+    )
+    .await
+    .map(axum::response::IntoResponse::into_response)
+    .unwrap_or_else(axum::response::IntoResponse::into_response);
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(opened.requests.try_recv().is_err());
+}
