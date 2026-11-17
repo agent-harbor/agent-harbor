@@ -6,7 +6,8 @@
 //! § Integration into selection; `specs/Remote-LLM-Proxy-Account-Selection.md`
 //! step 4; `specs/Account-Selection-Test-Strategy.md` SEL-P-S10, SEL-P-S13,
 //! SEL-T-108, SEL-T-110, SEL-T-112, SEL-T-113, SEL-T-114, SEL-T-125, SEL-T-133,
-//! SEL-T-601 and SEL-T-606, mutations MUT-20, MUT-106 and MUT-113).
+//! SEL-T-135, SEL-T-601 and SEL-T-606, mutations MUT-20, MUT-106, MUT-113,
+//! MUT-115, MUT-116 and MUT-117).
 //!
 //! # Test doubles
 //!
@@ -885,6 +886,158 @@ async fn check_proxy_answers_409() {
     assert!(parse(r#", "launch_class": "urgent""#).is_err());
 }
 
+/// Record only the unified weekly headers of `name`, read at `observed_secs`
+/// and resetting `weekly_reset_hours` later: an account that reports no
+/// 5-hour window and no other window of 24 hours or less (the verified-style
+/// accounts of the EWS8 Notes of 2026-11-17).
+fn record_weekly_only(book: &LimitBook, name: &str, weekly_reset_hours: i64, observed_secs: i64) {
+    let weekly_reset = (observed_secs + weekly_reset_hours * HOUR).to_string();
+    let recorded = book.observe_headers(
+        AgentSoftware::Claude,
+        name,
+        [
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.40"),
+            (
+                "anthropic-ratelimit-unified-7d-reset",
+                weekly_reset.as_str(),
+            ),
+        ],
+        observed_secs * 1000,
+    );
+    assert!(
+        !recorded.is_empty(),
+        "the weekly headers of {name} were not read"
+    );
+}
+
+/// SEL-T-135 at both sites (`OD-40`, decided 2026-11-17;
+/// `#mas-admission` § Availability and the concurrency cap; MUT-115,
+/// MUT-116): `verified` reports only its weekly window, so it has no binding
+/// window and takes the configured cap of 25 at both sites, ranked by the
+/// proxy's step 4 with `Unavailable { NoBindingWindow }` recorded, and the
+/// local site places the same slot with the same outcome. `stale`, whose
+/// 5-hour reading is 20 minutes old, keeps the shipped cap of 2 with
+/// `Unavailable { StaleReading }` recorded, and `unread`, with no reading of
+/// any window, keeps 2 with `Unavailable { NoReading }`. The recorded reasons are the
+/// vacuity guard: neither count can be met by a fixture that did not reach
+/// its reason.
+fn check_no_binding_window_takes_the_configured_cap() {
+    let make_fleet = |verified_live: u32, stale_live: u32| {
+        let book = LimitBook::default();
+        record_into(
+            &book,
+            &[Spec {
+                name: "stale",
+                five_used: 0,
+                five_reset_secs: 5 * HOUR,
+                weekly_reset_hours: 6 * 24,
+                live: stale_live,
+            }],
+            NOW_SECS - 20 * 60,
+        );
+        record_weekly_only(&book, "verified", 3 * 24, NOW_SECS);
+        Fleet {
+            accounts: ["verified", "stale"]
+                .iter()
+                .map(|name| Account::new(name.to_string(), AgentSoftware::Claude))
+                .collect(),
+            book,
+            live: LiveSessionCounts::from([
+                ("verified".to_string(), verified_live),
+                ("stale".to_string(), stale_live),
+            ]),
+            overdue: OverdueBoostSettings::default(),
+        }
+    };
+    let weights = fleet_weights(PolicyWeights::default().w_overdue);
+    let scheduled = site_inputs(LaunchClass::Scheduled);
+    let no_window = SlotAdmission::Unavailable {
+        why: UnavailableReason::NoBindingWindow,
+    };
+    let gated = |ranked: &RankedAccount| {
+        !matches!(
+            ranked.reason,
+            SelectionReason::LoadFallback | SelectionReason::FiveHourOverride
+        )
+    };
+
+    // `stale` at the shipped cap; `verified` from 2 to 24 live sessions:
+    // still a candidate of step 4 at both sites, with its reason.
+    for live in [2, 3, 24] {
+        let fleet = make_fleet(live, 2);
+        let proxy = fleet.proxy(&weights, &scheduled, None);
+        let ranked: Vec<&RankedAccount> = proxy.ranked.iter().filter(|r| gated(r)).collect();
+        assert_eq!(ranked.len(), 1, "{live} live: {:?}", proxy.ranked);
+        assert_eq!(ranked[0].name, "verified");
+        assert_eq!(ranked[0].admission, Some(no_window), "{live} live");
+        let local = fleet.local(&weights, &scheduled, 1);
+        assert_eq!(local.assignments[0].account_name, "verified");
+        assert_eq!(local.admissions, [no_window], "site parity (SEL-P-S13)");
+        assert!(proxy.deferred.is_none() && local.deferred.is_none());
+    }
+
+    // At the configured cap: no candidate of step 4 at either site, and no
+    // denial (the proxy's load fallback keeps it; the local site places
+    // nothing and does not wait).
+    let fleet = make_fleet(FLEET_CAP, 2);
+    let proxy = fleet.proxy(&weights, &scheduled, None);
+    assert!(
+        proxy.ranked.iter().all(|r| r.reason == SelectionReason::LoadFallback),
+        "{:?}",
+        proxy.ranked
+    );
+    assert!(proxy.deferred.is_none());
+    let local = fleet.local(&weights, &scheduled, 1);
+    assert!(local.assignments.is_empty() && local.deferred.is_none() && local.denied.is_empty());
+
+    // `stale` with one live session is placed under the shipped cap, with
+    // its reason, at both sites; with two it is not.
+    let fleet_one = make_fleet(FLEET_CAP, 1);
+    let proxy = fleet_one.proxy(&weights, &scheduled, None);
+    let first = proxy.ranked.first().expect("ranked");
+    assert_eq!(first.name, "stale");
+    assert!(gated(first), "{first:?}");
+    let Some(
+        stale @ SlotAdmission::Unavailable {
+            why: UnavailableReason::StaleReading { .. },
+        },
+    ) = first.admission
+    else {
+        panic!("not a stale reading: {first:?}");
+    };
+    assert_eq!(fleet_one.local(&weights, &scheduled, 1).admissions, [stale]);
+
+    // `unread`, whose limit book holds no reading of any window, is not a
+    // verified-style account: `NoReading`, the shipped cap of 2 (MUT-117).
+    let unread = |live: u32| Fleet {
+        accounts: vec![Account::new("unread".to_string(), AgentSoftware::Claude)],
+        book: LimitBook::default(),
+        live: LiveSessionCounts::from([("unread".to_string(), live)]),
+        overdue: OverdueBoostSettings::default(),
+    };
+    let fleet = unread(1);
+    let proxy = fleet.proxy(&weights, &scheduled, None);
+    let first = proxy.ranked.first().expect("ranked");
+    assert!(gated(first), "{first:?}");
+    let no_reading = SlotAdmission::Unavailable {
+        why: UnavailableReason::NoReading,
+    };
+    assert_eq!(first.admission, Some(no_reading), "{first:?}");
+    assert_eq!(
+        fleet.local(&weights, &scheduled, 1).admissions,
+        [no_reading]
+    );
+    let fleet = unread(2);
+    let proxy = fleet.proxy(&weights, &scheduled, None);
+    assert!(
+        proxy.ranked.iter().all(|r| r.reason == SelectionReason::LoadFallback),
+        "{:?}",
+        proxy.ranked
+    );
+    assert!(fleet.local(&weights, &scheduled, 1).assignments.is_empty());
+}
+
 /// The verification test of EWS8 (milestone file, `Verification`): the
 /// five-hour admission stage filters before the scores and the overdue boost
 /// at both selection sites, with the cap semantics of OD-10, the no-pass rule
@@ -900,4 +1053,12 @@ async fn test_admission_filters_before_the_boost_at_both_sites() {
     check_ungated_bindings_join_the_live_set();
     check_sequential_slots();
     check_proxy_answers_409().await;
+}
+
+/// SEL-T-135 (`OD-40`, decided 2026-11-17): an account with no
+/// binding window takes the configured cap at both sites, and a stale
+/// reading keeps the shipped cap.
+#[test]
+fn test_no_binding_window_takes_the_configured_cap_at_both_sites() {
+    check_no_binding_window_takes_the_configured_cap();
 }

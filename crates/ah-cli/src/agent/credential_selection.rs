@@ -408,8 +408,10 @@ fn best_preferred_tier(
 /// accounts' usage windows (`limits`) and live counts; the clock is the one
 /// `now` of this call (`MAS-INV7`). A percent-only window is gated in
 /// percentage points (capacity 100); an account whose gate is unavailable is
-/// held to the shipped cap of 2; no closed-state row is kept locally (an
-/// absent row is open).
+/// held to the shipped cap of 2, except one with no binding window, which
+/// takes the configured cap (the launcher's is the default, 2, until it reads
+/// the configured one); no closed-state row is kept locally (an absent row
+/// is open).
 ///
 /// Each candidate's `concurrent_sessions` is its live session count from the
 /// daemon session registry (`live_session_counts`, empty when no registry is
@@ -2048,6 +2050,115 @@ mod tests {
             "{error:#}"
         );
         assert!(logged.is_empty(), "a wait is no override: {logged:?}");
+    }
+
+    /// SEL-T-135 at the local launcher (`OD-40`, decided
+    /// 2026-11-17; MUT-115, MUT-116): `verified` reports only its weekly
+    /// window, so it has no binding window; the launcher's selection records
+    /// `Unavailable { NoBindingWindow }` for it and bounds it by the
+    /// launcher's configured cap. That cap is the default
+    /// (`PolicyWeights::default().max_concurrent_per_account`, 2) until the
+    /// launcher reads the configured one (EWS5), so it takes a slot below the
+    /// cap and none at it. `stale`, whose 5-hour reading is 20 minutes old,
+    /// records `StaleReading` under the shipped cap.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_account_with_no_binding_window_takes_the_launchers_configured_cap() {
+        use ah_credentials::admission::UnavailableReason;
+        let temp_dir = TempDir::new().unwrap();
+        let config = balanced(&temp_dir).await;
+        let now = Utc::now();
+        let mut limits = no_usage();
+        limits.insert(
+            AgentSoftware::Claude,
+            "verified",
+            WindowKind::Weekly,
+            "",
+            RateLimitInfo {
+                usage_percent: Some(40),
+                reset_at: Some(now + chrono::Duration::days(3)),
+                window_seconds: Some(604_800),
+                observed_at: now,
+                ..RateLimitInfo::default()
+            },
+        );
+        let stale = seed_admission_windows(
+            &mut limits,
+            "stale",
+            0,
+            chrono::Duration::hours(5),
+            chrono::Duration::days(6),
+        );
+        limits.insert(
+            AgentSoftware::Claude,
+            "stale",
+            WindowKind::Rolling5h,
+            "",
+            RateLimitInfo {
+                requests_limit: Some(1_000),
+                requests_remaining: Some(1_000),
+                reset_at: Some(now + chrono::Duration::hours(5)),
+                window_seconds: Some(5 * 3_600),
+                observed_at: now - chrono::Duration::minutes(20),
+                ..RateLimitInfo::default()
+            },
+        );
+        let accounts = vec![make_account("verified", AgentSoftware::Claude), stale];
+        let cap = PolicyWeights::default().max_concurrent_per_account;
+        let select = |verified_live: u32, stale_live: u32| {
+            let live = LiveSessionCounts::from([
+                ("verified".to_string(), verified_live),
+                ("stale".to_string(), stale_live),
+            ]);
+            let (config, accounts, limits) = (&config, &accounts, &limits);
+            async move {
+                select_credential_with_admission(
+                    config,
+                    &AgentSoftware::Claude,
+                    accounts,
+                    None,
+                    &live,
+                    limits,
+                    LaunchClass::Scheduled,
+                )
+                .await
+                .expect("selects")
+            }
+        };
+        let admission = |selected: &SelectedCredential| match &selected.reason {
+            SelectionReason::Policy { admission, .. } => *admission,
+            other => panic!("not the scored policy: {other:?}"),
+        };
+
+        let verified = select(cap - 1, cap).await;
+        assert_eq!(verified.account.name, "verified", "{}", verified.reason);
+        assert_eq!(
+            admission(&verified),
+            Some(SlotAdmission::Unavailable {
+                why: UnavailableReason::NoBindingWindow
+            })
+        );
+        let stale = select(cap, cap - 1).await;
+        assert_eq!(stale.account.name, "stale", "{}", stale.reason);
+        assert!(
+            matches!(
+                admission(&stale),
+                Some(SlotAdmission::Unavailable {
+                    why: UnavailableReason::StaleReading { .. }
+                })
+            ),
+            "{:?}",
+            stale.reason
+        );
+        let both_at_cap = select(cap, cap).await;
+        assert!(
+            matches!(
+                both_at_cap.reason,
+                SelectionReason::PolicyFallbackMostRecentlyUsed
+            ),
+            "{:?}",
+            both_at_cap.reason
+        );
     }
 
     /// EWS8, the no-pass rule at the local launcher (SEL-T-110, W7): when the

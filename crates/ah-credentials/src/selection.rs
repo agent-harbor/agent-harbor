@@ -874,7 +874,8 @@ impl CandidateGate {
 ///    account the gate denies is not a candidate for that slot. The
 ///    concurrency bound is [`AdmissionInputs::no_telemetry_cap`] (the
 ///    configured cap unless the caller lowers it) while the account's gate is
-///    unavailable, and the configured cap, as a fail-safe, while it decides
+///    unavailable for a window it cannot read, and the configured cap while
+///    it decides (as a fail-safe) or the account has no binding window
 ///    ([`concurrency_bound`], `OD-10`);
 /// 3. and 4. the ranking of what is left: the fewest slots of this call, then
 ///    the preference tier, then the score with the overdue boost.
