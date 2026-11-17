@@ -11,6 +11,7 @@
 export * from '@agent-harbor/webui-shared/api';
 
 import { createApiClient } from '@agent-harbor/webui-shared/api';
+import { TelemetryBadgeClient } from '@agent-harbor/webui-shared/services/telemetry-badge-client';
 import { TelemetryHealthClient } from '@agent-harbor/webui-shared/services/telemetry-health-client';
 import { resolveServerApiTarget } from './api-target';
 import { createAuthAwareFetch } from './auth-redirect';
@@ -37,5 +38,14 @@ export const apiClient = isBrowser
  * WebUI client's base URL and, in the browser, its 401-to-sign-in transport.
  */
 export const telemetryHealthClient = new TelemetryHealthClient(
+  isBrowser ? { baseUrl: API_BASE, fetch: createAuthAwareFetch() } : { baseUrl: API_BASE },
+);
+
+/**
+ * The public telemetry badge settings client (Settings → Public Badge). It
+ * shares the WebUI client's base URL and, in the browser, its 401-to-sign-in
+ * transport.
+ */
+export const telemetryBadgeClient = new TelemetryBadgeClient(
   isBrowser ? { baseUrl: API_BASE, fetch: createAuthAwareFetch() } : { baseUrl: API_BASE },
 );

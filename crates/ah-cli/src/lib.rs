@@ -108,6 +108,7 @@ pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
+pub mod profile_cmd;
 pub mod proposals_cmd;
 pub(crate) mod provider_discovery;
 pub mod queue_forwarder;
@@ -625,6 +626,10 @@ pub enum Commands {
     /// consented to them; `ah grants revoke` closes the site's relay sockets,
     /// terminates its in-flight tool calls, and stops it reconnecting.
     Grants(grants::GrantsArgs),
+    /// Your public profile: `ah profile badge` configures your public
+    /// telemetry badge, prints its README embed snippet and exports a static
+    /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
+    Profile(profile_cmd::ProfileArgs),
     /// VM management commands
     Vm(vm::VmArgs),
     /// Voice pipeline debugging commands
@@ -1067,6 +1072,7 @@ impl Cli {
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
+            Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}

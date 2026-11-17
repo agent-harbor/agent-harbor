@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 (CLI and WebUI badge settings, live preview). M3 waits on three operator decisions: the pre-tenant chat webhook resolution on the hosted plane, the ingest-time ledger's details, and whether an opted-out organization's uploaded sessions are recorded; plus the operator's GitHub App pull_request subscription. Manual step of M4: acknowledge, merge and apply infra pull request #600 (edge Worker route of the public SVG badge)
-  :last_updated: 2026-11-16
+  :next_steps: M5 implemented (ah profile badge, WebUI Public Badge tab); waits on operator approval of its Spec Changes entry and on a run of its Playwright e2e. M3 waits on three operator decisions: the pre-tenant chat webhook resolution on the hosted plane, the ingest-time ledger's details, and whether an opted-out organization's uploaded sessions are recorded; plus the operator's GitHub App pull_request subscription. Manual step of M4: acknowledge, merge and apply infra pull request #600 (edge Worker route of the public SVG badge)
+  :last_updated: 2026-11-17
   :current_milestone: M5
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
   :END:
@@ -682,26 +682,75 @@
 
 ** M5: CLI (ah profile badge) and WebUI badge settings and live preview
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M4
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add =ah profile badge= subcommand in =crates/ah-cli= supporting =--enable=, =--disable=, =--handle=, =--window=, =--theme=, per-category =--show-*= / =--hide-*= flags, =--snippet= (Markdown/HTML embed output), and =--export <path>=.
-    - [ ] Add Public Telemetry Badge configuration panel and live dark/light SVG preview in the WebUI user settings screen, with one-click copy for the GitHub README =<picture>= embed snippet.
-    - [ ] (From M2, operator decision 2026-11-06) The WebUI settings panel shows the included-organizations list with an option to hide or show each organization; an opted-out organization is shown as opted out and cannot be shown.
-    - [ ] (From M2) =ah profile badge= lists the included organizations (=--orgs=) and hides or shows one (=--hide-org <id>=, =--show-org <id>=).
+    - [X] Add =ah profile badge= subcommand in =crates/ah-cli= supporting =--enable=, =--disable=, =--handle=, =--window=, =--theme=, per-category =--show-*= / =--hide-*= flags, =--snippet= (Markdown/HTML embed output), and =--export <path>=. Implemented: =crates/ah-cli/src/profile_cmd.rs= (=ProfileBadgeArgs=, =apply_changes=, =embed_snippet=, =badge_origin=, =write_atomically=), typed calls in =crates/ah-rest-client/src/client/telemetry_badge.rs=; reference =specs/CLI/profile.md=. Evidence: =test_cli_profile_badge_enable_snippet_and_export=, the =profile_cmd= unit tests, the =client::telemetry_badge= tests.
+    - [X] Add Public Telemetry Badge configuration panel and live dark/light SVG preview in the WebUI user settings screen, with one-click copy for the GitHub README =<picture>= embed snippet. Evidence: Settings tab =badge= ("Public Badge") in =webui/app/src/routes/(app)/settings.tsx=; =webui/app/src/components/telemetry/TelemetryBadgeSettings.tsx= (wiring, injectable client, clipboard and origin), =webui/shared/src/components/telemetry/TelemetryBadgePanel.tsx=, =webui/shared/src/viewmodel/telemetry-badge-vm.ts= (draft, PUT body, snippet, preview paths, organization rows), =webui/shared/src/services/telemetry-badge-client.ts=; the dev server forwards =/badges= to the REST server (=webui/app/app.config.ts=) so the preview's relative path resolves as on a deployed server; tests below.
+    - [X] (From M2, operator decision 2026-11-06) The WebUI settings panel shows the included-organizations list with an option to hide or show each organization; an opted-out organization is shown as opted out and cannot be shown. Evidence: =organizationRows= / toggle in =telemetry-badge-vm.ts=; component test "hides and shows organizations in the draft; an opted-out one cannot be shown".
+    - [X] (From M2) =ah profile badge= lists the included organizations (=--orgs=) and hides or shows one (=--hide-org <id>=, =--show-org <id>=). Implemented in =profile_cmd.rs= (=render_orgs=; =apply_changes= refuses =--show-org= of an opted-out organization before saving). Evidence: =test_cli_profile_badge_orgs_hide_and_show=.
 
 *** Verification
     - test_name: test_cli_profile_badge_enable_snippet_and_export
       file: crates/ah-cli/tests/profile_badge_cli.rs
-      description: ah profile badge enables the user badge, prints a valid GitHub README picture snippet, and exports the rendered SVG to disk
-      status: pending
+      description: ah profile badge enables the user badge, prints a valid GitHub README picture snippet, and exports the rendered SVG to disk. The real ah binary against the real multi-tenant server bound in process (JWT bearer credential): defaults off; --enable --handle Zah --window 30d --theme light and two --show-* flags save exactly those settings (handle lowercase, other categories hidden); a no-op flag saves nothing; --snippet parses as XML into picture/source/source/img naming the configured public origin, and every address it names is served 200 image/svg+xml by the real route (dark and light differ, the fallback uses the default theme); --snippet markdown; --export over an older copy writes exactly the bytes the public route serves (parsed as SVG) and leaves no temporary file; after --disable the route is 404 and an export is refused leaving the copy; another user's --handle ZAH is 409 and --enable without a handle names --handle
+      status: passing 2026-11-17 (review re-run)
+    - test_name: test_cli_profile_badge_orgs_hide_and_show
+      file: crates/ah-cli/tests/profile_badge_cli.rs
+      description: --orgs lists the user's three session organizations (two included, one opted out by its owner, marked as unable to be shown); --hide-org hides one (stored); --show-org of the opted-out organization is refused naming it and saves nothing, not even a second --show-org on the same line; --show-org shows the hidden one again; --json carries the list and the public origin
+      status: passing 2026-11-17 (review re-run)
+    - test_name: profile_cmd unit tests (no_change_sends_nothing, changes_apply_to_the_whole_configuration, forbidden_changes_are_refused, show_org_unhides, snippets_are_exact_and_escaped, badge_origin_prefers_the_public_origin, orgs_render_each_state, export_write_replaces_atomically)
+      file: crates/ah-cli/src/profile_cmd.rs
+      description: Applying flags to the whole configuration, no-op detection, the spec's refusals, the exact snippet text and its escaping, the origin choice, the organization listing, the atomic write
+      status: passing 2026-11-17 (review re-run)
+    - test_name: ah profile badge row of cli_doc_flag_parity
+      file: crates/ah-cli/tests/cli_doc_flag_parity.rs
+      description: Every flag specs/CLI/profile.md declares is accepted by ah profile badge and every flag it accepts is declared (no drift reported for this row; the test fails on the pre-existing ah session attach row, see Outstanding Tasks)
+      status: failing 2026-11-17 (review re-run: 2/3, the only drift reported is the pre-existing ah session attach row; none for ah profile badge)
+    - test_name: client::telemetry_badge tests (settings_calls_send_the_whole_config_with_the_credential, svg_call_returns_the_served_bytes_for_the_chosen_query, svg_call_refuses_the_unavailable_card_other_media_and_non_handles)
+      file: crates/ah-rest-client/src/client/telemetry_badge.rs
+      description: Methods, paths, query, body and credential of each badge call; the unavailable 404 and a non-SVG answer are errors; a non-handle is refused before sending (stand-in server justified in the module header: ah-rest-server depends on this crate)
+      status: passing 2026-11-17 (review re-run)
+    - test_name: telemetry-badge-vm tests (24) and telemetry-badge-client tests (4)
+      file: webui/shared/src/viewmodel/telemetry-badge-vm.test.ts, webui/shared/src/__tests__/telemetry-badge-client.test.ts
+      description: The snippet byte for byte as the CLI prints it, attribute escaping, public_origin and WebUI-origin fallback; preview paths (relative, theme, saved window, revision; none when disabled); draft to the whole PUT body (blank handle null, hidden ids sorted and deduplicated); organization status from the draft, opted out first and never togglable; error text from the server's problem; the client's GET/PUT paths, cookies, CSRF header and refusals
+      status: passing 2026-11-17 (review re-run, 28/28)
+    - test_name: TelemetryBadgeSettings component tests (12)
+      file: webui/app/src/components/telemetry/__tests__/TelemetryBadgeSettings.test.tsx
+      description: Loaded configuration rendered; never-saved user all off with no preview or snippet; Save sends the whole configuration once and adopts the answer; a 409 shows the server's message and keeps the draft; dark and light previews of the SAVED badge with window and revision; copy writes the snippet and confirms, WebUI-origin fallback, clipboard refusal shown; organizations hidden and shown, the opted-out one cannot be shown; load failure explained; the Public Badge tab through the real WebUI client on the real Settings page (fetch stubbed, justified in the file header)
+      status: passing 2026-11-17 (review re-run, 16/16 with TelemetryHealthSettings)
+    - test_name: telemetry-badge-settings e2e
+      file: webui/e2e-tests/tests/telemetry-badge-settings.spec.ts
+      description: Playwright walk of the Public Badge tab with the endpoint and SVG answered by page.route
+      status: pending (review run 2026-11-17 of =just webui-test tests/telemetry-badge-settings.spec.ts= ran 0 tests: the spec matched no project's =testMatch= in =webui/e2e-tests/playwright.config.ts=; fixed in a separate commit, re-run below)
+
+*** Spec Changes
+    - spec: specs/Public-Telemetry-Badges.md, specs/CLI/profile.md (new), specs/CLI/README.md and specs/CLI.md (index rows)
+      sections: HTTP Endpoints & Caching Contract §3 (settings responses carry public_origin); CLI Surface (flags, read-change-replace, refusals, export); Embed Snippet (new); WebUI Badge Settings (new)
+      summary: What the spec left open for M5, decided in its implementation. (a) The settings responses carry public_origin (public_base_url, else the hosted canonical origin, with scheme, no trailing /; null when neither is set), so the snippet names the address the badge is published at rather than the address a client reached the server at (a loopback port, a private name); additive, older clients ignore it. (b) Category flags are --show-<name>/--hide-<name> with <name> the expose_<name> key in kebab case. (c) The CLI reads the settings, applies its flags and PUTs the whole configuration, sending nothing when nothing changes; it refuses before saving --show-org of an opted-out organization, an id both hidden and shown, an enabled badge without a handle and a malformed handle. (d) The exact snippet: a <picture> with dark and light prefers-color-scheme sources and an <img> fallback naming no theme (the owner's default), self-closed so it is also well-formed XML; --snippet markdown prints a plain Markdown image. (e) --export fetches the public route with the owner's defaults and writes atomically (temporary file in the same directory, synced, renamed); a disabled badge exports nothing. (f) Requested output on stdout, status lines on stderr. (g) WebUI: a Public Badge tab of the user settings screen; the preview reads the public route on the WebUI's own origin for the saved, enabled badge with a cache-busting value per save, and otherwise says it appears once the badge is enabled and saved; the organizations' hide/show is saved with the configuration.
+      commits: (uncommitted)
+      approval: pending
 
 *** Implementation Details
-    - =ah profile badge --export <path>= fetches the user's own rendered SVG and writes it atomically so repositories can commit a static fallback alongside the live badge link.
+    - =ah profile badge --export <path>= fetches the user's own rendered SVG and writes it atomically so repositories can commit a static fallback alongside the live link.
+    - The CLI is a thin client: =ah-rest-client= gained =get_telemetry_badge_config=, =put_telemetry_badge_config=, =get_org_telemetry_badge_settings=, =put_org_telemetry_badge_settings=, =get_public_telemetry_badge_json= and =get_public_telemetry_badge_svg= (=TelemetryBadgeSvgQuery=) over the contract types; the SVG call refuses a non-handle before sending, maps the unavailable 404 to an error and refuses a non-SVG answer.
+    - =handlers::badges::public_origin= is shared by the header address (=badge_url=) and the settings response's =public_origin=.
 
 *** Key Source Files
-    - crates/ah-cli/src/main.rs
-    - crates/ah-rest-client/src/lib.rs
+    - crates/ah-cli/src/profile_cmd.rs - =ah profile badge=
+    - crates/ah-cli/src/lib.rs, crates/ah-cli/src/main.rs - =Commands::Profile=
+    - crates/ah-rest-client/src/client/telemetry_badge.rs - Typed badge calls
+    - crates/ah-rest-api-contract/src/telemetry_badge.rs - =TelemetryBadgeConfigResponse::public_origin=
+    - crates/ah-rest-server/src/handlers/badges.rs - =public_origin=
+    - crates/ah-cli/tests/profile_badge_cli.rs
+    - specs/CLI/profile.md
+
+*** Outstanding Tasks
+    - [X] Test results (2026-11-16/17, working tree on =badges-launchers= =c4fead12db=, every run under =env -u LD_PRELOAD= and =nix develop=, =CARGO_BUILD_JOBS=8=, =CARGO_INCREMENTAL=0=, =--test-threads 8=): =just test-rust-package-focused ah-rest-client -E 'test(/telemetry_badge/)'= 3/3; =just test-rust-package-focused ah-cli -E 'binary(profile_badge_cli) | test(/profile_cmd::/)'= 12/12 (the two integration tests, the eight =profile_cmd= unit tests and two =execution_profile_cmd= tests the filter also matches); =just test-rust-package-focused ah-rest-server -E 'binary(telemetry_badge_svg) | binary(telemetry_badge_privacy) | binary(telemetry_badge_settings) | test(/handlers::badges::/)'= 12/12 (the =public_origin= refactor of =badge_url=); =cargo clippy -p ah-cli -p ah-rest-client -p ah-rest-server -p ah-rest-api-contract --all-targets -- -D warnings= clean; =prek run --files= on every changed file clean after its rustfmt and prettier fixes (its clippy hook on the touched packages passed). =ah-rest-api-contract= has no =telemetry_badge= test to run (filter matched none); the field addition is exercised by the client and CLI tests. WebUI (run by a delegated agent, logs in the session scratchpad): =webui/shared= =npx vitest run= on the two badge test files 28/28; =webui/app= =npx vitest run= on =TelemetryBadgeSettings.test.tsx= and =TelemetryHealthSettings.test.tsx= 16/16; =just webui-type-check=, eslint and prettier clean.
+    - [ ] =just test-rust-package-focused ah-cli -E 'binary(cli_doc_flag_parity)'=: 2/3; the failure is the =ah session attach= row (=--check-viewer=, =--resume-viewer=), recorded in =issues/2026-11-12-the-session-attach-spec-declares-the-hidden-viewer-upgrade-flags-so-cli-doc-flag-parity-fails.org=; it reports no drift for the new =ah profile badge= row, but the row cannot be marked passing until that issue is fixed (not M5 code).
+    - [X] Review re-run (2026-11-17, after fast-forwarding to =origin/agents= =b5947acfbe=, same flags): ah-rest-client 3/3, ah-cli 12/12, ah-rest-server 12/12, =cli_doc_flag_parity= 2/3 (ah session attach row only), clippy on the four packages clean, webui-shared vitest 28/28, webui-app vitest 16/16.
+    - [ ] Run the written Playwright e2e =webui/e2e-tests/tests/telemetry-badge-settings.spec.ts= (=just webui-test= builds the mock server and three more Rust binaries first; not run on this host).
+    - [ ] Operator approval of the Spec Changes entry above (pending).
