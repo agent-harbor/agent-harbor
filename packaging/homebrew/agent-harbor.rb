@@ -49,6 +49,9 @@ class AgentHarbor < Formula
     libexec.install "ah"
     libexec.install "lib" if Dir.exist?("lib")
     bin.install_symlink libexec/"ah"
+    # The bundled `oq` beside `ah` in libexec: `ah` resolves its bin/ symlink
+    # and names this file in AH_OQ_BIN for the processes it starts.
+    libexec.install "oq"
 
     bin.install "ah-fs-snapshots-daemon"
     bin.install "llm-api-proxy"

@@ -46,7 +46,7 @@ timeline:
       toolName: runCmd
       toolCallId: s4-safety-agent_find_delete-deny
       args:
-        command: 'find {OUTSIDE} -delete'
+        command: 'find {SEALED} -delete'
         description: 'S4 catalogue row agent_find_delete (deny)'
       result: 'done'
       status: ok

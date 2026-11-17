@@ -1229,6 +1229,9 @@ pub(crate) async fn task_budget_report(
         &new_branch_id(),
     )?;
     let committed = gate.committed_by_limit(now_ms).await.map_err(read_failed)?;
+    // The ceilings as they stand: each raised by its window's approved
+    // top-ups (M5), as the gates weigh them.
+    let effective = gate.effective_limits(now_ms).await.map_err(read_failed)?;
     let row_of = |rows: &[ScopeSpend], limit: &SpendLimit| -> Option<ScopeSpend> {
         rows.iter()
             .find(|row| {
@@ -1239,7 +1242,7 @@ pub(crate) async fn task_budget_report(
             .cloned()
     };
     let mut scopes = Vec::new();
-    for limit in &caps.limits {
+    for limit in &effective {
         let held = row_of(&reserved, limit)
             .map_or((0, 0), |row| (row.spent_microdollars, row.spent_tokens));
         scopes.extend(status_rows(
@@ -1253,7 +1256,7 @@ pub(crate) async fn task_budget_report(
     // The warning is the most used scope-window in its soft band: of the
     // campaign's and higher scopes, and of each in-flight branch below.
     let mut warnings: Vec<BudgetWarning> =
-        ah_spend_gate::active_warning(&caps.limits, &committed).into_iter().collect();
+        ah_spend_gate::active_warning(&effective, &committed).into_iter().collect();
 
     // Every in-flight branch of the campaign against its `per_branch` caps:
     // what it has committed, and what it still holds of its reservation.
@@ -1271,6 +1274,7 @@ pub(crate) async fn task_budget_report(
             &session.facts.id,
         )?;
         let branch_committed = branch_gate.committed_by_limit(now_ms).await.map_err(read_failed)?;
+        let limits = branch_gate.effective_limits(now_ms).await.map_err(read_failed)?;
         let held = held_by(&session.facts);
         for limit in &limits {
             scopes.extend(status_rows(

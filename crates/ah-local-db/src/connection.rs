@@ -1191,6 +1191,25 @@ pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
         tx: &mut Transaction<'_, Any>,
         org_id: &str,
     ) -> std::result::Result<(), sqlx::Error>;
+
+    /// Establish the authenticated member (a platform user id) on a
+    /// transaction [`Self::establish`] already signed for the member's
+    /// organization: the context of [`Database::begin_tenant_member_tx`],
+    /// which the relations with an owner policy require (the chat history's
+    /// sync state, FSA12).
+    ///
+    /// The default refuses, so a provider that only signs organizations can
+    /// never open a member transaction that silently sees no member's rows,
+    /// or, worse, one a policy cannot tell apart from another member's.
+    async fn establish_member(
+        &self,
+        _tx: &mut Transaction<'_, Any>,
+        _user_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        Err(sqlx::Error::Protocol(
+            "this tenant transaction context cannot sign a member".to_string(),
+        ))
+    }
 }
 
 /// The org-context provider of the single-owner PostgreSQL mode
@@ -1212,6 +1231,16 @@ impl TenantTransactionContext for SingleOwnerTenantContext {
         &self,
         _tx: &mut Transaction<'_, Any>,
         _org_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        Ok(())
+    }
+
+    /// Nothing to establish, as for the organization: a single-owner
+    /// database has no row-level security policies.
+    async fn establish_member(
+        &self,
+        _tx: &mut Transaction<'_, Any>,
+        _user_id: &str,
     ) -> std::result::Result<(), sqlx::Error> {
         Ok(())
     }
@@ -1991,6 +2020,46 @@ impl Database {
             }
             (DatabaseBackend::Sqlite, Some(context)) => {
                 context.establish(&mut tx, org_id).await?;
+            }
+            (DatabaseBackend::Sqlite, None) => {}
+        }
+        Ok(tx)
+    }
+
+    /// Begin a transaction signed for the organization `org_id` and its
+    /// member `user_id` (a platform user id), as the hosted vault signs its
+    /// requests (`begin_vault_tx` in `platform/crates/ah-vault-sync`). The
+    /// relations whose rows each belong to one member carry, besides the
+    /// forced tenant floor, a RESTRICTIVE owner policy on the member
+    /// (`owner_user_id = current_user_id()`, the chat history's sync state,
+    /// FSA12), so on hosted PostgreSQL every statement of the transaction
+    /// reaches only that member's rows in that organization.
+    ///
+    /// The provider establishes the organization first, then the member. As
+    /// in [`Self::begin_tenant_tx`], PostgreSQL requires an explicit provider
+    /// and fails closed without one; SQLite without a provider receives a
+    /// plain transaction, and the store's own predicates are the isolation
+    /// there.
+    ///
+    /// The membership itself is the request's: the tenant middleware resolved
+    /// the organization and the user from the credential before a store opens
+    /// this transaction.
+    pub async fn begin_tenant_member_tx(
+        &self,
+        org_id: &str,
+        user_id: &str,
+    ) -> crate::Result<Transaction<'_, Any>> {
+        let mut tx = self.pool.begin().await?;
+        match (&self.backend, &self.tenant_transaction_context) {
+            (_, Some(context)) => {
+                context.establish(&mut tx, org_id).await?;
+                context.establish_member(&mut tx, user_id).await?;
+            }
+            (DatabaseBackend::Postgres, None) => {
+                return Err(crate::Error::generic(
+                    "PostgreSQL tenant member transaction refused: no explicit org-context \
+                     provider",
+                ));
             }
             (DatabaseBackend::Sqlite, None) => {}
         }

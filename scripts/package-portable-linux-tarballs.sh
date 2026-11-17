@@ -6,8 +6,10 @@
 # tarballs. Expects the Nix build result symlinks to already exist in the CWD
 # (result-agentharborfs-fuse-portable, result-agentharborfs-daemon-portable,
 # result-agentharborfs-interpose-shim-portable, result-ah-portable,
-# result-ah-fs-snapshots-daemon-portable, result-ah-musl), i.e. run after the
-# corresponding `just build-*portable*` / `just build-musl-ah` targets.
+# result-ah-fs-snapshots-daemon-portable, result-oq-portable, result-ah-musl),
+# i.e. run after the corresponding `just build-*portable*` / `just build-musl-ah`
+# targets. Both tarballs ship `oq` (static musl) beside `ah`, which names it in
+# AH_OQ_BIN for the processes it starts.
 #
 # Usage: package-portable-linux-tarballs.sh <version> [arch]
 #   version  Release version (no leading "v"), e.g. 0.4.0
@@ -29,6 +31,7 @@ mkdir -p "${portable_dir}/bin" "${portable_dir}/lib" "${portable_dir}/share"
 cp -L result-agentharborfs-fuse-portable/bin/agentharborfs-fuse "${portable_dir}/bin/"
 cp -L result-agentharborfs-daemon-portable/bin/agentharborfs-daemon "${portable_dir}/bin/"
 cp -L result-ah-portable/bin/ah "${portable_dir}/bin/"
+cp -L result-oq-portable/bin/oq "${portable_dir}/bin/"
 cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${portable_dir}/bin/"
 cp -L result-agentharborfs-interpose-shim-portable/lib/libagentharborfs_interpose_shim.so "${portable_dir}/lib/"
 # M3: bundle the ah-lib standard library.
@@ -48,6 +51,7 @@ if [[ -e result-ah-musl ]]; then
   rm -rf "${static_dir}"
   mkdir -p "${static_dir}/bin"
   cp -L result-ah-musl/bin/ah "${static_dir}/bin/"
+  cp -L result-oq-portable/bin/oq "${static_dir}/bin/"
   echo "Binary types:"
   file "${static_dir}/bin/"*
   tar -czvf "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz" "${static_dir}"

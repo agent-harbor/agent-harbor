@@ -1,0 +1,58 @@
+#+TITLE: The local LFM talker takes about 5 GB of m1-mini's memory, not the 1.2 GB RSS its README states, and loading it made macOS add a swap file
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: m1-mini (macOS, arm64, 16 GB), agent-harbor =agents= @ 6aba758d0, =PoC/voice-mode/talker/run.sh= (LFM2.5-Audio-1.5B 8-bit MLX, =mlx-community/LFM2.5-Audio-1.5B-8bit= snapshot a569a7805a8e, /health sources lfm_mlx.py 41bc53e1e50d, server.py 625cb015679c), 2026-11-17 11:28-11:31 EET, the Q-local bench run
+  :area: PoC/voice-mode/talker/README.md (the deployment table: "about 1.2 GB RSS"), PoC/voice-mode/talker/lfm_mlx.py, PoC/voice-mode/latency/README.md "Local talker on m1-mini (Q-local)"
+  :END:
+
+* Observed
+
+  Readings of =memory_pressure -Q= (system-wide free percentage),
+  =kern.memorystatus_vm_pressure_level= and =vm.swapusage=, 16 GB host:
+
+  | when (EET)                       | pressure | free | swap used / total MB |
+  |----------------------------------+----------+------+----------------------|
+  | 11:28:16, before the talker      | normal   | 56 % | 9965 / 11264         |
+  | 11:29:07, talker loaded, idle    | warning  | 23 % | 10500 / 11264        |
+  | 11:29:47, after one bench run    | warning  | 27 % | 11083 / 12288        |
+  | 11:30:20, talker ended           | normal   | 52 % | 11067 / 12288        |
+  | 11:31:25, 60 s later             | normal   | 60 % | 11035 / 12288        |
+
+  - The talker logged "model ready (lfm2.5-audio-mlx), rss 1546 MB", and
+    =ps= showed 1.35-1.41 GB RSS. The talker was the only process this
+    run had started between the two readings (the conductor started only
+    at 11:29:12); other desktop activity was not traced.
+  - Free memory fell by 33 points (about 5.3 GB) when the talker loaded and
+    came back when it ended. The RSS does not account for the drop; MLX's
+    Metal buffers are the likely rest, since they are not counted in it.
+  - macOS created =/System/Volumes/VM/swapfile11= at 11:29 (swap total
+    11264 → 12288 MB). On this host swap files are added during the day
+    without the talker too (=swapfile10= at 10:39), so the talker is the
+    likely, not the proven, cause.
+
+* Expected
+
+  - talker/README.md's deployment table gives the footprint a host must
+    have free for the local talker, not only its RSS ("1.5 GB of weights,
+    about 1.2 GB RSS"), so that an operator can decide where it may run.
+    specs/Voice-Backend-System.md "Local Backend Guarantee" makes the local
+    talker a first-class backend, which needs that number.
+  - The talker reports its memory in GET /health (=gpu_memory= is null for
+    the MLX backend), e.g. =mx.get_active_memory()= / =mx.get_peak_memory()=
+    (https://ml-explore.github.io/mlx/build/html/python/metal.html), so a
+    bench run records it beside the host's load.
+
+* Next steps
+
+  - The run stopped after 1 of 9 runs on this growth, and the operator
+    accepted the local path as not measured (decided 2026-11-17 by Zahary
+    Karadjov; latency/README.md, "Local talker on m1-mini (Q-local): not
+    measured"). A later local measurement needs this footprint to choose
+    its host.
+  - Measure the footprint (MLX active and peak memory, and the host's free
+    memory before and after loading) on an idle host, and state it in the
+    README.
+  - Report MLX memory in /health for the =lfm-mlx= backend.

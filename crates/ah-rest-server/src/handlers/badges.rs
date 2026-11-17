@@ -279,28 +279,35 @@ fn served(
     (StatusCode::OK, headers, body).into_response()
 }
 
-/// The badge's address as the header shows it: the server's public origin
-/// (`public_base_url`, else the hosted canonical origin) without its
-/// scheme, then the badge path; the bare path when neither is configured.
-/// Never the request's `Host`, which the client chooses.
-fn badge_url(state: &AppState, handle: &str) -> String {
-    let path = format!("{SVG_PREFIX}{handle}{SVG_SUFFIX}");
-    let origin = state
+/// The server's public origin: `public_base_url`, else the hosted canonical
+/// origin, trimmed and without a trailing `/`; `None` when neither is
+/// configured (or one is blank). Never the request's `Host`, which the
+/// client chooses. The header address ([`badge_url`]) and the settings
+/// response's `public_origin` (the embed snippet's origin) both come from it.
+fn public_origin(state: &AppState) -> Option<String> {
+    state
         .config
         .public_base_url
         .as_deref()
         .or(state.config.platform.canonical_origin.as_deref())
-        .map(|origin| {
-            let origin = origin.trim().trim_end_matches('/');
-            origin
-                .strip_prefix("https://")
-                .or_else(|| origin.strip_prefix("http://"))
-                .unwrap_or(origin)
-                .to_string()
-        })
-        .filter(|origin| !origin.is_empty());
-    match origin {
-        Some(origin) => format!("{origin}{path}"),
+        .map(|origin| origin.trim().trim_end_matches('/').to_string())
+        .filter(|origin| !origin.is_empty())
+}
+
+/// The badge's address as the header shows it: the server's public origin
+/// ([`public_origin`]) without its scheme, then the badge path; the bare
+/// path when no origin is configured.
+fn badge_url(state: &AppState, handle: &str) -> String {
+    let path = format!("{SVG_PREFIX}{handle}{SVG_SUFFIX}");
+    let host = public_origin(state).map(|origin| {
+        origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .unwrap_or(&origin)
+            .to_string()
+    });
+    match host.filter(|host| !host.is_empty()) {
+        Some(host) => format!("{host}{path}"),
         None => path,
     }
 }
@@ -464,6 +471,7 @@ async fn config_response(
         config: stored.config,
         revision: stored.revision,
         organizations,
+        public_origin: public_origin(state),
     })
 }
 

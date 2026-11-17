@@ -20,6 +20,11 @@
 //! - **role `fork`**: every request is forwarded. The fork's first turn of
 //!   its own conversation tells the stage how much of the baseline's history
 //!   the provider has now cached ([`FeedStage::observe_forwarded`]).
+//! - **role `host`** (a long-lived host running several sessions in one
+//!   agent process): each session is a baseline or a fork as the host
+//!   registered it ([`ah_domain_types::manager_feed::register_host_session`]),
+//!   read per request; a session it has not registered is forwarded and
+//!   observed by nothing.
 //!
 //! **Warm calls.** Feed turns write no cache entry, and Anthropic looks only
 //! about [`ANTHROPIC_CACHE_LOOKBACK_BLOCKS`](ah_domain_types::manager_feed::ANTHROPIC_CACHE_LOOKBACK_BLOCKS) blocks back from a breakpoint for
@@ -32,12 +37,13 @@
 //! session's own forwarding path, and reports the outcome with
 //! [`FeedStage::record_answer`].
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ah_domain_types::manager_feed::{
-    FEED_MESSAGE_ID_PREFIX, FEED_REPLY_TEXT, ManagerFeedRole, ManagerFeedSpec,
-    SYNTHESIZED_MANAGER_FEED,
+    FEED_MESSAGE_ID_PREFIX, FEED_REPLY_TEXT, HostSession, ManagerFeedRole, ManagerFeedSpec,
+    SYNTHESIZED_MANAGER_FEED, canonical_conversation, read_host_session,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -54,6 +60,9 @@ const AGENT_HEADER: &str = "x-claude-code-agent-id";
 /// A feed turn the stage answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedTurn {
+    /// The baseline conversation the turn belongs to: the spec's for role
+    /// `baseline`, the registered session's for role `host`.
+    pub conversation: String,
     /// The blocks of the conversation the request carries (its messages,
     /// without trailing `system` messages).
     pub blocks: u32,
@@ -80,6 +89,28 @@ pub const MIN_INHERITED_BLOCKS: u32 = 2;
 
 /// The name of a fork's own state file ([`FeedStage::with_fork_state_file`]).
 pub const FORK_STATE_FILE: &str = "manager-feed-fork.json";
+
+/// The most forks a host stage tracks at once. Past it the stage forgets the
+/// forks whose first turn it already read (a forgotten fork that sends again
+/// is taken as new, and its request, capped at its baseline's fed blocks
+/// then, may over-claim what the provider cached: a warm call comes later
+/// than needed, which costs tokens, not correctness); when every tracked fork
+/// is still unobserved, a new fork is not tracked, and forwarded.
+pub const MAX_HOST_FORKS: usize = 4096;
+
+/// What a host stage knows of one registered fork, from the first request it
+/// saw of it.
+#[derive(Debug, Clone)]
+struct HostFork {
+    /// The baseline the host registered it as forking.
+    baseline: String,
+    /// The baseline's fed blocks when the stage first saw the fork: what the
+    /// fork's history can hold of the baseline (the host serializes feeds and
+    /// forks, which makes this exact).
+    launch_fed_blocks: u32,
+    /// Whether its first turn was read.
+    observed: bool,
+}
 
 /// The outcome of a warm call, as the caller observed it.
 #[derive(Debug, Clone)]
@@ -116,7 +147,6 @@ pub enum WarmOutcome {
 #[derive(Debug)]
 pub struct FeedStage {
     spec: ManagerFeedSpec,
-    record_path: PathBuf,
     ledger: Option<Arc<SynthesizedTurnLedger>>,
     /// Whether this fork's first turn was already observed.
     fork_observed: std::sync::atomic::AtomicBool,
@@ -128,8 +158,11 @@ pub struct FeedStage {
     /// turn was observed, so a stage rebuilt for the same launch (a fleet
     /// proxy reloading its capture session) keeps both.
     fork_state_path: Option<PathBuf>,
-    /// Whether the thinking-budget warm skip was already recorded.
+    /// Whether the thinking-budget warm skip was already recorded (once per
+    /// stage: for a host, once for all its baselines).
     warm_skip_noted: std::sync::atomic::AtomicBool,
+    /// For a host, the registered forks seen so far, by conversation id.
+    host_forks: Mutex<HashMap<String, HostFork>>,
 }
 
 /// A fork's own state ([`FeedStage::with_fork_state_file`]).
@@ -159,18 +192,17 @@ impl FeedStage {
     /// cannot be audited is not answered.
     pub fn new(spec: ManagerFeedSpec, ledger: Option<Arc<SynthesizedTurnLedger>>) -> Result<Self> {
         let spec = spec.validated()?;
-        if spec.role == ManagerFeedRole::Baseline && ledger.is_none() {
-            anyhow::bail!("a baseline feed stage needs a synthesized-turn ledger");
+        if spec.role != ManagerFeedRole::Fork && ledger.is_none() {
+            anyhow::bail!("a baseline or host feed stage needs a synthesized-turn ledger");
         }
-        let record_path = record_path(&spec.state_dir, &spec.baseline_conversation);
         let mut stage = Self {
             spec,
-            record_path,
             ledger,
             fork_observed: std::sync::atomic::AtomicBool::new(false),
             launch_fed_blocks: 0,
             fork_state_path: None,
             warm_skip_noted: std::sync::atomic::AtomicBool::new(false),
+            host_forks: Mutex::new(HashMap::new()),
         };
         if stage.spec.role == ManagerFeedRole::Fork {
             stage.launch_fed_blocks = stage.read_record().fed_blocks;
@@ -254,26 +286,84 @@ impl FeedStage {
             && !self.fork_observed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Whether a request is a feed turn, to be answered. Only a baseline
-    /// answers anything, and the decision reads only the method, the
-    /// endpoint and the conversation headers: never the request's content.
-    pub fn is_feed_turn(&self, method: &str, target: &str, headers: &[(String, String)]) -> bool {
-        self.spec.role == ManagerFeedRole::Baseline
-            && is_messages_inference(method, target)
-            && self.names_baseline(headers)
+    /// Whether a forwarded request's body is of interest to
+    /// [`Self::observe_forwarded`], given its headers: a fork's, until its
+    /// first turn was read ([`Self::reads_forwarded_bodies`]); for a host, a
+    /// top-level request of a registered fork whose first turn was not read
+    /// yet. The first such request of a host's fork snapshots its baseline.
+    pub fn reads_forwarded_body(&self, headers: &[(String, String)]) -> bool {
+        match self.spec.role {
+            ManagerFeedRole::Baseline => false,
+            ManagerFeedRole::Fork => self.reads_forwarded_bodies(),
+            ManagerFeedRole::Host => {
+                self.host_fork(headers).is_some_and(|(_, fork)| !fork.observed)
+            }
+        }
     }
 
-    /// The feed turn `payload` is (once [`Self::is_feed_turn`] said it is
-    /// one): its blocks, what the provider has cached of them, and whether
-    /// to warm it first.
+    /// Whether a request is a feed turn, to be answered
+    /// ([`Self::feed_conversation`]); an unreadable registration counts as
+    /// one, since such a request must not be forwarded.
+    pub fn is_feed_turn(&self, method: &str, target: &str, headers: &[(String, String)]) -> bool {
+        !matches!(self.feed_conversation(method, target, headers), Ok(None))
+    }
+
+    /// The baseline conversation a request is a feed turn of, to be
+    /// answered, or `None` to forward it. Only a baseline's own top-level
+    /// Messages turns are answered: for role `baseline` the spec's
+    /// conversation, for role `host` a session the host registered as a
+    /// baseline (read now, so a request sent before the registration is
+    /// forwarded). The decision reads only the method, the endpoint, the
+    /// conversation headers and the registration: never the request's
+    /// content.
+    ///
+    /// An error when the session's registration exists but cannot be read
+    /// or parsed: the caller refuses the request, because the session may be
+    /// a baseline whose feed turn must never reach the model.
+    pub fn feed_conversation(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+    ) -> std::io::Result<Option<String>> {
+        if !is_messages_inference(method, target) {
+            return Ok(None);
+        }
+        Ok(match self.spec.role {
+            ManagerFeedRole::Fork => None,
+            ManagerFeedRole::Baseline => top_level_session(headers)
+                .filter(|session| *session == self.spec.baseline_conversation),
+            ManagerFeedRole::Host => {
+                let Some(session) = top_level_session(headers) else {
+                    return Ok(None);
+                };
+                matches!(
+                    read_host_session(&self.spec.state_dir, &session)?,
+                    Some(HostSession::Baseline { .. })
+                )
+                .then_some(session)
+            }
+        })
+    }
+
+    /// The feed turn `payload` is of the spec's own baseline (role
+    /// `baseline`): [`Self::turn_of`] its conversation.
     pub fn turn(&self, payload: &Value) -> FeedTurn {
+        self.turn_of(&self.spec.baseline_conversation, payload)
+    }
+
+    /// The feed turn `payload` is of `conversation` (once
+    /// [`Self::feed_conversation`] named it): its blocks, what the provider
+    /// has cached of them, and whether to warm it first.
+    pub fn turn_of(&self, conversation: &str, payload: &Value) -> FeedTurn {
         let blocks = conversation_blocks(payload);
-        let cached_blocks = self.read_record().cached_blocks.min(blocks);
+        let cached_blocks = self.read_record_of(conversation).cached_blocks.min(blocks);
         let due =
             !self.spec.never_warm && blocks - cached_blocks > self.spec.uncached_budget_blocks();
         let warm_skipped =
             (due && has_thinking_budget(payload)).then_some(WARM_SKIPPED_THINKING_BUDGET);
         FeedTurn {
+            conversation: conversation.to_string(),
             blocks,
             cached_blocks,
             warm: due && warm_skipped.is_none(),
@@ -281,21 +371,44 @@ impl FeedStage {
         }
     }
 
-    /// Whether the request belongs to the baseline's own top-level
-    /// conversation: its session header names it, and no sub-agent header.
-    fn names_baseline(&self, headers: &[(String, String)]) -> bool {
-        let mut session = None;
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case(AGENT_HEADER) {
-                return false;
-            }
-            if name.eq_ignore_ascii_case(SESSION_HEADER) {
-                session = Some(value.trim());
+    /// For a host, the registered fork a top-level request belongs to, with
+    /// what the stage knows of it: tracked from the first request seen of it
+    /// (its baseline's fed blocks snapshotted then), or `None` for a request
+    /// of no registered fork.
+    fn host_fork(&self, headers: &[(String, String)]) -> Option<(String, HostFork)> {
+        let session = top_level_session(headers)?;
+        let lock = || self.host_forks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fork) = lock().get(&session) {
+            return Some((session, fork.clone()));
+        }
+        // The files are read without the lock, so one session's reads never
+        // hold up another's requests. A registration that cannot be read is
+        // not a fork's: the request was already refused as a possible feed
+        // turn ([`Self::feed_conversation`]).
+        let Ok(Some(HostSession::Fork { baseline, .. })) =
+            read_host_session(&self.spec.state_dir, &session)
+        else {
+            return None;
+        };
+        let snapshot = HostFork {
+            launch_fed_blocks: self.read_record_of(&baseline).fed_blocks,
+            baseline,
+            observed: false,
+        };
+        let mut forks = lock();
+        // Another request of the fork may have been first meanwhile; its
+        // snapshot stands.
+        if let Some(fork) = forks.get(&session) {
+            return Some((session, fork.clone()));
+        }
+        if forks.len() >= MAX_HOST_FORKS {
+            forks.retain(|_, fork| !fork.observed);
+            if forks.len() >= MAX_HOST_FORKS {
+                return None;
             }
         }
-        session
-            .and_then(|value| uuid::Uuid::parse_str(value).ok())
-            .is_some_and(|id| id.hyphenated().to_string() == self.spec.baseline_conversation)
+        forks.insert(session.clone(), snapshot.clone());
+        Some((session, snapshot))
     }
 
     /// The fixed reply to `payload`, in its wire form (a stream when it
@@ -317,7 +430,7 @@ impl FeedStage {
             "kind": "manager_feed_turn",
             "origin": "agent_harbor_synthesized",
             "reply": FEED_REPLY_TEXT,
-            "conversation": self.spec.baseline_conversation,
+            "conversation": turn.conversation,
             "blocks": turn.blocks,
             "cached_blocks": turn.cached_blocks,
             "warm": turn.warm,
@@ -366,7 +479,7 @@ impl FeedStage {
         }
         // The baseline after this turn holds the turn and the fixed reply.
         let fed = turn.blocks.saturating_add(1);
-        self.update_record(|current| {
+        self.update_record_of(&turn.conversation, |current| {
             current.fed_blocks = current.fed_blocks.max(fed);
             if warmed {
                 current.cached_blocks = current.cached_blocks.max(turn.blocks);
@@ -382,6 +495,11 @@ impl FeedStage {
     /// at what the baseline had been fed, as cached. Later turns of the fork
     /// carry the fork's own work, which the baseline does not hold, so only
     /// the first is read.
+    ///
+    /// For a host, the same for each fork the host registered, from its own
+    /// requests (its `X-Claude-Code-Session-Id`), capped at its baseline's
+    /// fed blocks when the stage first saw the fork; another session's
+    /// requests are not read.
     pub fn observe_forwarded(
         &self,
         method: &str,
@@ -389,7 +507,7 @@ impl FeedStage {
         headers: &[(String, String)],
         payload: &Value,
     ) {
-        if self.spec.role != ManagerFeedRole::Fork
+        if self.spec.role == ManagerFeedRole::Baseline
             || !is_messages_inference(method, target)
             || !top_level_conversation(headers)
         {
@@ -401,6 +519,10 @@ impl FeedStage {
         // A side request (a quota probe, a title request) is not the fork's
         // first turn, and leaves the fork waiting for it.
         if inherited < MIN_INHERITED_BLOCKS {
+            return;
+        }
+        if self.spec.role == ManagerFeedRole::Host {
+            self.observe_host_fork(headers, inherited);
             return;
         }
         if self.fork_observed.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -424,21 +546,52 @@ impl FeedStage {
         // fork's history holds no later feed, and its blocks past that are
         // the fork's own.
         let candidate = inherited.min(self.launch_fed_blocks);
-        self.update_record(|current| {
+        self.update_record_of(&self.spec.baseline_conversation, |current| {
             current.cached_blocks = current.cached_blocks.max(candidate);
         });
     }
 
-    /// The shared record, or an empty one when it is missing or unreadable
-    /// (a missing record means nothing is known cached: the stage then warms
-    /// sooner, never later).
+    /// A host's registered fork's first turn, which inherits `inherited`
+    /// blocks ([`Self::observe_forwarded`]).
+    fn observe_host_fork(&self, headers: &[(String, String)], inherited: u32) {
+        let Some((session, _)) = self.host_fork(headers) else {
+            return;
+        };
+        let first = {
+            let mut forks =
+                self.host_forks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match forks.get_mut(&session) {
+                Some(fork) if !fork.observed => {
+                    fork.observed = true;
+                    Some((fork.baseline.clone(), fork.launch_fed_blocks))
+                }
+                _ => None,
+            }
+        };
+        let Some((baseline, launch_fed_blocks)) = first else {
+            return;
+        };
+        let candidate = inherited.min(launch_fed_blocks);
+        self.update_record_of(&baseline, |current| {
+            current.cached_blocks = current.cached_blocks.max(candidate);
+        });
+    }
+
+    /// The spec's baseline's shared record ([`Self::read_record_of`]).
     pub fn read_record(&self) -> CacheRecord {
-        std::fs::read(&self.record_path)
+        self.read_record_of(&self.spec.baseline_conversation)
+    }
+
+    /// The shared record of the baseline `conversation`, or an empty one
+    /// when it is missing or unreadable (a missing record means nothing is
+    /// known cached: the stage then warms sooner, never later).
+    pub fn read_record_of(&self, conversation: &str) -> CacheRecord {
+        std::fs::read(record_path(&self.spec.state_dir, conversation))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<CacheRecord>(&bytes).ok())
-            .filter(|record| record.conversation == self.spec.baseline_conversation)
+            .filter(|record| record.conversation == conversation)
             .unwrap_or_else(|| CacheRecord {
-                conversation: self.spec.baseline_conversation.clone(),
+                conversation: conversation.to_string(),
                 ..CacheRecord::default()
             })
     }
@@ -448,14 +601,15 @@ impl FeedStage {
     /// so two proxies racing lose at most one advance, which costs at most
     /// one warm call earlier than needed. A write failure is logged: the
     /// stage then warms sooner, never later.
-    fn update_record(&self, change: impl FnOnce(&mut CacheRecord)) {
-        let mut record = self.read_record();
+    fn update_record_of(&self, conversation: &str, change: impl FnOnce(&mut CacheRecord)) {
+        let mut record = self.read_record_of(conversation);
         change(&mut record);
-        if let Err(error) = write_json_atomically(&self.record_path, &record) {
+        let path = record_path(&self.spec.state_dir, conversation);
+        if let Err(error) = write_json_atomically(&path, &record) {
             tracing::warn!(
                 component = "llm-api-proxy",
                 operation = "manager_feed",
-                path = %self.record_path.display(),
+                path = %path.display(),
                 "cannot write the feed cache record: {error:#}"
             );
         }
@@ -516,6 +670,20 @@ pub fn is_messages_inference(method: &str, target: &str) -> bool {
 /// A request of the session's own top-level conversation (no sub-agent header).
 fn top_level_conversation(headers: &[(String, String)]) -> bool {
     !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(AGENT_HEADER))
+}
+
+/// The conversation a top-level request names in its session header,
+/// canonical; `None` for a sub-agent's request (in any header case) or one
+/// without a UUID session header.
+fn top_level_session(headers: &[(String, String)]) -> Option<String> {
+    if !top_level_conversation(headers) {
+        return None;
+    }
+    headers
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case(SESSION_HEADER))
+        .and_then(|(_, value)| canonical_conversation(value))
 }
 
 /// The messages of `payload` without its trailing `system`-role messages
@@ -922,6 +1090,250 @@ mod tests {
             fresh.reads_forwarded_bodies(),
             "a missing state starts unobserved"
         );
+    }
+
+    /// A host stage: its state directory is `dir/feed`, its ledger in `dir`.
+    fn host_stage(dir: &Path) -> FeedStage {
+        let ledger = SynthesizedTurnLedger::open(&dir.join("synthesized-turns.jsonl"))
+            .expect("open the ledger");
+        let spec = ManagerFeedSpec {
+            role: ManagerFeedRole::Host,
+            baseline_conversation: String::new(),
+            state_dir: dir.join("feed"),
+            fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
+            never_warm: false,
+        };
+        FeedStage::new(spec, Some(Arc::new(ledger))).expect("host stage")
+    }
+
+    fn register(dir: &Path, session: HostSession) {
+        ah_domain_types::manager_feed::register_host_session(&dir.join("feed"), &session)
+            .expect("registered");
+    }
+
+    const SECOND: &str = "1d2c3b4a-5f6e-4a7b-8c9d-0e1f2a3b4c5d";
+
+    /// A host answers the feed turns of each session it registered as a
+    /// baseline, each into its own record and under its own conversation in
+    /// the ledger; a fork, an unregistered session, a sub-agent and a
+    /// request sent before the registration are forwarded.
+    #[test]
+    fn a_host_answers_only_its_registered_baselines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = host_stage(dir.path());
+        let own = |id: &str| headers(&[("x-claude-code-session-id", id)]);
+        assert_eq!(
+            host.feed_conversation("POST", "/v1/messages", &own(BASELINE)).expect("read"),
+            None,
+            "before the registration"
+        );
+        register(
+            dir.path(),
+            HostSession::Baseline {
+                conversation: BASELINE.into(),
+            },
+        );
+        register(
+            dir.path(),
+            HostSession::Baseline {
+                conversation: SECOND.into(),
+            },
+        );
+        register(
+            dir.path(),
+            HostSession::Fork {
+                conversation: OTHER.into(),
+                baseline: BASELINE.into(),
+            },
+        );
+        assert_eq!(
+            host.feed_conversation("POST", "/v1/messages", &own(&BASELINE.to_ascii_uppercase()))
+                .expect("read")
+                .as_deref(),
+            Some(BASELINE)
+        );
+        assert_eq!(
+            host.feed_conversation("POST", "/v1/messages", &own(SECOND))
+                .expect("read")
+                .as_deref(),
+            Some(SECOND)
+        );
+        assert!(
+            !host.is_feed_turn("POST", "/v1/messages", &own(OTHER)),
+            "a fork"
+        );
+        assert!(
+            !host.is_feed_turn(
+                "POST",
+                "/v1/messages",
+                &own("7f000000-0000-4000-8000-000000000001")
+            ),
+            "unregistered"
+        );
+        assert!(!host.is_feed_turn(
+            "POST",
+            "/v1/messages",
+            &headers(&[
+                ("x-claude-code-session-id", BASELINE),
+                ("X-Claude-Code-Agent-Id", "a")
+            ])
+        ));
+        assert!(!host.is_feed_turn("POST", "/v1/messages/count_tokens", &own(BASELINE)));
+        assert!(!host.is_feed_turn("POST", "/v1/messages", &[]));
+
+        let first = host.turn_of(BASELINE, &conversation(2));
+        host.record_answer(&first, &WarmOutcome::NotWarmed).expect("recorded");
+        let second = host.turn_of(SECOND, &conversation(0));
+        host.record_answer(&second, &WarmOutcome::NotWarmed).expect("recorded");
+        assert_eq!(host.read_record_of(BASELINE).fed_blocks, 6);
+        assert_eq!(host.read_record_of(SECOND).fed_blocks, 2);
+        let text =
+            std::fs::read_to_string(dir.path().join("synthesized-turns.jsonl")).expect("ledger");
+        let conversations: Vec<String> = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("record"))
+            .map(|record| record["conversation"].as_str().expect("conversation").to_string())
+            .collect();
+        assert_eq!(conversations, [BASELINE, SECOND]);
+    }
+
+    /// A host's registered fork advances its own baseline's record from its
+    /// first turn, capped at what that baseline had been fed when the stage
+    /// first saw the fork; later requests, and an unregistered session's,
+    /// are not read.
+    #[test]
+    fn a_host_fork_advances_its_baseline_from_its_first_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = host_stage(dir.path());
+        register(
+            dir.path(),
+            HostSession::Baseline {
+                conversation: BASELINE.into(),
+            },
+        );
+        register(
+            dir.path(),
+            HostSession::Baseline {
+                conversation: SECOND.into(),
+            },
+        );
+        let fed = host.turn_of(BASELINE, &conversation(4));
+        host.record_answer(&fed, &WarmOutcome::NotWarmed).expect("recorded");
+        let unregistered = headers(&[("x-claude-code-session-id", OTHER)]);
+        assert!(!host.reads_forwarded_body(&unregistered));
+        host.observe_forwarded("POST", "/v1/messages", &unregistered, &conversation(4));
+        assert_eq!(
+            host.read_record_of(BASELINE).cached_blocks,
+            0,
+            "unregistered: not read"
+        );
+
+        register(
+            dir.path(),
+            HostSession::Fork {
+                conversation: OTHER.into(),
+                baseline: BASELINE.into(),
+            },
+        );
+        let fork = headers(&[("x-claude-code-session-id", OTHER)]);
+        // First sight: the baseline had 10 blocks fed.
+        assert!(host.reads_forwarded_body(&fork));
+        // The baseline is fed on after the fork was first seen.
+        let mut later = host.turn_of(BASELINE, &conversation(30));
+        later.warm = false;
+        host.record_answer(&later, &WarmOutcome::NotWarmed).expect("recorded");
+        // A side request is not the first turn.
+        host.observe_forwarded(
+            "POST",
+            "/v1/messages",
+            &fork,
+            &json!({"messages": [{"role": "user", "content": "quota"}]}),
+        );
+        assert!(host.reads_forwarded_body(&fork));
+        host.observe_forwarded("POST", "/v1/messages", &fork, &conversation(25));
+        assert_eq!(
+            host.read_record_of(BASELINE).cached_blocks,
+            10,
+            "capped at first sight"
+        );
+        assert_eq!(
+            host.read_record_of(SECOND).cached_blocks,
+            0,
+            "another baseline untouched"
+        );
+        assert!(
+            !host.reads_forwarded_body(&fork),
+            "only the first turn is read"
+        );
+        let mut longer = host.turn_of(BASELINE, &conversation(31));
+        longer.warm = false;
+        host.record_answer(&longer, &WarmOutcome::NotWarmed).expect("recorded");
+        host.observe_forwarded("POST", "/v1/messages", &fork, &conversation(31));
+        assert_eq!(host.read_record_of(BASELINE).cached_blocks, 10);
+    }
+
+    /// A registration that exists but cannot be parsed is an error, so the
+    /// request is refused, never forwarded: it may be a baseline's feed turn.
+    #[test]
+    fn an_unreadable_registration_is_not_forwarded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = host_stage(dir.path());
+        let sessions = dir.path().join("feed").join("sessions");
+        std::fs::create_dir_all(&sessions).expect("dir");
+        std::fs::write(
+            sessions.join(format!("{BASELINE}.json")),
+            b"{\"role\":\"baseline\"",
+        )
+        .expect("write");
+        let own = headers(&[("x-claude-code-session-id", BASELINE)]);
+        assert!(host.feed_conversation("POST", "/v1/messages", &own).is_err());
+        assert!(host.is_feed_turn("POST", "/v1/messages", &own));
+        assert!(!host.reads_forwarded_body(&own));
+        // Not a Messages request: forwarded as ever.
+        assert!(!host.is_feed_turn("POST", "/v1/messages/count_tokens", &own));
+    }
+
+    /// Past [`MAX_HOST_FORKS`] the forks already read are forgotten, so a
+    /// new fork is still tracked.
+    #[test]
+    fn a_host_forgets_observed_forks_when_full() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = host_stage(dir.path());
+        {
+            let mut forks = host.host_forks.lock().expect("lock");
+            for index in 0..MAX_HOST_FORKS {
+                forks.insert(
+                    format!("fork-{index}"),
+                    HostFork {
+                        baseline: BASELINE.into(),
+                        launch_fed_blocks: 0,
+                        observed: true,
+                    },
+                );
+            }
+        }
+        register(
+            dir.path(),
+            HostSession::Fork {
+                conversation: OTHER.into(),
+                baseline: BASELINE.into(),
+            },
+        );
+        assert!(host.reads_forwarded_body(&headers(&[("x-claude-code-session-id", OTHER)])));
+        assert_eq!(host.host_forks.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn a_host_needs_a_ledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = ManagerFeedSpec {
+            role: ManagerFeedRole::Host,
+            baseline_conversation: String::new(),
+            state_dir: dir.path().to_path_buf(),
+            fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
+            never_warm: false,
+        };
+        assert!(FeedStage::new(spec, None).is_err());
     }
 
     #[test]
