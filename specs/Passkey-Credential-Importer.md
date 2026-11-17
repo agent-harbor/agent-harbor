@@ -2,9 +2,9 @@
 
 # Passkey Credential Importer
 
-> **Status:** ☐ Proposed, pending operator review. Nothing here is implemented.
-> The operator decides the open questions in § Open Questions before any
-> implementation starts. This spec feeds the pool of
+> **Status:** ☐ Proposed. Nothing here is implemented. The operator decided
+> open questions 1-4 on 2026-11-17 (§ Decisions); questions 5-8 remain open
+> (§ Open Questions). This spec feeds the pool of
 > [VAR-AREQ3](Credentials-Management.md#var-areq3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible),
 > whose decisions Q120-Q126 are approved (2026-11-16).
 
@@ -44,9 +44,9 @@ Not every passkey can be exported. The importer covers only the exportable ones:
 
 A platform passkey marked "not importable" is not a failure of the importer. Its
 key never leaves the hardware or the platform service, so no software can copy
-it. Such an account keeps its existing sign-in path: a human sign-in, or a
-non-passkey factor (TOTP, email) that a hard credential already covers
-([Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md)).
+it. For such an account AH explains the limitation and proposes a guided menu of
+enrollments that the provider supports (§ Decisions 4). It does not fall back to
+one hardcoded path.
 
 Bitwarden is the workable source for the operator's accounts. The `bw` CLI
 returns a login item's passkeys in a `login.fido2Credentials` array whose
@@ -63,7 +63,7 @@ authenticator do not depend on the source.
 
 - **Bitwarden adapter.** Reads the login items that have a non-empty
   `fido2Credentials` array. It uses the `bw` CLI, or the Bitwarden SDK if the
-  project adopts it. The unlock step is an open question (§ Open Questions 1).
+  project adopts it. The unlock step is decided (§ Decisions 1).
 - **Browser-native adapter (software-backed only).** Reads a browser's own
   passkey store only where the browser exposes it for export. It is off by
   default and needs its own decision, because no browser offers a stable export
@@ -85,23 +85,26 @@ stored as a hard factor of the account it signs into, in the same sense as the
 TOTP seed and the AH-managed soft passkey of
 [Hard-Credential-Enrollment-and-Transfer.md § 1.1](Hard-Credential-Enrollment-and-Transfer.md#11-principle-warm-soft-credentials-first-optional-hard-credentials-for-unattended-renewal).
 
-- **One holder.** A passkey's private key has one holder at a time, as a
-  rotating credential does (CRED-AREQ6, Q84). It is never copied to a second
-  device's file, because two devices that could each sign with the same key
-  would be two authenticators for one identity. Its sealed object is readable
-  only on its holder.
+- **One vault object, syncable.** The passkey is one sealed vault object. It
+  syncs like any hard factor: an authorized device that has unlocked the vault
+  may obtain it, temporarily, for one sign-in, and keeps no copy afterwards
+  (§ Decisions 3). The import never writes a plaintext copy anywhere.
+- **Single-holder session.** The rule that stays single-holder is the session.
+  A provider session minted by a passkey sign-in is one rotation family with one
+  holder, as any rotating credential is (CRED-AREQ6, Q84). It is never copied
+  to a second device.
 - **Vault object.** Sealed with the `ah-vault` stack
   (XChaCha20-Poly1305, commitment tag, the wrapped key of the vault), under a
   kind-scoped object name. The plaintext never reaches a registry file, a log, a
   status output or a list output.
-- **Held-entry rule.** Other devices see the account's passkey as a held entry
-  (its holder, its state, `secret: not here`), exactly as they see any
-  single-holder login (VAR-AREQ1). The secret moves only by a handover to a new
-  holder, and a passkey import never creates a second copy.
-- **Removal.** `remove` of an imported passkey deletes the sealed object on its
-  holder and writes a deletion tombstone that the other devices apply. It does
-  not remove the passkey from the provider; that is a separate step the
-  operator takes in the provider's security settings.
+- **Held-entry rule.** The passkey is a credential of the account, listed on
+  every enrolled device with `secret: not here` until an authorized device
+  obtains it from the vault for a sign-in. A passkey import never creates a
+  second vault copy.
+- **Removal.** `remove` of an imported passkey deletes the sealed object and
+  writes a deletion tombstone that the other devices apply. It does not remove
+  the passkey from the provider; that is a separate step the operator takes in
+  the provider's security settings.
 
 ## Use: unattended sign-in through a vault-backed virtual authenticator
 
@@ -110,9 +113,9 @@ proposal is a **vault-backed virtual FIDO authenticator**: a component that
 answers a browser's WebAuthn request by signing with the passkey it holds in the
 vault, the way a hardware token would.
 
-- **Where it runs.** On the holder device, in the same process that drives the
-  automated browser login. The browser is driven over CDP, as the existing
-  soft-passkey driver already does
+- **Where it runs.** On any authorized device that has unlocked the vault, in
+  the same process that drives the automated browser login. The browser is
+  driven over CDP, as the existing soft-passkey driver already does
   ([`ah-authenticator` `SoftTokenCredential`](../crates/ah-authenticator/src/webauthn_soft.rs)).
   The authenticator reads the key only inside that process, for one assertion.
 - **Origin check.** The authenticator signs only for the origin and `rpId` the
@@ -162,33 +165,34 @@ prompt, not a tool result, not a transcript, not a log line an agent reads.
 - **Per account.** Each imported passkey carries a per-account allow flag, set at
   import time, so that enabling the importer does not enable every account.
 
+## Decisions (operator, 2026-11-17)
+
+1. **Bitwarden unlock: interactive, per run.** The operator unlocks the Bitwarden
+   vault at each import run. The session key lives in memory for that run only.
+   AH stores no Bitwarden secret: no API key in the keyring, no stored session.
+   The Bitwarden SDK path is not used in the first version.
+2. **Cadence: one-time import, manually re-runnable.** Each passkey is imported
+   once. The operator may re-run the importer by hand to resync, and each run is
+   a deliberate act. There is no scheduled or periodic re-import.
+3. **Authenticator: no passkey-specific device restriction.** A passkey is a
+   syncable hard factor. Any authorized device that has unlocked the vault
+   obtains it temporarily for one sign-in and keeps no copy. Only the minted
+   provider session is single-holder (§ Sink). The operator noted that
+   restricting which device may use a vault credential is a general vault
+   capability, not a passkey special case. It is recorded as a separate
+   candidate feature in the specs repository's issues, and this spec does not
+   depend on it.
+4. **Non-importable platform passkeys: explain and propose a menu.** For an
+   account whose passkey cannot be imported (§ Caveat), AH explains the
+   limitation and proposes the enrollments the provider supports. The menu is
+   per provider and per support, and the operator picks from it. The options are:
+   a soft passkey (an AH-managed credential, enrolled through its own flow),
+   TOTP, and email forwarding. There is no single hardcoded fallback.
+
 ## Open Questions
 
-These are the decisions the operator needs to make before implementation. Each
-states the options and the recommendation.
+These remain undecided. Each states the options and the recommendation.
 
-1. **How the importer unlocks Bitwarden.** The `bw` CLI needs the vault unlocked
-   (a master password, an API-key login, or a session key that `bw unlock`
-   returns). Options: (a) an interactive unlock at each run, with the session key
-   kept in memory for that run only; (b) an API-key login with the key in the
-   system keyring; (c) the Bitwarden SDK, which avoids the CLI's plaintext
-   session output. _Recommendation:_ (a) for a first version, because it keeps
-   the master secret out of AH's storage; revisit (c) when the SDK path is clear.
-2. **One-time import or periodic re-import.** Options: (a) a one-time import per
-   passkey, with removal handled by `remove`; (b) a periodic re-import that picks
-   up passkeys added to Bitwarden later. _Recommendation:_ (a). A periodic import
-   would copy every new key without a decision each time, which the operator
-   should approve per passkey.
-3. **Where the authenticator runs.** Options: (a) on the holder device only, in
-   the driving process (as in § Use); (b) on the proxy host, for passkeys whose
-   holder is the proxy. _Recommendation:_ (a), with (b) only if the holder is the
-   proxy, so that a passkey never moves to serve another host.
-4. **Platform-passkey accounts.** A platform passkey cannot be imported (§ Caveat),
-   so the account needs another path. Options: (a) a human sign-in, with no
-   unattended renewal; (b) a non-passkey hard factor (TOTP, email) if the
-   provider offers one; (c) a passkey enrolled as an AH-managed soft passkey,
-   which is a different credential and must be enrolled through its own flow.
-   _Recommendation:_ (a) or (b) by provider; (c) is out of scope here.
 5. **Whether providers accept a passkey sign-in for a session.** The existing
    hard-credential design withholds `passkey` from the Codex/ChatGPT
    `keepSignedIn` methods until a live check confirms it. This importer does not
