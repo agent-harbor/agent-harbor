@@ -497,7 +497,12 @@ Metrics:
 - ASR word error rate and character error rate.
 - Domain term recovery rate before and after correction.
 - Wake phrase false accept / false reject rate.
-- End-of-utterance latency.
+- End-of-utterance latency: from the true end of speech (known exactly for
+  file input) to the turn end the reply follows.
+- From the true end of speech to the first audible reply (the first 20 ms
+  window above a fixed level), and to the thinking assistant's finding being
+  audible. Both are measured per run, and reports give medians with their
+  spread.
 - First-token and final-response latency.
 - TTS real-time factor, voice quality score, and intelligibility score.
 - Browser adapter reliability: login status, selector health, timeout rate,
@@ -506,6 +511,13 @@ Metrics:
 - Cost mode: local, web subscription, or metered API.
 
 Reports should be machine-readable JSON plus a compact Markdown summary.
+
+Every latency report records the load of each host on the path before and
+after every run, and says under which condition it was taken (an idle host,
+a stated everyday load, or diagnostic). Figures taken under different
+conditions are not compared without saying so.
+
+_The two latency measures and the host conditions: from the voice prototypes' findings (SP8 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
 
 ## Test Strategy
 
