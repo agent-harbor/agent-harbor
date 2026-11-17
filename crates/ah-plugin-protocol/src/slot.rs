@@ -12,7 +12,7 @@
 
 use crate::messages::{BoxSize, PluginManifest, SlotFrameParams, SlotUpsertParams};
 use crate::sanitize::{clamp_display_width, sanitize_item_text, sanitize_terminal_text};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
@@ -142,6 +142,28 @@ pub const STATUS_BAR_SLOT_LOCATION: &str = "session-viewer.status-bar";
 /// The most `slot/upsert` updates of one plugin the host applies in any one
 /// second; it drops the rest (§ Contributed widgets).
 pub const SLOT_UPDATES_PER_SECOND: usize = 4;
+
+/// The titles a plugin's manifest gives its panels: each
+/// `contributes.panels[]` entry's `title`, sanitized as the host sanitizes
+/// all plugin text for a terminal, by panel id. A panel with no title, or one
+/// that sanitizes to nothing, is absent, and the viewer titles its popup with
+/// the panel's id (`specs/Session-Viewer-Status-Bar.md` § Contributed
+/// widgets).
+pub fn declared_panel_titles(manifest: &PluginManifest) -> BTreeMap<String, String> {
+    manifest
+        .extra
+        .get("contributes")
+        .and_then(|contributes| contributes.get("panels"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|panel| {
+            let id = panel.get("id")?.as_str()?;
+            let title = sanitize_terminal_text(panel.get("title")?.as_str()?);
+            (!title.trim().is_empty()).then(|| (id.to_string(), title.trim().to_string()))
+        })
+        .collect()
+}
 
 /// The status row widgets a plugin's manifest declares: the ids of its
 /// `contributes.slots[]` whose `location` is [`STATUS_BAR_SLOT_LOCATION`], in
@@ -423,6 +445,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(declared_status_bar_widgets(&manifest), ["ci", "prs"]);
+    }
+
+    #[test]
+    fn a_manifest_titles_its_panels() {
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "id": "ci-status",
+            "version": "1.0.0",
+            "contributes": { "panels": [
+                { "id": "ci-detail", "title": "CI \u{1b}[31mruns\u{7}" },
+                { "id": "untitled" },
+                { "id": "blank", "title": "  " },
+                { "title": "no id" },
+            ]},
+        }))
+        .unwrap();
+        let titles = declared_panel_titles(&manifest);
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        assert_eq!(titles["ci-detail"], "CI runs", "sanitized");
     }
 
     #[test]

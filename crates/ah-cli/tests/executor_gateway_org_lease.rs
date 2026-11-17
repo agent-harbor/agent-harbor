@@ -2616,6 +2616,7 @@ async fn approved_compute_order_expecting(
         covered_by: None,
         pending_grant: None,
         also_requires: Vec::new(),
+        also_covered_by: Vec::new(),
         order: Some(Box::new(order)),
         audit: Vec::new(),
     };

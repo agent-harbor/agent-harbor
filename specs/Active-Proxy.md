@@ -1331,24 +1331,189 @@ warm call carries what a forwarded request would.
   baselines are warmed; with `claude-sonnet-4-5` it sends a budget
   (`budget_tokens: 31999`), and such a baseline is not. Warming is Anthropic-only: OpenAI caches every
   request's prefix itself and charges no cache write.
+- **Long-lived host (role `host`).** A host that runs several sessions in
+  one agent process behind one capture wrapper (claude-code-acp under
+  [Manager Agent → The long-lived ACP agent host](Manager-Agent.md#the-long-lived-acp-agent-host-claude-code-acp-agy))
+  cannot name a conversation at launch: claude-agent-acp 0.52.0's
+  `session/new` and `session/fork` each give the session a random id the
+  client cannot choose, and each session's requests name it in
+  `X-Claude-Code-Session-Id`. Its spec is `{"role": "host", "state_dir":
+"/abs"}`, with no conversation (a host spec that names one is invalid);
+  `fork_margin_blocks` and `never_warm` keep their meaning, and the state
+  directory is the process's. The host names each session to the stage
+  after it has it and before the session's first prompt, with one library
+  call, `ah_domain_types::manager_feed::register_host_session(state_dir,
+&HostSession::Baseline { conversation })` or `HostSession::Fork {
+conversation, baseline }`, which writes
+  `<state_dir>/sessions/<conversation>.json` (the canonical lowercase UUID)
+  atomically, mode `0600`; an id that is not a UUID, or a fork of itself, is
+  refused. The stage reads the registration of each top-level Messages
+  request's session when it arrives (a file read per request, and one more
+  for a fork's first request, never under a lock other requests wait on). A
+  registration that exists but cannot be read, does not parse or names
+  another session fails closed: the request is refused with `500`, never
+  forwarded, since it may be a baseline's feed turn; only a missing file
+  means "not registered". Otherwise:
+  - a session registered as a baseline is answered as above, under its own
+    conversation: its own record in the state directory, and its id as the
+    ledger record's `conversation`. Several baselines may share the process
+    (the fleet manager and campaign managers, a rolling restart's new
+    baseline);
+  - a session registered as a fork is forwarded, and its first turn advances
+    its baseline's record, capped at what that baseline had been fed when the
+    stage first saw a request of the fork (the host serializes feeds and
+    forks, which makes this exact). The stage keeps what it knows of forks in
+    memory, at most 4096 at once: past that it forgets the forks whose first
+    turn it read, and when none can be forgotten a new fork is not tracked. A
+    fork the stage does not know (unregistered, untracked, or seen again
+    after being forgotten) costs warm calls, not correctness: unregistered or
+    untracked, it advances no record and the next warm call comes sooner
+    than needed; forgotten and seen again, its later request may over-claim
+    what was cached, and the next warm call comes later than needed;
+  - every other session (unregistered, or a request sent before its
+    registration) is forwarded and read by nothing.
+
+  The stage never removes a registration; the host may delete the file when
+  it closes the session. A wrapper restarted with the same state directory
+  keeps the registrations and records, but not what it knew of forks. The
+  thinking-budget skip is recorded once per stage, for all its baselines.
+  The launcher takes role `host` only for the host's claude-code-acp
+  process: `ah agent start --agent acp --acp-agent-cmd <a Claude Code ACP
+adapter> --manager-feed '{"role":"host",…}'`; roles `baseline` and `fork`
+  stay `--agent claude` only. Role `host` runs only in the local wrapper: a fleet capture session
+  refuses it (`manager_feed role host runs only in the local wrapper`), since
+  the registrations are files on the device. Shown with the real
+  claude-code-acp against the scenario mock
+  (`manager_fork.rs`,
+  `e2e_claude_code_acp_host_feeds_its_baseline_and_forwards_its_fork`) and
+  on both transports (`crates/llm-api-proxy/tests/manager_feed.rs`,
+  `a_host_answers_its_registered_baselines_*`).
 
 ### Prefix normalization (Manager forks)
 
-_Serves: [`FM-AREQ34`](Manager-Agent.md#fm-areq34-each-agents-manager-session-mechanism-is-the-most-efficient-one-buildable)._
+_Serves: [`FM-AREQ34`](Manager-Agent.md#fm-areq34-each-agents-manager-session-mechanism-is-the-most-efficient-one-buildable), [`FM-AREQ37`](Manager-Agent.md#fm-areq37-claude-code-acp-and-agy-have-decided-manager-mechanisms)._
 
-☐ Proposed (operator technique, 2026-11-14; under evaluation in
-[Manager Agent → Prefix normalization](Manager-Agent.md#prefix-normalization-g)).
-The proxy rewrites the unstable details that a forked or resumed
-session puts early in its requests, such as agy's conversation ID in its system
-instruction or Claude Code's first-request `# Environment` message, back to the
-values the baseline sent, so that the fork reads the baseline's provider cache.
-The list of details, how a request is matched to its baseline, and the risks
-are in that section. On the Responses wire the detail is Codex's message `id`:
-each `codex exec fork` process gives its first developer message a new id
-with the same text. The stage gives a message the first id it saw for the same
-`prompt_cache_key`, role and content. Like the journal-feed stage, it is part of the proxy in
-every mode, and every rewrite is recorded so that the request audit can tell
-what the agent sent from what was forwarded.
+The proxy rewrites the unstable details that a forked or resumed session puts
+early in its requests back to the values its baseline sent, so that the fork
+reads the baseline's provider cache. The technique, how a request is matched
+to its baseline and the risks are in
+[Manager Agent → Prefix normalization](Manager-Agent.md#prefix-normalization-g).
+
+◐ **Production for agy** (operator decision 2026-11-15, `FM-AREQ37`: agy's
+Manager sessions are in-process `ForkConversation` forks with prefix
+normalization), in `llm_api_proxy::prefix_normalization`:
+
+- **Enabling.** The stage is off unless the launcher hands the session's
+  interception a spec (`ah_domain_types::prefix_normalization::PrefixNormalizationSpec`)
+  naming the rules to apply, at least one, each once:
+  `{"rules": ["agy_conversation_id", "agy_fork_notice"]}` for agy's decided
+  mechanism. In local mode it is the capture wrapper's option
+  `--prefix-normalization <json>`; in fleet mode the capture-session
+  request's `prefix_normalization` field, which the capture session keeps, so
+  a session the fleet proxy reloads after a restart keeps its stage (the
+  fleet path is shown only at the capture-session level, not end to end). A
+  spec
+  that does not parse or validate fails the launch (the fleet proxy refuses
+  the capture session as an invalid request naming `prefix_normalization`):
+  the Manager asked for the stage, and a fork without it pays its prefix on
+  every event. Only the Manager's own launches set it, never a normal session:
+  the model sees the baseline's values, not its own (below). The launcher
+  option is `ah agent start --prefix-normalization <json>`, which the
+  long-lived ACP agent host
+  ([Manager Agent → The long-lived ACP agent host](Manager-Agent.md#the-long-lived-acp-agent-host-claude-code-acp-agy))
+  sets for its agy process. It takes the same spec, validated when the
+  command line is parsed, for agy only: `--agent agy`, or `--agent acp`
+  whose `--acp-agent-cmd` runs `agy` (the host's launch; the ACP adapter
+  mapping that also chooses the launch's egress endpoints maps `agy` to
+  agy), and like
+  `--manager-feed` it fails the launch rather than run without the stage: a
+  launch handed to a server, run in a devcontainer or VM, or not captured is
+  refused. It goes to the capture wrapper as `--prefix-normalization`, or, in
+  fleet mode, to the capture-session request as `prefix_normalization`; a
+  launch that joins its recorder's capture session must find the same spec in
+  that session's request.
+- **Rules.** A closed list, each recognised by its shape, never by who sent
+  the request (an in-process fork shares its parent's process and
+  credentials):
+  1. **`agy_conversation_id`.** An agy conversation's system instruction
+     (`request.systemInstruction`, or a bare Gemini body's
+     `systemInstruction`) names its own `Conversation ID: <uuid>` and its
+     artifact directory, which holds the same id, so a fork's instruction
+     differs from its parent's and a Gemini prefix starts there. The stage
+     remembers, per system instruction with the id masked, the first id it
+     saw, and gives a later conversation with the same instruction that id
+     back, in the system instruction only. Its memory is the stage's: one
+     stage must see the baseline and its forks, which the long-lived host
+     does by running them in one agy process behind one capture wrapper. A
+     stage built anew (a restarted wrapper, a reloaded fleet capture
+     session) remembers nothing, and the first conversation it sees becomes
+     its instruction's baseline. It remembers at most 256 instructions; past
+     that a new one is neither remembered nor rewritten.
+  2. **`agy_fork_notice`.** A `ForkConversation` fork sends one more user turn
+     than its parent, right before its own question: a `<SYSTEM_MESSAGE>`
+     holding a `<fork_notice>` that the conversation was branched and its
+     artifact directory moved (about 300 tokens; agy 1.4.7 and 1.5.5,
+     [Manager Agent → Results (2026-11-15)](Manager-Agent.md#results-2026-11-15-cache-parity-for-claude-code-acp-agy-on-claude-and-agys-in-process-fork-codex-and-opencode-blocked-on-the-hub)).
+     Continuing forward never sends it. The stage drops every `user` turn of
+     the request's Gemini `contents` whose parts are all text and whose text
+     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`; a turn
+     quoting a notice, a model turn or a turn with a file is kept.
+
+  Both rules are needed for agy's measured parity: without the first a fork
+  shares nothing past the start of its system instruction (§ Results
+  (2026-11-14)), without the second it reads the notice uncached on every
+  event (§ Results (2026-11-15)). **Both rules ship** (operator, 2026-11-16,
+  as relayed by the Manager's upgrade agent): the decision names "rule 4",
+  and every measured row it rests on also ran `agy_conversation_id`. The
+  operator approved agy's in-process fork with prefix normalization on those
+  measurements, and required that all Manager mechanisms have equal caching
+  results, which agy reaches only with both rules.
+
+- **Risks.**
+  - `agy_conversation_id` rewrites by content, so it also rewrites a later
+    _baseline_ with the same system instruction: after a rolling restart in
+    the same agy process, the new baseline is told the first baseline's id
+    and artifact directory; and a stage built anew whose first request is a
+    fork's makes that fork's id the baseline's from then on. Prefix and cache
+    are unaffected, and the Manager's sessions write no artifacts; a
+    launcher that needs each baseline's own id must not enable the rule, or
+    ☐ must tell the stage which conversations are forks (as the
+    journal-feed stage's host role is told its sessions).
+  - `agy_fork_notice` drops a matching turn wherever it stands, including a
+    journal entry that quotes a whole notice inside a `<SYSTEM_MESSAGE>`;
+    restricting it to the turn before the question would break the fork's
+    later requests, which carry the notice deeper in their history.
+- **Where it runs.** On every `POST` of the session whose body the proxy can
+  decode (`Content-Encoding` gzip or deflate, or none) and parse as JSON, on
+  any endpoint (agy's Cloud Code requests are not Messages requests), after
+  secret shielding and before the journal-feed stage, on HTTP/1.1 and HTTP/2.
+  A rewritten body is re-encoded in the request's own encoding.
+- **Audit.** Each rewrite is one record in the session's synthesized-turn
+  ledger (`<out-dir>/synthesized-turns.jsonl`; in fleet mode the capture
+  session's directory) of kind `prefix_normalization` with origin
+  `agent_harbor_rewritten`, written before the rewritten request is forwarded:
+  the request's path (no query), the rules that rewrote it, the conversation
+  id replaced and its replacement, and the number of turns dropped. The first
+  id remembered for an instruction is recorded too
+  (`baseline_conversation_id`), so the audit can name the baseline a later
+  rewrite restored. Never request content. A rewrite the ledger cannot record,
+  or that cannot be re-encoded, is not made: the request is forwarded as the
+  agent sent it.
+
+Shown by `crates/llm-api-proxy/tests/prefix_normalization.rs` through the
+real MITM on both transports, and with agy 1.5.5 against the scenario mock by
+`tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs`
+(`e2e_agy_fork_prefix_through_the_production_stage`, with and without the
+fork-notice rule).
+
+☐ **Measured only, not in production.** Claude Code's first-request
+`# Environment` message (its re-encoding as a string on resume and fork) and
+Codex's message `id` (each `codex exec fork` process gives its first developer
+message a new id with the same text; the rule gives a message the first id
+seen for the same `prompt_cache_key`, role and content) stay in the proxy's
+test-only measurement build (`manager_prefix_norm_poc`, feature
+`manager-feed-poc`). Neither gave a reproducible saving live, and no decided
+mechanism uses them.
 
 ### Injected notes
 

@@ -12,9 +12,10 @@
  * records (../provider-probe.ts `describePage`).
  *
  * What runs for real: the filesystem (profile trees under a temporary base
- * directory, symbolic links included), Chromium (Playwright's cached build,
- * headless) with the fake microphone and the in-page audio tap, the local
- * voice test page, the driver's `main()`.
+ * directory, symbolic links included), Chromium (Playwright's full build, in
+ * the `end-user` posture of provider runs: headed, its window minimized,
+ * without automation tells; ../voice-browser.ts) with the fake microphone and
+ * the in-page audio tap, the local voice test page, the driver's `main()`.
  *
  * Stand-ins, and why: the provider pages are a small page served by
  * Playwright's router at an https origin (nothing leaves the machine). It
@@ -429,18 +430,19 @@ test.describe('provider voice session steps', () => {
     return { browser, frame, session };
   }
 
-  test('a signed-out page is never driven: no voice control clicked, no microphone', async () => {
-    test.setTimeout(120_000);
-    const page = await startVoiceTestPage(replyWav);
-    try {
-      const statuses: VoiceLoginStatus[] = [
-        'not_authenticated',
-        'unknown',
-        'challenge',
-        'terms_gate',
-        'consent_required',
-      ];
-      for (const status of statuses) {
+  // One test per login status: each is one provider-posture launch (headed,
+  // minimized before use), 15-40 s on a loaded m4.
+  for (const status of [
+    'not_authenticated',
+    'unknown',
+    'challenge',
+    'terms_gate',
+    'consent_required',
+  ] as const satisfies readonly VoiceLoginStatus[]) {
+    test(`a signed-out page is never driven: no voice control clicked, no microphone (${status})`, async () => {
+      test.setTimeout(90_000);
+      const page = await startVoiceTestPage(replyWav);
+      try {
         const report = await runVoiceTurn({
           controls: LOCAL_TEST_PAGE_CONTROLS,
           url: page.url({}),
@@ -457,11 +459,11 @@ test.describe('provider voice session steps', () => {
         expect(report.problems[0]).toMatch(/voice mode was not started$/);
         expect(report.stages.voice_control_clicked).toBeNull();
         expect(report.stages.mic_opened).toBeNull();
+      } finally {
+        await page.close();
       }
-    } finally {
-      await page.close();
-    }
-  });
+    });
+  }
 
   test('overlays are dismissed once, only when shown', async () => {
     const browser = await launchVoiceBrowser({ wavPath: wav });
@@ -539,7 +541,8 @@ test.describe('provider voice session steps', () => {
       await frame.locator(SIDE_CONTROLS.composer![0]).fill('a private draft');
       const state = await describePage(frame, SIDE_CONTROLS);
       expect(state.location).toBe('https://voice-side.invalid/');
-      expect(state.webdriver).toBe(true);
+      // The provider posture: the page cannot tell it is automated.
+      expect(state.webdriver).toBe(false);
       expect(state.stopCandidatesVisible).toEqual(SIDE_CONTROLS.stop);
       expect(state.controls.map(c => c.ariaLabel)).toContain('Exit voice mode');
       expect(state.textInputs).toContainEqual(
@@ -557,11 +560,36 @@ test.describe('provider voice session steps', () => {
       await browser.close();
     }
   });
+});
+
+// The controls are plain data: these run on every platform, unlike the
+// session steps above, whose fixtures need macOS's `say`.
+test.describe('the observed provider voice-mode controls', () => {
+  test('the ChatGPT controls carry the voice-mode controls observed on 2026-11-17', () => {
+    const chatgpt = voiceModeControlsFor('chatgpt');
+    // Observed 2026-11-17; the help-article candidates stay as fallbacks.
+    expect(chatgpt.start[0]).toBe('button[aria-label="Start Voice"]');
+    expect(chatgpt.start).toContain('button[data-testid="composer-speech-button"]');
+    expect(chatgpt.stop[0]).toBe('button[aria-label="End Voice"]');
+    expect(chatgpt.stop).toContain('button[aria-label="End voice mode"]');
+    expect(chatgpt.composer?.[0]).toBe('[role="textbox"][aria-label="Type"]');
+    // The composer outside voice mode stays a fallback.
+    expect(chatgpt.composer).toContain('[role="textbox"][aria-label*="Chat with ChatGPT"]');
+    // "Dictate" is speech-to-text, not voice mode: no candidate may match it.
+    expect(chatgpt.start.some(s => /dictat/i.test(s))).toBe(false);
+    // Seen, but still unverified as a whole: no transcript, and the side channel failed.
+    expect(chatgpt.verification).toMatchObject({ status: 'unverified', observedAt: '2026-11-17' });
+  });
 
   test('the Grok controls carry the observed voice-mode composer and overlays', () => {
     const grok = voiceModeControlsFor('grok');
-    expect(grok.start[0]).toBe('button[aria-label^="Enter voice mode"]');
-    expect(grok.composer?.[0]).toBe('textarea[aria-label="How can Grok help?"]');
+    // Observed 2026-11-15; the 2026-11-03 controls stay as fallbacks.
+    expect(grok.start[0]).toBe('button[data-composer-action="voice"]');
+    expect(grok.start).toContain('button[aria-label^="Enter voice mode"]');
+    expect(grok.composer?.[0]).toBe('textarea[aria-label^="Ask, create images"]');
+    expect(grok.composer).toContain('textarea[aria-label="How can Grok help?"]');
+    // Driven again on 2026-11-17 (the m1-mini rerun and side channel).
+    expect(grok.verification).toMatchObject({ status: 'verified', observedAt: '2026-11-17' });
     expect(grok.dismiss).toEqual([
       'button:has-text("Reject All")',
       'button:has-text("No, thank you")',
@@ -821,56 +849,64 @@ test.describe('the voice path answers no login, terms, consent or challenge cont
     expect(report.stages.mic_opened).toBeNull();
   });
 
-  test('the probe clicks only on a signed-in page without a challenge', async () => {
-    test.setTimeout(120_000);
-    const controls: VoiceModeControls = {
-      ...SIDE_CONTROLS,
-      start: ['button[aria-label^="Enter voice mode"]'],
-    };
-    const page = (title: string) =>
-      `data:text/html,${encodeURIComponent(
-        `<!doctype html><title>${title}</title><button aria-label="Enter voice mode">v</button>`,
-      )}`;
-    const cases: Array<[string, VoiceLoginStatus | undefined, RegExp]> = [
-      [
-        'Grok',
-        'unknown',
-        /^not_authenticated: side-test login check reported unknown; nothing was clicked$/,
-      ],
-      ['Grok', 'not_authenticated', /^not_authenticated: /],
-      ['Grok', 'terms_gate', /^terms_gate: side-test .*nothing was clicked$/],
-      ['Grok', 'consent_required', /^consent_required: /],
-      ['Grok', undefined, /^not_authenticated: side-test login check reported nothing; /],
-      [
-        'Just a moment...',
-        'authenticated',
-        /^challenge: side-test shows a bot-challenge page; .*nothing was clicked$/,
-      ],
-    ];
-    for (const [title, login, expected] of cases) {
+  // The probe clicks only on a signed-in page without a challenge: one test
+  // per case, each one provider-posture probe launch (headed, minimized).
+  const probeControls: VoiceModeControls = {
+    ...SIDE_CONTROLS,
+    start: ['button[aria-label^="Enter voice mode"]'],
+  };
+  const probePage = (title: string) =>
+    `data:text/html,${encodeURIComponent(
+      `<!doctype html><title>${title}</title><button aria-label="Enter voice mode">v</button>`,
+    )}`;
+  const refusedProbeCases: Array<[string, VoiceLoginStatus | undefined, RegExp]> = [
+    [
+      'Grok',
+      'unknown',
+      /^not_authenticated: side-test login check reported unknown; nothing was clicked$/,
+    ],
+    ['Grok', 'not_authenticated', /^not_authenticated: /],
+    ['Grok', 'terms_gate', /^terms_gate: side-test .*nothing was clicked$/],
+    ['Grok', 'consent_required', /^consent_required: /],
+    ['Grok', undefined, /^not_authenticated: side-test login check reported nothing; /],
+    [
+      'Just a moment...',
+      'authenticated',
+      /^challenge: side-test shows a bot-challenge page; .*nothing was clicked$/,
+    ],
+  ];
+  for (const [title, login, expected] of refusedProbeCases) {
+    test(`the probe does not click: ${title} / ${login ?? 'no login check'}`, async () => {
+      test.setTimeout(90_000);
       const r = await probeProviderPage({
-        controls,
-        url: page(title),
+        controls: probeControls,
+        url: probePage(title),
         loginCheck: login === undefined ? undefined : async () => login,
         click: true,
         settleMs: 300,
       });
-      const label = `${title} / ${login}`;
       // The control was there to click, and was not clicked.
-      expect(r.before?.startCandidatesVisible, label).toEqual(controls.start);
-      expect(r.clicked, label).toBeNull();
-      expect(r.after, label).toBeNull();
-      expect(r.errors[0], label).toMatch(expected);
-    }
-    // Signed in, no challenge: the same control is clicked.
+      expect(r.before?.startCandidatesVisible).toEqual(probeControls.start);
+      expect(r.clicked).toBeNull();
+      expect(r.after).toBeNull();
+      expect(r.errors[0]).toMatch(expected);
+    });
+  }
+
+  test('the probe clicks on a signed-in page without a challenge', async () => {
+    test.setTimeout(90_000);
+    // The same control as the refused cases, which shows they could have clicked it.
     const ok = await probeProviderPage({
-      controls,
-      url: page('Grok'),
+      controls: probeControls,
+      url: probePage('Grok'),
       loginCheck: async () => 'authenticated',
       click: true,
       settleMs: 300,
     });
-    expect(ok.clicked).toBe(controls.start[0]);
+    expect(ok.clicked).toBe(probeControls.start[0]);
+    // A probe is a provider run: headed, offscreen, the end-user posture.
+    expect(ok.window).toBe('offscreen');
+    expect(ok.headless).toBe(false);
   });
 
   test('overlays with gate wording are never dismissed, whatever the selector', async () => {

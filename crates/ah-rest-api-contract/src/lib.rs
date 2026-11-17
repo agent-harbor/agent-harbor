@@ -545,6 +545,20 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CapabilityGrantList,
             CapabilityGrantQuery,
             RevokeCapabilityGrant,
+            // Prepared compute orders (FBAL-AREQ9): what `POST /api/v1/compute-orders`
+            // takes and both compute-order routes return; the order's own types
+            // are reached through `ApprovalDocument.order`.
+            AcquisitionKind,
+            Vendor,
+            ExecutorExpectation,
+            RecommendedLine,
+            AcquisitionRecommendation,
+            OrderLine,
+            EnrollmentMatch,
+            OrderVerification,
+            PreparedOrder,
+            CreateComputeOrder,
+            ComputeOrder,
             // First messages from agent mailboxes (EML-AREQ2)
             SendFirstEmailRequest,
             FirstEmailState,

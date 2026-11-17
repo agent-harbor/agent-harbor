@@ -3200,6 +3200,45 @@ runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`, `AH_INBOUND_EMAIL_REVOKED_K
 `AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH`; see Communication-Channels.md). A relay
 provider's endpoint is enabled by its secret.
 
+### `[captcha-solver]` Section
+
+The captcha-solver provider `ah browser` may use for an agent session that
+holds the captcha capability (`CaptchaSolverSection`,
+`crates/ah-config-types/src/captcha_solver.rs`; `deny_unknown_fields`). The
+behaviour is specified in
+[Browser-Command.md §"Solving a captcha"](Browser-Automation/Browser-Command.md#solving-a-captcha).
+**No provider is configured by default**: without the section, or without
+`provider`, every captcha goes to the person. Only the user's, the
+organization's, the system's, the environment's and the command line's layers
+may set it; a repository or workspace layer's section is ignored and
+reported. A later layer's section replaces an earlier one as a whole.
+
+| Key                                       | Type    | Purpose                                                                                                 | Default |
+| ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------- | ------- |
+| `captcha-solver.provider`                 | string  | The provider's name (letters, digits, `-`, `_`, `.`); names it in the audit and the spend ledger        | none    |
+| `captcha-solver.adapter`                  | enum    | `http`, the generic HTTP wire format (the only adapter); required with `provider`                       | none    |
+| `captcha-solver.url`                      | string  | The solve endpoint: `https://`, or `http://` to a loopback host only; no credentials, query or fragment | none    |
+| `captcha-solver.credential`               | string  | `vault:<name>`, a vault service credential sent as `Authorization: Bearer`; never a value               | none    |
+| `captcha-solver.currency`                 | string  | ISO 4217 currency of the cap and of the costs the provider reports                                      | none    |
+| `captcha-solver.monthly-cap-minor`        | integer | The most spent per calendar month (UTC), in minor units; required                                       | none    |
+| `captcha-solver.max-cost-per-solve-minor` | integer | Reserved against the cap before each solve, from 1 to the cap; required                                 | none    |
+| `captcha-solver.timeout-secs`             | integer | How long one solve may take (1 to 600)                                                                  | 120     |
+
+```toml
+[captcha-solver]
+provider = "example-solver"
+adapter = "http"
+url = "https://solver.example.invalid/v1/solve"
+credential = "vault:example-solver"
+currency = "USD"
+monthly-cap-minor = 2000
+max-cost-per-solve-minor = 300
+```
+
+A configured provider with a missing cap, a reservation above the cap, a URL
+that is not allowed or a credential that is not a vault reference is an error
+(the captcha then goes to the person), never a provider without a cap.
+
 ### `[workspace-feed]` Section (server)
 
 Tunes the REST server's workspace feed commit sweep
@@ -3511,6 +3550,17 @@ min-length = 8           # ignore trivially short/low-entropy declared values
 **Security:** declared secret values are read by the proxy at session start and held
 only in proxy memory; they are never written to AHR records (only the tokenized form
 is persisted) and never appear in logs or events.
+
+**Connector shield patterns are not a key here.** A session's Department SaaS
+connectors bring their own `shield_patterns` (financial identifiers, contact and
+signatory PII). The launch passes their union to the session's LLM proxy as
+`--shield-department-pattern <name>` flags, separate from the `patterns` backstop
+toggle; with any of them the proxy shields in `strict` mode even when `mode` is
+`off`, and a launch whose LLM traffic would not pass through the proxy is refused,
+which today includes every task the REST server launches and every launch on a
+remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
+patterns to a proxy
+(see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 
 #### Trust-tiered secret-shielding sources
 

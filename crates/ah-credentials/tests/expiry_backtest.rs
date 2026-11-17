@@ -14,8 +14,11 @@
 //! `ah_credentials::replay::recorded_fixture_path()`), read by the production
 //! reader (`ah_credentials::replay`), and the in-repo simulator
 //! (`ah_credentials::selection_sim`), which calls the production selection
-//! library (`select_assignments_with_tiers`, `rank_load_fallback`) for every
-//! binding. Nothing else is substituted: there is no mock, stub or fake. The
+//! library for every binding: with the admission stage
+//! `select_assignments_admitted` then `rank_load_fallback` over what the gate
+//! did not deny (the proxy host's `candidate_order_admitted`), without it
+//! `select_assignments_with_tiers` then `rank_load_fallback`. Nothing else is
+//! substituted: there is no mock, stub or fake. The
 //! simulator is not a test double of the selector; it replaces the fleet and
 //! the provider, which a backtest has to, because the recording shows what the
 //! shipped policy did and "with the boost" is a counterfactual.
@@ -41,19 +44,48 @@
 //! * A window at its limit holds the account until it resets (the proxy's
 //!   limit book after a 429) and the runtime switch moves its sessions to an
 //!   alternate when one exists; otherwise they stall.
-//! * The selector sees the simulated windows at every step (fresh telemetry).
-//! * There is no admission stage (`MAS-AREQ2` is not part of this campaign):
-//!   the shipped hard exclusions and the per-account cap of 2 apply, and the
-//!   load fallback binds when every account is at the cap, as at the proxy.
+//! * The fleet's configuration (the manager's decision of 2026-11-15, EWS8):
+//!   `max-concurrent-per-account` 25 and the five-hour admission stage on
+//!   (`MAS-AREQ2`, `#mas-admission`), as the proxy host runs it: the gate
+//!   reads each account's simulated `rolling_5h` reading in percentage points
+//!   (`C-hat` = 100, the operator's ruling of 2026-11-15), the live sessions
+//!   at the rung-4 burn, the closed-state rows kept between openings and the
+//!   simulated clock; 25 is the fail-safe while the gate decides, and the
+//!   shipped cap of 2 applies while it is unavailable (a reading older than
+//!   `telemetry-max-age`, 15 minutes, or no 5-hour window).
+//! * The selector's readings follow the proxy host's cadence
+//!   (`Telemetry::UntilUsed`): an account's readings refresh in a step after
+//!   it served a session, and an idle account keeps its last one, which the
+//!   recording shows (an idle account's `rolling_5h` gauge changed in 3 of
+//!   25,583 steps). So an idle account is `Unavailable` to the gate (the
+//!   shipped cap) once its reading is older than 15 minutes.
+//! * Launch classes: the recording carries none, and an opening that does
+//!   not state one is interactive (`LaunchClass`, the capture-session
+//!   request's default), so an arrival nothing admits is placed by the
+//!   `five_hour_override` on the lowest load. The grid also reports the other
+//!   reading, every arrival scheduled (it waits `retry_after_ms` and asks
+//!   again).
+//! * The earlier configuration is kept in the grid for comparison: no
+//!   admission stage, the per-account cap of 2 (the shipped default) with the
+//!   load fallback when every account is at the cap, and fresh telemetry
+//!   (the selector sees the simulated windows at every step); and the same
+//!   with the cap lifted to 1,000.
 //!
 //! # Measures
 //!
 //! (a) Of the new-session bindings where two or more admitted candidates (not
-//! held, not backed off) hold at least 10% unspent weekly quota and their
-//! resets differ by at least 6 hours, the share bound to the earliest reset.
-//! (b) The unspent weekly share at the reset of the baseline's 47 completed
-//! windows (observed at least a day, EWS2), over the recorded 0.84
-//! account-weeks: at most 0.5. That quotient is `FM-23`. (c) Of the 5-hour
+//! held, not backed off, and not denied by the admission gate for that
+//! opening: `MAS-AREQ7` counts the candidates for which admission passed)
+//! hold at least 10% unspent weekly quota and their resets differ by at
+//! least 6 hours, the share bound to the earliest reset. The share with the
+//! denied candidates counted too is reported beside it.
+//! (b) Of the baseline's 47 completed windows (observed at least a day,
+//! EWS2), the windows the run ends with more than 5% unspent and never
+//! limited: at most half the recording's 4, so at most 2 (the manager's
+//! correction of 2026-11-16); and the unspent share summed at the resets over
+//! the recorded 0.84 account-weeks, `FM-23`: at most 0.5. Both must hold.
+//! Reported beside it: the windows below 100% and never limited (7 in the
+//! recording). (c) Of the 5-hour
 //! windows with at least one binding, the share in which the account reached
 //! its 5-hour limit: within the bound of `MAS-AREQ2`, β = 2%. (d) Live
 //! sessions per account-hour of accounts with unspent quota (under 98% used)
@@ -67,38 +99,53 @@
 //! # Where the verification test is
 //!
 //! The SEL-T-522 verification, `test_expiry_backtest_meets_the_areq7_measures`,
-//! asserts the four thresholds for the shipped defaults. It is red on this
-//! recording: at the shipped cap of 2 the load fallback binds about 95% of
-//! the arrivals, so the boost orders almost none of them (EWS6 Notes). A red
-//! test on `agents` would fail every developer's package gate, and weakening
-//! it or marking it `#[ignore]` would hide the miss. So it lives, unchanged,
-//! on the branch `ews6-areq7-verification`, one commit on top of this file.
-//! It passes when the admission stage (`MAS-AREQ2`, `OD-10`) replaces the
-//! fixed cap, or when the operator changes the measures. Until then the test
-//! below asserts what this recording can show: every run replays it, the
+//! asserts the four thresholds for the shipped defaults of the boost in the
+//! fleet's configuration (cap 25, admission on). It is red on this recording.
+//! At the cap of 2 without admission the load fallback bound about 95% of the
+//! arrivals, so the boost ordered almost none of them (EWS6 Notes of
+//! 2026-11-15); in the fleet's configuration (a), (b) and (d) are still missed
+//! and (c) is met (EWS6 Notes of 2026-11-16, which name the cause). A red test
+//! on `agents` would fail every developer's package gate, and weakening it or
+//! marking it `#[ignore]` would hide the miss. So it lives on the branch
+//! `ews6-areq7-verification`, one commit on top of this file; its thresholds
+//! are the operator's. Until it passes, the grid test asserts what this
+//! recording shows whatever the thresholds: every run replays it, the
 //! boost-neutral run reproduces the recorded load spread, the boost does not
-//! worsen any measure at the shipped cap, and it moves bindings to the
-//! earliest reset once the cap no longer decides.
+//! worsen any measure at the cap of 2, and it moves bindings to the earliest
+//! reset once the cap no longer decides.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ah_credentials::PolicyWeights;
 use ah_credentials::replay::{
-    Baseline, BaselineDefinition, RECORDED_FIXTURE_ENV, Recording, compute_baseline,
-    recorded_fixture_path,
+    Baseline, BaselineDefinition, RECORDED_FIXTURE_ENV, RESET_TOLERANCE_SECONDS, Recording,
+    compute_baseline, recorded_fixture_path,
 };
 use ah_credentials::selection_sim::{
-    RecordedTrace, RecordedTraceOptions, SimConfig, SimOutcome, Trace, simulate,
+    FiveHourModel, RecordedTrace, RecordedTraceOptions, SimConfig, SimOutcome, Telemetry, Trace,
+    simulate,
 };
+use ah_credentials::{LaunchClass, PolicyWeights};
 
 const DAY: f64 = 86_400.0;
 /// Measure (a): the share of counted bindings at the earliest reset.
 const ORDERING_SHARE: f64 = 0.90;
-/// Measure (b): unspent at most this share of the baseline.
+/// Measure (b): unspent at most this share of the baseline, both summed
+/// (`FM-23`) and counted ([`BASELINE_UNSPENT_NEVER_LIMITED`]).
 const UNSPENT_SHARE_OF_BASELINE: f64 = 0.5;
+/// Measure (b), counted (`MAS-AREQ7`; the manager's correction of
+/// 2026-11-16): the baseline's completed windows that ended with more than
+/// [`UNSPENT_MARGIN`] unspent and were never limited. 4 of 47 on the EWS2
+/// recording, so the measure allows at most 2. ("7 of 47", the figure the
+/// baseline text also gives, counts every never-limited window below 100%,
+/// three of which had only 4%, 3% and 1% unspent.)
+const BASELINE_UNSPENT_NEVER_LIMITED: usize = 4;
+/// The never-limited windows below 100%, all of them: reported beside it.
+const BASELINE_BELOW_FULL_NEVER_LIMITED: usize = 7;
+/// "More than 5% unspent".
+const UNSPENT_MARGIN: f64 = 0.05;
 /// Measure (c): `MAS-AREQ2`'s β.
 const FIVE_HOUR_BOUND: f64 = 0.02;
 /// Measure (d): the near-over-far load ratio.
@@ -165,6 +212,22 @@ fn load_backtest() -> Backtest {
         },
     )
     .load_ratio();
+    // The counted baseline of measure (b) is the recording's own.
+    let never_limited = |margin: f64| {
+        baseline
+            .completed
+            .iter()
+            .filter(|w| !w.limited && 1.0 - w.end_utilization > margin)
+            .count()
+    };
+    assert_eq!(
+        (never_limited(UNSPENT_MARGIN), never_limited(0.0)),
+        (
+            BASELINE_UNSPENT_NEVER_LIMITED,
+            BASELINE_BELOW_FULL_NEVER_LIMITED
+        ),
+        "the recording's never-limited windows (over 5% unspent, below 100%)"
+    );
     let trace = Trace::from_recording(&recording, &RecordedTraceOptions::default())
         .expect("a trace from the recording");
     Backtest {
@@ -179,12 +242,19 @@ fn load_backtest() -> Backtest {
 struct Measures {
     label: String,
     outcome: SimOutcome,
-    /// (a)
+    /// (a), and with the candidates the gate denied counted as admitted.
     ordering_share: Option<f64>,
+    ordering_share_counting_denied: Option<f64>,
     /// (b) and FM-23: unspent account-weeks, and over the baseline.
     unspent: f64,
     fm23: f64,
     matched_windows: usize,
+    /// (b) counted: of the baseline's completed windows, those the run ended
+    /// with more than 5% unspent and never limited, and those it ended below
+    /// 100% (a simulated window that reached 100% held its account: it was
+    /// limited; the used share only grows within a window).
+    unspent_never_limited: usize,
+    below_full_never_limited: usize,
     /// The unspent share over the boost-neutral run's under the same cap
     /// (the simulator's own counterfactual baseline).
     vs_neutral: Option<f64>,
@@ -200,7 +270,11 @@ impl Measures {
     fn meets(&self) -> [bool; 4] {
         [
             self.ordering_share.is_some_and(|share| share >= ORDERING_SHARE),
-            self.fm23 <= UNSPENT_SHARE_OF_BASELINE,
+            // (b) is both checks: the counted windows (the manager's
+            // correction of 2026-11-16) and FM-23 at most half the baseline.
+            self.unspent_never_limited as f64
+                <= BASELINE_UNSPENT_NEVER_LIMITED as f64 * UNSPENT_SHARE_OF_BASELINE
+                && self.fm23 <= UNSPENT_SHARE_OF_BASELINE,
             self.five_hour_rate.is_some_and(|rate| rate <= FIVE_HOUR_BOUND),
             self.load_ratio.is_some_and(|ratio| ratio >= LOAD_RATIO),
         ]
@@ -212,9 +286,13 @@ impl Measures {
         let mark = |ok: bool| if ok { "met" } else { "MISSED" };
         let [a, b, c, d] = self.meets();
         format!(
-            "| {:<28} | {} ({}; {}/{} at earliest, {} within 6 h, {} missed at the cap, {} missed otherwise) \
-             | {:.3} account-weeks, FM-23 {:.3} ({}), {} of the boost-neutral run | {} ({}; {}/{} windows) | {} ({}; baseline definition {}) \
-             | bindings {} scored {} fallback {} unbound {}, rebinds {}, weekly limits {}, stalled session-h {:.0} | {:.1} s |",
+            "| {:<36} | {} ({}; {}/{} at earliest, {} within 6 h, {} missed at the cap, {} missed otherwise; \
+             counting denied candidates {}, {}/{}) \
+             | {}: {} windows over 5% unspent and never limited (at most {}) and FM-23 {:.3} (at most {}); \
+             {} below 100% and never limited (baseline {}); {:.3} account-weeks, {} of the boost-neutral run | {} ({}; {}/{} windows, {} of them with an override) \
+             | {} ({}; baseline definition {}) \
+             | bindings {} scored {} (admitted {}, unavailable {}) override {} fallback {} unbound {}, deferrals {} \
+             (arrivals that waited {}, abandoned {}, waited {:.1} h), rebinds {}, weekly limits {}, stalled session-h {:.0} | {:.1} s |",
             self.label,
             f(self.ordering_share),
             mark(a),
@@ -223,21 +301,37 @@ impl Measures {
             o.ordering.within_gap,
             o.ordering.missed_at_cap,
             o.ordering.missed_other,
-            self.unspent,
-            self.fm23,
+            f(self.ordering_share_counting_denied),
+            o.ordering_counting_denied.earliest,
+            o.ordering_counting_denied.counted,
             mark(b),
+            self.unspent_never_limited,
+            BASELINE_UNSPENT_NEVER_LIMITED as f64 * UNSPENT_SHARE_OF_BASELINE,
+            self.fm23,
+            UNSPENT_SHARE_OF_BASELINE,
+            self.below_full_never_limited,
+            BASELINE_BELOW_FULL_NEVER_LIMITED,
+            self.unspent,
             f(self.vs_neutral),
             f(self.five_hour_rate),
             mark(c),
             o.five_hour.limited_with_binding,
             o.five_hour.windows_with_binding,
+            o.five_hour.limited_with_override,
             f(self.load_ratio),
             mark(d),
             f(self.load_ratio_baseline_definition),
             o.arrivals,
             o.scored,
+            o.admitted,
+            o.unavailable,
+            o.overridden,
             o.load_fallback,
             o.unbound,
+            o.deferrals,
+            o.waited,
+            o.abandoned,
+            o.waited_seconds / 3600.0,
             o.rebinds,
             o.weekly_limit_hits,
             o.stalled_session_steps as f64 * o.step_seconds as f64 / 3600.0,
@@ -246,13 +340,62 @@ impl Measures {
     }
 }
 
+/// A run without the admission stage, at the cap of `weights`, with fresh
+/// telemetry (the configuration of the 2026-11-15 grid).
 fn measure(backtest: &Backtest, label: &str, weights: PolicyWeights) -> Measures {
+    measure_with(backtest, label, &SimConfig::new(weights))
+}
+
+/// `max-concurrent-per-account` on the fleet (the manager's decision of
+/// 2026-11-15): the fail-safe while the admission gate decides.
+const FLEET_CAP: u32 = 25;
+
+/// The fleet's configuration with the boost of `weights`: the cap of
+/// [`FLEET_CAP`], the admission stage on with every opening of `class`, and
+/// the proxy host's reading cadence.
+fn fleet(weights: PolicyWeights, class: LaunchClass) -> SimConfig {
+    SimConfig {
+        telemetry: Telemetry::UntilUsed,
+        admission: Some(class),
+        ..SimConfig::new(PolicyWeights {
+            max_concurrent_per_account: FLEET_CAP,
+            ..weights
+        })
+    }
+}
+
+fn measure_with(backtest: &Backtest, label: &str, config: &SimConfig) -> Measures {
+    measure_on(backtest, &backtest.trace.trace, label, config)
+}
+
+/// A run of `trace` (the recorded trace, or a variant of it) against the
+/// baseline of `backtest`.
+fn measure_on(backtest: &Backtest, trace: &Trace, label: &str, config: &SimConfig) -> Measures {
     let started = Instant::now();
-    let outcome = simulate(&backtest.trace.trace, &SimConfig::new(weights), &mut ());
+    let outcome = simulate(trace, config, &mut ());
     let unspent = outcome.unspent_at_reset(&backtest.baseline.completed);
+    let ends: Vec<f64> = backtest
+        .baseline
+        .completed
+        .iter()
+        .filter_map(|window| {
+            outcome
+                .ended_windows
+                .iter()
+                .find(|ended| {
+                    ended.account == window.account
+                        && (ended.reset_at - window.reset_at).abs() <= RESET_TOLERANCE_SECONDS
+                })
+                .map(|ended| ended.end_used)
+        })
+        .collect();
+    let never_limited = |margin: f64| ends.iter().filter(|used| 1.0 - **used > margin).count();
     Measures {
+        unspent_never_limited: never_limited(UNSPENT_MARGIN),
+        below_full_never_limited: never_limited(0.0),
         label: label.to_string(),
         ordering_share: outcome.ordering.share(),
+        ordering_share_counting_denied: outcome.ordering_counting_denied.share(),
         unspent: unspent.unspent,
         fm23: unspent.unspent / backtest.baseline.unspent_account_weeks,
         matched_windows: unspent.matched,
@@ -354,7 +497,12 @@ fn assert_backtest_sane(m: &Measures, backtest: &Backtest, log: &Path) {
 }
 
 /// `X14`: the grid of `N` in {1, 2, 3} days and `τ` in {0.5, 1, 2} days, and
-/// the boost neutral, at the shipped cap and with the cap lifted, reported to
+/// the boost neutral, in three configurations: at the shipped cap of 2 and
+/// with the cap lifted, both without the admission stage (the 2026-11-15
+/// grid), and in the fleet's configuration (the cap of 25 with the admission
+/// stage on); for the boost neutral and the shipped defaults also the fleet's
+/// configuration with fresh telemetry, with scheduled openings and, report
+/// only, with a 5-hour reading given to the accounts that have none. Reported to
 /// the log (the table goes into the milestone file). The `MAS-AREQ7`
 /// thresholds for the shipped defaults are asserted by the verification test
 /// on the branch `ews6-areq7-verification` (module documentation). This test
@@ -372,7 +520,9 @@ fn assert_backtest_sane(m: &Measures, backtest: &Backtest, log: &Path) {
 ///   every grid point binds at least [`UNCAPPED_ORDERING_GAIN`] more of the
 ///   counted bindings to the earliest reset than the boost-neutral run, and
 ///   meets (b) and (d). This is the falsifying direction: with the boost
-///   neutral (`overdue_boost` returning 0) the test is red.
+///   neutral (`overdue_boost` returning 0) the test is red;
+/// * with the admission stage, the gate admitted at least one binding of
+///   every run.
 #[test]
 fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     let backtest = load_backtest();
@@ -407,18 +557,97 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
             ));
         }
     }
-    // The unspent share against the boost-neutral run under the same cap:
-    // runs[0] for the shipped cap, runs[10] with the cap lifted.
-    let (capped, uncapped_neutral) = (runs[0].unspent, runs[10].unspent);
+    // The fleet's configuration (EWS8, the manager's decision of 2026-11-15):
+    // the cap of 25 and the admission stage on, interactive openings, the
+    // proxy host's reading cadence, over the same grid (runs[20..30]).
+    let interactive = |weights: PolicyWeights| fleet(weights, LaunchClass::Interactive);
+    runs.push(measure_with(
+        &backtest,
+        "admission, cap 25, boost neutral",
+        &interactive(boost_neutral()),
+    ));
+    for days in [1.0, 2.0, 3.0] {
+        for tau in [0.5, 1.0, 2.0] {
+            runs.push(measure_with(
+                &backtest,
+                &format!("admission, cap 25, N {days} d, tau {tau} d"),
+                &interactive(with_target(days, tau)),
+            ));
+        }
+    }
+    // Two readings of the fleet's configuration, for the boost neutral and
+    // the shipped defaults: fresh telemetry instead of the proxy's cadence
+    // (runs[30..32]), and every opening scheduled, so that an arrival nothing
+    // admits waits instead of being overridden (runs[32..34]).
+    for (label, telemetry, class) in [
+        (
+            "fresh telemetry",
+            Telemetry::Fresh,
+            LaunchClass::Interactive,
+        ),
+        ("scheduled", Telemetry::UntilUsed, LaunchClass::Scheduled),
+    ] {
+        for (name, weights) in [
+            ("boost neutral", boost_neutral()),
+            ("N 2 d, tau 1 d", PolicyWeights::default()),
+        ] {
+            runs.push(measure_with(
+                &backtest,
+                &format!("admission, cap 25, {label}, {name}"),
+                &SimConfig {
+                    telemetry,
+                    ..fleet(weights, class)
+                },
+            ));
+        }
+    }
+    // Report-only sensitivity, not the recording: the accounts the trace
+    // gives no 5-hour window (no `rolling_5h` rate in the recording, so no
+    // reading reaches the gate, which is then unavailable and holds them at
+    // the shipped cap of 2) get one that never fills, so the gate decides on
+    // every account (runs[34..36]). `AL48-SEL` forbids inventing a 5-hour
+    // limit; this row only shows what that cap costs the boost.
+    let mut gated = backtest.trace.trace.clone();
+    let invented = gated
+        .accounts
+        .iter_mut()
+        .filter(|account| account.five_hour.is_none())
+        .map(|account| {
+            account.five_hour = Some(FiveHourModel {
+                burn_per_session_hour: 0.0,
+                initial: None,
+            });
+        })
+        .count();
+    for (name, weights) in [
+        ("boost neutral", boost_neutral()),
+        ("N 2 d, tau 1 d", PolicyWeights::default()),
+    ] {
+        runs.push(measure_on(
+            &backtest,
+            &gated,
+            &format!("admission, cap 25, {invented} accounts given a 5-hour reading, {name}"),
+            &fleet(weights, LaunchClass::Interactive),
+        ));
+    }
+    // The unspent share against the boost-neutral run of the same
+    // configuration: the first run of each block.
+    let neutral_of = |index: usize| match index {
+        0..10 => 0,
+        10..20 => 10,
+        20..30 => 20,
+        _ => index - index % 2,
+    };
+    let unspent: Vec<f64> = runs.iter().map(|run| run.unspent).collect();
     for (index, run) in runs.iter_mut().enumerate() {
-        run.vs_neutral = Some(run.unspent / if index < 10 { capped } else { uncapped_neutral });
+        run.vs_neutral = Some(run.unspent / unspent[neutral_of(index)]);
     }
     let mut text = header(&backtest);
     for run in &runs {
         let _ = writeln!(text, "{}", run.row());
     }
     // Per account: what the recording shows and what the runs did.
-    for run in [&runs[0], &runs[5]] {
+    for run in [&runs[0], &runs[5], &runs[20], &runs[25]] {
         let _ = writeln!(text, "per account, {}:", run.label);
         for (fit, totals) in backtest.trace.fits.iter().zip(&run.outcome.accounts) {
             let _ = writeln!(
@@ -440,7 +669,7 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     // Per completed window: the recorded end and each run's.
     let _ = writeln!(
         text,
-        "completed windows (account, reset, recorded end, neutral end, shipped end):"
+        "completed windows (account, reset, recorded end, neutral end, shipped end; with admission at cap 25: neutral end, shipped end):"
     );
     for window in &backtest.baseline.completed {
         let end_of = |run: &Measures| {
@@ -455,12 +684,14 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
         };
         let _ = writeln!(
             text,
-            "  {} {:.0} {:.2} {:?} {:?}",
+            "  {} {:.0} {:.2} {:?} {:?}; {:?} {:?}",
             window.account,
             window.reset_at,
             window.end_utilization,
             end_of(&runs[0]),
-            end_of(&runs[5])
+            end_of(&runs[5]),
+            end_of(&runs[20]),
+            end_of(&runs[25])
         );
     }
     let log = write_log("ews6-x14-grid", &text);
@@ -523,7 +754,7 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     }
 
     // With the cap lifted the boost orders the bindings.
-    for run in &runs[11..] {
+    for run in &runs[11..20] {
         if below(share(run), share(uncapped_neutral) + UNCAPPED_ORDERING_GAIN) {
             failures.push(format!(
                 "{}: (a) {:.3} is not {UNCAPPED_ORDERING_GAIN} above the boost-neutral {:.3}",
@@ -535,10 +766,23 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
         let [_, b, _, d] = run.meets();
         if !(b && d) {
             failures.push(format!(
-                "{}: misses (b) or (d) with the cap lifted (FM-23 {:.3}, load ratio {:.3})",
+                "{}: misses (b) or (d) with the cap lifted ({} windows over 5% unspent and never \
+                 limited, FM-23 {:.3}, load ratio {:.3})",
                 run.label,
+                run.unspent_never_limited,
                 run.fm23,
                 ratio(run)
+            ));
+        }
+    }
+    // With the admission stage the gate decides bindings: at least one
+    // scored binding of every run was admitted by it (the stage is not
+    // vacuously unavailable).
+    for run in &runs[20..] {
+        if run.outcome.admitted == 0 {
+            failures.push(format!(
+                "{}: the admission gate admitted no binding",
+                run.label
             ));
         }
     }

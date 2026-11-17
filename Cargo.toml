@@ -168,6 +168,7 @@ members = [
   # History adapters for communication tools (Sensitive Data Sources SDS9)
   "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
+  "crates/ah-identifiers",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-image-credential-guard",
@@ -592,6 +593,7 @@ ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
+ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-inbox = { path = "./crates/ah-inbox" }
@@ -1183,6 +1185,16 @@ opt-level = 3
 [profile.dev.package.hifijson]
 opt-level = 3
 
+# `ah-identifiers` annotates every changed screen line and every event's text
+# on the recorder's path, and its benchmarks run as tests and assert the
+# CLK-AREQ5 full-screen budget (specs/Clickable-Identifiers.md, § "Measurements").
+# At opt-level 0 annotating a 200x60 screen took 1.6-1.7 ms, over the 1 ms
+# budget the optimized code meets several times over, so the test build would
+# assert on code that never ships. Its generic hash tables are instantiated in
+# this crate, so optimizing the crate optimizes them too.
+[profile.dev.package.ah-identifiers]
+opt-level = 3
+
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
 # cdylib shim crates that use stackable-hooks. These crates define multiple
@@ -1193,3 +1205,19 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# The release configuration without the release build's link-time cost, for
+# tests that must judge what a RELEASE build of a crate contains (WA3's
+# `test_preparation_abort_points_absent_from_release_builds` scans a program
+# linking `ah-session-view` for the test-only abort points). It inherits every
+# setting that decides what is compiled in — `debug-assertions = false` (the
+# `cfg(debug_assertions)` the abort points are gated on), `opt-level = 3`,
+# `panic = "abort"`, no overflow checks — and changes only how the code is
+# optimized across units: no LTO and the default parallel code generation,
+# which do not change any `cfg` or feature, and cut a cold build of the
+# preparer's ~830 crates to what a setup script can afford. Its artifacts live
+# in `<target>/release-check/`, apart from real release builds.
+[profile.release-check]
+inherits = "release"
+lto = false
+codegen-units = 16

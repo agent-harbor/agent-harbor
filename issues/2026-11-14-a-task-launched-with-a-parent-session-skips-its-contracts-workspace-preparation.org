@@ -1,0 +1,70 @@
+#+TITLE: A task launched with a parent session skips the workspace preparation its own contract's closure calls for
+
+* Issue
+  :PROPERTIES:
+  :status: needs product decision
+  :recorded: 2026-11-14
+  :updated: 2026-11-15 (sub-sessions now recognised by their narrowed contracts; only the parent_session_id task is open)
+  :observed_in: agent-harbor =nsp-wa3-server= (WA3 server-side preparation, uncommitted on nixos-ci-bare-003; code reading)
+  :area: =TaskExecutor::prepare_contract_workspace= (=crates/ah-rest-server/src/executor.rs=), =create_task= (=crates/ah-rest-server/src/handlers/tasks.rs=, =parent_session_id=), =specs/Workspace-Repositories.md= § "Server-side preparation under the admitted contract"
+  :END:
+
+* Observed
+
+  The executor prepares the workspace of "a top-level session whose contract
+  pins a dependency closure", and decides "top-level" by the session's
+  parentage: a session with any =parent_session_ids= is treated as a
+  sub-session, which "works where its spawner placed it", and is launched
+  unprepared.
+
+  =POST /api/v1/tasks= accepts =parent_session_id= (event fan-out to a parent,
+  used by loop drivers). Such a task is admitted as a =manual= launch with its
+  *own* task contract, which may pin a closure and release credentials for it,
+  yet its sessions carry the parent in =parent_session_ids=. Their preparation
+  is therefore skipped: they run in the request's =workspace_path= (or the
+  task's scratch workspace), not in the closure the contract admitted, and no
+  error says so.
+
+  How the executor recognises a sub-session changed on 2026-11-15 (driver
+  decision, recorded in =specs/Workspace-Repositories.md= § "Server-side
+  preparation under the admitted contract"): a session is a sub-session when
+  the contract it launches under was narrowed from a parent contract (stored
+  caller kind =sub-session= or =operation=, or a =parent_contract_id=), OR when
+  it names parent sessions. Every SDK sub-session, task-graph node and GW1
+  session operation of a task that has a contract is admitted with such a
+  narrowed contract of its own (=create_sub_session_admitted=), whether or not
+  its spawn named =parentSessionIds=, so none of them depends on the parentage
+  rule any more; a sub-session of a task admitted before contracts existed has
+  no contract at all and nothing to prepare. (This issue first assumed that
+  sub-sessions without a contract of their own fall back to their task's
+  contract, so that keying on the contract would prepare them; that is not
+  how they are admitted.)
+
+  The parentage half of the rule remains only for the case this issue is
+  about: a task admitted through =POST /api/v1/tasks= with a contract of its
+  own (caller =manual=, no parent contract) and a =parent_session_id=. It is
+  still exempt from preparation because of that parent, unchanged on
+  2026-11-15 until the manager decides.
+
+* Expected (grounded)
+
+  =specs/Workspace-Repositories.md= § "Server-side preparation under the
+  admitted contract" defines the exemption for "a sub-session", whose
+  workspace its spawner chose. It does not say whether a separately admitted
+  task that names a parent for event fan-out is a sub-session in that sense.
+  =specs/Execution-Profiles.md= § "Admission" seals the closure into the
+  task's contract as what the run works in.
+
+* Decision needed (not made here)
+
+  The only open question: whether a task admitted with its own contract and a
+  =parent_session_id= (event fan-out, as loop drivers use it) is prepared from
+  its contract, or keeps working where its request placed it (then the spec
+  should say so, and admission arguably should not release materialization
+  credentials for it). Telling sub-sessions apart is no longer part of it:
+  they are recognised by their narrowed contracts. Dropping the parentage half
+  of the rule would prepare such a task from its own contract.
+
+* Workaround in place
+
+  None. The behaviour is as the spec's wording reads today.

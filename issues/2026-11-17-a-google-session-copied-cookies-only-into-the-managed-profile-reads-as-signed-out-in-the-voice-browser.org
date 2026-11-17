@@ -1,0 +1,136 @@
+#+TITLE: A Google session signed in by another browser and copied, cookies only, into the managed profile reads as signed out on gemini.google.com in the voice browser, and nothing says why
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: VMP-M7 on m1-mini (macOS, arm64), managed Agent Browser Profile =default=, root session store =~/Library/Application Support/agent-browser-profiles/default/browsers/chromium=; sign-in 2026-11-16 21:15:53Z–21:17:23Z with Chrome for Testing 147.0.7727.15 (Playwright =chromium-1217=, ad-hoc signed) through the campaign launcher =~/.local/state/vmp-m7-signin-launch.sh= (v2); probe 2026-11-16 21:46Z with the installed Google Chrome 157.0.8103.51 through =launchVoiceBrowser= (end-user posture, =channel: 'chrome'=) at agent-harbor =agents= @ f9ad72b2e4; code read at =origin/agents= @ b5947acfbe
+  :area: electron-app/src/main/browser-automation/voice/managed-profile.ts (=copyManagedSessionStore=), electron-app/src/main/browser-automation/voice/voice-browser.ts, electron-app/src/main/browser-automation/adapters/gemini/index.ts (=verifyLogin= read-only vs =signedOutUnlessPassiveSso=), specs/Voice-Backend-System.md "Profile and login", specs/Agent-Browsers/Agent-Browser-Profiles.md "Login Acquisition Workflow"
+  :END:
+
+* Observed
+
+  The operator signed in to gemini.google.com interactively in a visible
+  Chrome for Testing 147 running on a temporary copy of the root store.
+  The launcher copied only =Default/Cookies= back into the store. The
+  temporary profile, and every other file it held, was deleted when the
+  launcher exited.
+
+  The store now holds a complete Google web session:
+  - 198 rows, of which 0 are session-only, and 76 are Google rows;
+  - =SID=, =HSID=, =SSID=, =APISID=, =SAPISID=, =__Secure-1PSID= and
+    =__Secure-3PSID= (21:17:06Z, expiring 2027-12-21);
+  - =__Secure-1PSIDTS= and =__Secure-3PSIDTS= (21:17:11Z);
+  - =SIDCC= and =__Secure-1PSIDCC= / =__Secure-3PSIDCC= (21:17:23Z);
+  - =LSID=, =__Host-1PLSID= and =__Host-3PLSID= on accounts.google.com;
+  - =OSID= and =__Secure-OSID= on gemini.google.com (21:17:07Z).
+
+  This list gives names and metadata only.
+
+  29 minutes later the voice browser ran on a fresh copy. It was the installed
+  Chrome 157, in the end-user posture with the mock keychain. It loaded all
+  76 Google cookies, as =context.cookies()= showed, including every
+  session-cookie name above. Even so, the page showed signed out:
+  - =verifyLogin= with =readOnly= returned =not_authenticated=;
+  - the page had 3 visible "Sign in" controls and 0 account buttons;
+  - there was no challenge and no consent dialog.
+
+  Nothing in the run says why. There is no network evidence, and the
+  backend has no way to tell these cases apart:
+  - a session Google rejects;
+  - a session that needs Google's passive SSO round trip;
+  - a session bound to another browser.
+
+  The read-only investigation, which did no browser launch and no network
+  request, established the following:
+  - *Very likely not DBSC for this session* (strong evidence, not proven:
+    no network trace was taken). The signing binary cannot hold a Secure
+    Enclave key. It is ad-hoc signed, without a team ID or entitlements. Its
+    log reports "keychain-access-group entitlement is missing". macOS
+    unexportable keys need a keychain access group entitlement (Chromium
+    =crypto/unexportable_key.h=). The store holds no =Device Bound Sessions=
+    database.
+  - *Likely DBSC for the earlier import.* The 2026-11-15 cookie import from
+    the everyday Chrome 157 also ended =not_authenticated=, and
+    myaccount.google.com then redirected to the account chooser. That Chrome
+    has the =EQHXZ8M8AV.com.google.Chrome.unexportable-keys= entitlement and a
+    =Device Bound Sessions= database with 1 session. This is consistent with
+    a DBSC-bound session whose key cannot be copied. Google announced the
+    macOS rollout on 2026-04-09:
+    https://blog.google/security/protecting-cookies-with-device-bound-session-credentials/.
+  - *A gap between the two checks.* The voice path's read-only check skips
+    the passive SSO step (=accounts.google.com/ServiceLogin?passive=true=)
+    that =ah ask='s own Gemini check performs on exactly this state: a
+    sign-in control shown while =SID= / =__Secure-1PSID= exist.
+  - *Refreshes are never kept.* Every voice run works on a throwaway copy.
+    Any cookie rotation, or any DBSC registration or refresh, that Google
+    performs during a run is discarded, so every run restarts from the
+    21:17 cookies.
+
+* Expected
+
+  specs/Voice-Backend-System.md, "Profile and login", says a provider run
+  uses the session store =ah ask='s engine uses, on a copy. Acquiring or
+  restoring a session "stays with the product's own path". So a session that
+  the product's path would accept should be usable by the voice run, and a
+  session that cannot be used should be reported with the reason.
+
+  specs/Agent-Browsers/Agent-Browser-Profiles.md sets three relevant rules:
+  - "Login Acquisition Workflow", step 3: an import "fails closed for …
+    Device-Bound sessions".
+  - The OSCrypt section, rule 2: "Prefer same-browser login".
+  - Step 6: the confirmed session is persisted into the managed profile once
+    =verifyLogin= confirms it.
+
+  Neither spec says what persisting a session means when the provider binds
+  it to a device key: cookies alone are not the session. Neither says whether
+  the voice path may perform Google's passive SSO navigation. That
+  navigation clicks nothing, and a regular browser performs it on its own.
+
+  Proposed, awaiting a human's decision:
+  1. When the page shows signed out while the copy holds Google session
+     cookies, the voice backend reports which case applies, not a bare
+     =not_authenticated=. The cases are: device-bound (a DBSC session or key
+     missing), passive SSO needed, or rejected by the server.
+  2. Persisting a session (steps 3 and 6) carries the profile's
+     =Device Bound Sessions= state with the cookies. The session must also
+     be driven afterwards by a binary that can use the key: the same
+     signed Chrome.
+  3. The spec decides whether the voice path's read-only check may follow
+     Google's passive SSO redirect, with no click.
+
+* Evidence
+
+  - m1-mini =~/.local/state/vmp-m7-signin-retry-20261116.log=: the profile
+    copy path; =COOKIES_COPIED_BACK rows before=174 after=198=; the
+    Chrome for Testing keychain-access-group error lines.
+  - m1-mini =~/.local/state/vmp-m7-signin-launch.sh=: v2 copies back only
+    =Cookies=.
+  - =codesign -dv=:
+    - Chrome for Testing 1217: =Signature=adhoc=, =TeamIdentifier=not set=.
+    - =/Applications/Google Chrome.app=: team =EQHXZ8M8AV=. Its
+      =keychain-access-groups= include =…com.google.Chrome.unexportable-keys=.
+  - Cookie metadata from the store and from
+    =vmp-m7-signin-backup-20261116/Cookies=, read read-only and immutable:
+    names, flags, dates and lengths only.
+  - Everyday Chrome =Default/Device Bound Sessions=:
+    - schema =meta(key, value)= with 3 rows;
+    - =dbsc_session_tbl(key TEXT, proto BLOB)= with 1 row;
+    - row contents not read.
+  - The probe evidence (session scratchpad =vmp-m7-probe/=):
+    - =RESULTS.md= Step 2;
+    - =logs/step2-gemini-signin.out=: =sign_in_controls= 3,
+      =account_buttons= 0;
+    - =logs/step2c-load-check.out=: =google_cookies_loaded= 76,
+      =key_names_missing= [].
+  - Not established: which of passive SSO needed, server-side revocation or
+    client change caused the signed-out page. The discriminating experiment
+    (E1/E2) and the other options are in the plan, VMP-M7 Implementation
+    Details, "Gemini: why the copied session reads as signed out
+    (2026-11-17, read-only)". It was not run; the choice is the operator's.
+
+* Related
+
+  - issues/2026-11-12-import-cookies-on-macos-copies-keychain-encrypted-cookies-unchanged-when-the-keychain-cannot-prompt.org
+  - issues/2026-10-22-loading-a-provider-page-with-a-rejected-session-lets-the-web-app-log-the-profile-out.org
+  - issues/2026-11-17-macos-has-no-supported-flow-to-sign-a-managed-browser-profile-in-to-google-so-the-voice-browser-can-use-the-session.org

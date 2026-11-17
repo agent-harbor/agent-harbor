@@ -6,7 +6,7 @@
   :recorded: 2026-11-13
   :observed_in: the runtime electron-builder 25.1.8 puts in the x64 AppImage 0.6.17 (AppImageKit type-2 runtime, libfuse2 2.9.9 through dlopen, fusermount from fuse3 3.14), Ubuntu 24.04 in an unprivileged Incus container on home-pc
   :area: upstream: AppImageKit and AppImage/type2-runtime (=src/runtime/runtime.c=), through electron-builder's AppImage target; ours: the consequences in specs/Agent-Harbor-GUI.md fact A19
-  :upstream: not filed; the fix is committed on the fork agent-harbor/type2-runtime (branch ignore-termination-signals-during-teardown, a7e83f37388f29967bf4ffc9a212c829741982bf on upstream main fedfad5, pushed 2026-11-16); the pull request text is drafted and waits for the operator's approval before it is opened
+  :upstream: not filed. The fix was first committed on the fork agent-harbor/type2-runtime as a7e83f37388f29967bf4ffc9a212c829741982bf (branch ignore-termination-signals-during-teardown, on upstream main fedfad5). Since 2026-11-16 it is the signed-off commit a5a04ad5d0ee044b643d90af01455c3afeacc946 on fedfad5, with its regression test tests/test-teardown-signals.py, the first commit of the pinned branch agent-harbor-runtime (54e022d9a6a5). The pull request is prepared as the bundle upstream-patches/type2-runtime-ignore-termination-signals-during-teardown/ (metacraft-dev-guidelines policies/preparing-prs-for-internal-review.md; verify and dry run pass) and waits for a named reviewer's approval; nothing is opened upstream
   :END:
 
 * Summary (for upstream)
@@ -144,9 +144,25 @@
   | client-exit | 23 / 200            | 0 / 200           |
 
   An earlier run, with the same change applied from a patch file, gave 42,
-  136 and 51 unpatched, and 0, 0 and 0 with the change. Nothing has been
-  filed or opened upstream; the pull request's title and body are drafted
-  for the operator (BPP-M2i).
+  136 and 51 unpatched, and 0, 0 and 0 with the change.
+
+* The upstream submission (2026-11-16)
+
+  Prepared, not submitted: the bundle
+  upstream-patches/type2-runtime-ignore-termination-signals-during-teardown/
+  (operator decision of 2026-11-16, Zahary Karadjov; process:
+  metacraft-dev-guidelines policies/preparing-prs-for-internal-review.md).
+  Its series is one signed-off commit on upstream =main= =fedfad5=
+  (a5a04ad5d0ee on the fork): the =runtime.c= change above, unchanged, and
+  =tests/test-teardown-signals.py=, a standalone stdlib Python port of the
+  runtime teardown test in upstream's tree. =verify.sh= runs that test, 100
+  rounds of each kind: fedfad5 built without the change 14, 53 and 22 dead
+  mounts; upstream's 20251108 release binary (=dd6cebe=) 17, 76 and 5; with
+  the change 0, 0 and 0. A bash port of the test reproduced nothing (its
+  second signal arrived before the handlers were removed or after
+  =fusermount= was forked), so the upstream test is Python; the bundle's
+  NOTES.md records why. =submit-prepared-pr --verify --against-head= and the
+  dry run pass. A named reviewer approves it before anything is opened.
 
 * What remains on our side
 

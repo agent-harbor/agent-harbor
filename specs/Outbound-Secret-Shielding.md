@@ -189,6 +189,35 @@ developer secrets, but they run through the same engine rules:
   registry crate therefore has no code path that returns a real value for a
   `third_party_no_store` session; it returns a typed refusal.
 
+**In the session's LLM proxy** (Department SaaS Connectors M7f, operator
+decision E). The launch passes the union of the session's connectors'
+`shield_patterns` to `llm-api-proxy raw-tls-mitm-launch` as repeatable
+`--shield-department-pattern <name>` flags (separate from the boolean
+`--shield-patterns` backstop toggle); the proxy resolves them in the registry
+before any side effect and refuses to start on an unknown name.
+
+- **One map.** The registry's detectors and JSON walk run over the parsed
+  request body after the known-value transform and the backstop, and mint each
+  detected value into the session's single `PlaceholderMap` (the walk takes
+  the map through a `TokenMinter`). The response rehydrator built over that
+  map therefore restores department and secret tokens alike, in a
+  trusted-local session only; a value already replaced by a token is not
+  tokenized again.
+- **Strict.** With any department pattern the session's mode is `strict`
+  whatever `[secret-shielding] mode` says (shielding is active even when the
+  mode is `off`): an unparseable or undecompressible body, one over 8 MiB or
+  one nested deeper than 128 levels is blocked.
+- **Events.** Each pattern's request-direction hits are one `SecretShielded`
+  event named by the static `pattern:<name>`.
+- A launch whose connectors declare patterns is refused when its LLM traffic
+  does not pass through this proxy, and in a `third_party_no_store` session the
+  Connector Tool Gateway refuses a tool call whose arguments carry a token
+  (`specs/Department-SaaS-Connectors.md` § Where the patterns run). Only the
+  local `ah <agent>` launch hands the patterns to the proxy today, so a task
+  the REST server launches and a launch on a remote executor
+  (`--sandbox-type devcontainer` or `vm`) refuse such connectors before any
+  side effect of the launch.
+
 ## Tokenization engine
 
 - **Session map.** A per-session bijective map between each secret value and a
@@ -375,10 +404,13 @@ Sources: [LLM Guard Deanonymize](https://protectai.github.io/llm-guard/output_sc
 - [`crates/ah-credentials`](../crates/ah-credentials): Local secret discovery, pattern detection, and credential isolation
 - [`crates/ah-vault`](../crates/ah-vault): Encrypted credential and token persistence store
 - [`crates/ah-active-proxy/src/shield`](../crates/ah-active-proxy/src/shield): Department pattern registry and trust-class-gated reversible tokenizer
+- [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs): the session's shielding components from the launch flags, department patterns included
 
 ## Key Integration Tests
 
 - [`crates/ah-credential-broker/src/escape.rs`](../crates/ah-credential-broker/src/escape.rs): `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii` — department data is tokenized before the outbound LLM request (checked with the broker's multi-encoding leak oracle) and cleartext rehydration is refused for `third_party_no_store`
+- [`crates/llm-api-proxy/tests/department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs): `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them` and `department_and_secret_tokens_share_one_rehydrator` — the real proxy process tokenizes connector data before the provider sees it, and one rehydrator restores department and secret tokens in a trusted-local session only
+- [`crates/llm-api-proxy/tests/department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs): `department_patterns_fail_closed_on_an_unscannable_body` and `department_patterns_block_a_body_over_8_mib` — with department patterns active, a body the walk cannot scan, or one byte over the 8 MiB bound, is blocked, and a body exactly at the bound is forwarded tokenized
 - [`crates/llm-api-proxy/tests/capability_registry_fixtures.rs`](../crates/llm-api-proxy/tests/capability_registry_fixtures.rs): Outbound secret masking, tokenization, and reverse mapping fidelity
 - [`crates/llm-api-proxy/tests/agent_request_fixtures.rs`](../crates/llm-api-proxy/tests/agent_request_fixtures.rs): Agent request streaming fixture tests with secret tokenization
 - [`crates/ah-credentials/tests/storage_integration.rs`](../crates/ah-credentials/tests/storage_integration.rs): Integration tests for credential isolation and persistence

@@ -1081,13 +1081,12 @@ version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
  "async-trait",
- "futures",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tokio-tungstenite 0.24.0",
  "tracing",
  "url",
  "zeroize",
@@ -1382,10 +1381,12 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-active-proxy",
  "ah-agent-activity",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
+ "ah-approval-surface",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -1571,6 +1572,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rookie",
  "rowan 0.15.18",
+ "roxmltree",
  "rusqlite",
  "rustls 0.23.40",
  "rustls-native-certs 0.8.4",
@@ -2532,6 +2534,7 @@ dependencies = [
 name = "ah-foreign-sqlite"
 version = "0.6.17"
 dependencies = [
+ "ah-foreign-sqlite",
  "libc",
  "libsqlite3-sys",
  "rusqlite",
@@ -2642,9 +2645,11 @@ name = "ah-git-materializer"
 version = "0.6.17"
 dependencies = [
  "ah-config-types",
+ "ah-execution-profiles",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
+ "ah-rest-api-contract",
  "ah-test-paths",
  "ci-skip-tracker",
  "nix 0.30.1",
@@ -2789,6 +2794,14 @@ name = "ah-hosted-catalog"
 version = "0.6.17"
 dependencies = [
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-identifiers"
+version = "0.6.17"
+dependencies = [
+ "ah-identifiers",
+ "ahash",
 ]
 
 [[package]]
@@ -3634,6 +3647,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-hang-diag",
+ "ah-identifiers",
  "ah-ipc",
  "ah-otel",
  "ah-passthrough-protocol",
@@ -4848,11 +4862,15 @@ version = "0.6.17"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
+ "futures",
+ "libc",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "windows 0.52.0",
+ "zbus 3.15.2",
 ]
 
 [[package]]
@@ -12875,6 +12893,7 @@ name = "llm-api-proxy"
 version = "0.6.17"
 dependencies = [
  "ah-account-limits",
+ "ah-active-proxy",
  "ah-agents",
  "ah-breakage-report",
  "ah-cmdtrace-allowlist",

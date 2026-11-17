@@ -623,16 +623,34 @@ pub(crate) fn launch_own_conversation(
 /// refused for any other agent, for a launch handed to a server (its task
 /// carries no feed spec) and for one run in a devcontainer or VM (it never
 /// reaches the capture wrapper).
+///
+/// Roles `baseline` and `fork` are Claude Code's own launches (`--agent
+/// claude`). Role `host` is the long-lived ACP host's claude-code-acp process
+/// (`specs/Manager-Agent.md` § "The long-lived ACP agent host"): `--agent
+/// acp` whose `--acp-agent-cmd` is a Claude adapter
+/// ([`egress_agent_software`]), and nothing else.
 pub(crate) fn manager_feed_launch_check(
     agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
     spec: Option<&ah_domain_types::manager_feed::ManagerFeedSpec>,
     handed_to_server: bool,
     in_container: bool,
 ) -> anyhow::Result<()> {
-    if spec.is_none() {
+    let Some(spec) = spec else {
         return Ok(());
-    }
-    if agent != AgentSoftware::Claude {
+    };
+    if spec.role == ah_domain_types::manager_feed::ManagerFeedRole::Host {
+        if agent != AgentSoftware::Acp
+            || egress_agent_software(agent, acp_agent_cmd) != AgentSoftware::Claude
+        {
+            anyhow::bail!(
+                "--manager-feed role host is for claude-code-acp launches only (--agent acp with \
+                 a Claude Code ACP adapter as --acp-agent-cmd): the host's sessions are \
+                 claude-code-acp's, and this launch is {}",
+                agent.display_name()
+            );
+        }
+    } else if agent != AgentSoftware::Claude {
         anyhow::bail!(
             "--manager-feed is for Claude Code launches only: the Manager's feed stage answers \
              Anthropic Messages turns, and this launch is {}",
@@ -649,6 +667,45 @@ pub(crate) fn manager_feed_launch_check(
         anyhow::bail!(
             "--manager-feed is not carried into a devcontainer or VM sandbox: the baseline would \
              run without the feed stage"
+        );
+    }
+    Ok(())
+}
+
+/// The Manager's prefix-normalization stage (FM-AREQ37) rewrites agy's
+/// requests in the capture proxy of a launch on this host: its rules are agy's,
+/// so a launch that names one is refused for any other agent, for a launch
+/// handed to a server (its task carries no spec) and for one run in a
+/// devcontainer or VM (it never reaches the capture wrapper). agy is a native
+/// `--agent agy` launch, or `--agent acp` whose `--acp-agent-cmd` runs `agy`
+/// (the long-lived ACP host's), by [`egress_agent_software`].
+pub(crate) fn prefix_normalization_launch_check(
+    agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
+    spec: Option<&ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
+    handed_to_server: bool,
+    in_container: bool,
+) -> anyhow::Result<()> {
+    if spec.is_none() {
+        return Ok(());
+    }
+    if egress_agent_software(agent, acp_agent_cmd) != AgentSoftware::AntiGravity {
+        anyhow::bail!(
+            "--prefix-normalization is for agy launches only: its rules rewrite agy's requests, \
+             and this launch is {}",
+            agent.display_name()
+        );
+    }
+    if handed_to_server {
+        anyhow::bail!(
+            "--prefix-normalization is not carried to a server (--server, --api-base-url): the \
+             task it creates would run without the stage"
+        );
+    }
+    if in_container {
+        anyhow::bail!(
+            "--prefix-normalization is not carried into a devcontainer or VM sandbox: the agent \
+             would run without the stage"
         );
     }
     Ok(())
@@ -2772,7 +2829,9 @@ fn carry_limit_ingest_into_sandbox(
 /// such as an empty-start `--agent claude`, which runs `claude-code-acp`), the
 /// concrete agent is named by the adapter command; mapping it back keeps the
 /// default endpoint correct. An unrecognised adapter keeps `agent_software`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The Manager's stage checks ([`manager_feed_launch_check`],
+/// [`prefix_normalization_launch_check`]) name the agent behind an ACP
+/// launch the same way.
 fn egress_agent_software(
     agent_software: AgentSoftware,
     acp_agent_cmd: Option<&str>,
@@ -2792,6 +2851,8 @@ fn egress_agent_software(
         b if b.starts_with("goose") => AgentSoftware::Goose,
         b if b.starts_with("grok") => AgentSoftware::Grok,
         b if b.starts_with("qwen") => AgentSoftware::Qwen,
+        // `agy acp`, the Antigravity CLI's ACP mode.
+        b if b.starts_with("agy") => AgentSoftware::AntiGravity,
         _ => agent_software,
     }
 }
@@ -3763,6 +3824,21 @@ pub struct AgentStartArgs {
         value_parser = ah_domain_types::manager_feed::ManagerFeedSpec::from_json
     )]
     pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+
+    /// The Manager's prefix-normalization stage for this launch
+    /// (`specs/Manager-Agent.md` FM-AREQ37, `specs/Active-Proxy.md`
+    /// § "Prefix normalization"): the JSON of a `PrefixNormalizationSpec`,
+    /// e.g. `{"rules":["agy_conversation_id","agy_fork_notice"]}`. Only agy
+    /// takes it, and only behind a capture proxy that runs the stage: like
+    /// `--manager-feed`, a launch that cannot give it one fails.
+    #[arg(
+        long = "prefix-normalization",
+        value_name = "JSON",
+        hide = true,
+        value_parser = ah_domain_types::prefix_normalization::PrefixNormalizationSpec::from_json
+    )]
+    pub prefix_normalization:
+        Option<ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
 
     /// The launch's durable account affinity (`RAR4`), filled by `run` from the
     /// daemon session registry before credentials are resolved (not a CLI
@@ -4962,6 +5038,46 @@ impl AgentStartArgs {
             .filter(|backend| !backend.is_empty())
     }
 
+    /// The flag of a Manager proxy stage this launch names (`--manager-feed`,
+    /// FM-AREQ36; `--prefix-normalization`, FM-AREQ37), which it must not run
+    /// without: the refusals of a launch that cannot carry the stage name it.
+    /// `None` when the launch names neither.
+    fn required_proxy_stage_flag(&self) -> Option<&'static str> {
+        if self.manager_feed.is_some() {
+            Some("--manager-feed")
+        } else if self.prefix_normalization.is_some() {
+            Some("--prefix-normalization")
+        } else {
+            None
+        }
+    }
+
+    /// Whether this launch's LLM traffic passes through the session's
+    /// shielding proxy, the transparent-capture wrapper (Department SaaS
+    /// Connectors M7f): not behind the remote LLM proxy's device relay, which
+    /// does not shield, and not when capture is off for the launch.
+    fn llm_traffic_route(
+        &self,
+        agent_software: AgentSoftware,
+    ) -> crate::agent::extras_launch::LlmTrafficRoute {
+        use crate::agent::extras_launch::LlmTrafficRoute;
+        if self.remote_llm_proxy.is_some() {
+            return LlmTrafficRoute::Unshielded {
+                why: "the agent's LLM traffic goes through the remote LLM proxy's device relay, \
+                      which applies no shield patterns"
+                    .to_string(),
+            };
+        }
+        if !self.request_capture_should_wrap_agent(agent_software) {
+            return LlmTrafficRoute::Unshielded {
+                why: "transparent request capture is off for this launch, so the agent is not \
+                      wrapped in the session's llm-api-proxy"
+                    .to_string(),
+            };
+        }
+        LlmTrafficRoute::ShieldingProxy
+    }
+
     /// Whether this launch wraps the agent with transparent request capture.
     ///
     /// Capture is on by default; the decision, its opt-outs and the launches
@@ -5458,7 +5574,28 @@ impl AgentStartArgs {
         // relay instead, whatever `--no-monitoring` says. The relay is a
         // wrapper with an `--out-dir` like the capture wrapper, which the
         // sandbox arms make visible to it.
+        // Department SaaS Connectors M7f: patterns this launch's connectors
+        // declared (exported by `apply_launch_extras`) must reach a shielding
+        // proxy. Every route below that does not build the capture wrapper
+        // with them refuses the launch instead of running it unshielded.
+        let department_shield_patterns =
+            crate::agent::extras_launch::exported_department_shield_patterns();
+        let refuse_unshielded = |why: &str| -> anyhow::Error {
+            anyhow::anyhow!(
+                "refusing to launch: this launch's connectors declare shield_patterns {:?}, \
+                 which run in the session's LLM proxy, but {why}; the connectors' data would \
+                 reach the provider untokenized",
+                department_shield_patterns
+            )
+        };
         if let Some(remote) = &self.remote_llm_proxy {
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "the agent runs behind the remote LLM proxy's device relay, which applies \
+                     no shield patterns",
+                ));
+            }
             // Boxed: this future is inlined into every caller of this function
             // and from there into `ah`'s entry future, whose debug-build frame
             // sits within a few kilobytes of the entrypoint stack
@@ -5493,14 +5630,15 @@ impl AgentStartArgs {
             return Err(refusal);
         }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
-        // FM-AREQ36: a baseline without its feed stage would make model turns,
-        // so a launch that names one and is not captured fails, whatever
-        // `--no-monitoring` says.
-        if self.manager_feed.is_some() && !capture_requested {
+        // FM-AREQ36, FM-AREQ37: a baseline without its feed stage would make
+        // model turns, and a fork without its prefix normalization pays its
+        // prefix on every event, so a launch that names either stage and is
+        // not captured fails, whatever `--no-monitoring` says.
+        if let (Some(flag), false) = (self.required_proxy_stage_flag(), capture_requested) {
             Self::release_host_home_projections_of_this_process().await;
             anyhow::bail!(
-                "--manager-feed needs the capture proxy that runs the Manager's feed stage, \
-                 and this launch does not request request capture"
+                "{flag} needs the capture proxy that runs the Manager's stage, and this launch \
+                 does not request request capture"
             );
         }
         // Decision Q108: the local proxy's device CA is read now, before
@@ -5576,6 +5714,13 @@ impl AgentStartArgs {
         // command of the agent's (`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`).
         ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
         if !capture_requested {
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "transparent request capture is off for this launch, so no llm-api-proxy \
+                     wraps the agent",
+                ));
+            }
             return Ok((prepared, false, None));
         }
         if codex_placeholder_capture {
@@ -5646,11 +5791,19 @@ impl AgentStartArgs {
             shield_secrets_file,
         }) = wrapped
         else {
-            if self.manager_feed.is_some() {
+            // M7f: not with connector data to shield, though.
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "no transparent capture wrapper (the session's llm-api-proxy) could be built \
+                     on this host for this agent",
+                ));
+            }
+            if let Some(flag) = self.required_proxy_stage_flag() {
                 Self::release_host_home_projections_of_this_process().await;
                 anyhow::bail!(
-                    "no transparent capture wrapper was available for this launch, and \
-                     --manager-feed will not run a baseline without its feed stage"
+                    "no transparent capture wrapper was available for this launch, and {flag} \
+                     will not run the agent without its stage"
                 );
             }
             // Fail open: a trusted session still launches, without capture.
@@ -5665,6 +5818,23 @@ impl AgentStartArgs {
             );
             return Ok((prepared, false, None));
         };
+        // M7f: the wrapper's command line must carry every pattern; a wrapper
+        // built without them would run the session unshielded.
+        // Only the wrapper's own options count, not the agent's arguments
+        // after `--`.
+        let wrapper_options: Vec<&String> =
+            proxy_args.iter().take_while(|arg| arg.as_str() != "--").collect();
+        let carried: Vec<&str> = wrapper_options
+            .windows(2)
+            .filter(|pair| pair[0] == "--shield-department-pattern")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        if department_shield_patterns.iter().any(|name| !carried.contains(&name.as_str())) {
+            Self::release_host_home_projections_of_this_process().await;
+            return Err(refuse_unshielded(
+                "the capture wrapper's command line does not carry them",
+            ));
+        }
         // RLP-AREQ2 and decision Q108: the device CA read above, its key
         // handed to the wrapper on a pipe in the wrapper's output directory.
         let proxy_args = match &device_ca {
@@ -5687,6 +5857,20 @@ impl AgentStartArgs {
                     return Err(refusal);
                 }
             },
+            None => proxy_args,
+        };
+        // FM-AREQ37: and the prefix-normalization stage, failing the launch
+        // the same way.
+        let proxy_args = match &self.prefix_normalization {
+            Some(spec) => {
+                match crate::agent_launchers::with_prefix_normalization_args(proxy_args, spec) {
+                    Ok(args) => args,
+                    Err(refusal) => {
+                        Self::release_host_home_projections_of_this_process().await;
+                        return Err(refusal);
+                    }
+                }
+            }
             None => proxy_args,
         };
         // Agent Notification Channel M9: the wrapper's MITM is the proxy this
@@ -5803,13 +5987,14 @@ impl AgentStartArgs {
         // (FM-AREQ36): the capture check that refuses one without its feed
         // stage is in `prepare_agent_command_with_optional_request_capture`,
         // and a baseline exec'd past it would send its feed turns to the
-        // model.
+        // model. Nor, for the same reason, a prefix-normalization launch
+        // (FM-AREQ37).
         if !self.request_capture_should_wrap_agent(agent_software)
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
             && git_worktree.is_none()
-            && self.manager_feed.is_none()
+            && self.required_proxy_stage_flag().is_none()
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -8622,7 +8807,15 @@ impl AgentStartArgs {
         // bridged agent, when known, must be served by the label's account.
         manager_feed_launch_check(
             self.agent,
+            self.acp_agent_cmd.as_deref(),
             self.manager_feed.as_ref(),
+            self.direct_remote_base_url().is_some(),
+            self.skips_host_workspace_prep_for_remote_sandbox(),
+        )?;
+        prefix_normalization_launch_check(
+            self.agent,
+            self.acp_agent_cmd.as_deref(),
+            self.prefix_normalization.as_ref(),
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
@@ -8703,6 +8896,11 @@ impl AgentStartArgs {
         // reported before any session side effect. See
         // `enforce_extension_enablement_gate`.
         self.enforce_extension_enablement_gate()?;
+        // Department SaaS Connectors M7f (decision E): a remote executor
+        // cannot apply connector shield patterns, so such a launch is refused
+        // here, before the executor is booted or anything is delivered. See
+        // `refuse_remote_executor_shield_patterns`.
+        self.refuse_remote_executor_shield_patterns()?;
 
         // Validate before acquiring an external execution boundary, but enter
         // the delegated scope before credentials, workspace preparation, or
@@ -11434,12 +11632,13 @@ impl AgentStartArgs {
 
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             {
-                // FM-AREQ36: this `exec` reaches no capture wrapper, so a
-                // Manager-feed baseline would send its feed turns to the model.
-                if self.manager_feed.is_some() {
+                // FM-AREQ36, FM-AREQ37: this `exec` reaches no capture
+                // wrapper, so a Manager-feed baseline would send its feed
+                // turns to the model, and a normalized fork its own prefix.
+                if let Some(flag) = self.required_proxy_stage_flag() {
                     anyhow::bail!(
-                        "--manager-feed needs the capture proxy that runs the Manager's feed \
-                         stage, which this platform's launch does not have"
+                        "{flag} needs the capture proxy that runs the Manager's stage, which \
+                         this platform's launch does not have"
                     );
                 }
                 tracing::warn!(
@@ -12826,6 +13025,50 @@ impl AgentStartArgs {
         }
     }
 
+    /// Refuse a REMOTE-executor launch (`--sandbox-type devcontainer|vm`, local
+    /// or cloud orchestrators) whose effective connectors declare
+    /// `shield_patterns` (Department SaaS Connectors M7f, operator decision E).
+    ///
+    /// The patterns run only in the session's `llm-api-proxy`, which the local
+    /// launch hands them to on the capture wrapper's command line
+    /// (`--shield-department-pattern`). A remote executor receives the Extension
+    /// set as a pre-materialized bundle ([`Self::remote_extras_bundle_env`],
+    /// installed by `install_remote_extras_bundle` in the guest), and nothing on
+    /// that route carries the patterns to an LLM proxy in the executor, so the
+    /// connectors' data would reach the provider untokenized. Runs before
+    /// argument validation and every side effect of the launch; a resolution
+    /// failure is left to the place in the launch that reports it.
+    fn refuse_remote_executor_shield_patterns(&self) -> anyhow::Result<()> {
+        if !self.is_remote_executor_launch() {
+            return Ok(());
+        }
+        let Ok(Some((_, _, resolved, _))) = self.resolve_effective_extras() else {
+            return Ok(());
+        };
+        self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)
+    }
+
+    /// The refusal of [`Self::refuse_remote_executor_shield_patterns`] over an
+    /// already resolved set; the remote delivery
+    /// ([`Self::remote_extras_bundle_env`]) runs it again over the set it
+    /// bundles, so no bundle carrying a pattern-declaring connector is built.
+    fn refuse_shield_patterns_delivered_to_a_remote_executor(
+        &self,
+        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+    ) -> anyhow::Result<()> {
+        crate::agent::extras_launch::department_shield_for_launch(
+            resolved,
+            &crate::agent::extras_launch::LlmTrafficRoute::Unshielded {
+                why: format!(
+                    "the agent runs in a remote executor (--sandbox-type {}), and the Extension \
+                     delivery to it carries no shield patterns to an LLM proxy there",
+                    self.sandbox_type
+                ),
+            },
+        )?;
+        Ok(())
+    }
+
     /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
     /// Extra set, or `None` when there is nothing to deliver. Reuses the SAME
     /// resolve → translate → confine → materialize as the local seam
@@ -12850,6 +13093,9 @@ impl AgentStartArgs {
         else {
             return Ok(None);
         };
+        // M7f: never deliver a pattern-declaring connector to an executor that
+        // cannot shield its data (refused earlier in `run` too).
+        self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)?;
         let caps = agent_software.extra_translation_capability();
 
         // EX12/EX13: the per-Extra option override map threaded into the remote
@@ -12908,6 +13154,9 @@ impl AgentStartArgs {
         };
 
         let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
+        // M7f: no department patterns unless this launch's connectors declare
+        // them below; a previous launch in this process leaves none behind.
+        extras_launch::export_department_shield_patterns(&[]);
 
         // Remote executors (devcontainer / VM / cloud) deliver + materialize the
         // effective Extra set INSIDE the executor where the agent runs (see
@@ -12947,6 +13196,16 @@ impl AgentStartArgs {
             tracing::info!(target: "ah::agent::extras", "{note}");
         }
 
+        // Department SaaS Connectors M7f (decision E): the connectors'
+        // `shield_patterns` run in the session's LLM proxy. Resolved here,
+        // before anything is materialized or injected: an unknown pattern name
+        // refuses the launch, and so does a launch whose LLM traffic does not
+        // pass through the shielding proxy while a connector declares one.
+        let department_shield_patterns = extras_launch::department_shield_for_launch(
+            &resolved,
+            &self.llm_traffic_route(agent_software),
+        )?;
+
         let caps = agent_software.extra_translation_capability();
         let version = caps.verified_version;
         let root = config.working_dir.clone();
@@ -12978,6 +13237,25 @@ impl AgentStartArgs {
 
         for diagnostic in &materialized.unsupported {
             tracing::warn!(target: "ah::agent::extras", "{diagnostic}");
+        }
+        // The capture wrapper's command line carries them to the proxy
+        // (`secret_shielding_launch_args`), and the wrapper step refuses the
+        // launch if it cannot build a wrapper that does
+        // (`prepare_agent_command_with_optional_request_capture`).
+        debug_assert_eq!(
+            materialized.department_shield_patterns,
+            department_shield_patterns
+        );
+        extras_launch::export_department_shield_patterns(&department_shield_patterns);
+        if !department_shield_patterns.is_empty() {
+            tracing::info!(
+                target: "ah::agent::extras",
+                patterns = ?department_shield_patterns
+                    .iter()
+                    .map(|pattern| pattern.name())
+                    .collect::<Vec<_>>(),
+                "Connector shield patterns passed to the session's LLM proxy"
+            );
         }
 
         // Effective-set provenance for audit (names, versions, credential
@@ -14075,16 +14353,17 @@ impl AgentStartArgs {
                     launch
                         .with_session_context(llm_policy, hint)
                         .with_continued_native_session(continued)
-                        .with_manager_feed(self.manager_feed.clone()),
+                        .with_manager_feed(self.manager_feed.clone())
+                        .with_prefix_normalization(self.prefix_normalization.clone()),
                     self.session_id.as_deref(),
                     self.account.as_deref(),
                     true,
                 )
                 .await?;
-                if opened.is_none() && self.manager_feed.is_some() {
+                if let (Some(flag), true) = (self.required_proxy_stage_flag(), opened.is_none()) {
                     anyhow::bail!(
-                        "--manager-feed needs a remote LLM proxy capture session to carry the \
-                         Manager's feed stage, and this launch opened none"
+                        "{flag} needs a remote LLM proxy capture session to carry the Manager's \
+                         stage, and this launch opened none"
                     );
                 }
                 if opened.is_none() {

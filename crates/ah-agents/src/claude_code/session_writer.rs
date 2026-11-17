@@ -45,7 +45,7 @@
 //! - Claude Code session format: Based on reverse engineering of Claude Code CLI session files
 //! - UUID v4 specification: RFC 4122 (https://tools.ietf.org/html/rfc4122)
 
-use crate::session_writer_registry::WriterLoss;
+use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -648,7 +648,15 @@ impl ClaudeCodeSessionWriter {
         WriterLoss::TerminalCommand,
         WriterLoss::SubAgentBoundary,
         WriterLoss::LlmRequest,
+        WriterLoss::DanglingToolCall,
     ];
+
+    /// How this writer handles a dangling tool call (`ToolResult::no_result`):
+    /// it drops it, as Claude Code itself drops a `tool_use` without a
+    /// `tool_result` on resume (the registry's `DropDanglingCall`, observed
+    /// on Claude Code 2.1.77 with the real binary and a mocked LLM). It never
+    /// writes a result the tool did not produce.
+    pub const DANGLING_TOOL_CALLS: DanglingCallHandling = DanglingCallHandling::Dropped;
 
     /// Create a new Claude Code session writer.
     ///
@@ -832,6 +840,11 @@ impl ClaudeCodeSessionWriter {
                     entries.push(entry);
                 }
 
+                // A dangling call is dropped (`Self::DANGLING_TOOL_CALLS`).
+                ObservedEventKind::ToolExecution { result, .. } if result.is_no_result() => {
+                    continue;
+                }
+
                 ObservedEventKind::ToolExecution {
                     tool_name,
                     args,
@@ -964,6 +977,7 @@ impl ClaudeCodeSessionWriter {
                     }
                 }
                 ObservedEventKind::UserMessage { .. } => 1,
+                ObservedEventKind::ToolExecution { result, .. } if result.is_no_result() => 0,
                 ObservedEventKind::ToolExecution { .. } => 2,
                 ObservedEventKind::FileModification { .. }
                 | ObservedEventKind::TerminalCommand { .. }

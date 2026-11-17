@@ -376,3 +376,61 @@ fn test_milestone_per_entry_spec_approval_wiki_cli() {
         }
     }
 }
+
+/// FM1: `ah lint` reports a malformed Spec Changes record through the
+/// schema's `spec-changes.record` rule as a warning (exit 0), and the
+/// completion gates report the same defect exactly once: `ah milestone check`
+/// and `ah milestone complete` leave the record to their per-entry gate
+/// instead of repeating the lint warning.
+#[test]
+fn test_spec_changes_record_is_a_lint_warning_reported_once_by_the_gate() {
+    let mut h = Harness::new();
+    let file = h.plan.to_str().unwrap().to_string();
+    let message =
+        "milestone M1 Spec Changes entry 1 (specs/Fixture.md): malformed spec approval \"unknown\"";
+    let report = |output: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    // Control arm: the approved plan lints with no Spec Changes diagnostic.
+    h.write(APPROVED);
+    let output = h.run(&["lint", &file]);
+    assert!(output.status.success(), "{}", report(&output));
+    assert!(
+        !report(&output).contains("spec-changes.record"),
+        "{}",
+        report(&output)
+    );
+
+    let malformed = APPROVED.replacen(APPROVAL, "approval: unknown", 1);
+    h.write(&malformed);
+    let output = h.run(&["lint", &file]);
+    let text = report(&output);
+    assert!(
+        output.status.success(),
+        "a warning must not fail ah lint: {text}"
+    );
+    assert!(
+        text.contains(message) && text.contains("[spec-changes.record]"),
+        "{text}"
+    );
+    assert!(text.contains("[WARN]"), "{text}");
+
+    // Each gate run names the defect once, from gate 4.
+    let completed = malformed.replacen(":status: in_progress", ":status: completed", 1);
+    h.write(&completed);
+    let output = h.run(&["milestone", "check", &file]);
+    let text = report(&output);
+    assert!(!output.status.success(), "{text}");
+    assert_eq!(text.matches(message).count(), 1, "{text}");
+    assert!(!text.contains("[spec-changes.record]"), "{text}");
+    h.write(&malformed);
+    let output = h.run(&["milestone", "complete", "M1", &file]);
+    let text = report(&output);
+    assert!(!output.status.success(), "{text}");
+    assert_eq!(text.matches(message).count(), 1, "{text}");
+    assert_eq!(std::fs::read(&h.plan).unwrap(), malformed.as_bytes());
+}

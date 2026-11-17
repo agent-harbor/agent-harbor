@@ -1,0 +1,54 @@
+#+TITLE: just lint-specs fails on the mainline: markdownlint in the ah-lib content guide, and an unknown word
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 45a1b0231a0 (agents), Linux, =./scripts/nix-env.sh -c just lint-specs=
+  :area: scripts/lint-specs.sh, ah-lib/guides/Content-Authoring-Guide.md, specs/Agent-Browsers/Agent-Browser-Profiles.md, the cspell dictionary
+  :END:
+
+* Observed
+
+  =just lint-specs= exits 1 on a clean checkout of =agents=, for reasons that
+  are not in any change under review:
+
+  1. *Markdownlint* (the =lint-specs= pre-commit hook, which runs first): 112
+     =MD049/emphasis-style= errors ("Expected: asterisk; Actual: underscore"),
+     all in =ah-lib/guides/Content-Authoring-Guide.md= (lines 86-89, 160,
+     181-182, 220, 224, ...). The file last changed in =97c9cdb3515=
+     (2026-11-16, "docs(ah-lib): specify audience frame, voice register, and
+     temporal stance per surface"). Because =scripts/lint-specs.sh= runs with
+     =set -e=, this stops the script before the spelling, Vale and Mermaid steps.
+  2. *Spelling* (=just md-spell=, run on its own): "Unknown word (WHATWG)" at
+     =specs/Agent-Browsers/Agent-Browser-Profiles.md:254:4=, added in
+     =6b2a00653ab= (2026-11-13). CSpell: 480 files, 1 issue.
+
+  On 2026-11-12, during Login-First Onboarding M5, the spelling step instead
+  failed on "ACCP". That word has since been added to the dictionary, so it no
+  longer fails.
+
+  Link checking (=just md-links=) also reports errors: 31,342, of which 29,284
+  are the =specs/Public/Public/...= recursion recorded in
+  =issues/2026-10-14-spec-link-check-recurses-through-the-public-symlink.org=,
+  and the rest external sites. =lint-specs.sh= treats link checking as
+  non-fatal (=just md-links || echo ...=), so it is not part of this failure.
+
+* Expected
+
+  =just lint-specs= is the repository's spec lint gate and is expected to pass
+  on the mainline, so that a failure points at the change being checked. The
+  other open lint-specs records (=2026-10-12-glossary-emphasis-blocks-spec-lint.org=,
+  =2026-10-12-spec-lint-fails-on-existing-glossary-emphasis.org=,
+  =2026-11-13-lint-specs-fails-in-the-mermaid-check-on-specs-the-change-did-not-touch.org=)
+  rest on the same expectation; none of them covers these two files.
+  *Proposed:* convert the guide's emphasis to asterisks (or exclude =ah-lib/=
+  from the spec lint if it is not a spec), and add =WHATWG= to the cspell
+  dictionary.
+
+* Reproduce
+
+  #+begin_src sh
+  ./scripts/nix-env.sh -c just lint-specs   # fails in "Lint Markdown specs"
+  ./scripts/nix-env.sh -c just md-spell     # WHATWG
+  #+end_src

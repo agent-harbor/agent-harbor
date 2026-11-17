@@ -1,4 +1,4 @@
-<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL -->
+<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL microdata preorder backorder -->
 
 ## `ah browser` — Profile-Bound Browser Scripting CLI
 
@@ -168,11 +168,14 @@ ah browser instance kill     <ID|NAME>... | --all
 ah browser handoffs list     [--site HOST] [--since TIME] [--limit N] [--json]
 ah browser handoffs export   [--format json|csv] [--site HOST] [--since TIME]
                              [--limit N] [--output FILE]
+
+ah browser real-sites        [--site ID]... [--output-dir DIR] [--json]
 ```
 
 `handoffs` reads the measurements of past handoffs back (see
 [Handing the page to a person](#handing-the-page-to-a-person)); it drives no
-instance.
+instance. `real-sites` runs the live real-site suite over the operator's
+site list ([The real-site suite](#the-real-site-suite)).
 
 Either `--profile` or `--instance` must resolve to a profile binding; `--service` is treated as a `--profile` shortcut for resolution. The CLI errors out before spawning Electron when neither is available.
 
@@ -432,6 +435,23 @@ declare const ah: {
    * handoff (`completed`), with an optional short note.
    */
   reportHandoffOutcome(completed: boolean, detail?: string): void;
+
+  /**
+   * Have the page's captcha solved: by the configured solver provider when
+   * the session may use one (see Solving a captcha), else by the person, to
+   * whom the page is handed as `requestHumanAttention` with kind `captcha`
+   * hands it. Resolves `{ via: 'solver', solution }` (the script puts the
+   * solution where the page expects it) or, once the person is done,
+   * `{ via: 'person', reason }`; rejects as `requestHumanAttention` does.
+   */
+  solveCaptcha(opts: {
+    type?: 'token' | 'image'; // default 'token'
+    site_key?: string; // the widget's site key (token captchas; required, 8 to 512 characters, must be on the page)
+    action?: string; // the widget's action, if it names one
+    image_selector?: string; // the <img> or <canvas> of an image captcha (required for 'image'); the host reads it
+    title?: string; // the handoff's title, if it goes to the person
+    expires_in_secs?: number; // the handoff's expiry, if it goes to the person
+  }): Promise<{ via: 'solver'; solution: string } | { via: 'person'; reason: string }>;
 };
 ```
 
@@ -619,7 +639,16 @@ browser-profile:<name>`), which puts it in the session's capability token.
   session's lifetime, also across its own restart (in
   `browser-session-networks.json` beside its database; a ledger it cannot
   read stops the daemon rather than widen those sessions)
-  (`crates/ah-rest-server/src/browser_network.rs`). The helper's Electron host routes every request of the
+  (`crates/ah-rest-server/src/browser_network.rs`). A browser instance or
+  run keeps the network it started with, so whenever a session's browser
+  network becomes none (a narrowing report, or a record that no longer
+  allows the network, as a resumed session's may), the instances the session
+  kept from an earlier turn are stopped, before the narrowing report is
+  answered (a report whose instances cannot be stopped fails, and the agent
+  does not start), its running runs are stopped by the same watch that stops
+  them at the session's end, and the reaper stops any it finds later
+  (`ah_rest_server::browser_hosts::stop_kept_instances`). No instance of a
+  session has more network than the session has now. The helper's Electron host routes every request of the
   profile (HTTP, HTTPS, WebSockets, `browser.fetch`, page script, service
   workers) through a filtering proxy of its own on loopback
   (`session.setProxy` with `<-loopback>`, so loopback is not bypassed;
@@ -790,6 +819,8 @@ for such an agent and for the script:
 | `browser.setInputFiles` in a run of the daemon's host                  | Refused (`FILE_INPUT_REFUSED`), per-run page and durable instance alike: the host reads outside the session's sandbox                                                                |
 | `ah browser instance info\|attach\|shell` inside a session             | Refused before reading anything: they read the host's instance registry and would hand out a host shell                                                                              |
 | Flooding the person's inbox with handoffs                              | At most four open and twelve an hour per session; past that `HANDOFF_RATE_LIMITED`, nothing raised, audited                                                                          |
+| Claiming the captcha capability, or spending past the solver's cap     | The daemon's browser host reads the session's own grant from the daemon's database, by the session id the daemon gave it; the cap is checked and reserved under a lock               |
+| Having another site's captcha solved under a site's grant              | The page URL is the host's; the site key must be on the page and the image is read from it by the host; no solution is handed back once the page left its site                       |
 | Its browser reaching a network its launch's sandbox does not           | The launch reports a narrowed network before the agent starts; the route never widens                                                                                                |
 | The notification library from any `ah` process (`record_response`)     | Refused (`PersonAnswerRequired`); the request stays open                                                                                                                             |
 | A row written into the store around the library, without the view URL  | Not the person's answer: the handoff ends `failed`                                                                                                                                   |
@@ -833,6 +864,367 @@ are refused (a session's instances are named by profile and listed with
 `instance list`). The daemon's proxy of the view admits the hosts listed
 above; a deployment reached under another name lists it in
 `AH_DAEMON_ALLOWED_HOSTS`.
+
+### Solving a captcha
+
+How the captcha half of BRW-AREQ3 is met. A script calls
+`ah.solveCaptcha(opts)` where it would call `ah.requestHumanAttention` with
+kind `captcha`. The Electron host sends the `ah browser` that runs the
+browser a `solveCaptcha` host request (the stdio link the handoff uses; the
+host is told it may, `hostRequests`, and an `ah` that does not list it gets
+none: the page goes to the person). That `ah browser` runs outside every
+sandbox; for an agent session it is the daemon's browser host (`ah browser
+internal-run`), which the daemon starts with the session's id, so a session
+cannot claim anyone's grant, its own included, by what it sends. It decides,
+in this order, and the first check that fails sends the page to the person
+(the answer's `reason`), audited (`ah_audit` event `captcha_solve_refused`):
+
+1. **The site's mode** (`site_mode`). Only a site in mode `agent` is given to
+   a solver. An `operator-only` site's page is never loaded in the first
+   place; a `read-only` site is not solved either, because a solve is an
+   outward step taken to act on the site.
+2. **An agent session** (`no_session`). A person's `ah browser` at the
+   terminal has no session and so no grant: the person solves it.
+3. **A provider** (`no_provider`, `provider_unavailable`). `[captcha-solver]`
+   of the user's or organization's configuration
+   ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section));
+   none is configured by default. Its secret is a vault service credential
+   (`credential = "vault:<name>"`), read with the daemon's vault, never from
+   the repository or the configuration file.
+4. **The captcha capability** (`no_capability`, `cancel_window`). The
+   session's own `solve_captcha` grant in force (a workspace default the
+   session has not been given yet becomes one first, as for any granted step)
+   ([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)),
+   whose `sites` limit, if any, names the page's host, read from the daemon's
+   database (`ah_rest_server::handlers::session_capabilities::reserve_captcha_cover`).
+   The attempt is recorded as a use of the grant, with an entry in its audit
+   trail, and each outcome (solved and its cost, failed, the cap reached) is
+   added to that trail. A grant with a cancel window does not cover a solve:
+   a captcha expires in minutes and the page waits on it, so it cannot wait
+   out a window; a grant meant for captchas sets `cancelWindowSeconds: 0`
+   (the solve is then not announced in the inbox, and still audited). A
+   grant with amount caps does not cover a solve either: a captcha states no
+   amount before the provider answers; the provider's monthly cap bounds the
+   spend.
+5. **The monthly cap** (`cap_reached`). The provider's spend this calendar
+   month (UTC) plus `max-cost-per-solve-minor` must not pass
+   `monthly-cap-minor`. The check and the reservation of that amount are one
+   step under an exclusive lock on the spend ledger beside the daemon's
+   database (`browser-captcha-spend.json`, owner-only, per provider and
+   currency, per month), so concurrent runs cannot overshoot; a ledger that
+   cannot be read refuses rather than starts empty. A refusal is audited as
+   `captcha_spend_cap_reached`.
+
+**What goes to the provider is the page's.** The Electron host, not the
+script, gives the page URL (the top-level page's). A token captcha's
+`site_key` must be on the page: in the URL of the page or of one of its
+frames (the widget frames of the common services carry their key), or the
+whole value of an attribute of an element of the top-level document
+(a `data-site-key` attribute and the like); otherwise the page goes to the person
+(`site_key_not_on_page`) and the provider is not asked. An image captcha's
+image is read by the host from the `<img>` or `<canvas>` the script names
+(`image_selector`; a script cannot pass an image), and one it cannot read
+(missing, not loaded, cross-origin) goes to the person
+(`image_not_on_page`). The probes run in an isolated world, so no page
+script, the run's own `browser.evaluate` included, can replace the DOM
+methods they call; the DOM itself is shared, so they bind the request to
+what the page holds, not to who put it there. A token is bound to its site
+by the captcha service itself, which serves a key only on the domains its
+owner listed, for the page URL the provider is given. A solution comes back
+only while the top-level page is still on the site it was asked for; a page
+that left it meanwhile goes to the person (`page_changed`), and the cost
+stays counted. Each attempt's audit names the site key.
+
+Then the provider is called once (`captcha_solve_attempted`); the cost it
+reports replaces the reservation (`captcha_solved`, with the cost). A
+provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
+sends the page to the person; the cost it reports is counted, and when it
+reports none (a timeout, a broken connection) the whole reservation stays
+counted, as it does when the run ends mid-solve: the ledger errs on the side
+of spending less. The secret and the solution are never logged; the script
+receives the solution, nothing else does.
+
+**The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
+Harbor ships; a service with another API sits behind a small bridge that
+speaks this one). One request per solve, never redirected (the secret goes
+to the configured URL only):
+
+```http
+POST <url>
+Authorization: Bearer <secret>          (when `credential` is set)
+Content-Type: application/json
+
+{ "type": "token" | "image", "site": "<page host>", "page_url": "<origin and path>",
+  "site_key": "…", "action": "…", "image_base64": "…" }
+```
+
+A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
+(`cost_minor` in the configured currency); any other is a failure,
+`{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
+1 MiB, or without both fields, is a failure. The code is
+`crates/ah-cli/src/browser_captcha.rs` (the provider interface
+`CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
+
+### The real-site suite
+
+`ah browser real-sites` is the live suite of BRW-AREQ1: it runs a read-only
+flow against each site of a list the operator writes, and reports per site
+whether the flow passed, met a challenge or was blocked. The list is the
+operator's, never the repository's; the suite is opt-in and **never runs in
+CI**.
+
+```text
+ah browser real-sites [--site ID]... [--output-dir DIR] [--capture-dir DIR] [--json]
+ah browser real-sites schedule install --every <DUR> | remove | status
+ah browser real-sites sign-in --site ID [--timeout SECS]   # a console: the person signs in once
+just browser-real-sites [ARGS...]      # builds ah, then runs the command above
+```
+
+**Where the site list comes from.** A TOML file named
+`browser-real-sites.toml` in the user's configuration. The first of these
+that exists is used:
+
+1. `$AH_HOME/browser-real-sites.toml` when `AH_HOME` is set (and then only
+   that path);
+2. the directory of the user configuration file
+   ([Configuration.md](../Configuration.md), `AH_USER_CONFIG_LOCATION` and
+   `user-config-location` included): on macOS by default
+   `~/Library/Application Support/agent-harbor/`, on Linux
+   `~/.config/agent-harbor/`;
+3. `$XDG_CONFIG_HOME/agent-harbor/` (or `~/.config/agent-harbor/`).
+
+The configuration file itself may be read-only (a Nix-managed symlink); only
+its directory needs to hold the suite file. With no file the command fails
+and lists the paths it looked at; there is no default list and no repository
+fallback. A suite file, or a report directory, inside a git work tree is
+refused; a relative `--output-dir` is resolved against the current directory
+and through symbolic links first.
+
+**When it refuses to run.** With `CI` or `GITHUB_ACTIONS` set to anything
+non-empty, and inside an agent session (`AH_SESSION_TOKEN`): the suite loads
+live third-party sites and is the operator's, run by hand or from the
+operator's own schedule ([On a schedule](#on-a-schedule)). No CI recipe or
+workflow runs it.
+
+**The file.**
+
+```toml
+[defaults]                 # values a site may override
+query = "server memory"    # a neutral search term
+results = 3                # result pages to open (1-10)
+retries = 1                # retries of a blocked site (0-3; default 1)
+timeout_secs = 300         # per attempt (10-300: the host runs a script 5 min at most)
+
+[pacing]                   # person-like pauses, uniform in [min, max]
+min_delay_ms = 4000        # between page loads, and between sites
+max_delay_ms = 12000
+retry_delay_ms = 60000     # before a retry, plus up to 50% jitter
+settle_ms = 1500           # after a page's DOM is ready, before it is read
+
+[[sites]]
+id = "shop-a"                      # a-z, 0-9, '-'; names the profile and report
+class = "dealer-shop"              # dealer-shop | classifieds | server-auction | hosting-console
+start_url = "https://shop.example/"
+mode = "read-only"                 # read-only | agent: the site's profile mode
+# site = "shop.example"            # default: start_url's host without "www."
+# search_url = "https://shop.example/search?q={query}"   # else the start page's GET form
+# result_link_pattern = "/product/"                       # a JavaScript regex on path+query
+# result_link_selector = "main a[href]"
+# listing_selector = ".product-detail"                    # present only on a listing page
+# price_selector = ".product-detail .price"               # its text (or content) holds a digit
+# availability_selector = ".product-detail .stock"
+# listings_on_results = true        # the results page holds the listings (needs listing_selector)
+# sign_in_url = "https://shop.example/login"              # for `sign-in` only (a console)
+# query, results, retries, timeout_secs as in [defaults]
+```
+
+Unknown keys are refused, as is `mode = "operator-only"` (the suite would
+load a site agents may not use).
+
+**The flow.** One `ah browser run-script` per attempt, on a fresh durable
+instance of the site's own persistent profile `real-sites-<id>` (created on
+first use; its cookies persist between runs, its instance is stopped after
+each attempt). Its steps, with a paced pause before each after the first:
+
+1. load `start_url`;
+2. search: load `search_url` with the URL-encoded query, or, without it, the
+   URL the start page's first GET form with a text field would submit (its
+   action, hidden fields and the query), loaded with `goto`; a POST form is
+   never used, nor a GET form with a password field, a GET form whose action
+   is one of the pages step 3 leaves out (a sign-in or newsletter form), or
+   any form of a start page that is itself such a page (a redirect to a
+   sign-in page);
+3. collect the results page's same-site links (in the main content first),
+   leaving out sign-in, account, cart, checkout, messaging and similar
+   pages, and load the first `results` of them;
+4. on each result page, decide whether it is a **listing**, and if so
+   capture it and read whether its price and availability are readable
+   (below).
+
+Every step is a `browser.goto` (a GET). The flow never clicks, types,
+submits a form, signs in, accepts a banner or sends a message. As defence in
+depth the profile's `siteModes` are `{ "default": "read-only", "sites": [{
+"site": <site>, "mode": <mode> }] }`, so the Electron host refuses any unsafe
+request the pages themselves send ([Site modes](#site-modes)).
+
+**Listings.** A configured `listing_selector` is waited for (up to 10 s)
+on each page before it is judged, as a catalog may draw its listings by
+script, and a configured `price_selector` is given the same time to hold a
+digit; a selected element's text is its `content` attribute, else its
+text, else, for a web component, its open shadow root's text. With `listings_on_results`, the results page itself is the listing
+(a catalog or auction list with no page per listing): it is read and
+captured as listing `0`, and no result link is opened. Otherwise a result
+page is a listing when, in this order: the site's
+`listing_selector` matches on it; it carries schema.org `Product` (or
+`ProductGroup`, `IndividualProduct`, `Vehicle`), `Offer` or `AggregateOffer`
+markup, as JSON-LD or microdata; or it was reached through a link that
+matched the site's `result_link_pattern`. Its price is readable when
+`price_selector` finds an element whose text (or `content`) holds a digit,
+else when its schema.org offer has a `price`, `lowPrice`, `highPrice` or a
+`priceSpecification.price` (or microdata `itemprop=price`, or an Open Graph
+`product:price:amount`); its availability is readable when
+`availability_selector` finds an element with text, else when the offer has
+an `availability` (or microdata `itemprop=availability`). The availability
+is also normalized to a token: `in_stock`, `out_of_stock`, `limited`,
+`preorder`, `backorder` or `unknown` (schema.org's
+[ItemAvailability](https://schema.org/ItemAvailability) names first, then
+common shop words).
+
+**Consoles.** A `hosting-console` site's pages are behind a sign-in, and the
+suite never signs in: a page that redirects to a sign-in page (by its path:
+`login`, `signin`, `sso`, `auth`, …) when the URL loaded was not one ends
+the flow with `error` / `sign_in_required`, not retried. The operator signs
+the site's suite profile `real-sites-<id>` in once with
+`ah browser real-sites sign-in --site <id>`: it loads the site's
+`sign_in_url` (a GET) and hands the page to the person with
+`ah.requestHumanAttention` (kind `login_expired`; the inbox request and the
+remote view of [Handing the page to a person](#handing-the-page-to-a-person)).
+For that run only the site's own `siteModes` entry is `agent`, so the
+sign-in form the person submits may post; the script itself only waits.
+The widening fails closed:
+
+- the same write that widens the entry records the sign-in in the
+  profile's `metadata.json` (`realSitesSignInPending`: its process id and
+  start time, and the `siteModes` to put back);
+- as soon as the page waits on the person (the instance holds its
+  idle-pause marker), the configured mode is written back on disk and the
+  record dropped. The open page keeps the mode it was opened with, so the
+  person's form still posts, while any other `ah browser` command on the
+  profile reads the configured mode: the instance refuses its script (its
+  profile's site modes changed after it started) or it runs read-only;
+- when the run ends, whatever its outcome, the configured mode is written
+  again;
+- if the sign-in dies before that (killed, crashed, host lost), the next
+  `ah browser` command on the profile, the next suite run or the next
+  sign-in finds a record whose process is gone and restores the recorded
+  modes (all read-only when the record is unreadable) before anything
+  drives the profile.
+
+Only the few seconds between the widening and the handoff (the instance
+opening and loading the sign-in page) remain in which another `ah browser`
+command on the profile would read the widened mode. It succeeds when the page has left the sign-in page; the person
+has `--timeout` (60-300 s, the host's limit on a script) less 30 s. The session
+cookie must outlive the browser (a persistent cookie, as consoles' "stay
+signed in" sets), since each suite attempt starts a fresh instance of the
+profile. The suite then reads the signed-in console pages with GETs only,
+like any other site. The hermetic test
+`real_site_suite_console_class_after_person_login` (`crates/ah-cli/tests/browser_handoff.rs`)
+drives a fixture console this way;
+`real_site_sign_in_killed_mid_window_leaves_the_site_read_only` (same file)
+kills a sign-in right after the widening and shows that an agent script on
+the profile then cannot post. No real console is signed in by a test.
+
+**Captures.** Each listing is captured as `listing-<index>.png` (a viewport
+screenshot) and `listing-<index>.json` (its title, URL, price text,
+availability text and token) in the run's capture directory,
+`<capture dir>/<site id>/attempt-<n>/`. The capture directory is
+`--capture-dir`, by default `browser-real-sites/captures/<UTC time>/` beside
+the reports directory (under `$AH_HOME`, or the local data directory). It is
+refused inside a git work tree and inside the report directory, so a report
+directory can be shared whole while the captures stay private. Its
+directories are `0700` and its files `0600`. The report counts captures; it
+never names or quotes them.
+
+**Classification**, at the first step that is not an ordinary page:
+
+| Outcome     | When                                                                                                                                                                                                                                                                                   | `reason`                                                                                                                                                                                    |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `challenge` | a visible captcha widget (not an invisible, score-only one), or a bot-check interstitial; or a consent overlay where the flow finds no search form or no result links (never clicked)                                                                                                  | `captcha`, `interstitial`, `consent_wall`                                                                                                                                                   |
+| `block`     | HTTP `403` or `429`, an access-denied page, or a connection that is refused, reset or closed without a response (Chromium's error page)                                                                                                                                                | `http_403`, `http_429`, `access_denied_page`, `connection_refused`, `connection_failed`                                                                                                     |
+| `pass`      | every step loaded an ordinary page, and at least one opened page was a listing whose price and availability were both readable                                                                                                                                                         | none                                                                                                                                                                                        |
+| `error`     | the flow could not be judged: another `4xx`/`5xx`, no search form, no result links, a timeout, a refused request; or no opened page was a listing, or none read both its price and its availability, or a configured selector the page rejects, or a page redirected to a sign-in page | `http_<status>`, `no_get_search_form`, `no_result_links`, `timeout`, `site_mode_refused`, `no_listing_found`, `price_or_availability_unreadable`, `invalid_selector`, `sign_in_required`, … |
+
+`connection_failed` is a load that reached no response page: the automation
+host's error page does not name the network error, so a refusal and, say, a
+name that does not resolve read the same. A challenge is recorded, never
+handed off or solved, and never retried. A
+`block` (or `error`) is retried at most `retries` times after
+`retry_delay_ms`, then the suite moves on to the next site; an `error` whose
+flow ran to its end and judged the listings (`no_listing_found`,
+`price_or_availability_unreadable`, `invalid_selector`, `sign_in_required`) is not retried, as
+another attempt would load the same pages to the same end.
+
+**The report.** In `--output-dir`, by default
+`$AH_HOME/browser-real-sites/reports/<UTC time>/` when `AH_HOME` is set,
+otherwise `<local data dir>/agent-harbor/browser-real-sites/reports/<UTC
+time>/` (`~/Library/Application Support/…` on macOS, `~/.local/share/…` on
+Linux), mode `0700`: `report.json` (the run), `sites/<id>.json` (one site)
+and `summary.txt` (a line per site). A site's report holds its class, mode,
+site host, outcome and reason, and per attempt the start time, wall time,
+exit status and, per step, its kind (`start`, `search`, `result`), HTTP
+status, milliseconds, the title's length and whether a consent overlay was
+seen. It never holds page content: no result URL, no title, no text, no
+listing's price or seller; result links are counted (`results_found`,
+`results_opened`). Per attempt, `listings` holds one entry per listing
+opened: its result `index`, `detected_by` (`selector`, `schema_org`,
+`pattern`), `price_readable` and `availability_readable` (booleans),
+`price_via` and `availability_via` (`selector`, `schema_org`), the
+`availability` token and `captured`; `captures` counts the listings whose
+screenshot and snapshot are both on disk. The price itself and the
+availability text are only in the capture. The run-script's own diagnostics, which may quote URLs,
+are discarded.
+
+The command prints the summary (or, with `--json`, the report), the report
+and capture directories on stderr, and exits
+`0` when every site was classified, `3` when a site's outcome is `error` (the
+report is still written). The code is
+`crates/ah-cli/src/browser_real_sites.rs` and its flow script
+`browser_real_sites_flow.js`; the hermetic tests are
+`crates/ah-cli/tests/browser_real_sites.rs` (loopback fixture sites).
+
+#### On a schedule
+
+`ah browser real-sites schedule install --every <DUR>` (a number and `m`,
+`h` or `d`, from `1h` to `30d`) installs a per-user recurring run of
+`ah browser real-sites`. Agent Harbor's [scheduled tasks](../Scheduled-Tasks.md)
+fire an agent task or a delegated agent's inbound message, not a local
+command, and the suite refuses to run inside an agent session, so the
+schedule is the platform's per-user supervisor:
+
+- macOS: the LaunchAgent
+  `~/Library/LaunchAgents/com.agent-harbor.browser-real-sites.plist`
+  (`StartInterval`, `RunAtLoad` false), loaded with
+  `launchctl bootstrap gui/<uid>`;
+- Linux: `~/.config/systemd/user/agent-harbor-browser-real-sites.{service,timer}`
+  (`$XDG_CONFIG_HOME` honoured; `OnActiveSec` and `OnUnitActiveSec` of the
+  interval, up to ten minutes of jitter), enabled with
+  `systemctl --user enable --now`.
+
+The job runs the `ah` binary that installed it (or `--ah-bin`) in the
+directory `install` ran in (or `--working-dir`), where a development
+checkout's Electron host is found, with `AH_HOME`,
+`AH_USER_CONFIG_LOCATION`, `XDG_CONFIG_HOME`, `AGENT_BROWSER_PROFILES_DIR`,
+`AH_ELECTRON_PATH` and `PATH` carried over when set; its output goes to
+`browser-real-sites/schedule.log` in the suite's data directory. Installing
+replaces an earlier schedule, never runs the suite at once, and never touches
+the suite file; it is refused under CI and inside an agent session, as the
+suite is. Nothing installs it by default. `schedule remove` unloads and
+deletes it; `schedule status [--json]` shows whether it is installed, its
+interval and whether the supervisor has it loaded.
+
+With `_AH_TEST_HOME` set (tests), the unit files go to that home and the
+supervisor tool is not run unless `AH_REAL_SITES_SCHEDULER_TOOL` names a
+stand-in, so a test never loads anything into the real launchd or systemd.
 
 ### Profile resolution semantics
 

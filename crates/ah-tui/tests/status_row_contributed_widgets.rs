@@ -49,6 +49,7 @@ use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view::plugin_feed::StatusWidgetFeed;
 use ah_tui::view::status_bar::{Gutter, GutterSetting, StatusBarLayout};
+use ah_tui::view::status_popup::{StatusPopup, StatusPopupKind};
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
@@ -254,6 +255,16 @@ async fn until(
     }
 }
 
+/// The contribution id of the panel whose status-row popup is open.
+fn open_panel(popup: Option<&StatusPopup>) -> Option<&str> {
+    match popup.map(StatusPopup::kind) {
+        Some(StatusPopupKind::Panel {
+            contribution_id, ..
+        }) => Some(contribution_id.as_str()),
+        _ => None,
+    }
+}
+
 /// A row of `width` columns: `left` after the gutter, `right` before it.
 fn laid_out(width: u16, left: &str, right: &str) -> String {
     let fill = usize::from(width) - 2 - left.width() - right.width();
@@ -312,23 +323,23 @@ async fn an_extension_widget_renders_updates_shortens_drops_and_opens_its_panel(
     );
 
     // --- Opens its panel from a click: a popup above the widget, the
-    // plugin's panel frame rendered for the popup's box (58 x 10 inside the
-    // border).
+    // plugin's panel frame rendered for the popup's content box (56 x 10
+    // inside the border and the shared popup's padding columns).
     let widget_x = (1 + HALTS.width() + DOT.width()) as u16;
     assert_eq!(status_row(&mut viewer, width), full_row);
     viewer.handle_mouse_click(widget_x, HEIGHT - 1, &mut NoSwitch).unwrap();
     assert_eq!(
-        viewer.status_widgets().popup_contribution(),
+        open_panel(viewer.status_popup()),
         Some("ci-status:ci-detail")
     );
     let rows = until(
         &mut viewer,
         width,
         "the panel rendered for the popup",
-        |rows| rows.iter().any(|row| row.contains("box: 58x10")),
+        |rows| rows.iter().any(|row| row.contains("box: 56x10")),
     )
     .await;
-    let popup = viewer.status_widgets().popup_rect().expect("drawn");
+    let popup = viewer.status_popup().and_then(|popup| popup.layout()).expect("drawn").rect;
     assert_eq!(popup, ratatui::layout::Rect::new(widget_x, 27, 60, 12));
     assert!(rows[28].contains("CI runs"), "{}", rows.join("\n"));
     assert!(
@@ -344,7 +355,7 @@ async fn an_extension_widget_renders_updates_shortens_drops_and_opens_its_panel(
         )
         .unwrap();
     assert!(matches!(outcome, SwitchKeyOutcome::Composited));
-    assert!(!viewer.status_widgets().popup_open());
+    assert!(viewer.status_popup().is_none());
 
     // --- Updates: the run finishes.
     post_event(addr, "advance").await;
@@ -432,11 +443,11 @@ async fn the_replay_viewer_draws_the_widget_and_a_hidden_one_takes_no_space() {
     let widget_x = (1 + HALTS.width() + DOT.width()) as u16;
     assert!(context.handle_click(widget_x, HEIGHT - 1));
     assert_eq!(
-        context.status_widgets().popup_contribution(),
+        open_panel(context.status_popup()),
         Some("ci-status:ci-detail")
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    while !draw(&mut context).iter().any(|row| row.contains("box: 58x10")) {
+    while !draw(&mut context).iter().any(|row| row.contains("box: 56x10")) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the panel never rendered"
@@ -445,7 +456,7 @@ async fn the_replay_viewer_draws_the_widget_and_a_hidden_one_takes_no_space() {
     }
     // A click outside the popup closes it.
     assert!(context.handle_click(0, 0));
-    assert!(!context.status_widgets().popup_open());
+    assert!(context.status_popup().is_none());
 
     post_event(addr, "hide").await;
     let hidden = laid_out(width, HALTS, "");

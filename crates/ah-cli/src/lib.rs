@@ -32,12 +32,15 @@ pub mod branch;
 pub mod branch_context;
 pub mod breakage_reports_cmd;
 pub mod browser;
+pub mod browser_captcha;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
 pub mod browser_handoff;
 pub(crate) mod browser_host;
 pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
+pub mod browser_real_sites;
+pub mod browser_real_sites_schedule;
 pub mod browser_session;
 pub mod bundle;
 pub mod chat_history_bundle_cmd;
@@ -106,6 +109,7 @@ pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
+pub mod profile_cmd;
 pub mod proposals_cmd;
 pub(crate) mod provider_discovery;
 pub mod queue_forwarder;
@@ -623,6 +627,10 @@ pub enum Commands {
     /// consented to them; `ah grants revoke` closes the site's relay sockets,
     /// terminates its in-flight tool calls, and stops it reconnecting.
     Grants(grants::GrantsArgs),
+    /// Your public profile: `ah profile badge` configures your public
+    /// telemetry badge, prints its README embed snippet and exports a static
+    /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
+    Profile(profile_cmd::ProfileArgs),
     /// VM management commands
     Vm(vm::VmArgs),
     /// Voice pipeline debugging commands
@@ -1065,6 +1073,7 @@ impl Cli {
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
+            Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}

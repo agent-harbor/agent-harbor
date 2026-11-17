@@ -59,6 +59,13 @@ enum AccountsCommand {
     /// least-spent account already in the store (AL38). Low-level: `--home`
     /// is required and has no default.
     Rotate(crate::accounts_rotate::RotateArgs),
+    /// Take an account out of use with a recorded reason (`--reason`,
+    /// `--detail`): the standing every device and the hub read. Deletes no
+    /// credential and logs no session out.
+    Disable(crate::credentials::standing_cmd::DisableArgs),
+    /// Put an account back in use, clearing its recorded reason. Refused
+    /// over a live automatic read of the provider unless `--force`.
+    Enable(crate::credentials::standing_cmd::EnableArgs),
     /// Remove an account (as `ah credentials remove`).
     Remove {
         /// The account label, alias, or `<agent>:<label>`.
@@ -132,6 +139,16 @@ impl AccountsArgs {
             AccountsCommand::List { json } => list(config, json).await,
             AccountsCommand::Show { label, json } => show(config, &label, json).await,
             AccountsCommand::Rotate(args) => args.run(config).await,
+            AccountsCommand::Disable(args) => {
+                let credentials = credentials_config_for(config)?;
+                crate::credentials::standing_cmd::run_disable(config, &credentials, args, false)
+                    .await
+            }
+            AccountsCommand::Enable(args) => {
+                let credentials = credentials_config_for(config)?;
+                crate::credentials::standing_cmd::run_enable(config, &credentials, args, false)
+                    .await
+            }
             AccountsCommand::Remove { label, force, json } => {
                 let credentials = credentials_config_for(config)?;
                 crate::credentials::commands::remove_account_revoking_first(
@@ -418,21 +435,41 @@ fn read_secret(args: &AddArgs, label: &str, help_url: Option<&str>) -> Result<St
 }
 
 /// One account as `list` and `show` print it: identifiers and state only.
-fn account_view(account: &ah_credentials::types::Account) -> serde_json::Value {
+///
+/// `status` is the account's effective state: its standing's when that is
+/// not `active` (`payment_expired`, `suspended`, …), so an account taken out
+/// of use never reads as `active` (`MAS-AREQ8` measure c), else the
+/// registry's status. `standing` is the record (spec § Shown) and
+/// `standingLine` its one-line form.
+fn account_view(account: &ah_credentials::types::Account, now_ms: i64) -> serde_json::Value {
+    let standing = ah_credentials::standing::standing_of(account);
+    let status = if standing.is_active() {
+        format!("{:?}", account.status).to_ascii_lowercase()
+    } else {
+        standing.state.as_str().to_string()
+    };
     serde_json::json!({
         "label": account.name,
         "agent": account.agent.cli_arg(),
         "accountId": format!("{}:{}", account.agent.cli_arg(), account.name),
         "aliases": account.aliases,
-        "status": format!("{:?}", account.status).to_ascii_lowercase(),
+        "status": status,
         "credentialKind": account.credential_kind.map(|kind| kind.as_str()),
+        "standing": ah_credentials::standing::standing_json(&standing),
+        "standingLine": ah_credentials::standing::describe_standing(&standing, now_ms),
     })
 }
 
 async fn list(config: &ConfigResult, json: bool) -> Result<()> {
     let registry = AccountRegistry::new(credentials_config_for(config)?);
     registry.load().await?;
-    let views: Vec<_> = registry.all_accounts().await.iter().map(account_view).collect();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let views: Vec<_> = registry
+        .all_accounts()
+        .await
+        .iter()
+        .map(|account| account_view(account, now_ms))
+        .collect();
     if json {
         writeln!(std::io::stdout(), "{}", serde_json::to_string(&views)?)?;
     } else if views.is_empty() {
@@ -442,13 +479,18 @@ async fn list(config: &ConfigResult, json: bool) -> Result<()> {
         )?;
     } else {
         for view in &views {
-            writeln!(
-                std::io::stdout(),
+            let mut line = format!(
                 "{:<32} {:<10} {}",
                 view["accountId"].as_str().unwrap_or_default(),
                 view["status"].as_str().unwrap_or_default(),
                 view["credentialKind"].as_str().unwrap_or("-")
-            )?;
+            );
+            // A standing other than `active` says why, on the account's line.
+            if view["standing"]["state"].as_str() != Some("active") {
+                line.push_str("  ");
+                line.push_str(view["standingLine"].as_str().unwrap_or_default());
+            }
+            writeln!(std::io::stdout(), "{line}")?;
         }
     }
     Ok(())
@@ -466,7 +508,7 @@ async fn show(config: &ConfigResult, label: &str, json: bool) -> Result<()> {
         None => registry.find_account(label).await,
     }
     .with_context(|| format!("no account '{label}'"))?;
-    let view = account_view(&account);
+    let view = account_view(&account, chrono::Utc::now().timestamp_millis());
     if json {
         writeln!(std::io::stdout(), "{}", serde_json::to_string(&view)?)?;
     } else {

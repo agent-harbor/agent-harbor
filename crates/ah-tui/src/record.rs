@@ -13580,14 +13580,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                     }
                                     Event::Paste(text) => {
-                                        // The command palette's search takes a paste, and
-                                        // one after the leader is discarded
+                                        // An open status-row popup drops a paste
+                                        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ11),
+                                        // the command palette's search takes one, and one
+                                        // after the leader is discarded
                                         // (`specs/ah-agent-record.md` §6.0.5).
                                         let taken_by_leader = switchable.handle_live_paste(&text);
                                         let activity_shown = switchable.active().is_activity();
                                         let view_model = switchable.native_mut();
                                         if taken_by_leader {
-                                            debug!("Paste taken by the command palette or leader mode");
+                                            debug!("Paste taken by a status-row popup, the command palette or leader mode");
                                         } else if activity_shown {
                                             // The Agent Activity view has no composer and
                                             // keys there never reach the agent.

@@ -422,6 +422,10 @@ impl SimObserver for S31 {
             match p.kind {
                 PlacementKind::Scored => checks.scored += 1,
                 PlacementKind::LoadFallback(_) => checks.fallback += 1,
+                // These runs have no admission stage, so nothing overrides it.
+                PlacementKind::FiveHourOverride => {
+                    checks.fail("an override without the admission stage", view, placement)
+                }
             }
             if !eligible.contains(&p.account) {
                 checks.fail("bound an account that is not eligible", view, placement);
@@ -531,6 +535,14 @@ impl SimObserver for L22 {
         };
 
         match placement.kind {
+            // These runs have no admission stage, so nothing overrides it.
+            PlacementKind::FiveHourOverride => {
+                checks.fail(
+                    "an override without the admission stage",
+                    view,
+                    Some(placement),
+                );
+            }
             PlacementKind::LoadFallback(_) => {
                 checks.fallback += 1;
                 // The fallback binds only when the scored selection has no

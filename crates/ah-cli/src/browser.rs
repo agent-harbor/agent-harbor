@@ -154,6 +154,12 @@ pub enum BrowserCommands {
     /// their measurements
     Handoffs(HandoffsArgs),
 
+    /// Run the live real-site suite: read-only flows against the sites of the
+    /// operator's user-level suite file, each classified pass, challenge or
+    /// block (never in CI)
+    #[command(name = "real-sites")]
+    RealSites(crate::browser_real_sites::RealSitesArgs),
+
     /// Hidden lifecycle host process used by `instance new`.
     #[command(name = "internal-host", hide = true)]
     Host(HostArgs),
@@ -214,6 +220,7 @@ impl BrowserArgs {
                 args.run().await
             }
             BrowserCommands::Handoffs(args) => args.run(global_json).await,
+            BrowserCommands::RealSites(args) => args.run(global_json).await,
             BrowserCommands::Host(args) => args.run().await,
             BrowserCommands::InternalRun => internal_run().await,
             BrowserCommands::ElectronProbe => Ok(()),
@@ -2532,7 +2539,9 @@ fn handoff_broker_for(
     match crate::browser_handoff::HandoffContext::from_env(&local.instance.id, &local.profile.name)
     {
         Ok(context) => Some(std::sync::Arc::new(
-            crate::browser_handoff::HandoffBroker::new(context),
+            crate::browser_handoff::HandoffBroker::new(
+                context.with_site_policy(local.site_policy.clone()),
+            ),
         )),
         Err(error) => {
             tracing::warn!(%error, "browser handoffs are unavailable for this run");
@@ -3554,6 +3563,12 @@ fn validate_profile(
     expected_name: &str,
     profile_dir: &Path,
 ) -> Result<agent_browser_profiles::DiscoveredProfile> {
+    // Fail closed: a real-site sign-in that died while its site was widened
+    // to `agent` has its configured mode put back before anything drives
+    // the profile (Browser-Command.md § The real-site suite, Consoles).
+    crate::browser_real_sites::restore_interrupted_sign_in(profile_dir).with_context(|| {
+        format!("restoring the site modes of browser profile '{expected_name}'")
+    })?;
     let profile = agent_browser_profiles::load_profile(profile_dir)
         .with_context(|| format!("loading browser profile '{expected_name}'"))?;
     if profile.name != expected_name {

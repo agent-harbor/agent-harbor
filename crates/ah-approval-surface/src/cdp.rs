@@ -5,26 +5,39 @@
 //! (<https://chromedevtools.github.io/devtools-protocol/>), for the Chromium
 //! that hosts an approval request's surface.
 //!
-//! The protocol is JSON over a WebSocket: the driver finds the page target on
-//! the browser's debugging port (`GET /json/list`), opens its WebSocket and
-//! sends numbered commands, waiting for the response with the same number
-//! (events in between are ignored). Everything that reads or changes the page
-//! is one `Runtime.evaluate` of a script this module owns, which receives its
-//! arguments JSON-encoded; none of them takes script text from a caller.
+//! The browser is driven over its **debugging pipe**, never over a debugging
+//! port (APR-AREQ6 of `specs/Interactive-Login-Requests.md`): started with
+//! `--remote-debugging-pipe`, Chromium reads protocol messages from its file
+//! descriptor 3 and writes its replies to file descriptor 4, each message a
+//! JSON text followed by a NUL byte
+//! (<https://peter.sh/experiments/chromium-command-line-switches/#remote-debugging-pipe>).
+//! It opens no TCP listener and writes no `DevToolsActivePort` file, so no
+//! other local process can attach to it: the only other end of the pipe is
+//! held by the process that started the browser ([`crate::browser`]), which
+//! hands it to the server's [`CdpConnection`].
+//!
+//! One [`CdpConnection`] multiplexes the pipe: every command gets a number, a
+//! reader task hands each reply to the command with the same number, and
+//! events are ignored. A [`CdpPageDriver`] is attached to the first page target
+//! as a flattened session (`Target.attachToTarget` with `flatten: true`,
+//! <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToTarget>),
+//! and is cheap to clone: clones share the connection and the session.
+//! Everything that reads or changes the page is one `Runtime.evaluate` of a
+//! script this module owns, which receives its arguments JSON-encoded; none of
+//! them takes script text from a caller.
 //!
 //! Nothing here logs a command's parameters: a value being set travels in one,
 //! and the log of a surface must stay free of it. Only the method name is
-//! traced.
+//! traced, and the bytes of every command are wiped from memory once written.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio::sync::oneshot;
 
 use crate::driver::{ClickTarget, DriverError, PageDriver};
 use crate::field::FieldDescriptor;
@@ -101,75 +114,301 @@ fn script(body: &str, argument: &Value) -> String {
     format!("(() => {{ {PRELUDE}\nconst arg = {argument};\n{body}\n}})()")
 }
 
-/// A driver for the page of one browser, over its debugging port.
+/// The largest message accepted from the browser. A reply of the page scripts
+/// is a few KiB; anything near this bound is a browser gone wrong, and the
+/// connection is closed rather than buffering without end.
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// What the reader task and the senders share.
+#[derive(Default)]
+struct Pending {
+    /// The commands waiting for their reply, by number.
+    waiting: std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    /// The browser's end of the pipe is gone: no reply will come.
+    closed: AtomicBool,
+}
+
+impl Pending {
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        // Dropping the senders wakes every waiting command with an error.
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.clear();
+        }
+    }
+
+    /// Hand one raw message to the command it answers; events are dropped.
+    fn dispatch(&self, raw: &[u8]) {
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
+        let Some(id) = value.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        let sender = self.waiting.lock().ok().and_then(|mut waiting| waiting.remove(&id));
+        if let Some(sender) = sender {
+            let _ = sender.send(value);
+        }
+    }
+}
+
+/// Aborts the reader task when the connection is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// One DevTools connection over a browser's debugging pipe. Dropping it closes
+/// the pipe, which ends a browser started with `--remote-debugging-pipe`.
+pub struct CdpConnection {
+    pending: Arc<Pending>,
+    next_id: AtomicU64,
+    #[cfg(unix)]
+    commands: tokio::sync::Mutex<tokio::net::unix::pipe::Sender>,
+    #[cfg(unix)]
+    _reader: AbortOnDrop,
+}
+
+impl std::fmt::Debug for CdpConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdpConnection")
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CdpConnection {
+    /// Speak CDP over the server's ends of a debugging pipe
+    /// ([`crate::browser::ServerPipeEnds`]): `commands` is written to the
+    /// browser's file descriptor 3, `replies` is read from its file
+    /// descriptor 4. Must be called inside a Tokio runtime (the reader is a
+    /// task of it).
+    #[cfg(unix)]
+    pub fn open(ends: crate::browser::ServerPipeEnds) -> std::io::Result<Arc<Self>> {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::unix::pipe;
+
+        let commands = pipe::Sender::from_owned_fd(ends.commands)?;
+        let mut replies = pipe::Receiver::from_owned_fd(ends.replies)?;
+        let pending = Arc::new(Pending::default());
+        let reader = {
+            let pending = Arc::clone(&pending);
+            tokio::spawn(async move {
+                let mut message = zeroize::Zeroizing::new(Vec::<u8>::new());
+                let mut chunk = zeroize::Zeroizing::new(vec![0u8; 64 * 1024]);
+                loop {
+                    let read = match replies.read(&mut chunk[..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    for &byte in &chunk[..read] {
+                        if byte == 0 {
+                            pending.dispatch(&message);
+                            zeroize::Zeroize::zeroize(&mut *message);
+                            message.clear();
+                        } else {
+                            message.push(byte);
+                        }
+                    }
+                    if message.len() > MAX_MESSAGE_BYTES {
+                        tracing::warn!("the surface browser sent an oversized message; closing");
+                        break;
+                    }
+                }
+                pending.close();
+            })
+        };
+        Ok(Arc::new(Self {
+            pending,
+            next_id: AtomicU64::new(0),
+            commands: tokio::sync::Mutex::new(commands),
+            _reader: AbortOnDrop(reader),
+        }))
+    }
+
+    /// Whether the browser's end of the pipe is gone (it exited or closed it).
+    pub fn is_closed(&self) -> bool {
+        self.pending.closed.load(Ordering::SeqCst)
+    }
+
+    /// Send `method` (to the flattened `session`, if any) and wait for its
+    /// reply's `result`.
+    pub async fn call(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, DriverError> {
+        self.call_within(session, method, params, COMMAND_TIMEOUT).await
+    }
+
+    /// [`Self::call`], waiting at most `timeout` for the reply.
+    async fn call_within(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, DriverError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        // Only the method is traced: the parameters may carry a value.
+        tracing::trace!(method, id, "surface command");
+        let mut message = json!({ "id": id, "method": method, "params": params });
+        if let Some(session) = session {
+            message["sessionId"] = Value::String(session.to_string());
+        }
+        let mut bytes = zeroize::Zeroizing::new(serde_json::to_vec(&message).map_err(|error| {
+            DriverError::Protocol(format!("{method}: unserializable command: {error}"))
+        })?);
+        drop(message);
+        bytes.push(0);
+
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut waiting =
+                self.pending.waiting.lock().map_err(|_| {
+                    DriverError::Connect("the surface connection is poisoned".into())
+                })?;
+            if self.is_closed() {
+                return Err(DriverError::Connect(
+                    "the surface browser closed its debugging pipe".into(),
+                ));
+            }
+            waiting.insert(id, sender);
+        }
+        let outcome = tokio::time::timeout(timeout, async {
+            self.write(&bytes).await?;
+            receiver.await.map_err(|_| {
+                DriverError::Connect("the surface browser closed its debugging pipe".into())
+            })
+        })
+        .await;
+        let reply = match outcome {
+            Ok(reply) => reply,
+            Err(_) => {
+                if let Ok(mut waiting) = self.pending.waiting.lock() {
+                    waiting.remove(&id);
+                }
+                return Err(DriverError::Timeout);
+            }
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Ok(mut waiting) = self.pending.waiting.lock() {
+                    waiting.remove(&id);
+                }
+                return Err(error);
+            }
+        };
+        if let Some(error) = reply.get("error") {
+            return Err(DriverError::Protocol(format!(
+                "{method}: {}",
+                error["message"].as_str().unwrap_or("error")
+            )));
+        }
+        Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    #[cfg(unix)]
+    async fn write(&self, bytes: &[u8]) -> Result<(), DriverError> {
+        use tokio::io::AsyncWriteExt;
+        let mut commands = self.commands.lock().await;
+        commands.write_all(bytes).await.map_err(|error| {
+            DriverError::Connect(format!("the surface browser's debugging pipe: {error}"))
+        })
+    }
+
+    #[cfg(not(unix))]
+    async fn write(&self, _bytes: &[u8]) -> Result<(), DriverError> {
+        Err(DriverError::Connect(
+            "the debugging pipe of a surface browser needs a Unix host".into(),
+        ))
+    }
+}
+
+/// A driver for the first page of one browser, over its debugging pipe.
+/// Clones share the connection and the page session.
+#[derive(Clone, Debug)]
 pub struct CdpPageDriver {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    next_id: u64,
+    connection: Arc<CdpConnection>,
+    session: String,
 }
 
 impl CdpPageDriver {
-    /// Connect to the first page target of the browser whose debugging port is
-    /// `port` on the loopback interface.
-    pub async fn connect(port: u16) -> Result<Self, DriverError> {
-        let body = tokio::time::timeout(COMMAND_TIMEOUT, http_get(port, "/json/list"))
-            .await
-            .map_err(|_| DriverError::Timeout)??;
-        let targets: Vec<Value> = serde_json::from_str(&body).map_err(|error| {
-            DriverError::Protocol(format!("the target list is not JSON: {error}"))
-        })?;
-        let url = targets
-            .iter()
-            .filter(|t| t["type"] == "page")
-            .filter_map(|t| t["webSocketDebuggerUrl"].as_str())
-            .next()
-            .ok_or_else(|| DriverError::Connect("the browser has no page target".into()))?
-            .to_string();
-        // The target list names the host the browser was reached by; the driver
-        // only ever talks to the loopback port it was given.
-        let url = rewrite_to_loopback(&url, port)?;
-        let (socket, _) =
-            tokio::time::timeout(COMMAND_TIMEOUT, tokio_tungstenite::connect_async(url))
-                .await
-                .map_err(|_| DriverError::Timeout)?
-                .map_err(|error| DriverError::Connect(error.to_string()))?;
-        Ok(Self { socket, next_id: 0 })
+    /// Attach to the first page target of the browser behind `connection`,
+    /// waiting up to `wait` for the browser to open one (a browser that was
+    /// just started opens its first page shortly after).
+    pub async fn attach(
+        connection: Arc<CdpConnection>,
+        wait: Duration,
+    ) -> Result<Self, DriverError> {
+        Self::attach_within(connection, wait, COMMAND_TIMEOUT).await
     }
 
-    /// Send `method` and wait for its response.
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, DriverError> {
-        self.next_id += 1;
-        let id = self.next_id;
-        // Only the method is traced: the parameters may carry a value.
-        tracing::trace!(method, id, "surface command");
-        let message = json!({ "id": id, "method": method, "params": params }).to_string();
-        self.socket
-            .send(Message::text(message))
-            .await
-            .map_err(|error| DriverError::Connect(error.to_string()))?;
-        let wait = async {
-            while let Some(frame) = self.socket.next().await {
-                let frame = frame.map_err(|error| DriverError::Connect(error.to_string()))?;
-                let Message::Text(text) = frame else { continue };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                if value["id"] == id {
-                    if let Some(error) = value.get("error") {
-                        return Err(DriverError::Protocol(format!(
-                            "{method}: {}",
-                            error["message"].as_str().unwrap_or("error")
-                        )));
-                    }
-                    return Ok(value["result"].clone());
-                }
+    /// [`Self::attach`], with `command_timeout` for each command once the
+    /// browser answers.
+    async fn attach_within(
+        connection: Arc<CdpConnection>,
+        wait: Duration,
+        command_timeout: Duration,
+    ) -> Result<Self, DriverError> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let target = loop {
+            // A browser that was just started answers its first command only
+            // once it is up, which on a loaded host can take longer than one
+            // command may: the browser has the whole of `wait` for it.
+            let budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(command_timeout);
+            let targets =
+                connection.call_within(None, "Target.getTargets", json!({}), budget).await?;
+            let page = targets["targetInfos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|target| target["type"] == "page")
+                .and_then(|target| target["targetId"].as_str())
+                .map(str::to_string);
+            if let Some(page) = page {
+                break page;
             }
-            Err(DriverError::Connect(
-                "the browser closed the connection".into(),
-            ))
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DriverError::Connect(
+                    "the browser has no page target".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        tokio::time::timeout(COMMAND_TIMEOUT, wait)
-            .await
-            .map_err(|_| DriverError::Timeout)?
+        let attached = connection
+            .call_within(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target, "flatten": true }),
+                command_timeout,
+            )
+            .await?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| DriverError::Protocol("the page session has no id".into()))?
+            .to_string();
+        Ok(Self {
+            connection,
+            session,
+        })
+    }
+
+    /// Whether the browser behind this driver has gone.
+    pub fn is_closed(&self) -> bool {
+        self.connection.is_closed()
+    }
+
+    /// Send `method` to the page and wait for its response.
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, DriverError> {
+        self.connection.call(Some(&self.session), method, params).await
     }
 
     /// Run a page script and return its JSON value.
@@ -232,73 +471,6 @@ impl CdpPageDriver {
         }
         Ok(value["value"].as_str().unwrap_or_default().to_string())
     }
-}
-
-/// A minimal HTTP/1.1 GET over a loopback TCP connection. The browser keeps
-/// the connection open after answering, so the body is read by its
-/// `Content-Length`, not to the end of the stream.
-async fn http_get(port: u16, path: &str) -> Result<String, DriverError> {
-    use tokio::io::AsyncBufReadExt;
-    let stream = TcpStream::connect(("127.0.0.1", port))
-        .await
-        .map_err(|error| DriverError::Connect(error.to_string()))?;
-    let mut reader = tokio::io::BufReader::new(stream);
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    reader
-        .get_mut()
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|error| DriverError::Connect(error.to_string()))?;
-    let mut status = String::new();
-    reader
-        .read_line(&mut status)
-        .await
-        .map_err(|error| DriverError::Connect(error.to_string()))?;
-    if !(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")) {
-        return Err(DriverError::Protocol(format!(
-            "the browser answered {}",
-            status.trim()
-        )));
-    }
-    let mut length = None;
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|error| DriverError::Connect(error.to_string()))?;
-        if read == 0 || line.trim().is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse::<usize>().ok();
-            }
-        }
-    }
-    let length = length.filter(|length| *length <= 4 * 1024 * 1024).ok_or_else(|| {
-        DriverError::Protocol("the browser's answer has no usable Content-Length".into())
-    })?;
-    let mut body = vec![0u8; length];
-    reader
-        .read_exact(&mut body)
-        .await
-        .map_err(|error| DriverError::Connect(error.to_string()))?;
-    Ok(String::from_utf8_lossy(&body).to_string())
-}
-
-/// `ws://<anything>/devtools/page/<id>` as `ws://127.0.0.1:<port>/devtools/page/<id>`.
-fn rewrite_to_loopback(url: &str, port: u16) -> Result<String, DriverError> {
-    let parsed = url::Url::parse(url).map_err(|error| {
-        DriverError::Protocol(format!("the target's address is not a URL: {error}"))
-    })?;
-    if parsed.scheme() != "ws" {
-        return Err(DriverError::Protocol(
-            "the target's address is not a ws:// URL".into(),
-        ));
-    }
-    Ok(format!("ws://127.0.0.1:{port}{}", parsed.path()))
 }
 
 #[async_trait]
@@ -456,14 +628,80 @@ impl PageDriver for CdpPageDriver {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_target_address_is_pinned_to_the_loopback_port() {
-        assert_eq!(
-            rewrite_to_loopback("ws://evil.example.test:1/devtools/page/AB12", 9222).unwrap(),
-            "ws://127.0.0.1:9222/devtools/page/AB12"
+    /// A browser on the far end of a real debugging pipe that answers its
+    /// first command only after `first_reply_after` (it is still starting),
+    /// then each at once: one page target, and its session.
+    #[cfg(unix)]
+    fn slow_starting_browser(first_reply_after: Duration) -> Arc<CdpConnection> {
+        use std::io::{BufRead, Write};
+        let (browser_reads, commands) = std::io::pipe().expect("the command pipe");
+        let (replies, mut browser_writes) = std::io::pipe().expect("the reply pipe");
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(browser_reads);
+            let mut first = true;
+            loop {
+                let mut raw = Vec::new();
+                match reader.read_until(0, &mut raw) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                raw.pop();
+                let command: Value = serde_json::from_slice(&raw).expect("a command");
+                if std::mem::take(&mut first) {
+                    std::thread::sleep(first_reply_after);
+                }
+                let result = match command["method"].as_str() {
+                    Some("Target.getTargets") => {
+                        json!({ "targetInfos": [{ "type": "page", "targetId": "T1" }] })
+                    }
+                    Some("Target.attachToTarget") => json!({ "sessionId": "S1" }),
+                    _ => json!({}),
+                };
+                let mut reply =
+                    serde_json::to_vec(&json!({ "id": command["id"], "result": result }))
+                        .expect("a reply");
+                reply.push(0);
+                if browser_writes.write_all(&reply).is_err() {
+                    return;
+                }
+            }
+        });
+        CdpConnection::open(crate::browser::ServerPipeEnds {
+            commands: commands.into(),
+            replies: replies.into(),
+        })
+        .expect("the connection")
+    }
+
+    /// A browser that takes longer to start than one command may take still
+    /// gets attached within the attach's own wait (the surface's
+    /// `ATTACH_WAIT`), rather than failing at the first command's timeout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_browser_slower_to_start_than_one_command_is_attached_within_the_wait() {
+        let connection = slow_starting_browser(Duration::from_millis(600));
+        let driver = CdpPageDriver::attach_within(
+            connection,
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("attached within the wait");
+        assert_eq!(driver.session, "S1");
+
+        // A browser that never answers within the wait still fails.
+        let connection = slow_starting_browser(Duration::from_secs(3));
+        let refused = CdpPageDriver::attach_within(
+            connection,
+            Duration::from_millis(500),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(DriverError::Timeout)),
+            "{:?}",
+            refused.map(|driver| driver.session)
         );
-        assert!(rewrite_to_loopback("wss://x/devtools/page/AB12", 9222).is_err());
-        assert!(rewrite_to_loopback("not a url", 9222).is_err());
     }
 
     #[test]
@@ -474,5 +712,80 @@ mod tests {
             text.contains(r#"const arg = "'); alert(1); ('";"#),
             "{text}"
         );
+    }
+
+    /// A stand-in for the browser's side of the pipe: it answers every command
+    /// with `{"id": n, "result": {"echo": method}}`, after an unrelated event and
+    /// out of order for the second command, then closes its pipe after
+    /// `answers` commands.
+    #[cfg(unix)]
+    fn fake_browser(
+        browser: crate::browser::ChildPipeEnds,
+        answers: usize,
+    ) -> std::thread::JoinHandle<Vec<Value>> {
+        use std::io::{BufRead, Write};
+        let (reads, writes) = browser.into_fds();
+        std::thread::spawn(move || {
+            let mut input = std::io::BufReader::new(std::fs::File::from(reads));
+            let mut output = std::fs::File::from(writes);
+            let mut seen = Vec::new();
+            let mut held: Option<Value> = None;
+            for _ in 0..answers {
+                let mut raw = Vec::new();
+                if input.read_until(0, &mut raw).unwrap_or(0) == 0 {
+                    break;
+                }
+                raw.pop();
+                let command: Value = serde_json::from_slice(&raw).expect("a JSON command");
+                seen.push(command.clone());
+                let reply = json!({ "id": command["id"], "result": { "echo": command["method"] } });
+                output
+                    .write_all(b"{\"method\":\"Page.loadEventFired\",\"params\":{}}\0")
+                    .unwrap();
+                if command["method"] == "First" {
+                    // Hold the first reply back until the second is answered.
+                    held = Some(reply);
+                    continue;
+                }
+                output.write_all(&serde_json::to_vec(&reply).unwrap()).unwrap();
+                output.write_all(b"\0").unwrap();
+                if let Some(first) = held.take() {
+                    output.write_all(&serde_json::to_vec(&first).unwrap()).unwrap();
+                    output.write_all(b"\0").unwrap();
+                }
+            }
+            seen
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replies_reach_their_commands_by_number_and_a_closed_pipe_fails_the_next_command() {
+        let (browser, server) = crate::browser::debugging_pipe().expect("pipe");
+        let fake = fake_browser(browser, 2);
+        let connection = CdpConnection::open(server).expect("open");
+        let (first, second) = tokio::join!(connection.call(None, "First", json!({})), async {
+            // Sent after the first, answered before it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            connection.call(Some("S1"), "Second", json!({ "x": 1 })).await
+        });
+        assert_eq!(first.unwrap()["echo"], "First");
+        assert_eq!(second.unwrap()["echo"], "Second");
+        let seen = fake.join().unwrap();
+        assert_eq!(
+            seen[1]["sessionId"], "S1",
+            "a session command names its session"
+        );
+        assert!(seen[0].get("sessionId").is_none());
+        // The fake browser has closed its end.
+        for _ in 0..100 {
+            if connection.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(connection.is_closed());
+        let error = connection.call(None, "Third", json!({})).await.unwrap_err();
+        assert!(matches!(error, DriverError::Connect(_)), "{error:?}");
     }
 }

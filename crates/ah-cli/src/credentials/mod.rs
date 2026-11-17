@@ -37,6 +37,7 @@ pub mod service_oauth;
 pub mod setup_agent_llm;
 pub mod setup_browser;
 pub mod share;
+pub mod standing_cmd;
 pub mod standing_hub;
 pub mod status;
 pub mod sync;

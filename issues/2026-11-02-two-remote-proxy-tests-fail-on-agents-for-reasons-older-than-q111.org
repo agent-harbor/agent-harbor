@@ -87,3 +87,22 @@
     specs/Remote-LLM-Proxy-Held-Logins.md).
   - specs/Remote-LLM-Proxy-Placeholder-Logins.md (Q99),
     specs/Remote-LLM-Proxy-Cursor.md (the outbound guard test).
+
+* Update, 2026-11-16 (45a1b0231a): the =remote_claude= half is fixed in the test source
+
+  =3d76f9c5de= (2026-11-13, "feat(spend): gate and settle LLM turns at the
+  proxy boundary (M3)") updated
+  =claude_api_keys_and_setup_tokens_are_presented_without_custody= as
+  § Expected above asks. It now expects =claude-oauth-token= for
+  =claude-setup= and no descriptor for =claude-key=
+  (=crates/llm-api-proxy/tests/remote_claude.rs=, the =expected_descriptor=
+  check). The new failure message is "placeholder descriptor is ... (got ...)".
+  The old message "claude-setup: no placeholder descriptor" exists only
+  in the test source before =3d76f9c5de= (=git log -S'no placeholder
+  descriptor'=). A run that prints it was built from an older tree, or
+  ran a stale test binary. The product side has not changed
+  since =0c83658377=: =claude_oauth_token_placeholder= in
+  =crates/llm-api-proxy/src/remote/injection.rs= still describes a static
+  subscription token as =claude-oauth-token=.
+
+  The =remote_cursor= half was not re-examined.

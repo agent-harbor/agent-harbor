@@ -1,0 +1,79 @@
+#+TITLE: The local capture MITM tunnels every unrouted host, so a test driving real agent CLIs cannot seal egress
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 45a1b0231a (agents); read from the source, not measured
+  :area: crates/llm-api-proxy/src/mitm.rs (ConnectPolicy, decide_connect, handle_connect_proxy_connection); crates/ah-rest-server/tests/verification.rs (OpenTelemetry M5 campaign test)
+  :END:
+
+* Observed
+
+  The transparent capture's MITM listener chooses its =CONNECT= policy from
+  one input only. =handle_connect_proxy_connection()=
+  (=crates/llm-api-proxy/src/mitm.rs:1280-1300=) uses
+  =ConnectPolicy::DenyUnrouted= when =context.collection_mode.is_some()= and
+  =ConnectPolicy::TunnelUnrouted= otherwise; =decide_connect()= (lines
+  772-787) then relays any host without a route as an opaque TCP tunnel
+  (=tunnel_unconfigured_connect()=, line 1322). The remote proxy refuses
+  unrouted targets (=ConnectPolicy= doc comment, lines 742-749), but no option
+  of the local listener does. Collection mode is no substitute: it refuses
+  every request outside one agent's usage-screen allow-list, inference
+  included (=crates/llm-api-proxy/src/collection_mode.rs= module doc), so a
+  session that must reach the scenario servers cannot run under it.
+
+  The consequence is visible in the one end-to-end test that drives the real
+  agent CLIs through the real capture,
+  =crates/ah-rest-server/tests/verification.rs= (module doc, lines 79-88).
+  It routes the two provider hosts to local scenario servers, lists the other
+  hosts it knows the CLIs contact in =BLACKHOLED_HOSTS= (lines 163-182) and
+  routes those to a closed loopback port, points =HTTPS_PROXY= and friends at
+  that port and turns the CLIs' background traffic off, and still records
+  the residual: "the capture's own MITM proxy, which the Codex launch routes
+  all of Codex's traffic through, tunnels a host it has no route for, so a
+  host outside that list would be reached." A new endpoint in a future
+  Claude Code or Codex release would make the hermetic test contact the
+  network instead of failing.
+
+  The shim-side seal that hermetic tests use, =AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=
+  (=crates/ah-command-trace-shim/src/net_redirect.rs:41=), refuses the
+  agent's own non-local connects; the test does not set it, and whether it
+  would also cover the dial the MITM makes for a tunnel (the listener runs in
+  the =raw-tls-mitm-launch= wrapper, which may or may not carry the shim in a
+  recorded session) was not checked.
+
+* Expected
+
+  =specs/LLM-Request-Capture.md= § "Transparent interpose/MITM path" makes
+  tunnelling the local listener's deliberate policy: "CONNECT targets without
+  a configured provider route are relayed as opaque tunnels ... Sandbox egress
+  policy remains responsible for restricting such destinations." The same
+  section says a hermetic test turns =AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=
+  on "so that a host the redirect does not cover fails the run instead of
+  being reached", and the verification test's mock justification cites the
+  spec's rule that hermetic tests never reach a real provider. No spec gives a
+  hermetic test a way to stop the MITM's own tunnels. Not specified.
+  Proposed: the local listener takes the remote proxy's =DenyUnrouted=
+  policy on request (a =raw-tls-mitm-launch= option, or implied by
+  =AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=), independent of collection
+  mode, and the verification test uses it so an unknown host fails the run.
+
+* Evidence
+
+  Inferred from the source at the commit above; no run was made. The
+  residual is stated by the test itself (module doc of
+  =crates/ah-rest-server/tests/verification.rs=, and the =BLACKHOLED_HOSTS=
+  doc comment: "The local capture tunnels a =CONNECT= to a host it has no
+  route for, so each of these is routed to =EGRESS_BLACKHOLE= instead").
+
+* Related
+
+  - =specs/LLM-Request-Capture.md= § "Transparent interpose/MITM path"
+  - =specs/Remote-LLM-Proxy-Trust.md= § Device authentication (the remote
+    proxy's refusal)
+  - =issues/2026-10-31-claude-code-first-run-fails-tls-to-platform-claude-com-under-request-capture.org=
+    (the opposite direction: a redirected unrouted name that should be
+    tunnelled)
+  - =issues/2026-10-10-transparent-capture-tests-resolve-the-real-provider-hosts-through-public-dns.md=
+    (another way capture tests touch the network)

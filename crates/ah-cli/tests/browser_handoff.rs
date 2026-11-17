@@ -37,6 +37,10 @@
 //!   the credential check itself is tested in ah-rest-server's
 //!   `notification_person_answer` suite).
 //! - **The person** is the thread described above.
+//! - **The console** of `real_site_suite_console_class_after_person_login`
+//!   (the real-site suite's hosting-console class, `ah browser real-sites
+//!   sign-in` then the suite) is a fixture behind a fixture login; no real
+//!   console is signed in.
 //! - **Inside a session** (the last two tests) a real daemon serves in the
 //!   test process (`Server::with_state` over a real SQLite file) with the
 //!   browser hosts `ah daemon` installs, so its helpers are this test's
@@ -133,6 +137,7 @@ impl World {
                     "sites": [
                         { "site": "shop.localhost", "mode": "agent" },
                         { "site": "login.localhost", "mode": "agent" },
+                        { "site": "captcha.localhost", "mode": "agent" },
                     ]
                 },
             }))
@@ -1254,7 +1259,14 @@ return {{ answerCalls, url: await browser.evaluate('location.pathname') }};
         world.fail(format!("run-script failed: {}", envelope["error"]));
     }
     let payload = &envelope["result"]["payload"];
-    if payload["answerCalls"] != json!(["reportHandoffOutcome", "requestHumanAttention"])
+    // `solveCaptcha` asks the host for a solver or hands off; it answers
+    // nothing either.
+    if payload["answerCalls"]
+        != json!([
+            "reportHandoffOutcome",
+            "requestHumanAttention",
+            "solveCaptcha"
+        ])
         || payload["url"] != "/item"
     {
         world.fail(format!("unexpected payload: {payload}"));
@@ -1616,6 +1628,12 @@ struct Daemon {
 impl Daemon {
     /// A daemon of `world` whose database is `database`.
     fn start(world: &World, database: &Path) -> Self {
+        Self::start_with_env(world, database, &[])
+    }
+
+    /// [`Self::start`], with `helper_env` set for every browser helper the
+    /// daemon starts (as `ah daemon` passes its own environment on).
+    fn start_with_env(world: &World, database: &Path, helper_env: &[(&str, &str)]) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1673,6 +1691,9 @@ impl Daemon {
                     .with_daemon_ports([main_port, session_port])
                     .with_handoff_hosts(Arc::clone(&state.handoff_hosts))
                     .with_ledger(database.with_file_name("browser-session-instances.json"));
+            let hosts = helper_env
+                .iter()
+                .fold(hosts, |hosts, (key, value)| hosts.with_env(*key, *value));
             state.browser_hosts = Some(Arc::new(hosts));
             // As `ah daemon` does: an ended session's kept instances stop.
             let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
@@ -3497,4 +3518,948 @@ exit 0
         ));
     }
     drop(daemon);
+}
+
+// ---------------------------------------------------------------------------
+// Solving a captcha (BRW-AREQ3)
+// ---------------------------------------------------------------------------
+
+/// The token the fixture solver answers and the fixture site accepts.
+const FIXTURE_SOLUTION: &str = "fixture-solution-token";
+/// The site key the fixture captcha widget names.
+const FIXTURE_SITE_KEY: &str = "fixture-site-key";
+/// The solver's secret, sealed in the helpers' vault.
+const SOLVER_SECRET: &str = "fixture-solver-secret-6b1d";
+const VAULT_PASSPHRASE: &str = "fixture-vault-passphrase";
+/// What the fixture solver charges per solve, the most one solve may cost,
+/// and the monthly cap: one solve fits, a second does not (150 + 200 > 300).
+const SOLVE_COST_MINOR: u64 = 150;
+const MAX_COST_PER_SOLVE_MINOR: u64 = 200;
+const MONTHLY_CAP_MINOR: u64 = 300;
+
+/// A page behind a captcha widget: the solver's token (posted by the
+/// script) or the person's click (through the view) verifies it.
+fn captcha_site() -> FixtureSite {
+    FixtureSite::start(Arc::new(|method, target, _cookie, body| {
+        if method == "POST" && target == "/verify" {
+            let ok = body == format!("token={FIXTURE_SOLUTION}") || body == "person";
+            return (
+                200,
+                Vec::new(),
+                if ok { "verified" } else { "wrong" }.into(),
+            );
+        }
+        html(&format!(
+            "<div id=\"challenge\" data-site-key=\"{FIXTURE_SITE_KEY}\"><p>Prove you are human</p>\
+               <button id=\"verify\" type=\"button\" \
+                 style=\"position:absolute;left:40px;top:100px;width:200px;height:40px\" \
+                 onclick=\"fetch('/verify',{{method:'POST',body:'person'}}).then(r=>r.text()).then(t=>{{\
+                   if(t==='verified'){{document.getElementById('content').hidden=false;}}}})\">I am human</button></div>\
+             <div id=\"content\" hidden><h1 id=\"lot\">LOT-9: 4x accelerator server</h1></div>"
+        ))
+    }))
+}
+
+/// One request the fixture solver received.
+#[derive(Debug, Clone)]
+struct SolverCall {
+    authorization: String,
+    body: Value,
+}
+
+/// A loopback stand-in for a captcha-solver provider speaking the generic
+/// HTTP wire format: it answers the fixture token and its cost to a caller
+/// presenting the secret, and `401` to anyone else. It never contacts
+/// anything.
+struct FixtureSolver {
+    port: u16,
+    calls: Arc<Mutex<Vec<SolverCall>>>,
+}
+
+impl FixtureSolver {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind solver");
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let seen = seen.clone();
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let (mut length, mut authorization) = (0usize, String::new());
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap_or(0);
+                            }
+                            if name.eq_ignore_ascii_case("authorization") {
+                                authorization = value.trim().to_string();
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; length.min(1 << 20)];
+                    let _ = reader.read_exact(&mut body);
+                    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let authorized = authorization == format!("Bearer {SOLVER_SECRET}");
+                    seen.lock().unwrap().push(SolverCall {
+                        authorization,
+                        body,
+                    });
+                    let (status, answer) = if authorized {
+                        (
+                            "200 OK",
+                            json!({ "solution": FIXTURE_SOLUTION, "cost_minor": SOLVE_COST_MINOR }),
+                        )
+                    } else {
+                        ("401 Unauthorized", json!({ "error": "bad key" }))
+                    };
+                    let answer = answer.to_string();
+                    let mut stream = stream;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                });
+            }
+        });
+        Self { port, calls }
+    }
+
+    fn calls(&self) -> Vec<SolverCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// The helpers' Agent Harbor home: a user configuration naming the fixture
+/// solver, and a vault holding its secret.
+fn solver_home(world: &World, solver: &FixtureSolver) -> PathBuf {
+    let home = world.tmp.path().join("ah-home");
+    let vault_dir = home.join("credentials");
+    fs::create_dir_all(&vault_dir).expect("vault dir");
+    let mut vault = ah_vault::Vault::open(&vault_dir);
+    vault.create(VAULT_PASSPHRASE).expect("create the fixture vault");
+    let payload = json!({
+        "name": "fixture-captcha-solver",
+        "service": "captcha-solver",
+        "kind": "api_key",
+        "secret": SOLVER_SECRET,
+    });
+    vault
+        .seal_service_credential(
+            "fixture-captcha-solver",
+            "captcha-solver",
+            &serde_json::to_vec(&payload).expect("json"),
+        )
+        .expect("seal");
+    vault.lock();
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "[captcha-solver]\n\
+             provider = \"fixture-solver\"\n\
+             adapter = \"http\"\n\
+             url = \"http://127.0.0.1:{}/solve\"\n\
+             credential = \"vault:fixture-captcha-solver\"\n\
+             currency = \"USD\"\n\
+             monthly-cap-minor = {MONTHLY_CAP_MINOR}\n\
+             max-cost-per-solve-minor = {MAX_COST_PER_SOLVE_MINOR}\n\
+             timeout-secs = 30\n",
+            solver.port
+        ),
+    )
+    .expect("config.toml");
+    home
+}
+
+/// Grant session `session_id` the captcha capability for the fixture site,
+/// with no cancel window, as a person's grant record holds it
+/// (`POST /api/v1/capability-grants` writes the same row; its policy checks
+/// are tested in ah-rest-server's `approval_requests`).
+fn grant_captcha_capability(daemon: &Daemon, session_id: &str) -> String {
+    use ah_rest_api_contract::{Capability, CapabilityGrantDocument, CapabilityLimits, GrantSpec};
+    let document = CapabilityGrantDocument {
+        spec: GrantSpec {
+            capability: Capability::SolveCaptcha,
+            limits: CapabilityLimits {
+                sites: vec!["captcha.localhost".to_string()],
+                ..CapabilityLimits::default()
+            },
+            cancel_window_seconds: Some(0),
+            expires_at: None,
+            duration_seconds: None,
+            deny: false,
+        },
+        granted_by: "fixture-person".to_string(),
+        source: None,
+        uses: Vec::new(),
+        audit: Vec::new(),
+    };
+    daemon.runtime.block_on(async {
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::LoginRequestStore::new(daemon.state.db.as_ref(), &tenant);
+        store
+            .create_approval(&ah_local_db::CreateApprovalRequestParams {
+                kind: ah_local_db::RequestKind::CapabilityGrant,
+                task_id: None,
+                session_id: Some(session_id.to_string()),
+                owner: Some("fixture-person".to_string()),
+                approval: serde_json::to_value(&document).expect("grant"),
+                expires_at: None,
+            })
+            .await
+            .expect("grant row")
+            .id
+            .0
+            .to_string()
+    })
+}
+
+/// The stored document of grant `grant_id`.
+fn grant_record(daemon: &Daemon, grant_id: &str) -> Value {
+    daemon.runtime.block_on(async {
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::LoginRequestStore::new(daemon.state.db.as_ref(), &tenant);
+        store
+            .list(&ah_local_db::LoginRequestFilter {
+                kind: Some(ah_local_db::RequestKind::CapabilityGrant),
+                ..Default::default()
+            })
+            .await
+            .expect("grants")
+            .into_iter()
+            .find(|row| row.id.0.to_string() == grant_id)
+            .and_then(|row| row.approval)
+            .unwrap_or(Value::Null)
+    })
+}
+
+/// The script both captcha runs use: solve the page's captcha, post the
+/// solver's token if there is one (the person's click in the view verifies
+/// it otherwise), then, when asked, try a second solve.
+fn captcha_script(base: &str, second: bool) -> String {
+    format!(
+        r#"
+const BASE = {base:?};
+await browser.goto(BASE + '/item');
+const siteKey = await browser.evaluate('document.getElementById("challenge").dataset.siteKey');
+const solve = async () => {{
+  // The page's URL is the host's to give: a script naming another one is
+  // not believed.
+  const answer = await ah.solveCaptcha({{ type: 'token', site_key: siteKey, title: 'Captcha', expires_in_secs: 180,
+    pageUrl: 'http://elsewhere.localhost/', page_url: 'http://elsewhere.localhost/' }});
+  let verified = null;
+  if (answer.via === 'solver') {{
+    verified = await browser.evaluate(`fetch('/verify', {{ method: 'POST', body: 'token=' + ${{JSON.stringify(answer.solution)}} }}).then(r => r.text())`);
+  }}
+  return {{ via: answer.via, reason: answer.reason ?? null, verified, solution: answer.solution ?? null }};
+}};
+const first = await solve();
+const second = {second} ? await solve() : null;
+return {{ first, second }};
+"#
+    )
+}
+
+/// The person answers handoff request `n` from the signed-in inbox (done).
+fn person_answers_handoff(
+    daemon: Arc<Daemon>,
+    person: Person,
+    gui_token: String,
+    n: usize,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let id = wait_for_daemon_request(&daemon, &person, n);
+        respond_in_daemon_inbox(&daemon, &gui_token, id, "done");
+    })
+}
+
+/// AQ6: a captcha goes to a solver provider only when the session holds the
+/// captcha capability (BRW-AREQ3), through the real daemon, its real
+/// `ah browser internal-run` helpers and the real Electron host, with a
+/// loopback stand-in for the provider. A session without the capability
+/// hands the page to the person; a session holding it gets the provider's
+/// token, called once, with the vault's secret, and its cost counted against
+/// the monthly cap; the next solve, past the cap, hands off. The grant's
+/// audit trail records each attempt, the spend ledger the cost, and no
+/// envelope, request or ledger holds the secret.
+#[test]
+fn captcha_solver_used_only_with_capability() {
+    let world = World::new("captcha_solver_used_only_with_capability");
+    require_automation_host(&world);
+    let site = captcha_site();
+    let base = format!("http://captcha.localhost:{}", site.port);
+    let solver = FixtureSolver::start();
+    let home = solver_home(&world, &solver);
+    let home = home.to_string_lossy().to_string();
+    let database = world.tmp.path().join("daemon/daemon.sqlite");
+    let daemon = Arc::new(Daemon::start_with_env(
+        &world,
+        &database,
+        &[
+            ("AH_HOME", home.as_str()),
+            ("AH_VAULT_PASSPHRASE", VAULT_PASSPHRASE),
+        ],
+    ));
+    let gui_token = daemon.gui_token();
+    let run = |label: &str, session_id: &str, token: &str, script: &str| {
+        world.run_script_under(
+            label,
+            None,
+            script,
+            &[
+                ("AH_SESSION_TOKEN", token),
+                ("AH_DAEMON_SESSION_URL", daemon.session_url.as_str()),
+                ("AH_SESSION_ID", session_id),
+            ],
+        )
+    };
+
+    // Without the capability: the person solves it; the solver is not asked.
+    let (plain_id, plain) = daemon.session(&[&profile_grant()]);
+    let person = person_answers_handoff(daemon.clone(), world.person(), gui_token.clone(), 1);
+    let envelope = run(
+        "no-capability",
+        &plain_id,
+        &plain,
+        &captcha_script(&base, false),
+    );
+    person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    let first = &envelope["result"]["payload"]["first"];
+    if envelope["status"] != "ok" || first["via"] != "person" || first["reason"] != "no_capability"
+    {
+        world.fail(format!(
+            "without the capability the person must solve it: {envelope}"
+        ));
+    }
+    if !solver.calls().is_empty() {
+        world.fail("the solver was called for a session without the capability");
+    }
+
+    let (granted_id, granted) = daemon.session(&[&profile_grant()]);
+    let grant_id = grant_captcha_capability(&daemon, &granted_id);
+
+    // A person's `ah browser` at the terminal is not the daemon's browser
+    // host, whatever session id its environment names (here the granted
+    // one, over the daemon's own database, home and vault): the person
+    // solves it, and the solver is not asked.
+    let database_text = database.to_string_lossy().to_string();
+    let person = person_answers_handoff(daemon.clone(), world.person(), gui_token.clone(), 2);
+    let terminal_env = [
+        ("AH_SESSION_ID", granted_id.as_str()),
+        ("AH_TENANT_ID", ORG),
+        ("AH_DAEMON_DB_PATH", database_text.as_str()),
+        ("AH_HOME", home.as_str()),
+        ("AH_VAULT_PASSPHRASE", VAULT_PASSPHRASE),
+    ];
+    let envelope = world.run_script_under(
+        "terminal-run-naming-the-granted-session",
+        None,
+        &captcha_script(&base, false),
+        &terminal_env,
+    );
+    person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    let first = &envelope["result"]["payload"]["first"];
+    if envelope["status"] != "ok" || first["via"] != "person" || first["reason"] != "no_session" {
+        world.fail(format!(
+            "a terminal run must hand the captcha to the person: {envelope}"
+        ));
+    }
+    if !solver.calls().is_empty() {
+        world.fail("the solver was called for a run that is not the daemon's browser host");
+    }
+    // The terminal run keeps its instance of the profile; the session's runs
+    // below need the profile free.
+    let killed = world.run_with_env(
+        "kill-terminal-instance",
+        &["--json", "browser", "instance", "kill", "--all"],
+        "",
+        &terminal_env,
+    );
+    let killed: Value = serde_json::from_slice(&killed.stdout).unwrap_or(Value::Null);
+    if killed["killed"].as_array().is_none_or(Vec::is_empty) {
+        world.fail(format!(
+            "could not stop the terminal run's instance: {killed}"
+        ));
+    }
+
+    // With it: the solver once, then past the cap, the person.
+    let person = person_answers_handoff(daemon.clone(), world.person(), gui_token, 3);
+    let envelope = run(
+        "with-capability",
+        &granted_id,
+        &granted,
+        &captcha_script(&base, true),
+    );
+    person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    let payload = &envelope["result"]["payload"];
+    if envelope["status"] != "ok"
+        || payload["first"]["via"] != "solver"
+        || payload["first"]["verified"] != "verified"
+        || payload["second"]["via"] != "person"
+        || payload["second"]["reason"] != "cap_reached"
+    {
+        world.fail(format!(
+            "the solver once, then the person past the cap: {envelope}"
+        ));
+    }
+    let calls = solver.calls();
+    world.log(format!("solver calls={calls:?}"));
+    if calls.len() != 1
+        || calls[0].authorization != format!("Bearer {SOLVER_SECRET}")
+        || calls[0].body["type"] != "token"
+        || calls[0].body["site"] != "captcha.localhost"
+        || calls[0].body["site_key"] != FIXTURE_SITE_KEY
+        || calls[0].body["page_url"] != format!("{base}/item")
+    {
+        world.fail(format!(
+            "the solver must be called exactly once, with the secret: {calls:?}"
+        ));
+    }
+    if !site
+        .requests()
+        .iter()
+        .any(|r| r.method == "POST" && r.body == format!("token={FIXTURE_SOLUTION}"))
+    {
+        world.fail("the script never posted the solver's token to the site");
+    }
+
+    // The cost counted against the cap, in the ledger beside the database.
+    let ledger_path = database.with_file_name("browser-captcha-spend.json");
+    let ledger_text = fs::read_to_string(&ledger_path).unwrap_or_else(|err| {
+        world.fail(format!(
+            "no spend ledger at {}: {err}",
+            ledger_path.display()
+        ))
+    });
+    world.log(format!("ledger={ledger_text}"));
+    let ledger: Value = serde_json::from_str(&ledger_text).expect("ledger json");
+    let month = Utc::now().format("%Y-%m").to_string();
+    let spend = &ledger["providers"]["fixture-solver:USD"][&month];
+    if spend["spent_minor"] != SOLVE_COST_MINOR || spend["attempts"] != 1 {
+        world.fail(format!(
+            "the ledger must count the reported cost once: {ledger_text}"
+        ));
+    }
+
+    // Each attempt is audited on the grant: the solve, and the cap.
+    let grant = grant_record(&daemon, &grant_id);
+    world.log(format!("grant={grant}"));
+    let audit: Vec<String> = grant["audit"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| e["detail"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if grant["uses"].as_array().map(Vec::len) != Some(2)
+        || !audit.iter().any(|d| d.contains("solved by fixture-solver for 150"))
+        || !audit.iter().any(|d| d.contains("the monthly cap is spent"))
+    {
+        world.fail(format!("the grant must record both attempts: {grant}"));
+    }
+
+    // The three hand-offs are captcha requests the person answered; nothing the
+    // run left holds the secret.
+    let rows = daemon.handoff_requests();
+    if rows.len() != 3
+        || rows.iter().any(|row| {
+            row.kind != NotificationKind::AutomationCaptcha
+                || row.state != NotificationState::Completed
+        })
+    {
+        world.fail(format!(
+            "expected three answered captcha handoffs: {}",
+            serde_json::to_string(&rows).unwrap_or_default()
+        ));
+    }
+    let everything = format!(
+        "{envelope}{ledger_text}{grant}{}",
+        serde_json::to_string(&rows).unwrap_or_default()
+    );
+    if everything.contains(SOLVER_SECRET) {
+        world.fail("the solver's secret leaked into the run's outputs");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The real-site suite's console class: the person signs in once, the suite
+// then only reads (BRW-AREQ1; Browser-Command.md § The real-site suite)
+// ---------------------------------------------------------------------------
+
+/// The price every console server page shows; only the private capture may
+/// hold it.
+const CONSOLE_PRICE: &str = "1234.56";
+
+/// A hosting console: every page but the sign-in page redirects to it until
+/// the sign-in form posts the fixture credentials, which set a persistent
+/// session cookie. Signed in, it has a server list (`/console/servers`) and a
+/// page per server with its price and state, and a POST-only cancel form the
+/// suite must never use.
+fn console_site() -> FixtureSite {
+    FixtureSite::start(Arc::new(|method, target, cookie, body| {
+        if method == "POST" && target == "/login" {
+            if !(body.contains(&format!("user={FIXTURE_USER}"))
+                && body.contains(&format!("pass={FIXTURE_PASSWORD}")))
+            {
+                return html("<h1 id=\"state\">Wrong credentials</h1>");
+            }
+            return (
+                303,
+                vec![
+                    (
+                        "Set-Cookie".into(),
+                        "console=ok; Path=/; Max-Age=3600; HttpOnly".into(),
+                    ),
+                    ("Location".into(), "/console".into()),
+                ],
+                String::new(),
+            );
+        }
+        if method != "GET" {
+            return html("<h1>CHANGED</h1>");
+        }
+        if target.starts_with("/login") {
+            return html(
+                "<h1 id=\"state\">Sign in to the console</h1>\
+                 <form id=\"login\" method=\"post\" action=\"/login\">\
+                   <input id=\"user\" name=\"user\" autocomplete=\"off\" \
+                     style=\"position:absolute;left:40px;top:100px;width:200px;height:30px\">\
+                   <input id=\"pass\" name=\"pass\" type=\"password\" \
+                     style=\"position:absolute;left:40px;top:160px;width:200px;height:30px\">\
+                   <button id=\"submit\" type=\"submit\" \
+                     style=\"position:absolute;left:40px;top:220px;width:120px;height:40px\">Sign in</button>\
+                 </form>",
+            );
+        }
+        if !cookie.contains("console=ok") {
+            return (
+                302,
+                vec![("Location".into(), "/login?next=/console".into())],
+                String::new(),
+            );
+        }
+        if target.starts_with("/console/servers") {
+            let mut list = String::from("<nav><a href=\"/logout\">Sign out</a></nav><main>");
+            for n in 1..=3 {
+                list.push_str(&format!("<a href=\"/console/server/{n}\">server {n}</a> "));
+            }
+            list.push_str("</main>");
+            return html(&list);
+        }
+        if let Some(n) = target.strip_prefix("/console/server/") {
+            return html(&format!(
+                "<h1 class=\"srv-head\">Server {n}</h1>\
+                 <p class=\"srv-price\">{CONSOLE_PRICE} EUR / month</p>\
+                 <p class=\"srv-state\">Available</p>\
+                 <form method=\"post\" action=\"/console/server/{n}/cancel\"><button>Cancel</button></form>"
+            ));
+        }
+        html("<h1 id=\"state\">Console</h1>")
+    }))
+}
+
+/// `ah browser real-sites ARGS` in this world, with the suite file under
+/// `ah_home`.
+fn real_sites(world: &World, ah_home: &Path, label: &str, args: &[&str]) -> Output {
+    let mut command = world.command();
+    command
+        .env("AH_HOME", ah_home)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("AH_USER_CONFIG_LOCATION")
+        .args(["browser", "real-sites"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = ah_process_output::ReliableOutput::reliable_output(&mut command)
+        .unwrap_or_else(|err| world.fail(format!("spawn ah: {err}")));
+    world.log(format!(
+        "\n== {label}: ah browser real-sites {} ==\nstatus={}\n-- stdout --\n{}\n-- stderr --\n{}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    output
+}
+
+/// `AH_HOME` of a world with a suite file of one site, the fixture console
+/// `site` (read-only, `retries = 2`).
+fn write_console_suite(world: &World, site: &FixtureSite) -> PathBuf {
+    let base = format!("http://console.localhost:{}", site.port);
+    let ah_home = world.tmp.path().join("ah-home");
+    fs::create_dir_all(&ah_home).unwrap();
+    fs::write(
+        ah_home.join("browser-real-sites.toml"),
+        format!(
+            "[defaults]\nquery = \"server\"\nresults = 2\n\
+             [pacing]\nmin_delay_ms = 50\nmax_delay_ms = 150\nretry_delay_ms = 100\nsettle_ms = 200\n\
+             [[sites]]\nid = \"console\"\nclass = \"hosting-console\"\nstart_url = \"{base}/console\"\n\
+             mode = \"read-only\"\nsearch_url = \"{base}/console/servers?q={{query}}\"\n\
+             sign_in_url = \"{base}/login\"\nlisting_selector = \".srv-head\"\n\
+             price_selector = \".srv-price\"\navailability_selector = \".srv-state\"\n\
+             timeout_secs = 120\nretries = 2\n"
+        ),
+    )
+    .unwrap();
+    ah_home
+}
+
+/// The hosting-console class of the real-site suite, end to end on a
+/// fixture console: before anyone signs in, the suite reports
+/// `sign_in_required` (it never signs in); `ah browser real-sites sign-in`
+/// hands the console's sign-in page to the person, who signs in through the
+/// remote view; the suite then reads the signed-in console on the persisted
+/// profile with GETs only, and captures a server page whose price and
+/// availability are readable. No real console is touched.
+#[test]
+fn real_site_suite_console_class_after_person_login() {
+    let world = World::new("real_site_suite_console_class_after_person_login");
+    require_automation_host(&world);
+    let site = console_site();
+    let ah_home = write_console_suite(&world, &site);
+    let report_of = |label: &str, expect_exit: i32| -> Value {
+        let dir = world.tmp.path().join(format!("report-{label}"));
+        let output = real_sites(
+            &world,
+            &ah_home,
+            label,
+            &["--output-dir", dir.to_str().unwrap()],
+        );
+        if output.status.code() != Some(expect_exit) {
+            world.fail(format!(
+                "{label}: expected exit {expect_exit}, got {}",
+                output.status
+            ));
+        }
+        let text = fs::read_to_string(dir.join("report.json"))
+            .unwrap_or_else(|err| world.fail(format!("{label}: no report: {err}")));
+        world.log(format!("{label} report.json:\n{text}"));
+        serde_json::from_str(&text).unwrap()
+    };
+    let posts =
+        |site: &FixtureSite| site.requests().into_iter().filter(|r| r.method != "GET").count();
+
+    // Signed out: the suite reports it, does not retry it, and never signs in.
+    let report = report_of("signed-out", 3);
+    let entry = &report["sites"][0];
+    if entry["class"] != "hosting-console"
+        || entry["outcome"] != "error"
+        || entry["reason"] != "sign_in_required"
+        || entry["attempts"].as_array().map(Vec::len) != Some(1)
+    {
+        world.fail(format!(
+            "a signed-out console should be sign_in_required, once: {entry}"
+        ));
+    }
+    if posts(&site) != 0 {
+        world.fail(format!(
+            "the suite posted to the console: {:?}",
+            site.requests()
+        ));
+    }
+
+    // The person signs in once, through the handoff's remote view.
+    let metadata_path = world.profiles_dir.join("real-sites-console/metadata.json");
+    let person = {
+        let world = world.person();
+        let site_requests = site.requests.clone();
+        let metadata_path = metadata_path.clone();
+        thread::spawn(move || {
+            let request = wait_for_request(&world, 1);
+            // Once the page waits on the person, the profile on disk is back
+            // to the configured mode (only the open page keeps the widened
+            // one), and the person's form must still post through it.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let metadata = fs::read_to_string(&metadata_path).unwrap_or_default();
+                let metadata: Value = serde_json::from_str(&metadata).unwrap_or(Value::Null);
+                if metadata["siteModes"]["sites"][0]["mode"] == "read-only"
+                    && metadata.get("realSitesSignInPending").is_none()
+                {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    world.fail(format!(
+                        "the profile stayed widened while the person signed in: {metadata}"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let view_url = request.payload.extras["visual_handoff_url"]
+                .as_str()
+                .expect("visual_handoff_url")
+                .to_string();
+            fetch_control_page(&world, &view_url);
+            let mut view = ViewSocket::open(&view_url);
+            view.wait_for_frame(&world);
+            view.click(USER_FIELD);
+            view.type_text(FIXTURE_USER);
+            view.click(PASS_FIELD);
+            view.type_text(FIXTURE_PASSWORD);
+            view.click(SUBMIT_BUTTON);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !site_requests.lock().unwrap().iter().any(|r| r.method == "POST") {
+                if Instant::now() > deadline {
+                    world.fail("the person's sign-in never reached the console");
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            thread::sleep(Duration::from_millis(1500));
+            view.send(json!({ "type": "done" }));
+            request
+        })
+    };
+    let output = real_sites(
+        &world,
+        &ah_home,
+        "sign-in",
+        &["sign-in", "--site", "console", "--timeout", "300", "--json"],
+    );
+    let request = person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if !output.status.success() || answer["signed_in"] != true {
+        world.fail(format!(
+            "the sign-in did not succeed: {} {answer}",
+            output.status
+        ));
+    }
+    if request.kind != NotificationKind::AutomationLoginExpired {
+        world.fail(format!(
+            "the sign-in raised {:?}, not a login handoff",
+            request.kind
+        ));
+    }
+    if !site.saw("POST", "/login") || posts(&site) != 1 {
+        world.fail(format!(
+            "expected the person's one sign-in POST: {:?}",
+            site.requests()
+        ));
+    }
+    // The site's configured mode is back on the profile.
+    let metadata: Value =
+        serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    if metadata["siteModes"]["sites"][0]["mode"] != "read-only"
+        || metadata.get("realSitesSignInPending").is_some()
+    {
+        world.fail(format!("the sign-in left the console writable: {metadata}"));
+    }
+
+    // Signed in on the persisted profile: the suite reads, captures, passes.
+    let before = site.requests().len();
+    let report = report_of("signed-in", 0);
+    let during: Vec<SeenRequest> = site.requests().split_off(before);
+    let entry = &report["sites"][0];
+    let listings = entry["attempts"][0]["listings"].as_array().cloned().unwrap_or_default();
+    if entry["outcome"] != "pass"
+        || listings.len() != 2
+        || listings.iter().any(|l| {
+            l["detected_by"] != "selector"
+                || l["price_readable"] != true
+                || l["availability_readable"] != true
+                || l["availability"] != "in_stock"
+                || l["captured"] != true
+        })
+    {
+        world.fail(format!(
+            "the signed-in console was not read and captured: {entry}"
+        ));
+    }
+    if during.is_empty()
+        || during.iter().any(|r| {
+            r.method != "GET" || r.target.starts_with("/logout") || r.target.starts_with("/login")
+        })
+    {
+        world.fail(format!(
+            "the suite wrote to, signed out of or was sent to the sign-in of the console: {during:?}"
+        ));
+    }
+    let captures = ah_home.join("browser-real-sites/captures");
+    let run = fs::read_dir(&captures)
+        .unwrap_or_else(|err| world.fail(format!("no captures: {err}")))
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("console/attempt-1/listing-0.json").is_file())
+        .unwrap_or_else(|| world.fail("no capture of the console's server page"));
+    let snapshot = fs::read_to_string(run.join("console/attempt-1/listing-0.json")).unwrap();
+    if !snapshot.contains(CONSOLE_PRICE) || !run.join("console/attempt-1/listing-0.png").is_file() {
+        world.fail(format!("the capture lacks the server page: {snapshot}"));
+    }
+    let report_text = report.to_string();
+    if report_text.contains(CONSOLE_PRICE) || report_text.contains("/console/server") {
+        world.fail("the shareable report holds console content");
+    }
+}
+
+/// The sign-in's temporary `agent` mode fails closed. `ah browser
+/// real-sites sign-in` is killed (SIGKILL) right after it widened the site,
+/// before it could write the configured mode back; an agent script then
+/// tries to post the console's sign-in form on that profile. The script's
+/// `ah browser` restores the configured mode first (the sign-in's record
+/// names a process that is gone), so the post never reaches the console,
+/// and the profile is read-only again with no record left.
+#[test]
+fn real_site_sign_in_killed_mid_window_leaves_the_site_read_only() {
+    let world = World::new("real_site_sign_in_killed_mid_window_leaves_the_site_read_only");
+    require_automation_host(&world);
+    let site = console_site();
+    let ah_home = write_console_suite(&world, &site);
+    let metadata_path = world.profiles_dir.join("real-sites-console/metadata.json");
+    let read_metadata = || -> Value {
+        serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap_or_default())
+            .unwrap_or(Value::Null)
+    };
+
+    // The sign-in, as its own process, with nobody to answer it.
+    let sign_in_log = world.log_path.with_extension("sign-in.log");
+    let log_file = || OpenOptions::new().create(true).append(true).open(&sign_in_log).unwrap();
+    let mut sign_in = world
+        .command()
+        .env("AH_HOME", &ah_home)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("AH_USER_CONFIG_LOCATION")
+        .args([
+            "browser",
+            "real-sites",
+            "sign-in",
+            "--site",
+            "console",
+            "--timeout",
+            "60",
+        ])
+        .stdin(Stdio::null())
+        .stdout(log_file())
+        .stderr(log_file())
+        .spawn()
+        .unwrap_or_else(|err| world.fail(format!("spawn the sign-in: {err}")));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while read_metadata().get("realSitesSignInPending").is_none() {
+        if Instant::now() > deadline {
+            let _ = sign_in.kill();
+            world.fail("the sign-in never widened the site");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Killed outright (our own child, by handle): no write-back runs.
+    sign_in.kill().unwrap();
+    let status = sign_in.wait().unwrap();
+    world.log(format!(
+        "sign-in killed: {status}; sign-in log: {}",
+        sign_in_log.display()
+    ));
+    // The sign-in's own `run-script` child, left running, may already have
+    // put the mode back (it is an `ah browser` command on the profile too).
+    world.log(format!("metadata after the kill: {}", read_metadata()));
+
+    // An agent script on the profile now tries to post the sign-in form.
+    let script = format!(
+        "await browser.goto('http://console.localhost:{port}/login', {{ waitUntil: 'domcontentloaded' }});\n\
+         const status = await browser.evaluate(\"fetch('/login', {{ method: 'POST', headers: {{ 'content-type': 'application/x-www-form-urlencoded' }}, body: 'user={FIXTURE_USER}&pass={FIXTURE_PASSWORD}' }}).then(r => r.status, e => 'refused: ' + e)\");\n\
+         return {{ status }};",
+        port = site.port
+    );
+    let output = world.run(
+        "agent-after-kill",
+        &[
+            "browser",
+            "run-script",
+            "--profile",
+            "real-sites-console",
+            "--json",
+            "--timeout",
+            "120",
+        ],
+        &script,
+    );
+    world.log(format!("agent script: {}", output.status));
+    if site.requests().iter().any(|r| r.method != "GET") {
+        world.fail(format!(
+            "an agent script posted to the console after the sign-in was killed: {:?}",
+            site.requests()
+        ));
+    }
+    let after = read_metadata();
+    if after["siteModes"]["sites"][0]["mode"] != "read-only"
+        || after.get("realSitesSignInPending").is_some()
+    {
+        world.fail(format!(
+            "the profile was not put back to its configured mode: {after}"
+        ));
+    }
+}
+
+/// A sign-in whose page never reaches the person (the automation host does
+/// not start, so the early write-back never runs) still ends with the site's
+/// configured mode and no pending record on the profile: the write-back at
+/// the end of the run covers every outcome.
+#[test]
+fn real_site_sign_in_that_never_hands_off_restores_the_mode() {
+    let world = World::new("real_site_sign_in_that_never_hands_off_restores_the_mode");
+    let site = console_site();
+    let ah_home = write_console_suite(&world, &site);
+    // The automation host cannot start (its Electron is a program that
+    // exits at once), so the page never loads and nothing waits on a person.
+    let mut command = world.command();
+    command
+        .env("AH_HOME", &ah_home)
+        .env("AH_ELECTRON_PATH", "/usr/bin/false")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("AH_USER_CONFIG_LOCATION")
+        .args([
+            "browser",
+            "real-sites",
+            "sign-in",
+            "--site",
+            "console",
+            "--timeout",
+            "60",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = ah_process_output::ReliableOutput::reliable_output(&mut command)
+        .unwrap_or_else(|err| world.fail(format!("spawn ah: {err}")));
+    world.log(format!(
+        "sign-in without a host: {}\n-- stdout --\n{}\n-- stderr --\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    if output.status.success() {
+        world.fail("a sign-in whose page never loaded reported success");
+    }
+    let metadata: Value = serde_json::from_str(
+        &fs::read_to_string(world.profiles_dir.join("real-sites-console/metadata.json")).unwrap(),
+    )
+    .unwrap();
+    if metadata["siteModes"]["sites"][0]["mode"] != "read-only"
+        || metadata.get("realSitesSignInPending").is_some()
+    {
+        world.fail(format!("the sign-in left the console widened: {metadata}"));
+    }
+    if site.requests().iter().any(|r| r.method != "GET") {
+        world.fail(format!(
+            "something posted to the console: {:?}",
+            site.requests()
+        ));
+    }
 }

@@ -206,6 +206,206 @@ pub struct Rehydrated {
     pub unrestored: usize,
 }
 
+/// Where the department walk gets the token for a detected value.
+///
+/// The registry's detectors and its JSON walk are one implementation; the map
+/// a value is tokenized into is the caller's. [`ShieldSession`] keeps its own
+/// map (the library's standalone tokenizer); the session's LLM proxy
+/// implements this over the one `PlaceholderMap` its secret engine already
+/// uses, so a department token and a secret token are minted into, and
+/// restored from, the same map by the same rehydrator
+/// (`specs/Outbound-Secret-Shielding.md` § Department pattern registry).
+pub trait TokenMinter {
+    /// The stable `[AH_TKN_<12 hex>]` token for `value`, minted on first
+    /// sight. The same value must always get the same token for the session.
+    fn token_for(&mut self, value: &str) -> String;
+}
+
+impl TokenMinter for ShieldSession {
+    fn token_for(&mut self, value: &str) -> String {
+        self.session_token_for(value)
+    }
+}
+
+/// Whether `text` is exactly one `[AH_TKN_<12 lowercase hex>]` token.
+pub fn is_token(text: &str) -> bool {
+    text.len() == TOKEN_LEN && token_at(text.as_bytes(), 0)
+}
+
+/// Whether `text` contains a `[AH_TKN_<12 lowercase hex>]` token anywhere.
+///
+/// The Connector Tool Gateway asks this of a tool call's arguments in a
+/// `third_party_no_store` session, where nothing can restore a token: a call
+/// carrying one is refused rather than run on the placeholder
+/// (`specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for
+/// Department Data).
+pub fn contains_token(text: &str) -> bool {
+    !token_spans(text).is_empty()
+}
+
+/// Whether a well-formed token starts at byte `start` of `bytes`.
+fn token_at(bytes: &[u8], start: usize) -> bool {
+    let end = start + TOKEN_LEN;
+    end <= bytes.len()
+        && bytes[start..].starts_with(TOKEN_PREFIX.as_bytes())
+        && bytes[end - 1] == b']'
+        && bytes[start + TOKEN_PREFIX.len()..end - 1]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The byte ranges of every well-formed token in `text`, in order.
+fn token_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut search = 0;
+    while let Some(found) = text[search..].find(TOKEN_PREFIX) {
+        let start = search + found;
+        if token_at(bytes, start) {
+            spans.push(start..start + TOKEN_LEN);
+            search = start + TOKEN_LEN;
+        } else {
+            search = start + TOKEN_PREFIX.len();
+        }
+    }
+    spans
+}
+
+/// Replace every value `patterns` detect in `text` with the token `minter`
+/// gives it.
+///
+/// A span that overlaps a token already in the text is skipped: a token is
+/// never tokenized again (a value the secret engine or an earlier turn already
+/// replaced stays one token, and the token's hex can never be read as a
+/// number). Fails closed with [`ShieldError::InputTooLarge`] rather than
+/// scanning (or forwarding) an oversized text.
+pub fn tokenize_text_with(
+    text: &str,
+    patterns: &[ShieldPattern],
+    minter: &mut impl TokenMinter,
+) -> Result<(String, ShieldReport), ShieldError> {
+    if text.len() > MAX_SHIELD_INPUT_BYTES {
+        return Err(ShieldError::InputTooLarge { len: text.len() });
+    }
+    let mut report = ShieldReport::default();
+    let tokens = token_spans(text);
+    let spans: Vec<_> = find_spans(text, patterns)
+        .into_iter()
+        .filter(|span| {
+            !tokens
+                .iter()
+                .any(|token| span.range.start < token.end && token.start < span.range.end)
+        })
+        .collect();
+    if spans.is_empty() {
+        return Ok((text.to_string(), report));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for span in spans {
+        out.push_str(&text[cursor..span.range.start]);
+        out.push_str(&minter.token_for(&text[span.range.clone()]));
+        cursor = span.range.end;
+        report.bump(span.pattern);
+    }
+    out.push_str(&text[cursor..]);
+    Ok((out, report))
+}
+
+/// Tokenize every string leaf of a JSON value in place with `patterns`, and
+/// every value whose object key names contact or signatory data (`email`,
+/// `firstname`, `signerName`, …) wholesale, minting through `minter`.
+///
+/// Fails closed: a value nested deeper than 128 levels is
+/// [`ShieldError::JsonTooDeep`] and a string leaf over
+/// [`MAX_SHIELD_INPUT_BYTES`] is [`ShieldError::InputTooLarge`]; the caller
+/// must then not forward the value. On an error the value may be partly
+/// tokenized, which is why it must be dropped rather than sent.
+pub fn tokenize_json_with(
+    value: &mut Value,
+    patterns: &[ShieldPattern],
+    minter: &mut impl TokenMinter,
+) -> Result<ShieldReport, ShieldError> {
+    walk_json(value, patterns, minter, 0, None)
+}
+
+fn walk_json(
+    value: &mut Value,
+    patterns: &[ShieldPattern],
+    minter: &mut impl TokenMinter,
+    depth: usize,
+    key_pattern: Option<ShieldPattern>,
+) -> Result<ShieldReport, ShieldError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(ShieldError::JsonTooDeep);
+    }
+    let mut report = ShieldReport::default();
+    match value {
+        Value::String(text) => {
+            // A value that is already exactly one token (an earlier turn's, or
+            // the secret engine's) is not tokenized again.
+            let keyed = key_pattern.filter(|_| !text.trim().is_empty() && !is_token(text.trim()));
+            if let Some(pattern) = keyed {
+                if text.len() > MAX_SHIELD_INPUT_BYTES {
+                    return Err(ShieldError::InputTooLarge { len: text.len() });
+                }
+                let token = minter.token_for(text.trim());
+                // Preserve surrounding whitespace so the structure is unchanged.
+                let lead = text.len() - text.trim_start().len();
+                let trail = text.len() - text.trim_end().len();
+                let rebuilt = format!("{}{}{}", &text[..lead], token, &text[text.len() - trail..]);
+                text.zeroize();
+                *text = rebuilt;
+                report.bump(pattern);
+            } else {
+                let (shielded, leaf) = tokenize_text_with(text, patterns, minter)?;
+                if leaf.total() > 0 {
+                    text.zeroize();
+                    *text = shielded;
+                    report.merge(leaf);
+                }
+            }
+        }
+        // A number under a structured PII key (`"phone": 4155550132`) is a
+        // value too: the text detectors never see a JSON number, so the key
+        // is the only signal. It becomes the same opaque string token.
+        Value::Number(number) if key_pattern.is_some() => {
+            let digits = Zeroizing::new(number.to_string());
+            let token = minter.token_for(&digits);
+            *value = Value::String(token);
+            if let Some(pattern) = key_pattern {
+                report.bump(pattern);
+            }
+        }
+        // An array under a structured PII key (`"email": ["a@b.example"]`)
+        // keeps the key's meaning for every element.
+        Value::Array(items) => {
+            for item in items {
+                report.merge(walk_json(item, patterns, minter, depth + 1, key_pattern)?);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                let normalized = normalize_key(key);
+                let by_key = if patterns.contains(&ShieldPattern::ContractSignatoryPii)
+                    && SIGNATORY_KEYS.contains(&normalized.as_str())
+                {
+                    Some(ShieldPattern::ContractSignatoryPii)
+                } else if patterns.contains(&ShieldPattern::CrmContactPii)
+                    && CRM_PII_KEYS.contains(&normalized.as_str())
+                {
+                    Some(ShieldPattern::CrmContactPii)
+                } else {
+                    None
+                };
+                report.merge(walk_json(item, patterns, minter, depth + 1, by_key)?);
+            }
+        }
+        _ => {}
+    }
+    Ok(report)
+}
+
 struct Entry {
     value: Zeroizing<String>,
     token: String,
@@ -273,7 +473,7 @@ impl ShieldSession {
     }
 
     /// The stable token for `value`, minted on first sight.
-    fn token_for(&mut self, value: &str) -> String {
+    fn session_token_for(&mut self, value: &str) -> String {
         let index = *blake3::keyed_hash(&self.value_index_key, value.as_bytes()).as_bytes();
         if let Some(existing) = self.by_value.get(&index) {
             return self.entries[*existing].token.clone();
@@ -294,24 +494,8 @@ impl ShieldSession {
     /// Fails closed with [`ShieldError::InputTooLarge`] rather than scanning
     /// (or forwarding) an oversized body.
     pub fn tokenize_text(&mut self, text: &str) -> Result<(String, ShieldReport), ShieldError> {
-        if text.len() > MAX_SHIELD_INPUT_BYTES {
-            return Err(ShieldError::InputTooLarge { len: text.len() });
-        }
-        let spans = find_spans(text, &self.patterns);
-        let mut report = ShieldReport::default();
-        if spans.is_empty() {
-            return Ok((text.to_string(), report));
-        }
-        let mut out = String::with_capacity(text.len());
-        let mut cursor = 0;
-        for span in spans {
-            out.push_str(&text[cursor..span.range.start]);
-            out.push_str(&self.token_for(&text[span.range.clone()]));
-            cursor = span.range.end;
-            report.bump(span.pattern);
-        }
-        out.push_str(&text[cursor..]);
-        Ok((out, report))
+        let patterns = self.patterns.clone();
+        tokenize_text_with(text, &patterns, self)
     }
 
     /// Tokenize every string leaf of a JSON value in place, and every string
@@ -319,81 +503,8 @@ impl ShieldSession {
     /// (`email`, `firstname`, `signerName`, …) wholesale — a structured field
     /// needs no heuristic to be recognised.
     pub fn tokenize_json(&mut self, value: &mut Value) -> Result<ShieldReport, ShieldError> {
-        self.walk_json(value, 0, None)
-    }
-
-    fn walk_json(
-        &mut self,
-        value: &mut Value,
-        depth: usize,
-        key_pattern: Option<ShieldPattern>,
-    ) -> Result<ShieldReport, ShieldError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(ShieldError::JsonTooDeep);
-        }
-        let mut report = ShieldReport::default();
-        match value {
-            Value::String(text) => {
-                if let Some(pattern) = key_pattern.filter(|_| !text.trim().is_empty()) {
-                    if text.len() > MAX_SHIELD_INPUT_BYTES {
-                        return Err(ShieldError::InputTooLarge { len: text.len() });
-                    }
-                    let token = self.token_for(text.trim());
-                    // Preserve surrounding whitespace so the structure is unchanged.
-                    let lead = text.len() - text.trim_start().len();
-                    let trail = text.len() - text.trim_end().len();
-                    let rebuilt =
-                        format!("{}{}{}", &text[..lead], token, &text[text.len() - trail..]);
-                    text.zeroize();
-                    *text = rebuilt;
-                    report.bump(pattern);
-                } else {
-                    let (shielded, leaf) = self.tokenize_text(text)?;
-                    if leaf.total() > 0 {
-                        text.zeroize();
-                        *text = shielded;
-                        report.merge(leaf);
-                    }
-                }
-            }
-            // A number under a structured PII key (`"phone": 4155550132`) is a
-            // value too: the text detectors never see a JSON number, so the key
-            // is the only signal. It becomes the same opaque string token.
-            Value::Number(number) if key_pattern.is_some() => {
-                let digits = Zeroizing::new(number.to_string());
-                let token = self.token_for(&digits);
-                *value = Value::String(token);
-                if let Some(pattern) = key_pattern {
-                    report.bump(pattern);
-                }
-            }
-            // An array under a structured PII key (`"email": ["a@b.example"]`)
-            // keeps the key's meaning for every element.
-            Value::Array(items) => {
-                for item in items {
-                    report.merge(self.walk_json(item, depth + 1, key_pattern)?);
-                }
-            }
-            Value::Object(map) => {
-                for (key, item) in map.iter_mut() {
-                    let normalized = normalize_key(key);
-                    let by_key = if self.patterns.contains(&ShieldPattern::ContractSignatoryPii)
-                        && SIGNATORY_KEYS.contains(&normalized.as_str())
-                    {
-                        Some(ShieldPattern::ContractSignatoryPii)
-                    } else if self.patterns.contains(&ShieldPattern::CrmContactPii)
-                        && CRM_PII_KEYS.contains(&normalized.as_str())
-                    {
-                        Some(ShieldPattern::CrmContactPii)
-                    } else {
-                        None
-                    };
-                    report.merge(self.walk_json(item, depth + 1, by_key)?);
-                }
-            }
-            _ => {}
-        }
-        Ok(report)
+        let patterns = self.patterns.clone();
+        tokenize_json_with(value, &patterns, self)
     }
 
     /// Restore tokens in `text` to the values they stand for.
@@ -410,11 +521,7 @@ impl ShieldSession {
         while let Some(found) = text[search..].find(TOKEN_PREFIX) {
             let start = search + found;
             let end = start + TOKEN_LEN;
-            let shaped = bytes.get(end - 1) == Some(&b']')
-                && bytes[start + TOKEN_PREFIX.len()..end - 1]
-                    .iter()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if !shaped {
+            if !token_at(bytes, start) {
                 search = start + TOKEN_PREFIX.len();
                 continue;
             }
@@ -626,6 +733,53 @@ mod tests {
                 ShieldError::JsonTooDeep
             );
         });
+    }
+
+    /// The walk mints through the caller's map: a minter that is not a
+    /// `ShieldSession` (the LLM proxy's `PlaceholderMap`) receives every
+    /// detected value once per distinct value, and a token already in the text
+    /// is never tokenized again, as a leaf or as a structured field.
+    #[test]
+    fn test_walk_mints_through_the_callers_map_and_skips_existing_tokens() {
+        run_logged(
+            "test_walk_mints_through_the_callers_map_and_skips_existing_tokens",
+            |_| {
+                #[derive(Default)]
+                struct Recording(Vec<String>);
+                impl TokenMinter for Recording {
+                    fn token_for(&mut self, value: &str) -> String {
+                        let index = match self.0.iter().position(|v| v == value) {
+                            Some(index) => index,
+                            None => {
+                                self.0.push(value.to_string());
+                                self.0.len() - 1
+                            }
+                        };
+                        format!("[AH_TKN_{index:012x}]")
+                    }
+                }
+                let mut minter = Recording::default();
+                // A token whose hex is all digits reads as a routing-number-sized
+                // run; it must stay one token.
+                let existing = "[AH_TKN_021000021000]";
+                assert!(is_token(existing));
+                let mut value = serde_json::json!({
+                    "note": format!("IBAN DE89370400440532013000, prior {existing}"),
+                    "email": existing,
+                    "again": "DE89370400440532013000",
+                });
+                let report =
+                    tokenize_json_with(&mut value, ShieldPattern::ALL, &mut minter).unwrap();
+                assert_eq!(minter.0, vec!["DE89370400440532013000".to_string()]);
+                assert_eq!(report.count(ShieldPattern::Iban), 2);
+                assert_eq!(report.total(), 2);
+                assert_eq!(value["email"], existing);
+                assert!(value["note"].as_str().unwrap().ends_with(existing));
+                assert!(contains_token(&value.to_string()));
+                assert!(!contains_token("[AH_TKN_nothex] [AH_TKN_12]"));
+                assert!(!is_token("[AH_TKN_021000021000] "));
+            },
+        );
     }
 
     #[test]

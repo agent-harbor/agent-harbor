@@ -408,10 +408,19 @@ ah-account-limits = { workspace = true }
 ah-account-limits-hub = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
+# Department SaaS Connectors M7f: the launch resolves the union of its
+# connectors' `shield_patterns` in the department registry
+# (`ah_active_proxy::shield::resolve_patterns`), so an unknown name refuses the
+# launch, and the Connector Tool Gateway recognises an `[AH_TKN_…]` token in a
+# tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
+# features only; `llm-api-proxy`, which ah-cli already links, links it too.
+ah-active-proxy = { workspace = true }
 ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
+# The approval surface browser's command line and debugging pipe (APR-AREQ6).
+ah-approval-surface = { workspace = true }
 ah-authenticator = { workspace = true }
 # Human cadence on the GuiAssert desktop substrate (use_cmd/desktop/substrate_pacing.rs)
 # and the account-limits browser collector's run pacing (milestone AL13).
@@ -708,6 +717,7 @@ shell-words = "1.1"
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
+  "postgres",
   "any",
 ] }
 syn = { workspace = true }
@@ -783,6 +793,10 @@ ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 # Department SaaS Connectors M3: the gateway and proposal tests drive a local
 # stub MCP server and the connector manifests (`ah_extensions::test_support`).
 ah-extensions = { workspace = true, features = ["test-support"] }
+# `validate_sqlite_cookie_store`'s test drives the importer's source-store check
+# over a WAL-mode store in every side-file state and asserts the profile
+# directory is left untouched.
+ah-foreign-sqlite = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }
@@ -886,6 +900,9 @@ pbkdf2 = "0.12"
 pem = "3"
 prost = "0.14"
 prost-types = "0.14"
+# Public-Telemetry-Badges M5: `profile_badge_cli` parses the README snippet and
+# the exported badge as XML. Same version as ah-rest-server, so no new lockfile entry.
+roxmltree = "0.20"
 serde_yaml = "0.9"
 serial_test = "3"
 sha1 = "0.10"

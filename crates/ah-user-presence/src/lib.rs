@@ -17,6 +17,12 @@
 //!   itself unavailable there, and the daemon offers the history passphrase
 //!   or a passkey instead.
 //!
+//! The person credential of an approval request (APR-AREQ6 of
+//! `specs/Interactive-Login-Requests.md`) takes its confirmation from
+//! [`person_presence`]: the services above on macOS and Windows, and on Linux
+//! polkit asking for the user's own password ([`polkit::PolkitPresence`]),
+//! which the data-access step-up does not use.
+//!
 //! The prompt is drawn by the OS, so another process of the same user cannot
 //! answer it. That is the property the step-up relies on: malware can *ask*
 //! for a step-up, but only the user can grant one, and the prompt makes the
@@ -115,6 +121,29 @@ impl UserPresence for SystemUserPresence {
             .map_err(|error| PresenceError::Failed(format!("the prompt task failed: {error}")))?
     }
 }
+
+#[cfg(target_os = "linux")]
+pub mod polkit;
+
+/// The OS confirmation behind the person credential of an approval request
+/// (APR-AREQ6): [`SystemUserPresence`] on macOS and Windows, polkit on Linux
+/// ([`PolkitUserPresence`]), and an unavailable service elsewhere. This is the
+/// only constructor a deployment uses; a test double is injected by the code
+/// that builds the server, never chosen by configuration.
+pub fn person_presence() -> Arc<dyn UserPresence> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(PolkitUserPresence::default())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SystemUserPresence::shared()
+    }
+}
+
+/// polkit as a [`UserPresence`] (see [`polkit`]).
+#[cfg(target_os = "linux")]
+pub use polkit::PolkitUserPresence;
 
 #[cfg(target_os = "macos")]
 mod platform {
