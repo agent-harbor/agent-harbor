@@ -546,13 +546,21 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   (`issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org`).
   A session that one read is hydrating is not loaded again for its wait by
   another read, which waits for that load instead. ☐ Replacing the
-  replay with a wait state kept per session at ingest is proposed in
-  `DESIGN-persisted-wait-state` (under review).
-  So the clients never show a pending or failed read as an empty inbox. The
-  WebUI's bell says "Loading the inbox… N s" until the first order arrives
-  (and while a re-read takes longer than 3 s), and explains a long wait. A
-  failed read is shown with its reason and a Retry button.
-  `ah inbox list` prints `still loading the inbox (N s)` on stderr
+  replay with a wait state kept per session at ingest, read by the list,
+  the detail and the inbox alike, was decided by the operator on 2026-11-17
+  ([Session-Activity-States.md § NI-OD8](Session-Activity-States.md#ni-od8-what-is-inbox-worthy-and-where-the-state-is-kept);
+  M1 for pin 25). The same decision settles inbox-worthiness. A turn end
+  with background work in flight (Monitors, background tasks, sub-agents,
+  wakeups, an active /goal) is not an item; an explicit question still is.
+  A dead agent's item stays, marked, because a Manager examines it first
+  ([Manager-Agent.md § The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)),
+  and the item says whether it is with the Manager or needs the operator.
+  So that a slow read is never mistaken for an empty inbox, the clients show
+  a pending or failed read as such. The WebUI's bell says "Loading the
+  inbox… N s" until the first order arrives (and while a re-read takes
+  longer than 3 s), and explains a long wait. A failed read is shown with
+  its reason and a Retry button. `ah inbox list` prints
+  `still loading the inbox (N s)` on stderr
   ([CLI/inbox.md](CLI/inbox.md)).
 - **Kinds.** A question whose options carry ACP permission kinds is a permission
   gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
