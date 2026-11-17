@@ -69,7 +69,14 @@ if /I "%~1"=="t"    goto :block
 goto :forward
 
 :block
-if "%AH_TEST_RESOURCE_GUARD%"=="1" goto :forward
+REM A test run selects the checkout's test snapshots daemon itself; the dev
+REM env does not (specs/FS-Snapshots/FS-Snapshots-Overview.md, "Development
+REM Mode"). `cargo test` runs no nextest setup script, so an admitted one
+REM selects it here.
+if "%AH_TEST_RESOURCE_GUARD%"=="1" (
+  set "AH_DEV_MODE=1"
+  goto :forward
+)
 echo. 1>&2
 echo ========================================================================== 1>&2
 echo ERROR: `cargo test` is disabled in this dev shell 1>&2

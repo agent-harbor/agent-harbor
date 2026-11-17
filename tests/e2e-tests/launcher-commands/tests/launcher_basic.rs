@@ -24,7 +24,7 @@
 //! recorder re-exec and the `--no-record` path. The provider credentials are
 //! fake, non-secret values that only satisfy the adapters' launch-time checks.
 //!
-//! A recorded launch starts the local daemon (`ah server start`, with no idle
+//! A recorded launch starts the local daemon (`ah daemon serve`, with no idle
 //! timeout), which outlives it. Every launch here therefore runs with the
 //! test's own `HOME`, `AH_HOME` (where that daemon writes `daemon.log`), pid
 //! file, sockets and database (`launcher_commands_e2e::private_daemon_env`), a

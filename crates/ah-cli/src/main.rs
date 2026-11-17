@@ -262,6 +262,17 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(exit.code);
         }
+        // A recorder whose agent ended because it was asked to stop it over
+        // its task-manager connection (`ah session stop`) reports the run
+        // interrupted and exits with the stop signal's conventional code,
+        // `128 + N` (`specs/CLI/server.md` § Signals and exit status,
+        // REC-AREQ1). The launch's settlement, which ran before this, read it
+        // as no failure of its own.
+        if let Some(exit) = error.downcast_ref::<ah_tui::record::RequestedStopExit>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         // `ah sandbox` whose command failed exits with the command's status
         // (`specs/CLI/sandbox.md` § Exit Codes). The launch has cleaned up
         // (private temporary directory, drain endpoints, workspace) before

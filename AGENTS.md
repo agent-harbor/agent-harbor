@@ -218,6 +218,20 @@ tests first, one by one, scoped to their crate:
 
 ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts. `just test-rust` is the complete Rust baseline, run at promotion; while developing, use `just test-rust-package-focused`, `just test-rust-package`, or (only when the owning crate is unknown) the much slower `just test-rust-single`.
 
+**The test snapshots daemon is selected only by tests.** The workspace-specific
+snapshots daemon (`just start-ah-fs-snapshots-daemon`, socket
+`/run/user/<uid>/agentharborfsd/agent-harbor-<hash>/`) is a test daemon that
+serves only the ZFS test pool, and it must be used only when running the test
+suite. The dev shell does not set `AH_DEV_MODE`, so every other `ah` you run in
+it (an agent session, `ah branch create`, `ah branch exec`) reaches the
+production daemon (`ah print-socket-path` shows which). Every test entry point
+selects the test daemon itself: `scripts/run-test-suite.sh` (all `just test-*`
+recipes), the nextest resource-guard setup script (any `cargo nextest run`),
+`dev-bin/cargo` (an admitted `cargo test`), and the test-daemon and harness
+scripts. A new way of running tests must do the same;
+`scripts/check_test_daemon_selection.py` enforces it
+(`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
+
 After test failures, use `just test-results-output <test_name>` to retrieve captured failure output from the JUnit XML report. Run `just test-results` for a summary, or `just test-results-failures` for all failure logs at once.
 
 ### AgentHarborFS POSIX Conformance Testing (pjdfstest)

@@ -1,5 +1,7 @@
 # Logging Guidelines
 
+<!-- cspell:ignore MACSB -->
+
 ## Overview
 
 This document establishes the logging standards for the Agent Harbor codebase. Consistent logging practices are essential for debugging issues on end-user machines and cloud agent environments. These guidelines ensure that logs provide actionable diagnostic information while maintaining performance and security.
@@ -318,6 +320,12 @@ Log output destination is determined automatically based on binary type and prov
 A dev build in dev mode inside a git worktree logs below the worktree's own
 `{dirname}-{hash}` directory instead, the component that isolates its state
 ([Local-State-Channels.md](Local-State-Channels.md)).
+
+Agent Harbor's logs are not sensitive: they must not carry secrets (§ Sensitive Data
+Handling), and a sandboxed workload may read
+and write them. On macOS `~/Library/Logs` stays read-write inside the sandbox
+([Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)
+MACSB-AREQ3, operator decision of 2026-11-17).
 
 #### Daemon log location
 

@@ -1,0 +1,61 @@
+#+TITLE: =ah lint --check-tests milestones= reports 1791 errors across the tracked plans, so =just lint-milestone-files= cannot pass
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ b357ec2cae6 (=origin/agents=)
+  :area: milestones/ (Verification entries); Justfile =lint-milestone-files=; crates/ah-cli/src/lint/rules.rs (=--check-tests=)
+  :END:
+
+* Observed
+
+  During FM1's final gates
+  (=milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=), with
+  a fresh debug =ah= built from =b357ec2cae6=:
+
+  - =ah lint= over every tracked =*.milestones.org=, =*.plan.org= and
+    =*.status.org= passes: 0 errors, 273 warnings in 245 files.
+  - =ah lint --check-tests milestones= (the body of =just
+    lint-milestone-files=) fails: =1791 error(s)=. By message:
+
+  #+begin_example
+    732 Test X has status X but no X property - file is required for non-pending test pointers
+    503 File X does not exist
+    370 Test X not found in X
+     68 No shell function X defined in X - ...
+     50 No it()/test()/describe() title X in X - ...
+     45 Test X has a X property naming multiple paths (X); X must name exactly one path - ...
+      7 Justfile target X not found in X
+      3 Cannot read X: Is a directory (os error 21)
+      4 other malformed entries
+  #+end_example
+
+  The largest contributors are =Session-Starting-Points.plan.org= (100),
+  =Packaging.plan.org= (84), =Hosted-Tenant-Isolation.milestones.org= (68)
+  and =Installed-Version-Activation.milestones.org= (66).
+
+  The fleet plan reports 23 of them. All 23 are in FM2 to FM13
+  Verification entries whose =file:= names a test file those milestones
+  have not written yet. =ah-lib/specs/Milestones-Files.md= § Validation Rules
+  validates a =file= path even for a =pending= entry, so a planned path
+  fails. FM1's own six errors (FM1-f entries naming a test binary, a module,
+  a Python script, a Python method, a Python case and a Nix check as if
+  they were Rust functions) were fixed in the plan during FM1's gates by
+  turning them into command pointers.
+
+* Expected
+
+  =just lint-milestone-files= is the documented test-existence check
+  (=ah-lib/specs/Milestones-Files.md= § Verification Pointer Forms and
+  § Validation Rules). A tracked plan that claims a test with a
+  non-=pending= status should point at it in one of the six forms, and a
+  =pending= entry should either name an existing file or leave =file:= out.
+  The recipe should pass on =agents=, or the plans that cannot pass yet
+  should be listed and excluded explicitly.
+
+* Notes
+
+  No CI job runs =--check-tests= over =milestones/= (the pre-commit
+  =milestone-lint= hook runs =ah lint= without it), so these errors have
+  accumulated unseen. Fixing them is per-plan work for each plan's owner.

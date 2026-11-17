@@ -13106,11 +13106,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // exited, or `keys:close-session-to-dashboard`). Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
-    // A task-manager Stop is an explicit cancellation request. The recorded
-    // child commonly exits nonzero after SIGTERM/SIGKILL; preserve that exit
-    // code in the emitted lifecycle event, but do not make the recorder
-    // wrapper itself fail after it successfully honored the request.
-    let mut task_manager_termination_requested = false;
+    // A task-manager Stop is an explicit cancellation request: the signal
+    // that asked for it, the first one when the stop escalated (`SIGTERM`,
+    // then `SIGKILL`). The recorded child's own exit code is still what the
+    // emitted lifecycle event carries; the recorder itself reports the run
+    // interrupted with the stop signal's conventional code (`128 + N`,
+    // [`RequestedStopExit`]).
+    let mut task_manager_stop_signal: Option<u32> = None;
     // Why this recorder ended its agent, if it did: the terminal status it
     // emits reads it (`settle_terminal_status`, NI-OD5).
     let mut recorder_stop: Option<RecorderStop> = None;
@@ -14053,7 +14055,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                                task_manager_termination_requested = true;
+                                task_manager_stop_signal.get_or_insert(sig);
                                 recorder_stop.get_or_insert(RecorderStop::Requested);
                                 arm_recorded_child_termination(
                                     &mut session,
@@ -14078,7 +14080,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                                    task_manager_termination_requested = true;
+                                    task_manager_stop_signal.get_or_insert(sig);
                                     recorder_stop.get_or_insert(RecorderStop::Requested);
                                     termination_deadline = None;
                                 }
@@ -14647,7 +14649,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     || (resume_watch.is_some()
                                         && !stand_down_cancelled
                                         && recorder_stop.is_none()
-                                        && !task_manager_termination_requested) =>
+                                        && task_manager_stop_signal.is_none()) =>
                             {
                                 // The agent was asked to quit for an upgrade: its end
                                 // is the hand-over, not the session's. No follower, no
@@ -16106,15 +16108,83 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     validate_recorded_process_exit(
         exited,
         esc_exit_requested,
-        task_manager_termination_requested,
+        task_manager_stop_signal,
         process_exit_code,
     )
 }
 
+/// How a recorder ends when its agent ended because the recorder was asked
+/// to stop it over its task-manager connection (`ah session stop`, a
+/// `TaskManagerMessage::Signal`): the run was interrupted, and `ah agent
+/// record` exits with [`Self::code`], the conventional status of a process
+/// ended by [`Self::signal`] (`128 + N`: 143 for `SIGTERM`, 130 for `SIGINT`,
+/// 129 for `SIGHUP`, 137 for `SIGKILL`), whatever the agent itself exited
+/// with (`specs/CLI/server.md` § "Signals and exit status", REC-AREQ1).
+///
+/// The code is the stop signal's, not the agent's: an agent may trap the
+/// signal and exit with any code of its own (or 0), or be killed by the
+/// supervisor's `SIGKILL` once its grace has run out, and neither says why
+/// the run ended. The session row is not decided here: an operator's
+/// `stopped` is kept (`specs/Session-Activity-States.md` § How an execution
+/// ends, decision 1), and a launch's settlement reads this end as no failure
+/// of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestedStopExit {
+    /// The signal number the stop request carried (the first, when it was
+    /// escalated).
+    pub signal: u32,
+    /// `128 + signal`, the status `ah agent record` exits with.
+    pub code: i32,
+}
+
+impl RequestedStopExit {
+    /// The end of a run stopped on request with `signal`.
+    pub fn for_signal(signal: u32) -> Self {
+        // Signal numbers are small; saturate rather than wrap a malformed one.
+        let code = i32::try_from(signal).map_or(i32::MAX, |signal| signal.saturating_add(128));
+        Self { signal, code }
+    }
+}
+
+impl std::fmt::Display for RequestedStopExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Process interrupted by a requested stop ({}): exit status {}",
+            signal_display_name(self.signal),
+            self.code
+        )
+    }
+}
+
+impl std::error::Error for RequestedStopExit {}
+
+/// The conventional name of the POSIX signal `number` a stop request
+/// carries, or `signal N` for one without a name here. The numbers are the
+/// ones the task-manager wire carries, the same on Linux and macOS.
+fn signal_display_name(number: u32) -> String {
+    match number {
+        1 => "SIGHUP".to_string(),
+        2 => "SIGINT".to_string(),
+        9 => "SIGKILL".to_string(),
+        15 => "SIGTERM".to_string(),
+        other => format!("signal {other}"),
+    }
+}
+
+/// What the recorder's run returns for how its agent ended.
+///
+/// - A user who closed the recorder (`esc_exit_requested`) gets success.
+/// - An agent whose exit was never observed is a failure.
+/// - A stop requested over the task-manager connection
+///   (`task_manager_stop_signal`) ends with [`RequestedStopExit`], whatever
+///   the agent exited with.
+/// - Otherwise exit 0 is success and any other code is reported as
+///   `Process exited with non-zero status: N` (the recorder exits 1).
 fn validate_recorded_process_exit(
     exited: bool,
     esc_exit_requested: bool,
-    task_manager_termination_requested: bool,
+    task_manager_stop_signal: Option<u32>,
     process_exit_code: Option<u32>,
 ) -> Result<()> {
     if esc_exit_requested {
@@ -16123,8 +16193,8 @@ fn validate_recorded_process_exit(
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
     }
-    if task_manager_termination_requested {
-        return Ok(());
+    if let Some(signal) = task_manager_stop_signal {
+        return Err(RequestedStopExit::for_signal(signal).into());
     }
     match process_exit_code {
         Some(0) => Ok(()),
@@ -16135,16 +16205,16 @@ fn validate_recorded_process_exit(
 
 #[cfg(test)]
 mod recorded_process_exit_tests {
-    use super::validate_recorded_process_exit;
+    use super::{RequestedStopExit, validate_recorded_process_exit};
 
     #[test]
     fn zero_exit_status_is_success() {
-        validate_recorded_process_exit(true, false, false, Some(0)).expect("zero exit succeeds");
+        validate_recorded_process_exit(true, false, None, Some(0)).expect("zero exit succeeds");
     }
 
     #[test]
     fn nonzero_exit_status_is_failure() {
-        let error = validate_recorded_process_exit(true, false, false, Some(42))
+        let error = validate_recorded_process_exit(true, false, None, Some(42))
             .expect_err("nonzero exit fails");
 
         assert!(
@@ -16155,7 +16225,7 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn missing_exit_event_is_failure() {
-        let error = validate_recorded_process_exit(false, false, false, None)
+        let error = validate_recorded_process_exit(false, false, None, None)
             .expect_err("missing exit fails");
 
         assert!(
@@ -16166,36 +16236,62 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn esc_requested_exit_preserves_user_abort_behavior() {
-        validate_recorded_process_exit(true, true, false, None)
+        validate_recorded_process_exit(true, true, None, None)
             .expect("user-requested exit succeeds");
     }
 
+    /// REC-AREQ1: a stop requested over the task-manager connection reports
+    /// the run interrupted with the stop signal's conventional code, whatever
+    /// the agent exited with: its own 143, a trapped 0 or 3, or the
+    /// supervisor's `SIGKILL` (137) after the grace.
     #[test]
-    fn task_manager_termination_accepts_nonzero_but_not_missing_exit() {
-        let log_dir = std::env::temp_dir().join("ah_tui_recorded_process_exit_logs");
-        std::fs::create_dir_all(&log_dir).expect("create test log directory");
-        let log_path = log_dir.join(format!(
-            "task-manager-termination-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let result = validate_recorded_process_exit(true, false, true, Some(143));
-        let missing = validate_recorded_process_exit(false, false, true, None);
-        std::fs::write(
-            &log_path,
-            format!("nonzero={result:?}\nmissing={missing:?}\n"),
-        )
-        .expect("write unique regression log");
+    fn requested_stop_reports_the_stop_signals_conventional_code() {
+        for agent_exit in [Some(143), Some(0), Some(3), Some(137)] {
+            let error = validate_recorded_process_exit(true, false, Some(15), agent_exit)
+                .expect_err("a requested stop is reported as interrupted");
+            assert_eq!(
+                error.downcast_ref::<RequestedStopExit>(),
+                Some(&RequestedStopExit {
+                    signal: 15,
+                    code: 143
+                }),
+                "agent exit {agent_exit:?}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "Process interrupted by a requested stop (SIGTERM): exit status 143"
+            );
+        }
+        for (signal, code) in [(1, 129), (2, 130), (9, 137), (31, 159)] {
+            let error = validate_recorded_process_exit(true, false, Some(signal), Some(0))
+                .expect_err("a requested stop is reported as interrupted");
+            assert_eq!(
+                error.downcast_ref::<RequestedStopExit>().map(|exit| exit.code),
+                Some(code),
+                "signal {signal}: {error:?}"
+            );
+        }
+        assert_eq!(RequestedStopExit::for_signal(u32::MAX).code, i32::MAX);
+    }
 
-        assert!(result.is_ok(), "log={}", log_path.display());
+    #[test]
+    fn requested_stop_still_requires_an_observed_exit() {
+        let missing = validate_recorded_process_exit(false, false, Some(15), None)
+            .expect_err("a requested stop still requires an observed process exit");
         assert!(
-            missing
-                .expect_err("a requested stop still requires an observed process exit")
-                .to_string()
-                .contains("did not exit cleanly"),
-            "log={}",
-            log_path.display()
+            missing.downcast_ref::<RequestedStopExit>().is_none(),
+            "{missing:?}"
         );
+        assert!(
+            missing.to_string().contains("did not exit cleanly"),
+            "{missing:?}"
+        );
+    }
+
+    #[test]
+    fn a_user_close_wins_over_a_requested_stop() {
+        validate_recorded_process_exit(true, true, Some(15), Some(143))
+            .expect("closing the recorder is the user's own end");
     }
 }
 

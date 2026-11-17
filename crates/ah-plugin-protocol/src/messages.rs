@@ -82,6 +82,14 @@ pub struct PanelWebFrameParams {
     pub html: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub morph: Option<String>,
+    /// The contribution's placement hint (protocol 1.2), copied by the host from
+    /// the panel declaration: `"row"` asks the WebUI for the whole row of its
+    /// plugin-panel grid. Kept as raw JSON rather than a string or an enum so a
+    /// value from a newer minor (a column count, say) is carried, not rejected:
+    /// a typed field would fail the whole frame's deserialization on it. Only
+    /// the browser interprets it; the TUI never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -533,10 +541,13 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 1, the
-/// `slot/upsert` method and the manifest's slot `location`
-/// (`specs/Plugin-Framework.md` § Extension Points, `slot`).
-pub const PROTOCOL_MINOR: u32 = 1;
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 2. Minor 1
+/// is the `slot/upsert` method and the manifest's slot `location`
+/// (`specs/Plugin-Framework.md` § Extension Points, `slot`); minor 2 is the
+/// 2026-11-11 additions (§ Plugin Protocol), the optional `span` on `panels[]`
+/// and `panel/web/frame` first, then plugin options and `plugin/options` as
+/// they land.
+pub const PROTOCOL_MINOR: u32 = 2;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {

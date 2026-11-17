@@ -884,11 +884,12 @@ package agentHarbor:
         "Install the pinned, hash-checked Strawberry Perl, exported as " &
         "OPENSSL_SRC_PERL for the vendored OpenSSL (SQLCipher) build")
 
-    ## ``AH_DEV_MODE`` selects the worktree-isolated daemon paths. The nix
-    ## dev shell exports it from its ``shellHook`` and ``scripts/nix-env.sh``
-    ## re-exports it for direnv caches that predate that hook; the dev env is
-    ## the single place it belongs.
-    setEnv "AH_DEV_MODE", "1"
+    ## ``AH_DEV_MODE`` is deliberately not set here. It selects the
+    ## checkout's per-worktree snapshots daemon, a test daemon, and every
+    ## ``ah`` started from the dev env that is not a test must reach the
+    ## production daemon. The test entry points select it themselves
+    ## (``scripts/run-test-suite.sh``, the nextest resource-guard setup
+    ## script, ``dev-bin/cargo``); see the note in ``nix/devshell.nix``.
 
     ## Disable Claude Code's self-updater inside the dev environment. The
     ## agents are provisioned at PINNED versions (their store realizations,
