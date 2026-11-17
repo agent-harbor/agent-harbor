@@ -206,6 +206,28 @@ this section owns the commands' syntax. They run inside a session; the
 mutating ones are refused (exit 2, naming the reason) outside a session of the
 workspace's Manager. Every command takes `--json`.
 
+### ah agent conversation
+
+```text
+ah agent conversation start --title <TITLE> [--reason event|schedule|split]
+                            [--split-from <CONVERSATION>] [--message <TEXT>|--message-file <FILE>]
+ah agent conversation settle <CONVERSATION> [--note <TEXT>]
+ah agent conversation reopen <CONVERSATION>
+ah agent conversation list [--state active|settled|hidden|all]
+ah agent conversation history <CONVERSATION> [--turns <N>] [--since <TIME>]
+ah agent conversation current
+```
+
+- `start` creates a conversation (`FM-AREQ45`), posts the message as the
+  Manager's first turn, records a journal entry, and prints the conversation id.
+  `--reason split` requires `--split-from`.
+- `settle` / `reopen` set the state (`FM-AREQ46`). `settle` is refused while a
+  proposed AREQ or an open feedback request belongs to the conversation, naming
+  them.
+- `history` prints the turns, oldest first, each with the event fork that served
+  it (its session id, for `ah session transcript`); `--turns` keeps the last N.
+- `current` prints the conversation the calling fork is serving, if any.
+
 ### ah agent areq
 
 ```text

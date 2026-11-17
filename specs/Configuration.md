@@ -1765,6 +1765,29 @@ max-tokens-in-fork = 100000     # a fork whose context reaches this takes no fur
   or malformed token count, is logged naming its layer and the default applies;
   it never keeps the server from starting.
 
+☐ Proposed (operator, 2026-11-18): Manager conversations
+([Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations)):
+
+```toml
+[manager]
+conversation-hide-settled-after = "3d"     # a settled conversation leaves the tree after this
+conversation-summarize-on-expiry = true    # write a summary when a settled conversation is hidden
+conversation-kickoff-turns = 6             # turns inline in a continued conversation's kick-off prompt
+```
+
+- `manager.conversation-hide-settled-after`: **Flag**
+  `--manager-conversation-hide-settled-after`, **ENV**
+  `AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER`. A duration; `0s` hides a
+  conversation as soon as it is settled.
+- `manager.conversation-summarize-on-expiry`: **Flag**
+  `--manager-conversation-summarize-on-expiry`, **ENV**
+  `AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY`. A boolean (FM-AREQ48).
+- `manager.conversation-kickoff-turns`: **Flag**
+  `--manager-conversation-kickoff-turns`, **ENV**
+  `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; `0` puts no turn inline and
+  leaves the history to `ah agent conversation history`.
+- **Precedence and validation** as for `event-forking-ttl`.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 

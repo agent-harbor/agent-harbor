@@ -342,6 +342,12 @@ session from the latest journal baseline, and its restart prompt tells it which
 Agent Harbor commands retrieve the previous conversation's history, so the resumed
 thread acts on up-to-date workspace state and a warm prompt cache (operator decision,
 2026-11-13, replacing "fork the latest canonical Manager state with a reference").
+A conversation is a named, durable thread the Manager can also start, split and
+settle; continuing one always starts from the latest journal, and its kick-off
+prompt names it and its history (FM-AREQ45..FM-AREQ49, operator, 2026-11-18;
+[Manager Conversations](#manager-conversations)). The window and the journal rule
+above apply within `manager-event-forking-ttl` and `manager-max-tokens-in-fork`
+(FM-AREQ25).
 
 <a id="fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill"></a>
 
@@ -668,6 +674,84 @@ sidebar shows it under its AREQs category, the sidebar's full-screen dashboard
 shows it beside the initiatives
 ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)), and
 `ah agent areq list --undelivered` prints it.
+
+<!-- FM-AREQ45..FM-AREQ49: operator, 2026-11-18 (Manager Conversations). -->
+
+### FM-AREQ45: The Manager can start conversations
+
+A Manager fork can start a new conversation with
+`ah agent conversation start --title <TITLE> [--reason event|schedule|split]
+[--split-from <CONVERSATION>] [--message <TEXT>]`
+([CLI/manager.md → ah agent conversation](CLI/manager.md#ah-agent-conversation)):
+
+- **on an external event** it judges the operator should discuss (a failing
+  release, a credential the operator must renew);
+- **as the result of a scheduled task** it ran
+  ([Scheduled-Tasks.md](Scheduled-Tasks.md));
+- **to split a topic**: when one conversation carries several independent
+  subjects, the Manager may move one into a conversation of its own, which
+  names the conversation it split from, and say so in both.
+
+The new conversation opens with the Manager's message and appears at the top of
+the conversations group, marked unread. Starting a conversation is an ordinary
+action of the Manager, recorded in a journal entry; it needs no approval.
+
+### FM-AREQ46: Conversations can be settled, and settled ones sink and hide
+
+`ah agent conversation settle <CONVERSATION> [--note <TEXT>]` marks a
+conversation settled: it moves to the bottom of the conversations group, drawn
+dimmed, and is hidden from the tree `manager.conversation-hide-settled-after`
+after it was settled (default 3 days; [Configuration.md](Configuration.md#manager-section)).
+A hidden conversation is not deleted: it stays in the history search and opens
+again from there. Any new message in a settled or hidden conversation, from the
+operator or the Manager, makes it active again. The operator can settle and
+unsettle a conversation from its menu (☐ Proposed). The Manager's prompt tells
+it to settle a conversation when its question is answered and nothing in it
+waits on anyone, and never to settle one with a proposed AREQ or a feedback
+request still open in it.
+
+### FM-AREQ47: A continued conversation starts from the fresh journal and is told where its history is
+
+A message in an existing conversation is an event (FM-AREQ25). It continues in
+the conversation's live fork only while that fork may take it (FM-AREQ27's
+stickiness, within `manager-event-forking-ttl` and
+`manager-max-tokens-in-fork`); otherwise it is processed by a fresh fork seeded
+from the latest journal, never by resuming an old fork. The **kick-off prompt**
+of such a fork, after the seed, says:
+
+- which conversation this is: its id, title, origin and the conversation it
+  split from, if any;
+- its summary, when one was written (FM-AREQ48), and its last
+  `manager.conversation-kickoff-turns` turns inline (default 6);
+- how to read the rest: `ah agent conversation history <CONVERSATION>
+  [--turns <N>] [--since <TIME>]`, and `ah session transcript` for the fork
+  that served a given turn;
+- the AREQs proposed in it and their stages (FM-AREQ41).
+
+This replaces the prior-conversation reference block of § Spawn-From-Journal
+Execution item 5 for conversations; it is the same block, named by conversation
+instead of by session.
+
+### FM-AREQ48: A conversation can be summarized before it expires
+
+With `manager.conversation-summarize-on-expiry = true` (default; ☐ Proposed),
+when a settled conversation is about to be hidden, an event fork writes a short
+summary of it (what was asked, decided and left open, with pointers), stored with
+the conversation and pointed to by a journal entry. The summary is a durable
+artifact, so writing it spends tokens under FM-AREQ11's exception; no screen
+waits on it. With the knob off, a conversation is hidden without a summary.
+
+### FM-AREQ49: The Manager's tools are `ah agent` commands with instructions
+
+Every power this section gives the Manager is an `ah agent` command, usable only
+from a Manager session (`ah agent conversation …`, `ah agent areq …`;
+[CLI/manager.md](CLI/manager.md#ah-agent-conversation)), together with
+instructions in the Manager's prompts on when and how to use it: the shared
+system prompt (`ah-lib/agents/Manager-Agent.md`) and the per-situation
+templates of [Manager-Agent-Invocations.md](Manager-Agent-Invocations.md)
+(`manager/Conversation-Kickoff.md`, `manager/Summarize-Conversation.md`).
+A command without its instructions, or instructions without a command, does not
+meet this requirement.
 
 ## Manager Roles
 
@@ -1818,6 +1902,36 @@ in conversation, to keep `:MILESTONES:` and `:SESSIONS:` current as it plans and
 assigns work, to retract a proposal it no longer stands behind with
 `ah agent areq withdraw`, and to raise a stuck AREQ in the conversation it came
 from.
+
+<a id="manager-conversations"></a>
+
+### Manager Conversations
+
+_Serves: `FM-AREQ27`, `FM-AREQ45`..`FM-AREQ49`_
+
+☐ Proposed (operator, 2026-11-18). A **Manager conversation** is a named,
+durable thread between the operator and the workspace's Manager: an id, a
+title, its origin (the operator, an external event, a scheduled task, or a
+split from another conversation, which it names), its state (`active`,
+`settled`, `hidden`) and its turns. Its turns are served by event forks
+(FM-AREQ25); the conversation, not any fork, is what the operator sees and
+returns to. The server keeps the registry (`GET /api/v1/manager/conversations`),
+and the WebUI and TUI list the active conversations at the top of the left tree
+([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)).
+
+The operator's words: "we shoudl grant the manager the ability to start new
+conversations. The manager can do this reacting to an external event of some
+sort or as the result of running a scheduled task, but it can also just organize
+our conversation into sub-topics where this makese sense. The manager should
+also be given a tool to mark conversations as settled which pushed them at the
+bottom of the list and auto-hides them after some time. When I say that the
+manager is given tools to do something, I typically mean having suitable `ah
+agent` commands and having corresponding instructions how to use them. The
+conversations are still subjected to the rule of always continuing from the
+fresh journal seed state, but when I continue an existing conversation the kick
+off prompt gives the manager instructions regarding which conversation this is
+and how its history can be accessed (we can perhaps summarize conversations as
+well when they are about to expire - could be a knob)."
 
 <a id="executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind"></a>
 
