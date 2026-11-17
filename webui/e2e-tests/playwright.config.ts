@@ -321,6 +321,12 @@ export default defineConfig({
         // `page.route`. Mirrors the CFG5 backend handlers in
         // platform/crates/ah-platform-api/src/org_config_handlers.rs.
         '**/org-config-editor.spec.ts',
+        // Public-Telemetry-Badges M5: Settings → Public Badge — save the badge
+        // configuration, see the dark/light previews load from the WebUI's own
+        // origin, copy the README snippet and hide an organization, driven
+        // against the real SSR /settings route with a stateful settings + SVG
+        // double installed via `page.route`.
+        '**/telemetry-badge-settings.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component

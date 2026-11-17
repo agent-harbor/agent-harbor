@@ -15,6 +15,7 @@ import {
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
+import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
 import {
   apiClient,
@@ -56,6 +57,7 @@ const TABS = [
   { id: 'active', label: 'Active Agents' },
   { id: 'extras', label: 'Extras' },
   { id: 'telemetry', label: 'Telemetry' },
+  { id: 'badge', label: 'Public Badge' },
 ] as const;
 
 type TabId = (typeof TABS)[number]['id'];
@@ -259,6 +261,9 @@ export default function Settings(props: { initialTab?: TabId }) {
           </Show>
           <Show when={activeTab() === 'telemetry'}>
             <TelemetryHealthSettings />
+          </Show>
+          <Show when={activeTab() === 'badge'}>
+            <TelemetryBadgeSettings />
           </Show>
         </div>
       </div>
