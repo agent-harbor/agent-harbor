@@ -14,7 +14,13 @@ root-dir := justfile_directory()
 
 # Ensure flake-related experimental features are available regardless of how
 # Nix was installed (classic vs Determinate installer).
-nix := "nix --extra-experimental-features 'nix-command flakes'"
+#
+# AH_NIX_ARGS adds global nix options. The Linux arm64 release jobs set it to
+# `--max-jobs 1 --cores 1` (see their `env:` in release.yml): their guests have
+# 4 vCPUs and ~12 GB of RAM, and the release Rust build peaks at 15.7 GiB with
+# four rustc at once (one crate alone needs 10.1 GiB), so the kernel OOM killer
+# took `nix` in release dry run 43771904139 (exit 137).
+nix := "nix --extra-experimental-features 'nix-command flakes' " + env("AH_NIX_ARGS", "")
 
 set shell := ["./scripts/nix-env.sh", "-c"]
 # Windows recipes run inside the Reprobuild dev environment, which provisions
@@ -195,6 +201,14 @@ CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-poin
 # ah-cli` failed with "ah-sudo-broker binary not found ... build it first" while
 # a `--workspace` run passed by accident. Unix-only, like the tests.
 CARGO_BUILD_AH_SUDO_BROKER := "-p ah-sudo-broker"
+# `llm-api-proxy`'s M20 broker-process test
+# (`t_m20_credential_broker_process.rs`) runs `ah-credential-broker`'s
+# `ah-credential-broker-isolation-probe` binary from `target/debug`.
+# `llm-api-proxy` uses that crate only as a library, which does not produce
+# the binary, so `just test-rust-package llm-api-proxy` failed with "the M18
+# isolation probe must be built alongside this test". Same gap and fix as
+# `ah-sudo-broker` above; Unix-only, like the crate and the test.
+CARGO_BUILD_AH_CREDENTIAL_BROKER := "-p ah-credential-broker"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
@@ -294,6 +308,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_LLM_API_PROXY + " " + \
   CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_AH_SUDO_BROKER + " " + \
+  CARGO_BUILD_AH_CREDENTIAL_BROKER + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
 # Windows builds the AgentHarborFS test surface that applies there: the WinFSP
@@ -642,6 +657,11 @@ test-nixos-system-switch:
 test-nixos-fleet-hub:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh
 
+# The fleet hub's appliance mode (separate /var/lib/ah volume, first-boot
+# bootstrap token, SQLite snapshots) booted in a NixOS VM against the local `ah`.
+test-nixos-fleet-hub-volume:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -897,6 +917,12 @@ check-cache-substitution report publisher="unknown" summary="" outputs="":
 test-check-cache-substitution:
     cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
 
+# The Manager fork measurement script's tests: what its production-stage
+# mechanism (`proxy-fed-baseline-prod`) hands the proxy and reads back
+# (specs/Manager-Agent.md FM-AREQ36).
+test-measure-manager-fork-live:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_measure_manager_fork_live
+
 # The app-icon master's tests: rendering, the WCAG contrast measurement and
 # the Dock-size legibility of the icon (specs/Brand-Style-Guide.md).
 test-app-icon:
@@ -1128,6 +1154,21 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
       exec just test-platform-package "{{pkg}}" "${@:2}"; \
     fi; \
     exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$(shift; {{quote-args}})"
+
+# NSP10: `packer validate` on the AWS session base image template, offline,
+# and the tags it applies (tests/packer-session-image/). Builds Packer and its
+# Amazon plugin from pinned sources through Nix on first use.
+test-packer-session-image:
+    ./tests/packer-session-image/run.sh
+
+# NSP10: the AWS session base image's provisioning scripts on a real local
+# VM (Ubuntu 24.04 cloud image under QEMU/KVM), whose guest enrolls with a
+# local `ah server start` and runs a session (tests/nsp10-session-guest/).
+# Needs /dev/kvm; downloads the cloud image (~600 MB) into NSP10_VM_DIR or a
+# fresh temporary directory.
+test-nsp10-session-guest:
+    cargo build -p ah-cli --bin ah
+    AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah" ./tests/nsp10-session-guest/run.sh
 
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
@@ -2628,6 +2669,21 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
 test-cloud-automation-chat-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
     ./scripts/xvfb-run-test.sh node tests/tools/mock-cloud-agent-service/dist/chat-test.js
+
+# The live real-site suite (BRW-AREQ1, milestone AQ6): read-only flows against
+# the sites of the operator's own suite file (browser-real-sites.toml in the
+# user configuration, never in this repository), each site reported pass,
+# challenge or block. Opt-in and NEVER part of CI: it refuses to run when CI is
+# set, and no CI recipe or workflow may call it (the browser_real_sites test
+# checks). Needs the Electron automation host built
+# (`yarn workspace agent-harbor-gui run build:dev`).
+# See specs/Browser-Automation/Browser-Command.md § The real-site suite.
+[doc("Run the live real-site suite over the operator's site list (never in CI)")]
+[positional-arguments]
+browser-real-sites *args:
+    if [ -n "${CI:-}" ]; then echo "browser-real-sites: refusing to run with CI set; the real-site suite never runs in CI" >&2; exit 1; fi
+    if [ ! -f "{{root-dir}}/electron-app/dist-electron/index.js" ]; then echo "browser-real-sites: build the Electron automation host first: yarn workspace agent-harbor-gui run build:dev" >&2; exit 1; fi
+    cargo run -q -p ah-cli --bin ah -- browser real-sites "$@"
 
 # Run live test framework tests (M-Live-0)
 # Tests the infrastructure for live integration testing against real third-party websites.
@@ -4758,6 +4814,43 @@ test-linux-background-package:
 test-background-process-gui:
     cd electron-app && yarn exec playwright test --project=unit src/main/__tests__/background-process.test.ts
 
+# The runtime teardown test (specs/Agent-Harbor-GUI.md § "Our own AppImage
+# runtime (design D)", Tests): our type2-runtime must leave no dead FUSE mount
+# in 200 rounds of each kind of SIGTERM round, and the same derivation built
+# without the patch must leave at least one (exit 2 when it leaves none:
+# inconclusive). Runs on the host: the runtime is static, and needs /dev/fuse
+# and a setuid fusermount3 (/run/wrappers/bin on NixOS).
+test-appimage-runtime-teardown rounds="200":
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    nix build "{{root-dir}}#appimage-runtime-{{arch()}}.unpatched" --out-link "{{root-dir}}/.result/appimage-runtime-unpatched"
+    PATH="/run/wrappers/bin:$PATH" python3 "{{root-dir}}/tests/appimage_runtime_teardown_test.py" \
+      --runtime "$(readlink -f "{{appimage-toolset-link}}")/runtimes/runtime-{{host-electron-arch}}" \
+      --control-runtime "$(readlink -f "{{root-dir}}/.result/appimage-runtime-unpatched")/bin/runtime-{{arch()}}" \
+      --mksquashfs "$(readlink -f "{{appimage-toolset-link}}")/mksquashfs" --rounds "{{rounds}}"
+
+# The extract-and-run cleanup test (specs/Agent-Harbor-GUI.md § "Our own
+# AppImage runtime (design D)", Tests): started with
+# --appimage-extract-and-run or APPIMAGE_EXTRACT_AND_RUN=1, our type2-runtime
+# must remove $TMPDIR/appimage_extracted_<md5> when its program exits (also a
+# nested tree with links, and a non-zero exit), keep it with NO_CLEANUP, and
+# report a removal that fails; the upstream commit without the fix must leave
+# the extraction behind (exit 2 when it does not: inconclusive). Needs no FUSE.
+test-appimage-runtime-extract-cleanup:
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    nix build "{{root-dir}}#appimage-runtime-{{arch()}}.unpatched" --out-link "{{root-dir}}/.result/appimage-runtime-unpatched"
+    python3 "{{root-dir}}/tests/appimage_runtime_extract_cleanup_test.py" \
+      --runtime "$(readlink -f "{{appimage-toolset-link}}")/runtimes/runtime-{{host-electron-arch}}" \
+      --control-runtime "$(readlink -f "{{root-dir}}/.result/appimage-runtime-unpatched")/bin/runtime-{{arch()}}" \
+      --mksquashfs "$(readlink -f "{{appimage-toolset-link}}")/mksquashfs"
+
+# The toolset check: the Nix toolset's runtimes, beforePack.cjs's refusals and
+# the post-build check of the image's runtime (tests/appimage_toolset_test.py).
+test-appimage-toolset:
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    nix build "{{root-dir}}#appimage-toolset.stockAsset" --out-link "{{root-dir}}/.result/appimage-toolset-stock-asset"
+    python3 "{{root-dir}}/tests/appimage_toolset_test.py" --toolset "$(readlink -f "{{appimage-toolset-link}}")" \
+      --stock-asset "$(readlink -f "{{root-dir}}/.result/appimage-toolset-stock-asset")"
+
 # Actual AppImage, isolated headless desktop/session bus and real Waybar tray host.
 test-linux-appimage-background image:
     @python3 "{{root-dir}}/tests/linux_appimage_background_smoke.py" "{{image}}"
@@ -4765,9 +4858,12 @@ test-linux-appimage-background image:
 # The AppImage through its own type-2 runtime against a real systemd --user, in an
 # ephemeral Incus Ubuntu container this recipe creates and deletes (FUSE and
 # extract-and-run login starts; specs/Agent-Harbor-GUI.md, "Real runtime").
+# The image's runtime must be our toolset's (`just build-appimage-toolset`).
 # `previous`: an image of the previous build, to test the migration of its unit.
-test-linux-appimage-runtime-incus image previous="":
-    @python3 "{{root-dir}}/tests/linux_appimage_runtime_incus.py" "{{image}}" {{ if previous == "" { "" } else { "--previous-image " + quote(previous) } }}
+# `control-runtime`: run the negative control instead, with the image behind
+# this runtime (`nix build .#appimage-runtime-x86_64.unpatched`).
+test-linux-appimage-runtime-incus image previous="" control-runtime="":
+    @python3 "{{root-dir}}/tests/linux_appimage_runtime_incus.py" "{{image}}" {{ if previous == "" { "" } else { "--previous-image " + quote(previous) } }} {{ if control-runtime == "" { "" } else { "--negative-control-runtime " + quote(control-runtime) } }}
 
 # The actual portable helper registers its tray with no Nix store or host libs.
 test-linux-background-runtime package:
@@ -4812,6 +4908,15 @@ test-bump-nixpkgs-package:
 # timeout, platform and version checks).
 test-verify-fork-package-darwin-contract:
     @bash "{{root-dir}}/tests/verify-fork-package-darwin-contract-test"
+
+# Evaluate every package the aarch64 portable release job builds, and pin each
+# musl package's Rust target to its own architecture (evaluation only).
+test-portable-linux-aarch64-eval:
+    @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
+
+# Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
+test-arm64-release-parallelism-contract:
+    @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
 
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
@@ -8215,44 +8320,72 @@ compare-portable-sizes:
 #   - On Linux: Build runs natively
 #   - On macOS/Windows: Cross-compilation to Linux (requires Docker for some targets)
 
+# The electron-builder AppImage toolset that carries our type2-runtime, the one
+# with the teardown fix (nix/appimage-runtime.nix; specs/Packaging.md § "The
+# AppImage runtime and the electron-builder toolset"). Built and kept as a GC
+# root at .result/appimage-toolset by `build-appimage-toolset`; every Linux
+# electron-builder recipe passes its store path as APPIMAGE_TOOLS_PATH, and
+# beforePack.cjs refuses a Linux build without it.
+appimage-toolset-link := root-dir / ".result/appimage-toolset"
+
+# The environment of every Linux electron-builder run:
+#   APPIMAGE_TOOLS_PATH        - our AppImage toolset (runtime, mksquashfs, lib/)
+#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
+#   ELECTRON_BUILDER_7ZIP_PATH - system 7za (pkgs.p7zip), should a target need it
+electron-builder-linux-env := 'APPIMAGE_TOOLS_PATH="$(readlink -f "' + appimage-toolset-link + '")" USE_SYSTEM_FPM=true ELECTRON_BUILDER_7ZIP_PATH="$(command -v 7za)"'
+
+# electron-builder's name for the build host's architecture.
+host-electron-arch := if arch() == "aarch64" { "arm64" } else { "x64" }
+
+# Build our AppImage toolset and keep it as a GC root (see above).
+build-appimage-toolset:
+    nix build "{{root-dir}}#appimage-toolset" --out-link "{{appimage-toolset-link}}"
+    python3 "{{root-dir}}/scripts/appimage-toolset.py" verify-toolset "$(readlink -f "{{appimage-toolset-link}}")"
+
+# The post-build check: the AppImage of <arch> that electron-builder wrote
+# starts with exactly our toolset's runtime (refuses the stock runtime).
+verify-electron-linux-appimage-runtime arch:
+    python3 "{{root-dir}}/scripts/appimage-toolset.py" verify-release \
+      "{{root-dir}}/electron-app/release/$(node -p "require('{{root-dir}}/electron-app/package.json').version")" \
+      --toolset "$(readlink -f "{{appimage-toolset-link}}")" --arch "{{arch}}"
+
 # Build Electron app for all Linux targets (AppImage, .deb, .rpm)
 # Includes building CLI binaries for both architectures
 # Output: electron-app/release/<version>/
-# Environment variables tell electron-builder to use system-provided tools
-# instead of bundled dynamically linked binaries that don't work on NixOS:
-#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
-#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
-#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
-build-electron-linux: electron-build-webui build-cli-linux
+# The tools electron-builder 26 would otherwise download, which are dynamically
+# linked and do not run on NixOS, come from the dev shell or our toolset
+# instead (see `electron-builder-linux-env` above).
+build-electron-linux: electron-build-webui build-cli-linux build-appimage-toolset
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
+    just verify-electron-linux-appimage-runtime x64
+    just verify-electron-linux-appimage-runtime arm64
     @echo "Linux packages built in electron-app/release/"
 
 # Build Electron .deb package only (includes CLI binary build)
-build-electron-linux-deb: electron-build-webui build-cli-linux
+build-electron-linux-deb: electron-build-webui build-cli-linux build-appimage-toolset
     @echo "Building Electron .deb package..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux deb
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux deb
     @echo ".deb package built in electron-app/release/"
 
 # Build Electron .rpm package only (includes CLI binary build)
-build-electron-linux-rpm: electron-build-webui build-cli-linux
+build-electron-linux-rpm: electron-build-webui build-cli-linux build-appimage-toolset
     @echo "Building Electron .rpm package..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux rpm
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux rpm
     @echo ".rpm package built in electron-app/release/"
 
 # Build Electron AppImage only (includes CLI binary build)
-build-electron-linux-appimage: electron-build-webui build-cli-linux
+build-electron-linux-appimage: electron-build-webui build-cli-linux build-appimage-toolset
     @echo "Building Electron AppImage..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage
+    just verify-electron-linux-appimage-runtime {{host-electron-arch}}
     @echo "AppImage built in electron-app/release/"
 
 # Build Electron for Linux x64 (AppImage, .deb, .rpm)
-# Environment variables tell electron-builder to use system-provided tools
-# instead of bundled dynamically linked binaries that don't work on NixOS:
-#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
-#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
-#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
-build-electron-linux-x64: electron-build-webui build-cli-linux-x64
+# The tools electron-builder 26 would otherwise download, which are dynamically
+# linked and do not run on NixOS, come from the dev shell or our toolset
+# instead (see `electron-builder-linux-env` above).
+build-electron-linux-x64: electron-build-webui build-cli-linux-x64 build-appimage-toolset
     @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
     # electron-builder bundles target/x86_64-unknown-linux-gnu/release/{ah,...} into
     # the app's resources/cli/. Those are raw `cargo build` outputs linked against the
@@ -8268,7 +8401,8 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     cd electron-app && yarn generate-build-info && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --x64
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage deb rpm --x64
+    just verify-electron-linux-appimage-runtime x64
     @echo "Linux x64 packages built in electron-app/release/"
 
 # Inspect or stage the exact portable outputs consumed by the x64 installer.
@@ -8277,29 +8411,30 @@ stage-electron-linux-portable-cli-x64 *args:
     @"{{root-dir}}/scripts/stage-electron-linux-portable-cli.sh" "$@"
 
 # Build Electron for Linux arm64 (AppImage, .deb, .rpm)
-# Environment variables tell electron-builder to use system-provided tools
-# instead of bundled dynamically linked binaries that don't work on NixOS:
-#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
-#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
-#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
-build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
+# The tools electron-builder 26 would otherwise download, which are dynamically
+# linked and do not run on NixOS, come from the dev shell or our toolset
+# instead (see `electron-builder-linux-env` above).
+build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64 build-appimage-toolset
     @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
     cd electron-app && yarn generate-build-info && yarn build:dev
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --arm64
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage deb rpm --arm64
+    just verify-electron-linux-appimage-runtime arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
 # Build Electron for Linux without building CLI binaries
 # Use this if you've already built CLI binaries separately
-build-electron-linux-skip-cli: electron-build-webui
+build-electron-linux-skip-cli: electron-build-webui build-appimage-toolset
     @echo "Checking for pre-built CLI binaries..."
     @test -f target/x86_64-unknown-linux-gnu/release/ah || (echo "Missing: target/x86_64-unknown-linux-gnu/release/ah" && exit 1)
     @test -f target/aarch64-unknown-linux-gnu/release/ah || (echo "Missing: target/aarch64-unknown-linux-gnu/release/ah" && exit 1)
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
+    just verify-electron-linux-appimage-runtime x64
+    just verify-electron-linux-appimage-runtime arm64
     @echo "Linux packages built in electron-app/release/"
 
 # Verify Electron Linux packages install and run correctly
@@ -8546,46 +8681,50 @@ provision-voice-models-windows:
     @echo "Provisioning bundled voice models for the Windows package..."
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile windows-package
 
+# electron-builder 26 takes the NSIS toolset and signtool from variables that
+# scripts/electron-builder-windows-toolsets.sh sets from the realized
+# electron-builder-* packages of repro.nim (see the script for the mapping).
+
 # Build Electron app for Windows x64 (NSIS + MSI)
 build-electron-windows-x64: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win --x64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
 # Build Electron app for Windows arm64 (NSIS + MSI)
 build-electron-windows-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win --arm64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
 
 # Build Electron NSIS installer only for Windows x64
 build-electron-windows-nsis: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win nsis --x64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --x64
     @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron NSIS installer only for Windows arm64
 build-electron-windows-nsis-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows arm64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win nsis --arm64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --arm64
     @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win msi --x64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --x64
     @echo "MSI installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows arm64
 build-electron-windows-msi-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows arm64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --publish never --win msi --arm64
+    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --arm64
     @echo "MSI installer built in electron-app/release/"
 
 # Build portable sandbox-tools for macOS Electron bundle.

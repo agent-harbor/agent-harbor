@@ -105,9 +105,9 @@ pub use link_resolver::{
     scan_path_tokens,
 };
 pub use pty::{
-    PtyEvent, PtyInputModeProbe, PtyRecorder, PtyRecorderConfig,
-    RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG, RecordingSession,
-    apply_recorded_child_logging_defaults,
+    DataBacklog, PTY_DATA_BACKLOG_LIMIT, PtyEvent, PtyInputModeProbe, PtyRecorder,
+    PtyRecorderConfig, RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG,
+    RecordingSession, apply_recorded_child_logging_defaults,
 };
 pub use pty_utils::{
     // SCM_RIGHTS helpers for FD transfer
@@ -146,8 +146,8 @@ pub use terminal_size::{
     InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };
 pub use terminal_state::{
-    ColumnIndex, InMemoryLineIndex, LineIndex, ProgramCursor, SavedMainScreen, ScreenLineIndex,
-    TermFeatures, TerminalState,
+    ColumnIndex, InMemoryLineIndex, LIVE_SCROLLBACK_LINES, LineIndex, ProgramCursor,
+    REPLAY_SCROLLBACK_LINES, SavedMainScreen, ScreenLineIndex, TermFeatures, TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
 

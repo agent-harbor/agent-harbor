@@ -211,7 +211,14 @@ outcome would end the session and release its turn end's wait:
   in progress: a status event later than a terminal row's end decides the
   session view, so a marker would relabel the stop. The marker's only
   status is `interrupted`, whether the recorder's connection closed
-  cleanly or failed with a read error.
+  cleanly or failed with a read error. When neither the session's recorded
+  recorder process nor its runner still lives (the wrapper was killed: the
+  OOM killer, a `kill -9`), the marker also ends the session's row
+  `interrupted`, with its end, as the daemon's startup reconciliation does,
+  so the name the session held is free for the next launch
+  (`specs/Session-Handles.md` SH-AREQ5). A recorder that still runs may
+  reconnect after the marker's grace and is not revived from it, so its row
+  is kept `running`.
 - The session view does not let a recorded `interrupted` later than the
   end of a row that holds `stopped` or `cancelled` decide the session's
   status. A daemon's stop of a launch it signals writes the row before the
@@ -421,7 +428,14 @@ that publishes no state at all.
      a rate-limit park (RAR5) reach a recorder as a stop over its
      task-manager connection (`TaskManagerMessage::Signal`), sent before the
      daemon retires or signals the session's process, which the recorder
-     reads as a stop request, whatever the signal number;
+     reads as a stop request, whatever the signal number. A recorder whose
+     connection is not attached when the stop is made (it is still
+     connecting, or reconnecting) is sent the stop when it attaches within
+     a minute of the stop, while the row still holds the stop (`stopping`,
+     `stopped` or `cancelled`); a row a resume has moved on since is not
+     stopped again (amended 2026-11-15 when building it: a recorder that
+     starts the daemon itself connects with backoff, and its agent can
+     already run);
    - every other stop the daemon makes (a stop or cancel of a session whose
      launch it signals, `DetachedOwnerStop`) writes `stopping` to the
      session row before it signals anything. A row that reads `stopping` (or

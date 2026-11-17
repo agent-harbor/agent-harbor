@@ -5,17 +5,28 @@
 """Run the real AppImage, with its own type-2 runtime, against a real systemd --user.
 
 specs/Agent-Harbor-GUI.md § "Background Process Login Start From an AppImage",
-Tests, "Real runtime" (BPP-M2i). home-pc's NixOS cannot run the image's runtime
-(no FHS loader, no libfuse2), and the operator's own `systemd --user` must never
-be used for a test, so everything runs in a uniquely named, ephemeral Incus
-Ubuntu 24.04 system container that this script creates and always deletes,
-also on failure or a signal.
+Tests, "Real runtime" (BPP-M2i), and § "Our own AppImage runtime (design D)",
+Tests, "Real runtime". home-pc's NixOS cannot run the image's Electron (no FHS
+loader), and the operator's own `systemd --user` must never be used for a test,
+so everything runs in a uniquely named, ephemeral Incus Ubuntu 24.04 system
+container that this script creates and always deletes, also on failure or a
+signal.
+
+Before the container is created, the image's runtime is compared byte for byte
+with our toolset's (`--toolset`, default .result/appimage-toolset): the image
+must start with exactly `runtimes/runtime-x64`, our type2-runtime with the
+teardown and extract-and-run cleanup fixes (scripts/appimage-toolset.py
+verify-image).
 
 Host side (default mode): create the container (unprivileged, limits.cpu=4,
 limits.memory=8GiB, lowered CPU priority), give it an IPv4 route if the bridge's
 DHCP does not answer (a static address on the bridge's subnet, set inside the
-container only), install libfuse2t64, fuse3, dbus-user-session, sway, waybar,
-zenity and Electron's libraries with apt, push the image and these two scripts,
+container only), install fuse3 (its setuid fusermount3; no libfuse 2: the
+static runtime needs none, and the run checks that the container has no
+libfuse.so.2; only the migration step installs libfuse 2, for the previous
+build, whose runtime needs it, and removes it again before the build under
+test starts), dbus-user-session, sway, waybar, zenity and Electron's libraries
+with apt, push the image and these two scripts,
 run this script with --inside as root in the container, pull its evidence and
 delete the container. Nothing on the host is changed: no device, profile,
 network, privilege or kernel setting. Unprivileged Incus containers already
@@ -77,8 +88,11 @@ listings per step):
    Rule 4 (graphical session): the unit is PartOf= and After=
    graphical-session.target and installed into it (link under
    graphical-session.target.wants only); with --previous-image, the unit the
-   previous build wrote at the same image path (default.target, no PartOf=)
-   is rewritten and its default.target.wants link removed; every login start
+   previous build wrote at the same image path (default.target, no PartOf=;
+   the previous build runs with libfuse 2 installed for that step only, its
+   processes are ended after its unit's stop, and a dead mount its runtime
+   leaves there is recorded, not counted: that runtime still has the
+   teardown race) is rewritten and its default.target.wants link removed; every login start
    in the systemd-managed session succeeds the first time (NRestarts=0, no
    failure in the journal); every logout stops the unit before the
    compositor, without a failure.
@@ -98,16 +112,36 @@ listings per step):
 4. The fallback: in Ubuntu's own sway session the unit is installed into
    default.target and still starts at login; back in the systemd-managed
    session, the next start of the app moves it back.
-5. Three more login/logout cycles in the systemd-managed session, without
-   the GUI: each first start succeeds, each logout is clean, and no logout
-   leaves a dead FUSE mount (issues/2026-11-13-a-logout-can-leave-the-
-   appimage-runtimes-fuse-mount-dead-in-tmp.org). While that issue is open
-   this check can fail by chance. Dead mounts that earlier logouts of the run
-   left are not failures, but the run reports them as a known open defect
-   naming the issue (evidence.json `known_open_defects` and the summary line).
+5. The closing cycles (CLOSING_CYCLES, at least 10), in the systemd-managed
+   session without the GUI: 4 logouts with `loginctl terminate-user`, each
+   preceded by a login whose start must succeed the first time; 3
+   `systemctl --user stop` of a healthy unit; and 3 rounds of
+   `systemctl --user kill --kill-whom=all --signal=SIGTERM`, which send
+   SIGTERM to Tier 1 and the FUSE daemon at once, the race of fact A19, after
+   which Tier 1 is brought back for the next round. None may leave a dead
+   FUSE mount (a `.mount_*` still listed with no process serving it,
+   issues/2026-11-13-a-logout-can-leave-the-appimage-runtimes-fuse-mount-dead-in-tmp.org).
+
+No dead mount is tolerated anywhere in the run: every logout, stop and kill
+round is followed by the check, the GUI's own mounts in Ubuntu's sway session
+included, and the run ends with it.
+
+`--cycles-only` runs only the registration and the closing cycles of step 5
+against the image, which must leave no dead mount; it isolates the dead-mount
+verdict when an earlier step stops the full run.
+
+The negative control (`--negative-control-runtime <unpatched runtime>`): the
+same image with its runtime replaced by the given one (the same derivation
+built without the teardown fix, `nix build .#appimage-runtime-x86_64.unpatched`)
+runs only the registration and the closing cycles, and must leave at least one
+dead mount over them; it counts each one and removes it with
+`fusermount3 -u -z`. The control image is the test image's squashfs behind the
+other runtime, so the runtime is the only difference.
 
 Stand-ins, each because nothing real exists for it here: the systemd-managed
-session's units, described above; the "other image" for
+session's units, described above; the negative control's image, described
+above (an unpatched build of the whole application would differ in more than
+the runtime); the "other image" for
 pruning is a copy of the image with bytes appended. The runtime and `install`
 identify an extraction only by the MD5 of the image file, so a copy is another
 image to both, and it is extracted by the real runtime (an older release would
@@ -150,14 +184,19 @@ import linux_appimage_background_smoke as smoke  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 UBUNTU_IMAGE = "images:ubuntu/24.04"
 CONTAINER_LIMITS = {"limits.cpu": "4", "limits.memory": "8GiB", "limits.cpu.priority": "1"}
-PACKAGES = ["libfuse2t64", "fuse3", "dbus-user-session", "sway", "waybar", "zenity", "libglib2.0-bin",
+PACKAGES = ["fuse3", "dbus-user-session", "sway", "waybar", "zenity", "libglib2.0-bin",
             "libnss3", "libgtk-3-0t64", "libgbm1", "libasound2t64", "libxss1", "libxtst6",
             "libatk-bridge2.0-0t64", "libdrm2", "libsecret-1-0", "libnotify4", "xdg-utils", "procps",
             "psmisc", "fonts-dejavu-core", "python3"]
+# libfuse 2, which only the --previous-image build needs (see migration()).
+LIBFUSE2_PACKAGE = "libfuse2t64"
 CONTAINER_DIR = "/root/bpp"
 CONTAINER_EVIDENCE = "/root/evidence"
 SIGILL_ISSUE = "issues/2026-11-13-the-electron-gui-sometimes-dies-of-sigill-in-its-allocator-at-startup.org"
-DEAD_MOUNT_ISSUE = "issues/2026-11-13-a-logout-can-leave-the-appimage-runtimes-fuse-mount-dead-in-tmp.org"
+# The closing cycles: logouts (loginctl terminate-user), stops of a healthy
+# unit, and `systemctl --user kill --kill-whom=all --signal=SIGTERM` rounds.
+CLOSING_CYCLES = {"logouts": 4, "stops": 3, "kills": 3}
+TOOLSET_LINK = ROOT / ".result/appimage-toolset"
 # Priority for everything heavy the container runs; home-pc's desktop comes first.
 LOW_PRIORITY = ["nice", "-n", "10", "ionice", "-c2", "-n7"]
 
@@ -238,12 +277,55 @@ def ensure_network(name: str, dns_fallback: str, log) -> dict:
     return record
 
 
-def run_host(image: Path, output: Path, dns_fallback: str, previous: Path | None = None) -> int:
+def load_toolset_checker():
+    """scripts/appimage-toolset.py, the post-build check, as a library."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("appimage_toolset", ROOT / "scripts/appimage-toolset.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules.setdefault("appimage_toolset", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_image_runtime(image: Path, toolset: Path, control_runtime: Path | None, output: Path) -> tuple[Path, dict]:
+    """Compare the image's runtime with our toolset's, byte for byte.
+
+    For the negative control, write the control image (the image's squashfs
+    behind `control_runtime`) to `output` and return it instead."""
+    checker = load_toolset_checker()
+    checker.verify_image(image, toolset, "x64")
+    ours = (toolset / "runtimes/runtime-x64").read_bytes()
+    record = {"toolset": str(toolset), "runtime_sha256": hashlib.sha256(ours).hexdigest(),
+              "runtime_bytes": len(ours), "image_bytes": image.stat().st_size,
+              "image_runtime": "byte for byte the toolset's runtime-x64"}
+    if control_runtime is None:
+        return image, record
+    control = control_runtime.read_bytes()
+    if control == ours:
+        raise RuntimeError("the control runtime is our runtime; give the unpatched build")
+    control_image = output / f"control-{image.name}"
+    with image.open("rb") as source, control_image.open("wb") as target:
+        target.write(control)
+        source.seek(len(ours))
+        shutil.copyfileobj(source, target)
+    control_image.chmod(0o755)
+    record.update({"control_runtime": str(control_runtime), "control_runtime_sha256": hashlib.sha256(control).hexdigest(),
+                   "control_image": str(control_image)})
+    return control_image, record
+
+
+def run_host(image: Path, output: Path, dns_fallback: str, previous: Path | None = None,
+             toolset: Path = TOOLSET_LINK, control_runtime: Path | None = None, cycles_only: bool = False) -> int:
     name = f"bpp-m2i-runtime-{uuid.uuid4().hex[:10]}"
+    image, runtime_record = check_image_runtime(image, toolset.resolve(strict=True), control_runtime, output)
     with image.open("rb") as stream:
         image_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     summary = {"container": name, "ubuntu_image": UBUNTU_IMAGE, "limits": CONTAINER_LIMITS, "privileged": False,
-               "added_devices": [], "appimage": str(image), "appimage_sha256": image_sha256}
+               "added_devices": [], "appimage": str(image), "appimage_sha256": image_sha256,
+               "runtime": runtime_record, "negative_control": control_runtime is not None,
+               "cycles_only": cycles_only or control_runtime is not None}
     if previous is not None:
         with previous.open("rb") as stream:
             summary["previous_appimage"] = str(previous)
@@ -294,7 +376,9 @@ def run_host(image: Path, output: Path, dns_fallback: str, previous: Path | None
                 ["incus", "exec", name, "--", *LOW_PRIORITY, "python3", "-I",
                  f"{CONTAINER_DIR}/{Path(__file__).name}", "--inside", "--image", container_image,
                  "--expected-sha256", image_sha256, "--evidence", CONTAINER_EVIDENCE,
-                 *(["--previous-image", container_previous] if container_previous else [])],
+                 *(["--previous-image", container_previous] if container_previous else []),
+                 *(["--inside-negative-control"] if control_runtime is not None else []),
+                 *(["--inside-cycles-only"] if cycles_only else [])],
                 stdout=inside_log, stderr=subprocess.STDOUT).returncode
         summary["inside_exit_status"] = inside_status
     except BaseException as error:  # noqa: BLE001 - recorded, then re-raised after cleanup
@@ -460,7 +544,7 @@ def md5_of(path: Path) -> str:
 class Inside:
     """The checks, run as root in the container against user 1000's session."""
 
-    def __init__(self, image: Path, evidence: Path, previous: Path | None = None):
+    def __init__(self, image: Path, evidence: Path, previous: Path | None = None, negative_control: bool = False):
         account = pwd.getpwuid(1000)
         self.user, self.home = account.pw_name, Path(account.pw_dir)
         self.image = image
@@ -472,6 +556,9 @@ class Inside:
         self.session_env: dict[str, str] = {}
         self.logins = 0
         self.started = time.time()
+        # The negative control counts dead mounts instead of failing on them.
+        self.negative_control = negative_control
+        self.evidence["dead_mounts"] = []
 
     # -- recording -----------------------------------------------------------
 
@@ -651,16 +738,18 @@ class Inside:
                              "graphical_session_target": graphical})
         return began
 
-    def logout(self) -> float:
+    def logout(self, terminate: bool = False) -> float:
         """Log out as the session's desktop does; return when the user manager is gone.
 
         `systemd`: stop bpp-desktop.target (GNOME's "Log Out" stops its session
         targets the same way, through gnome-session-shutdown.target); the
         session leader then exits, logind closes the session and stops the user
-        manager. `stock`: `loginctl terminate-user`."""
+        manager. `stock`, or `terminate`: `loginctl terminate-user`. Then no
+        dead FUSE mount may be left."""
         began = time.time()
+        self.logouts = getattr(self, "logouts", 0) + 1
         manager_up = run(["systemctl", "is-active", "user@1000.service"], check=False).stdout.strip() == "active"
-        if getattr(self, "session_kind", None) == "systemd" and manager_up:
+        if getattr(self, "session_kind", None) == "systemd" and manager_up and not terminate:
             self.systemctl("stop", "bpp-desktop.target", check=False)
         else:
             run(["loginctl", "terminate-user", self.user], check=False)
@@ -675,10 +764,26 @@ class Inside:
             run(["loginctl", "terminate-user", self.user], check=False)
             smoke.wait_for("every process of the user to exit", lambda: not self.user_pids(), timeout=60)
         self.session_env = {}
+        self.check_no_dead_mount(f"logout {self.logouts} ({'terminate-user' if terminate else self.session_kind})")
         return began
 
     def dead_mounts(self) -> list[str]:
         return [state["mount"] for state in self.mount_states() if "not connected" in state["stat"]]
+
+    def check_no_dead_mount(self, label: str) -> None:
+        """No step may leave a dead FUSE mount (design D, change 3).
+
+        Each dead mount is recorded with the step that left it and removed
+        (lazily), so the next step starts clean. The negative control counts
+        them instead of failing."""
+        dead = self.dead_mounts()
+        for mount in dead:
+            self.evidence["dead_mounts"].append({"step": label, "mount": mount})
+            run(["fusermount3", "-u", "-z", mount], check=False)
+        if self.negative_control:
+            self.observe(f"{label}: dead FUSE mounts", dead)
+        else:
+            self.check(f"{label}: no dead FUSE mount", not dead, dead)
 
     def unit_journal_lines(self, since: float) -> list[str]:
         return [line for line in self.journal(since).splitlines() if f"{UNIT}:" in line or f" {UNIT} " in line
@@ -939,7 +1044,23 @@ class Inside:
         shutil.copy2(self.image, self.staged)
         run(["chown", "-R", f"{self.user}:{self.user}", str(config), str(self.work), str(self.staged)])
         self.observe("software", run(["sh", "-c", "systemctl --version | head -1; sway --version; waybar --version; "
-                                      "dpkg-query -W libfuse2t64 fuse3 zenity; uname -r"], check=False).stdout)
+                                      "dpkg-query -W fuse3 zenity; uname -r"], check=False).stdout)
+        self.check("the container has no libfuse 2 (the static runtime needs none)", not self.libfuse2(),
+                   self.libfuse2())
+        fusermount = Path("/usr/bin/fusermount3").stat()
+        self.check("the container has a setuid-root fusermount3", fusermount.st_uid == 0
+                   and bool(fusermount.st_mode & 0o4000), oct(fusermount.st_mode))
+
+    @staticmethod
+    def libfuse2() -> list[str]:
+        return [line for line in run(["ldconfig", "-p"]).stdout.splitlines() if "libfuse.so.2" in line]
+
+    @staticmethod
+    def apt(*args: str) -> str:
+        """apt-get in the container (as root), with the host side's options."""
+        result = run(["apt-get", "-o", "Acquire::ForceIPv4=true", "-q", "-y", *args], timeout=900,
+                     env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+        return result.stdout[-4000:]
 
     def replace_image(self, source: Path) -> None:
         """Put `source` at the image's path as an update does: a new file renamed over it."""
@@ -954,18 +1075,57 @@ class Inside:
         if self.previous is None:
             self.observe("migration", "skipped: no --previous-image")
             return
-        self.replace_image(self.previous)
-        gui = self.launch_gui("previous-build", self.image, GUI_ARGS)
-        old = read(self.unit_path) or ""
-        self.check("migration: the previous build registered into default.target without PartOf=",
-                   "WantedBy=default.target" in old.splitlines() and "PartOf=" not in old
-                   and (self.unit_path.parent / "default.target.wants" / UNIT).is_symlink(), old)
-        (self.out / "previous-build.service").write_text(old)
-        self.quit_gui(gui)
-        # The previous build's Tier 1 ends, as at a logout, so what follows
-        # checks the build under test, not a process of a replaced file.
-        self.systemctl("stop", UNIT)
-        self.replace_image(self.staged)
+        # The previous build is electron-builder 25.1.8's, whose AppImageKit
+        # runtime loads libfuse.so.2 (spec A10), as it did on every host it
+        # ran on. libfuse 2 is installed for this step only and removed before
+        # the build under test starts, which must run without it (design D).
+        (self.out / "apt-libfuse2-install.log").write_text(self.apt("install", "--no-install-recommends",
+                                                                   LIBFUSE2_PACKAGE))
+        try:
+            self.replace_image(self.previous)
+            gui = self.launch_gui("previous-build", self.image, GUI_ARGS)
+            old = read(self.unit_path) or ""
+            self.check("migration: the previous build registered into default.target without PartOf=",
+                       "WantedBy=default.target" in old.splitlines() and "PartOf=" not in old
+                       and (self.unit_path.parent / "default.target.wants" / UNIT).is_symlink(), old)
+            (self.out / "previous-build.service").write_text(old)
+            self.quit_gui(gui)
+            # The previous build's Tier 1 ends, as at a logout, so what follows
+            # checks the build under test, not a process of a replaced file.
+            self.systemctl("stop", UNIT)
+            # What else the previous build started from its mounts (the ah
+            # daemon its GUI spawned) ends too, so no process or mount of the
+            # previous build is left when the build under test starts. Every
+            # AppImage mount is the previous build's at this point.
+            previous_mounts = [state["mount"] for state in self.mount_states()
+                               if state["mount"].startswith("/tmp/.mount_")]
+            prefixes = tuple(mount + "/" for mount in previous_mounts)
+            leftovers = [pid for pid in self.user_pids() if (executable(pid) or "").startswith(prefixes)]
+            self.observe("migration: processes of the previous build ended after its unit's stop",
+                         {pid: cmdline(pid) for pid in leftovers})
+            for pid in leftovers:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            smoke.wait_for("the previous build's processes to exit",
+                           lambda: not any(Path(f"/proc/{pid}").exists() for pid in leftovers), timeout=60)
+            # Those stops run the previous build's runtime, which still has the
+            # teardown race our runtime fixes (spec A19), so they may leave a
+            # dead mount. It is recorded and removed here, not counted against
+            # the build under test; every later step's dead mounts are.
+            smoke.wait_for("the previous build's mounts to be unmounted or dead",
+                           lambda: all(state["mount"] not in previous_mounts or "not connected" in state["stat"]
+                                       for state in self.mount_states()) or None, timeout=60)
+            left = [mount for mount in self.dead_mounts() if mount in previous_mounts]
+            self.observe("migration: dead FUSE mounts the previous build's runtime left (not counted)", left)
+            for mount in left:
+                run(["fusermount3", "-u", "-z", mount], check=False)
+        finally:
+            (self.out / "apt-libfuse2-purge.log").write_text(self.apt("purge", "--auto-remove", LIBFUSE2_PACKAGE))
+            self.replace_image(self.staged)
+        self.check("migration: libfuse 2 is removed again before the build under test starts",
+                   not self.libfuse2(), self.libfuse2())
 
     def fuse_mode(self) -> None:
         image = self.image
@@ -1037,6 +1197,7 @@ class Inside:
         self.evidence["measurements"]["fuse_login_to_tray_seconds"] = round(tray_seconds, 2)
         self.evidence["measurements"]["fuse_login_unit_restarts"] = int(show.get("NRestarts", "0"))
         self.evidence["measurements"]["fuse_daemon_rss_kib"] = tier1["runtime_rss_kib"]
+        self.evidence["measurements"]["image_bytes"] = self.image.stat().st_size
         self.check("relogin: no licence dialog at login", not [pid for pid in self.user_pids()
                                                                 if cmdline(pid)[:1] == ["zenity"]], None)
         self.snapshot("04-fuse-relogin", began)
@@ -1055,8 +1216,7 @@ class Inside:
             # Still mounted. A mount nothing serves is the open runtime race
             # (fact A19): a failure, named as that known defect.
             dead = mount in self.dead_mounts()
-            self.check("stop: no mount left" + (f" (KNOWN OPEN DEFECT, {DEAD_MOUNT_ISSUE}: the stop left the "
-                                                 "mount dead)" if dead else ""), False,
+            self.check("stop: no mount left" + (" (the stop left the mount dead)" if dead else ""), False,
                        {"mount": mount, "dead": dead, "states": self.mount_states()})
         try:
             os.lstat(mount)
@@ -1260,24 +1420,88 @@ class Inside:
         self.check_unit("back in the systemd-managed session: the unit is bound to the session again", image, None)
         self.quit_gui(gui)
 
-    def logout_cycles(self, image: Path, cycles: int = 3) -> None:
-        """Rule 4 and the dead-mount issue, over several logins without the GUI:
-        each login start succeeds the first time, each logout stops the unit
-        before the compositor without a failure, and no logout leaves a dead
-        FUSE mount (.mount_* still mounted with no process serving it)."""
-        self.logout()
-        before = self.dead_mounts()
-        self.observe("dead mounts before the logout cycles (from GUI runs and the stock session)", before)
-        for cycle in range(1, cycles + 1):
+    def closing_cycles(self, image: Path) -> None:
+        """The closing cycles (module docstring, step 5): logouts with
+        `loginctl terminate-user`, stops of a healthy unit and
+        `systemctl --user kill --kill-whom=all --signal=SIGTERM` rounds, each
+        followed by the dead-mount check."""
+        if getattr(self, "session_env", None):
+            self.logout()
+        for cycle in range(1, CLOSING_CYCLES["logouts"] + 1):
             began = self.login()
-            self.tier1(f"cycle {cycle}", image, None)
-            self.check_first_start(f"cycle {cycle}", began)
-            left = self.logout()
-            self.check_clean_logout(f"cycle {cycle}", left)
-            new = sorted(set(self.dead_mounts()) - set(before))
-            self.check(f"cycle {cycle}: the logout leaves no dead FUSE mount"
-                       + (f" (KNOWN OPEN DEFECT, {DEAD_MOUNT_ISSUE})" if new else ""), not new, new)
-        self.snapshot("15-logout-cycles", self.started)
+            self.tier1(f"closing logout {cycle}", image, None)
+            self.check_first_start(f"closing logout {cycle}", began)
+            self.logout(terminate=True)
+        began = self.login()
+        for cycle in range(1, CLOSING_CYCLES["stops"] + 1):
+            self.tier1(f"closing stop {cycle}", image, None)
+            self.systemctl("stop", UNIT)
+            self.check_no_dead_mount(f"closing stop {cycle}")
+            self.systemctl("start", UNIT)
+        restarts = []
+        for cycle in range(1, CLOSING_CYCLES["kills"] + 1):
+            before = self.tier1(f"closing kill {cycle}", image, None)
+            self.systemctl("kill", "--kill-whom=all", "--signal=SIGTERM", UNIT)
+            gone = set(before["runtime_pids"]) | {before["tier1_pid"]}
+            smoke.wait_for(f"closing kill {cycle}: Tier 1 and the FUSE daemon to exit",
+                           lambda: not any(Path(f"/proc/{pid}").exists() for pid in gone), timeout=60)
+
+            def settled():
+                show = self.unit_show()
+                state = show.get("ActiveState")
+                if state == "active" and show.get("MainPID") not in ("0", str(before["main_pid"])):
+                    return "restarted by systemd"
+                if state in ("inactive", "failed"):
+                    return state
+                return None
+
+            outcome = smoke.wait_for(f"closing kill {cycle}: the unit to settle", settled, timeout=60)
+            restarts.append(outcome)
+            self.check_no_dead_mount(f"closing kill {cycle}")
+            if outcome != "restarted by systemd":
+                # Restart=on-failure does not restart after SIGTERM, a clean
+                # signal for systemd.service(5); start it for the next round.
+                self.systemctl("reset-failed", UNIT, check=False)
+                self.systemctl("start", UNIT)
+        self.observe("closing kill rounds: how the unit came back", restarts)
+        self.logout()
+        self.evidence["measurements"]["closing_cycles"] = dict(CLOSING_CYCLES)
+        self.snapshot("15-closing-cycles", self.started)
+
+    def run_negative_control(self, expected_sha256: str) -> None:
+        """Register the unit, then the closing cycles. The negative control
+        counts dead mounts, and at least one must appear; otherwise
+        (`--cycles-only`) every cycle's check requires none."""
+        try:
+            self.prepare(expected_sha256)
+            self.login()
+            gui = self.launch_gui("control", self.image, GUI_ARGS)
+            self.tier1("control", self.image, None)
+            self.quit_gui(gui)
+            self.check_no_dead_mount("control: GUI quit")
+            self.closing_cycles(self.image)
+            dead = self.evidence["dead_mounts"]
+            self.evidence["measurements"]["negative_control_dead_mounts"] = len(dead)
+            if self.negative_control:
+                self.check("negative control: the unpatched runtime leaves at least one dead mount", bool(dead), dead)
+            else:
+                self.check("cycles only: no step left a dead FUSE mount", not dead and not self.dead_mounts(), dead)
+            self.evidence["status"] = "passing"
+        except BaseException as error:  # noqa: BLE001 - recorded, then re-raised
+            self.evidence["status"] = "failed"
+            self.evidence["error"] = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            try:
+                self.snapshot("99-final", self.started)
+                if self.user_pids():
+                    try:
+                        self.logout(terminate=True)
+                    except Exception as error:  # noqa: BLE001 - must not mask the run's own error
+                        self.evidence["final_logout_error"] = str(error)
+                self.evidence["user_processes_left"] = self.user_pids()
+            finally:
+                self.save()
 
     def mount_states(self) -> list[dict]:
         states = []
@@ -1295,19 +1519,12 @@ class Inside:
             moved = self.moved_image()
             self.extract_mode(moved)
             self.fallback_session(moved)
-            self.logout_cycles(moved)
+            self.closing_cycles(moved)
             journal = self.journal(self.started)
             (self.out / "journal-user-1000.txt").write_text(journal)
             self.check("no 203/EXEC in the whole run", "203/EXEC" not in journal, None)
-            # Dead mounts left by logouts before the closing cycles are the open
-            # defect of DEAD_MOUNT_ISSUE: not a failure here (the closing cycles
-            # assert it), but never passed over in silence either.
-            dead = self.dead_mounts()
-            if dead:
-                self.evidence["known_open_defects"] = [{
-                    "issue": DEAD_MOUNT_ISSUE,
-                    "summary": f"{len(dead)} dead FUSE mount(s) left by logouts before the closing cycles",
-                    "mounts": dead}]
+            self.check("no step of the run left a dead FUSE mount", not self.evidence["dead_mounts"]
+                       and not self.dead_mounts(), self.evidence["dead_mounts"])
             self.evidence["status"] = "passing"
         except BaseException as error:  # noqa: BLE001 - recorded, then re-raised
             self.evidence["status"] = "failed"
@@ -1341,13 +1558,25 @@ def main() -> int:
                         help="an image of the previous build, to test the migration of the unit it registers")
     parser.add_argument("--dns-fallback", default="1.1.1.1",
                         help="DNS server for the container when the bridge's does not answer")
+    parser.add_argument("--toolset", type=Path, default=TOOLSET_LINK,
+                        help="our AppImage toolset, whose runtime-x64 the image must start with")
+    parser.add_argument("--negative-control-runtime", type=Path,
+                        help="run the negative control: the image behind this (unpatched) runtime")
+    parser.add_argument("--cycles-only", action="store_true",
+                        help="run only the registration and the closing cycles (no dead mount allowed)")
+    parser.add_argument("--inside-negative-control", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--inside-cycles-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--image", dest="inside_image", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--expected-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--evidence", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside:
-        Inside(args.inside_image, args.evidence, args.previous_image).run(args.expected_sha256)
+        inside = Inside(args.inside_image, args.evidence, args.previous_image, args.inside_negative_control)
+        if args.inside_negative_control or args.inside_cycles_only:
+            inside.run_negative_control(args.expected_sha256)
+        else:
+            inside.run(args.expected_sha256)
         return 0
     if not args.image:
         parser.error("give the AppImage to test")
@@ -1360,14 +1589,15 @@ def main() -> int:
         log_root.mkdir(parents=True, exist_ok=True)
         output = Path(tempfile.mkdtemp(prefix="appimage-runtime-incus-", dir=log_root))
     previous = args.previous_image.resolve(strict=True) if args.previous_image else None
-    status = run_host(image, output, args.dns_fallback, previous)
-    print(f"AppImage real-runtime test in Incus {'passed' if status == 0 else 'FAILED'}; evidence: {output}")
+    control = args.negative_control_runtime.resolve(strict=True) if args.negative_control_runtime else None
+    status = run_host(image, output, args.dns_fallback, previous, args.toolset, control, args.cycles_only)
+    label = "negative control" if control else "test"
+    print(f"AppImage real-runtime {label} in Incus {'passed' if status == 0 else 'FAILED'}; evidence: {output}")
     try:
         evidence = json.loads((output / Path(CONTAINER_EVIDENCE).name / "evidence.json").read_text())
     except (OSError, ValueError):
         evidence = {}
-    for defect in evidence.get("known_open_defects", []):
-        print(f"  KNOWN OPEN DEFECT ({defect['issue']}): {defect['summary']}: {defect['mounts']}")
+    print(f"  dead FUSE mounts: {len(evidence.get('dead_mounts', []))}")
     if status:
         for path in sorted(output.rglob("*")):
             if path.is_file() and path.suffix in (".log", ".json"):

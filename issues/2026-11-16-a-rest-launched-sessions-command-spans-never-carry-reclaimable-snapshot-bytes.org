@@ -1,0 +1,66 @@
+#+TITLE: A REST-launched session's command spans never carry ah.snapshot.reclaimable_bytes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor =agents= @ 45a1b0231a; code reading, Linux
+  :area: crates/ah-tui/src/record.rs (the headless passthrough recorder's IPC loop), crates/ah-recorder/src/passthrough_recorder.rs (=RecorderSnapshotMoment=), crates/ah-recorder/src/telemetry.rs (=RecorderTelemetry::snapshot_taken=)
+  :related: [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]] § "Recorder spans", [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M3]]
+  :END:
+
+* Observed
+
+  Every REST-launched session runs under the headless passthrough recorder
+  (=ah agent record --headless --passthrough=). That recorder refuses the
+  snapshot service's notifications: its IPC loop answers every
+  =IpcCommand::Snapshot=, the variant =Request::SnapshotTaken= decodes to,
+  with "Snapshot requests use the passthrough snapshot channel"
+  (=crates/ah-tui/src/record.rs:9540-9541=). The channel it uses instead,
+  =RecorderSnapshotMoment=, carries only a =label= and a =ts_ns=
+  (=crates/ah-recorder/src/passthrough_recorder.rs:1690-1696=). No snapshot
+  usage reaches =RecorderTelemetry::snapshot_taken=, so the attribute is
+  never set on a REST session's =ah.command_exec= spans.
+
+  Only the foreground recorder passes the usage on: its loop hands
+  =provider_snapshot_id= and =reclaimable_bytes= to =snapshot_taken=
+  (=crates/ah-tui/src/record.rs:15193-15199=).
+
+  The spec records this as a limitation, so the behaviour conforms to it
+  today (=specs/OpenTelemetry-Observability-Export.md:412-414=: "The headless
+  passthrough recorder declines snapshot-service notifications (its
+  snapshots arrive on its own snapshot-moment channel, which carries no
+  usage), so its command spans never carry =ah.snapshot.reclaimable_bytes=.")
+  This issue tracks closing that limitation.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "Semantic attributes"
+  defines =ah.snapshot.reclaimable_bytes= as the "Reclaimable CoW bytes
+  reported by =SnapshotUsage=". OpenTelemetry M3's deliverable attaches it to
+  =ah.command_exec= spans without excepting any launcher. The REST exception
+  is the stated limitation quoted above.
+
+  Not specified. Proposed: when the snapshot's producer reports the usage, a
+  REST session's command spans carry it too. Either the snapshot-moment
+  channel carries the provider's snapshot id and its usage, or the headless
+  passthrough recorder accepts =SnapshotTaken= on its IPC socket. Either way
+  a snapshot with no reported usage still leaves the attribute absent, never
+  a false =0=.
+
+* Evidence
+
+  Code reading of the files and lines above. Not measured with a REST
+  session: no test runs a REST session with a snapshotting working copy (see
+  Related).
+
+* Related
+
+  - =issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org=
+    covers the snapshot *ids* on the same spans, which is a separate
+    attribute. That issue infers that the REST path delivers its snapshots
+    through =RecorderTelemetry::snapshot_taken=. The code above shows the
+    headless passthrough recorder refuses that IPC request and uses the
+    snapshot-moment channel instead, so that inference may not hold either.
+  - =specs/OpenTelemetry-Observability-Export.md= § "Recorder spans", which
+    links here.

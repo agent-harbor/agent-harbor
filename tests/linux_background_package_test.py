@@ -458,6 +458,65 @@ console.log(JSON.stringify(Object.fromEntries([...planned].map(([arch, formats])
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def desktop_entry(self, target: str) -> dict[str, str]:
+        # The installed builder's own .desktop rendering (AppImageTarget's
+        # entry, and LinuxTargetHelper's for the .deb/.rpm), fed the
+        # repository's YAML through a data-only packager: the fields below are
+        # the ones computeDesktopEntry reads. Nothing of the rendering is copied.
+        script = '''const fs = require('fs');
+const yaml = require('yaml');
+const {deepAssign} = require('builder-util-runtime');
+const {LinuxTargetHelper} = require('app-builder-lib/out/targets/LinuxTargetHelper');
+const AppImageTarget = require('app-builder-lib/out/targets/appimage/AppImageTarget').default;
+const config = yaml.parse(fs.readFileSync(process.argv[1], 'utf8'));
+const packager = {
+  config,
+  platformSpecificBuildOptions: config.linux,
+  executableName: 'agent-harbor-gui',
+  appInfo: {productName: config.productName, sanitizedProductName: config.productName, buildVersion: '0.6.17',
+            description: ''},
+  info: {metadata: {}},
+  fileAssociations: [],
+};
+const helper = new LinuxTargetHelper(packager);
+const entry = process.argv[2] === 'appImage'
+  ? new AppImageTarget(null, packager, helper, '/nonexistent').desktopEntry.value
+  : helper.computeDesktopEntry(deepAssign({}, config.linux, config[process.argv[2]]));
+entry.then(text => console.log('DESKTOP-ENTRY ' + JSON.stringify(text)));'''
+        result = self.run_command(["node", "-e", script, str(ROOT / "electron-app/electron-builder.yml"), target],
+                                  env={**os.environ, "NODE_PATH": str(ROOT / "node_modules")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The builder logs its warnings (desktopName unset) on stdout too.
+        line = next(line for line in result.stdout.splitlines() if line.startswith("DESKTOP-ENTRY "))
+        text = json.loads(line.removeprefix("DESKTOP-ENTRY "))
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "[Desktop Entry]")
+        return dict(line.split("=", 1) for line in lines[1:] if line)
+
+    def test_desktop_entry_keeps_the_keys_electron_builder_25_wrote(self) -> None:
+        # electron-builder 26 reads the [Desktop Entry] keys from
+        # linux.desktop.entry (spec D5). The protocol handler depends on
+        # MimeType. The expected values are those of the 0.6.17 AppImage's
+        # .desktop, built by 25.1.8 (Comment aside: 26 escapes its newlines).
+        common = {
+            "Name": "Agent Harbor",
+            "Terminal": "false",
+            "Type": "Application",
+            "Icon": "agent-harbor-gui",
+            "StartupWMClass": "agent-harbor",
+            "MimeType": "x-scheme-handler/agent-harbor;",
+            "Categories": "Development;",
+            "Keywords": "agent;harbor;ai;workspace;sandbox;",
+        }
+        for target, exec_line in (("appImage", "AppRun --no-sandbox %U"),
+                                  ("deb", '"/opt/Agent Harbor/agent-harbor-gui" %U')):
+            with self.subTest(target=target):
+                entry = self.desktop_entry(target)
+                for key, value in common.items():
+                    self.assertEqual(entry.get(key), value, key)
+                self.assertEqual(entry.get("Exec"), exec_line)
+                self.assertTrue(entry.get("Comment", "").startswith("Agent Harbor is a desktop application"))
+
     def test_generic_linux_recipe_keeps_both_configured_architectures(self) -> None:
         result = self.run_command(["just", "--justfile", str(ROOT / "Justfile"),
                                    "--working-directory", str(ROOT), "--dry-run", "build-electron-linux"])

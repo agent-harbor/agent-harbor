@@ -27,8 +27,8 @@ use std::collections::HashSet;
 use ah_credentials::remote_policy::{PortableRepoConstraint, PortableRepoLlmPolicy};
 use ah_credentials::routing::ConfiguredAccount;
 use ah_credentials::{
-    Account, AccountCandidate, LiveSessionCounts, LoadFallbackDecider, PolicyWeights,
-    RotationState, candidates_with_live_counts, reset_ordering_decided,
+    Account, AccountCandidate, LiveSessionCounts, LoadFallbackDecider, OverdueBoostSettings,
+    PolicyWeights, RotationState, candidates_with_live_counts, reset_ordering_decided,
     select_assignments_with_repo_policy,
 };
 use ah_domain_types::AgentSoftware;
@@ -124,6 +124,7 @@ impl Fleet {
             limited: &limited,
             limits: &snapshots,
             weights: &weights,
+            overdue: &OverdueBoostSettings::default(),
             rotation: &rotation,
             now: now(),
         })

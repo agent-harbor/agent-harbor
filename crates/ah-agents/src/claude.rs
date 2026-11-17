@@ -1404,17 +1404,21 @@ impl AgentExecutor for ClaudeAgent {
             .as_ref()
             .and_then(|launch| launch.conversation_id.as_deref())
         {
-            // A launch that resumes this very conversation (a live agent
-            // upgrade restarting the agent on a newer executable,
-            // `specs/Live-Upgrades.md` § Stop and resume) pins and forks
-            // nothing: `claude --resume <id>` continues the session under the
-            // id the launcher already pinned, which is what the proxy's
-            // `X-Claude-Code-Session-Id` correlation needs.
-            let resumes_this_conversation =
-                crate::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
+            // A launch whose own arguments name this very conversation pins
+            // and forks nothing. One that resumes it (a live agent upgrade
+            // restarting the agent on a newer executable,
+            // `specs/Live-Upgrades.md` § Stop and resume) continues the
+            // session under the id the launcher already pinned, which is what
+            // the proxy's `X-Claude-Code-Session-Id` correlation needs; one
+            // that starts it with `--session-id` (the Manager's proxy-fed
+            // baseline, `specs/Manager-Agent.md` § "the proxy-fed baseline
+            // host") already gives Claude Code that id, and a second
+            // `--session-id` would be refused.
+            let names_this_conversation =
+                crate::passthrough_args::claude_own_conversation_id(&config.passthrough_args)
                     .as_deref()
                     == Some(conversation_id);
-            if !resumes_this_conversation {
+            if !names_this_conversation {
                 cmd.arg("--session-id");
                 cmd.arg(conversation_id);
             }
@@ -1429,7 +1433,7 @@ impl AgentExecutor for ClaudeAgent {
             // session's id and the LLM proxy's `X-Claude-Code-Session-Id`
             // correlation is preserved. Skip it if the operator already passed
             // `--fork-session`.
-            if !resumes_this_conversation
+            if !names_this_conversation
                 && crate::passthrough_args::claude_resumes_or_continues(&config.passthrough_args)
                 && !crate::passthrough_args::contains_option(
                     &config.passthrough_args,
@@ -1497,18 +1501,6 @@ impl AgentExecutor for ClaudeAgent {
         // The operator's arguments after `--`, verbatim. They must precede the
         // `-- <prompt>` below, past which Claude parses nothing as an option.
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
-
-        // Interactive Claude accepts an initial prompt as a positional argument.
-        // The `--` separator is mandatory for YAML-frontmatter prompts that
-        // begin with `---`; otherwise Claude's CLI parser treats the prompt as
-        // an option. Print-mode prompts are redirected through stdin below so
-        // prompt bodies do not leak through process argv.
-        if let Some(prompt) = &config.prompt {
-            if !prompt.is_empty() && !uses_print_mode {
-                cmd.arg("--");
-                cmd.arg(prompt);
-            }
-        }
 
         // Milestone S4 of specs/Agent-Safety-Prompts.md: the HEADLESS half of
         // the safety-prompt gate.
@@ -1602,6 +1594,20 @@ impl AgentExecutor for ClaudeAgent {
                     None => String::new(),
                 }
             );
+        }
+
+        // Interactive Claude accepts an initial prompt as a positional argument.
+        // The `--` separator is mandatory for YAML-frontmatter prompts that
+        // begin with `---`; otherwise Claude's CLI parser treats the prompt as
+        // an option. Past it Claude parses nothing as an option, so it comes
+        // after every option this launch passes (`--mcp-config` above among
+        // them). Print-mode prompts are redirected through stdin below so
+        // prompt bodies do not leak through process argv.
+        if let Some(prompt) = &config.prompt {
+            if !prompt.is_empty() && !uses_print_mode {
+                cmd.arg("--");
+                cmd.arg(prompt);
+            }
         }
 
         // Install skill files
@@ -4598,6 +4604,27 @@ mod tests {
             "and names it once, through --resume: {args:?}"
         );
 
+        // Starting the pinned conversation by its own `--session-id` (the
+        // Manager's proxy-fed baseline): the launcher pins nothing over it,
+        // so Claude Code is given the id once and does not refuse a second
+        // `--session-id`, and nothing is forked.
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec!["--session-id".into(), conversation.into()];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert_eq!(
+            args.iter().filter(|a| *a == "--session-id").count(),
+            1,
+            "starting the pinned conversation: one --session-id: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == conversation).count(),
+            1,
+            "and the id once: {args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "--fork-session"), "{args:?}");
+
         // Not armed: no rule anywhere, no pinned conversation.
         let plain_home = TempDir::new().unwrap();
         let cmd = agent
@@ -5246,6 +5273,93 @@ mod tests {
             cmd_str.contains("mcp-config.json"),
             "Command should reference mcp-config.json file"
         );
+    }
+
+    /// An interactive launch takes its prompt as the last argument, after a
+    /// `--` past which Claude Code parses nothing as an option, so the MCP
+    /// configuration the launcher writes goes before it: after it,
+    /// `--mcp-config <file>` would be prompt text, and a session started with
+    /// `--strict-mcp-config` (the Manager's, FM-AREQ38) would have no MCP
+    /// server at all.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_an_interactive_launch_puts_its_mcp_config_before_the_prompt() {
+        use crate::mcp_config::{McpServerConfig, McpTransportType};
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("the prompt".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
+            api_server: None,
+            model: None,
+            interactive: true,
+            output_config: ah_domain_types::AgentOutputConfig {
+                non_interactive: false,
+                output_format: OutputFormat::Text,
+                ..Default::default()
+            },
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
+            mcp_servers: vec![McpServerConfig {
+                name: "the-session-own-server".to_string(),
+                transport_type: McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://localhost:8080".to_string()),
+                env: None,
+                headers: None,
+                timeout: None,
+                tools: None,
+            }],
+            acp_binary: None,
+            acp_stdio_command: None,
+            task_manager_socket: None,
+            skill_files: vec![],
+            system_prompt: None,
+            compaction: None,
+            notification_hook: None,
+            turn_hooks: None,
+            monitor_bootstrap: None,
+            passthrough_args: vec!["--strict-mcp-config".to_string()],
+            resumed_session_file: None,
+            credential_helpers_disabled: false,
+            allowed_tools: None,
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let separator = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or_else(|| panic!("an interactive prompt follows `--`: {args:?}"));
+        assert_eq!(
+            &args[separator..],
+            ["--", "the prompt"],
+            "the prompt is the last argument: {args:?}"
+        );
+        for option in ["--mcp-config", "--strict-mcp-config"] {
+            let at = args
+                .iter()
+                .position(|arg| arg == option)
+                .unwrap_or_else(|| panic!("no {option} in {args:?}"));
+            assert!(
+                at < separator,
+                "{option} is an option, before `--`: {args:?}"
+            );
+        }
     }
 
     /// Verifies MCP SSE server config written to mcp-config.json.

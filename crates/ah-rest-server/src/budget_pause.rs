@@ -1,0 +1,512 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The graceful budget pause (`specs/Spend-Circuit-Breakers.md` § "Graceful
+//! Pause, Smart Inbox Escalation, and Resumption Flow"; milestone M5).
+//!
+//! # Where a pause comes from
+//!
+//! The proxies' turn gate (`ah_spend_gate`, M3) raises a breaker signal on
+//! the notification socket in two cases: a settled turn takes a hard cap to
+//! its hard threshold, or the gate refuses a turn because a cap already stands
+//! there. The second is how a campaign's running sibling is paused when
+//! another session tripped a shared cap (campaign, role, department or org):
+//! it finishes its current turn and its next one is refused (§ "Boundary 2",
+//! item 3). The session's recorder writes either signal as
+//! `SessionEvent::BudgetCircuitBreakerTripped`, which reaches this server like
+//! every other recorder event.
+//!
+//! # What the server does with it
+//!
+//! [`crate::inbox::InboxTracker`] is told of every event the session store
+//! publishes and hands each trip to the coordinator
+//! ([`start_budget_pause_coordinator`]), which, one trip at a time:
+//!
+//! 1. moves the session to [`SessionStatus::PausedByBudget`] (the row's status
+//!    and a status event), unless it is already paused, has ended, or a later
+//!    approval or resume already released the trip;
+//! 2. routes the escalation: the `spend.approve` escalation chain of the
+//!    session's organization context
+//!    (`OrgContext::escalation_people(RequestCategory::SpendApprove)`),
+//!    filtered to the people whose `[org.spend]` monthly envelope has, after
+//!    this month's approvals (`spend_budget_overrides`), room for the
+//!    suggested top-up. The first of them bound to an account (the primary
+//!    approver) gets one notification through the `NotificationRouter`.
+//!
+//! The pause's metadata ([`BudgetPauseState`]) is the trip event's payload,
+//! so the session's event log is where it is persisted. The Smart Inbox reads
+//! it from there ([`crate::inbox`]): the sessions paused on one cap
+//! ([`pause_key`]) are one `budget_approval_required` item, and the page goes
+//! out once per pause of that cap ([`episode_key`] is the notification's
+//! idempotency key), however many siblings trip it.
+
+use std::collections::HashMap;
+
+use ah_domain_types::spend::SpendWindowKind;
+use ah_notification_routing::{
+    ContentFormat, ListNotificationsFilters, NewNotification, NotificationKind,
+    NotificationKindMatcher, NotificationPayload, NotificationRecipient, NotificationSource, Trust,
+    Urgency,
+};
+use ah_org_context::{MonthlyUsd, OrgContext, RequestCategory};
+use ah_rest_api_contract::{BudgetPauseState, Session, SessionEvent, SessionStatus};
+use serde_json::json;
+
+use crate::inbox::{BudgetTrip, WaitFold};
+use crate::state::AppState;
+
+/// The notification kind of a budget-approval page. The routing contract's
+/// kind for an exhausted quota or budget; the payload's `extras.type` says
+/// which (`budget_approval_required`).
+pub const BUDGET_APPROVAL_NOTIFICATION_KIND: NotificationKind = NotificationKind::QuotaExceeded;
+
+/// The `extras.type` of a budget-approval page.
+pub const BUDGET_APPROVAL_EXTRAS_TYPE: &str = "budget_approval_required";
+
+/// The key of the cap a pause stands on: the sessions paused on one key are
+/// one Smart Inbox item and one page.
+///
+/// A lifecycle window is one branch's or one campaign's, so its key names it:
+/// a `per_branch` cap pauses only its own session, a `per_campaign` cap (of
+/// the campaign, its role or its department) the campaign's sessions. A
+/// calendar window of a role, a department or the organization is shared by
+/// every campaign under it, so its key is the scope and window alone, and one
+/// approval resumes them all (§ "Boundary 2", item 3: "for the campaign (or
+/// higher scope)"). The branch and campaign scopes are named by their session
+/// and campaign whatever their window.
+pub fn pause_key(pause: &BudgetPauseState, session_id: &str, campaign: Option<&str>) -> String {
+    let campaign_or_session = campaign.unwrap_or(session_id);
+    let owner = match (pause.window.as_str(), pause.scope.as_str()) {
+        ("per_branch", _) | (_, "branch") => session_id,
+        ("per_campaign", _) | (_, "campaign") => campaign_or_session,
+        _ => "",
+    };
+    format!("{}|{}|{}", pause.scope, pause.window, owner)
+}
+
+/// The key of one pause of a cap: [`pause_key`], the calendar window the
+/// trip fell in, and the cap it tripped at. A later window, or a re-trip after
+/// an approval raised the cap, is a new pause; another sibling tripping the
+/// same cap in the same window is not.
+pub fn episode_key(pause: &BudgetPauseState, key: &str) -> String {
+    let window_start = SpendWindowKind::parse(&pause.window)
+        .map(|window| {
+            window.window_start_ms(i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX))
+        })
+        .unwrap_or(0);
+    format!("budget-approval|{key}|{window_start}|{}", pause.limit_value)
+}
+
+/// The campaign (task) `session` belongs to, if any; `None` too when it
+/// cannot be read, which only makes its pause its own item.
+pub(crate) async fn session_campaign(state: &AppState, session: &Session) -> Option<String> {
+    match crate::spend_dispatch::session_target(state, session).await {
+        Ok(target) => target.campaign,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session.id,
+                "the campaign of a budget-paused session could not be read: {error}"
+            );
+            None
+        }
+    }
+}
+
+/// Start the coordinator (module docs). It runs for the server's lifetime.
+pub fn start_budget_pause_coordinator(state: &AppState) -> tokio::task::JoinHandle<()> {
+    // Subscribe before spawning, so no trip published once this returns is
+    // missed.
+    let mut trips = state.inbox.budget_trips();
+    let state = state.clone();
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match trips.recv().await {
+                Ok(trip) => {
+                    if let Err(error) = handle_trip(&state, &trip).await {
+                        tracing::warn!(
+                            session_id = %trip.session_id,
+                            "a budget trip could not be handled: {error:#}"
+                        );
+                    }
+                }
+                Err(RecvError::Lagged(missed)) => tracing::warn!(
+                    missed,
+                    "the budget-pause coordinator fell behind and missed trips; their sessions \
+                     are not moved to paused_by_budget"
+                ),
+                Err(RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+/// What [`handle_trip`] did, for its caller's log and its tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TripOutcome {
+    /// The session is gone, has ended, or a later approval or resume already
+    /// released the trip: nothing was done.
+    Ignored,
+    /// The session is paused; `escalated_to` is the person paged, if one was.
+    Paused { escalated_to: Option<String> },
+}
+
+/// Pause the session of `trip` and route its escalation (module docs).
+pub async fn handle_trip(state: &AppState, trip: &BudgetTrip) -> anyhow::Result<TripOutcome> {
+    let Some(mut internal) = state.session_store.get_session(&trip.session_id).await? else {
+        return Ok(TripOutcome::Ignored);
+    };
+    if internal.session.status.is_terminal() {
+        return Ok(TripOutcome::Ignored);
+    }
+    // The pause the session's own timeline holds: a trip replayed after the
+    // approval or resume that released it pauses nothing.
+    let history = crate::handlers::sessions::load_session_history(
+        state.session_store.as_ref(),
+        state.config.recordings_dir.as_deref(),
+        &trip.session_id,
+    )
+    .await;
+    let Some(pause) = WaitFold::of(&history)
+        .waiting()
+        .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::BudgetApprovalRequired)
+        .and_then(|waiting| waiting.budget.clone())
+    else {
+        return Ok(TripOutcome::Ignored);
+    };
+
+    if internal.session.status != SessionStatus::PausedByBudget {
+        internal.session.status = SessionStatus::PausedByBudget;
+        state.session_store.update_session(&trip.session_id, &internal).await?;
+        state
+            .session_store
+            .add_session_event(
+                &trip.session_id,
+                SessionEvent::status(SessionStatus::PausedByBudget, now_ms()),
+            )
+            .await?;
+    }
+
+    let escalated_to = escalate(state, &internal.session, &pause).await?;
+    Ok(TripOutcome::Paused { escalated_to })
+}
+
+/// Page the primary approver of `pause`, once per pause of its cap. Returns
+/// the person paged, `None` when nobody was (no organization context, nobody
+/// in the chain with room in their envelope, no notification store, or the
+/// pause was already paged).
+async fn escalate(
+    state: &AppState,
+    session: &Session,
+    pause: &BudgetPauseState,
+) -> anyhow::Result<Option<String>> {
+    let tenant = crate::spend_dispatch::session_tenant(session)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let org_id = tenant.org_id().as_str().to_string();
+    let workspace = std::path::Path::new(&session.workspace.mount_path);
+    let workspace = (!session.workspace.mount_path.is_empty()).then_some(workspace);
+    let org = match crate::config::resolve_session_org_context(&state.db, &org_id, workspace).await
+    {
+        Ok(Some(org)) => org,
+        // A solo workspace has no chain: the local operator holds every
+        // grant, and the Smart Inbox item is their prompt.
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session.id,
+                "the organization context of a budget-paused session could not be resolved, so \
+                 nobody is paged: {error:#}"
+            );
+            return Ok(None);
+        }
+    };
+
+    let month_start = SpendWindowKind::Monthly.window_start_ms(now_ms_i64());
+    let ledger = ah_local_db::SpendLedgerStore::new(state.db.pool());
+    let mut used = HashMap::new();
+    for person in org.escalation_people(RequestCategory::SpendApprove) {
+        let approved = ledger.approved_usd_microdollars_since(&org_id, person, month_start).await?;
+        used.insert(person.to_string(), approved);
+    }
+    let Some((person, user_id)) = primary_approver(&org, pause, &used) else {
+        tracing::warn!(
+            session_id = %session.id,
+            scope = %pause.scope,
+            "nobody in the spend.approve escalation chain has room in their monthly envelope for \
+             the suggested top-up; the Smart Inbox item is the only prompt"
+        );
+        return Ok(None);
+    };
+
+    let Some(router) = crate::notification_routes::in_process_router(state, &org_id) else {
+        tracing::info!(
+            session_id = %session.id,
+            "no notification store is wired: the budget pause is in the Smart Inbox but not pushed"
+        );
+        return Ok(None);
+    };
+    let campaign = session_campaign(state, session).await;
+    let key = pause_key(pause, &session.id, campaign.as_deref());
+    let episode = episode_key(pause, &key);
+    let recipient = NotificationRecipient::User(user_id);
+
+    // One page per pause: the coordinator handles one trip at a time, so a
+    // read of the recipient's pages before the publish is enough.
+    if let Some(store) = state.notification_routes.as_ref() {
+        let filters = ListNotificationsFilters {
+            kind: Some(NotificationKindMatcher::AnyOf(vec![
+                BUDGET_APPROVAL_NOTIFICATION_KIND,
+            ])),
+            ..ListNotificationsFilters::default()
+        };
+        let pages = store.list_notifications(&org_id, &recipient, &filters).await?;
+        if pages
+            .iter()
+            .any(|page| page.idempotency_key.as_deref() == Some(episode.as_str()))
+        {
+            return Ok(None);
+        }
+    }
+
+    let urgency = if session.priority == ah_domain_types::SessionPriority::Urgent {
+        Urgency::Critical
+    } else {
+        Urgency::High
+    };
+    let notification = NewNotification {
+        recipient,
+        kind: BUDGET_APPROVAL_NOTIFICATION_KIND,
+        urgency,
+        source: NotificationSource::Infrastructure {
+            component: "spend-circuit-breaker".to_string(),
+        },
+        // Every word of it is the server's: scope, window and amounts.
+        trust: Trust::Substrate,
+        payload: NotificationPayload {
+            title: format!(
+                "Budget approval needed: {} {} cap reached",
+                pause.scope, pause.window
+            ),
+            body: Some(format!(
+                "Session {} is paused by budget: {} {} spent {} of {} {}. Approve +{} with \
+                 `ah session resume {} --approve-budget` or from the Smart Inbox.",
+                session.id,
+                pause.scope,
+                pause.window,
+                display_amount(&pause.unit, pause.spent_value),
+                display_amount(&pause.unit, pause.limit_value),
+                pause.unit,
+                display_amount(&pause.unit, pause.suggested_top_up),
+                session.id,
+            )),
+            body_format: ContentFormat::Text,
+            attachments: Vec::new(),
+            extras: json!({
+                "type": BUDGET_APPROVAL_EXTRAS_TYPE,
+                "sessionId": session.id,
+                "campaignId": campaign,
+                "person": person,
+                "pause": pause,
+            }),
+        },
+        // Approvals arrive through the approve-budget surfaces, not as a
+        // response to the page.
+        expect_response: false,
+        response_schema: None,
+        expires_at: None,
+        correlation_id: Some(key),
+        idempotency_key: Some(episode),
+    };
+    router.publish(notification).await?;
+    Ok(Some(person))
+}
+
+/// The primary approver of `pause` in `org`: the first person of the
+/// `spend.approve` escalation chain, in chain order, whose monthly envelope
+/// has room for the suggested top-up after `used` (microdollars approved this
+/// month, by person) and who is bound to an account to deliver to. Returns
+/// the person and that account.
+///
+/// An `"unlimited"` envelope always has room. An amount has room for a USD
+/// top-up no larger than what is left of it. A token or subscription-window
+/// top-up has no USD figure, so, as for any spend of unspecified amount
+/// (`ah_org_context::MonthlyUsd::covers`), only an unlimited envelope is
+/// known to cover it. A person with no envelope has no `spend.approve`
+/// authority.
+pub fn primary_approver(
+    org: &OrgContext,
+    pause: &BudgetPauseState,
+    used: &HashMap<String, u64>,
+) -> Option<(String, String)> {
+    org.escalation_people(RequestCategory::SpendApprove)
+        .into_iter()
+        .find_map(|person| {
+            let covers = match org.spend_envelope(person)? {
+                MonthlyUsd::Unlimited => true,
+                MonthlyUsd::Amount(monthly_usd) if pause.unit == "usd" => {
+                    let envelope = usd_to_microdollars(monthly_usd);
+                    let used = used.get(person).copied().unwrap_or(0);
+                    envelope.saturating_sub(used) >= pause.suggested_top_up
+                }
+                MonthlyUsd::Amount(_) => false,
+            };
+            if !covers {
+                return None;
+            }
+            let account = org
+                .people
+                .iter()
+                .find(|candidate| candidate.id == person)
+                .and_then(|candidate| candidate.ah_user_ids.as_ref())
+                .and_then(|ids| ids.first())?;
+            Some((person.to_string(), account.clone()))
+        })
+}
+
+/// A USD envelope in whole microdollars, rounded down (an envelope is never
+/// read as larger than it is). Negative or non-finite amounts are zero.
+fn usd_to_microdollars(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    // Saturates at u64::MAX for an absurd envelope, which still covers.
+    (usd * 1_000_000.0).floor() as u64
+}
+
+/// An amount of `unit` for a person to read: dollars for `usd`.
+fn display_amount(unit: &str, value: u64) -> String {
+    match unit {
+        "usd" => format!("${:.2}", value as f64 / 1_000_000.0),
+        _ => value.to_string(),
+    }
+}
+
+fn now_ms_i64() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(now_ms_i64()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    //! The pure halves of the coordinator: the consolidation keys and the
+    //! primary approver. No mocks; the organization context is parsed from
+    //! the same configuration shape the server resolves.
+    use super::*;
+
+    fn pause(scope: &str, window: &str, unit: &str, limit: u64, spent: u64) -> BudgetPauseState {
+        BudgetPauseState {
+            tripped_at_ms: 1_800_000_000_000,
+            scope: scope.to_string(),
+            window: window.to_string(),
+            unit: unit.to_string(),
+            limit_value: limit,
+            spent_value: spent,
+            suggested_top_up: BudgetPauseState::suggested_top_up_for(limit, spent),
+        }
+    }
+
+    #[test]
+    fn siblings_of_a_campaign_share_a_key_and_branches_do_not() {
+        let campaign = pause("campaign", "per_campaign", "usd", 10_000_000, 10_100_000);
+        assert_eq!(
+            pause_key(&campaign, "a", Some("task-1")),
+            pause_key(&campaign, "b", Some("task-1"))
+        );
+        assert_ne!(
+            pause_key(&campaign, "a", Some("task-1")),
+            pause_key(&campaign, "a", Some("task-2"))
+        );
+        let role_campaign = pause("role:implementation", "per_campaign", "usd", 1, 2);
+        assert_eq!(
+            pause_key(&role_campaign, "a", Some("task-1")),
+            "role:implementation|per_campaign|task-1"
+        );
+        let branch = pause("role:implementation", "per_branch", "usd", 1, 2);
+        assert_ne!(
+            pause_key(&branch, "a", Some("task-1")),
+            pause_key(&branch, "b", Some("task-1"))
+        );
+        // A calendar window of a shared scope spans campaigns.
+        let org = pause("org", "daily", "tokens", 1, 2);
+        assert_eq!(
+            pause_key(&org, "a", Some("task-1")),
+            pause_key(&org, "b", Some("task-2"))
+        );
+    }
+
+    #[test]
+    fn a_new_window_or_a_raised_cap_is_a_new_episode() {
+        let first = pause("org", "daily", "usd", 10, 11);
+        let key = pause_key(&first, "a", None);
+        let mut next_day = first.clone();
+        next_day.tripped_at_ms += 24 * 3_600 * 1_000;
+        let mut raised = first.clone();
+        raised.limit_value = 20;
+        assert_ne!(episode_key(&first, &key), episode_key(&next_day, &key));
+        assert_ne!(episode_key(&first, &key), episode_key(&raised, &key));
+        let mut sibling = first.clone();
+        sibling.tripped_at_ms += 60_000;
+        assert_eq!(episode_key(&first, &key), episode_key(&sibling, &key));
+    }
+
+    fn org() -> OrgContext {
+        let config: ah_config_types::org::OrgConfig = serde_json::from_value(json!({
+            "roles": [
+                { "id": "founder", "grants": ["*"] },
+                { "id": "product-owner", "grants": ["spend.approve"] },
+                { "id": "contributor", "grants": ["task.create"] }
+            ],
+            "people": [
+                { "id": "maria", "roles": ["product-owner"], "ah-user-ids": ["user-maria"] },
+                { "id": "zahary", "roles": ["founder"], "ah-user-ids": ["user-zahary"] },
+                { "id": "sam", "roles": ["contributor"], "ah-user-ids": ["user-sam"] }
+            ],
+            "escalation": { "spend.approve": ["product-owner", "founder"], "default": ["contributor"] },
+            "spend": {
+                "founder": { "monthly-usd": "unlimited" },
+                "product-owner": { "monthly-usd": 500 },
+                "contributor": { "monthly-usd": 1000 }
+            }
+        }))
+        .expect("org config");
+        OrgContext::from_config(Some(&config)).expect("org context")
+    }
+
+    #[test]
+    fn the_first_person_with_room_in_the_envelope_is_the_primary_approver() {
+        let org = org();
+        // $10 cap, $10.04 spent: the suggested top-up is $2.54.
+        let usd = pause("campaign", "per_campaign", "usd", 10_000_000, 10_040_000);
+        assert_eq!(
+            primary_approver(&org, &usd, &HashMap::new()),
+            Some(("maria".to_string(), "user-maria".to_string()))
+        );
+        // Maria has approved $498 this month: $2 is left, short of $2.54.
+        let used = HashMap::from([("maria".to_string(), 498_000_000)]);
+        assert_eq!(
+            primary_approver(&org, &usd, &used),
+            Some(("zahary".to_string(), "user-zahary".to_string()))
+        );
+        // A token top-up has no USD figure: only an unlimited envelope covers it.
+        let tokens = pause("campaign", "per_campaign", "tokens", 1_000, 1_100);
+        assert_eq!(
+            primary_approver(&org, &tokens, &HashMap::new()),
+            Some(("zahary".to_string(), "user-zahary".to_string()))
+        );
+        // The default chain (the contributor's) is never consulted for spend.approve.
+        let huge = pause(
+            "campaign",
+            "per_campaign",
+            "usd",
+            4_000_000_000,
+            4_000_000_000,
+        );
+        assert_eq!(
+            primary_approver(&org, &huge, &HashMap::new()).map(|(person, _)| person),
+            Some("zahary".to_string())
+        );
+    }
+}

@@ -1,0 +1,526 @@
+#+TITLE: Clickable Identifiers Milestones
+
+* Document
+:PROPERTIES:
+:status: in_progress
+:manager: @clk-mgr
+:last_updated: 2026-11-16
+:current_milestone: CLK2
+:executive_summary: Every unique Agent Harbor identifier (file paths, milestone and issue IDs, authoritative requirement IDs, git commits in long and short form, session IDs) becomes a visibly marked, clickable link in the terminal SessionViewer (native-TUI view and Agent Activity view) and the WebUI (activity timeline and xterm.js terminal), through one registry with constant-time lookup and one annotation stage in the recorder, with per-kind open commands in the TUI and one shared split routine for every view opened beside the session.
+:next_steps: CLK1 is completed: the spec's design sections are revised against measurements, the existing WebUI terminal links and the SSZ wire rules, and the CLK-AREQ5 soft budget (1 ms per full screen) is recorded. Next is CLK2: the registry sources, the annotation stage with its miss table, the IdentifierSpans session-event variant beside the unchanged LinkSpans, and the file kind on top of them. Open requirement questions for the developer: the split layout when the viewer's pane does not fill its window (CLK-AREQ8), the miss table's bound (CLK-AREQ1), and the placement of file spans in recordings made before CLK2 (CLK-AREQ6).
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Deliver CLK-AREQ1 to CLK-AREQ9 of the governing spec: (1) file paths keep working (CLK-AREQ1); (2) milestone, issue, requirement, commit and session identifiers join them (CLK-AREQ2); (3) clickable text is visibly marked in one style definition read by both viewers (CLK-AREQ3) on every surface (CLK-AREQ4); (4) recognition is a lookup in a registry populated from several sources, constant in the registry size (CLK-AREQ5); (5) marks and click targets always match the displayed content (CLK-AREQ6); (6) the TUI opens each kind with its own configurable command, the WebUI in the sidebar (CLK-AREQ7); (7) every split goes through one routine (CLK-AREQ8); (8) one filter serves every surface and every text source (CLK-AREQ9).
+:related_specs: [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], [[file:../specs/Session-Handles.md][Session-Handles.md]], [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Testing-External-TUI-Programs.md][Testing-External-TUI-Programs.md]], [[file:../specs/Spec-Writing.md][Spec-Writing.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]]
+:prior_milestones: Session-Viewer-UI-Extensions.milestones.org (M1-M8), Session-Viewer-UI-Extensions-Followups.milestones.org (FM1-FM5)
+:END:
+
+  The governing spec is =specs/Clickable-Identifiers.md=. Its authoritative requirements
+  (=CLK-AREQ1= to =CLK-AREQ9=) were stated by the developer on 2026-11-16 and approved. This
+  plan never restates or changes them; a milestone that finds one unachievable stops and asks
+  (a =requirements.change= decision), it does not adapt the requirement.
+
+  The file-path feature is implemented (the prior milestones above), and the WebUI terminal panel also has links of its own
+  ([[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], milestones =2026-11-05-WebUI-Terminal-Links=, =2026-11-06-Session-Handles=,
+  =2026-11-06-WebUI-Session-Handle=): matchers that run in the browser recognize session ids,
+  names, handles, file paths and URLs. The developer decided on 2026-11-16 that the campaign
+  supersedes that recognition (CLK-AREQ9) and keeps its click, hover and keyboard behavior. The
+  executor-side file feature resolves paths on the
+  executor with one scanner over the raw PTY byte stream (the recorder) and a second resolver at
+  the =ah serve= forwarding seam for agent-thought text (FM3, FM4). The new requirements replace
+  those arrangements with one annotation stage and one registry (CLK-AREQ5, CLK-AREQ9). The file
+  kind therefore moves onto the new mechanism and its existing tests keep passing.
+
+  **Testing approach** (per [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]). Each milestone owes two tiers. (1) *Lowest layer*:
+  unit tests of the self-contained logic (registry lookup, kind resolvers, annotation of a grid,
+  style table, split-layout arithmetic). (2) *Highest layer*: E2E tests that drive real agents
+  (the LLM mocked through the LLM API Proxy) through scenario files (=tests/scenarios/=) in the
+  =tests/e2e-tests/acp-client-runs-scenario/= harness, the real session-viewer TUI through the
+  =tui-testing= framework in a real PTY, and the WebUI through Playwright. The same scenario file
+  is asserted on every surface (native-TUI view, Agent Activity view, WebUI timeline, WebUI
+  terminal). A test that only passes because nothing was marked, or because a mock returned the
+  expected value, is not accepted: each verification entry below names what it must fail on.
+
+  **Rules for the executors** (the driver prompt repeats the fleet rules). Defects found on the
+  way go to the owning =issues/= folder per [[file:../ah-lib/guides/Recording-Issues.md][Recording-Issues.md]], not into this plan.
+  A spec change a milestone needs (design sections, not requirements) is made in the same change
+  as the code and reported with its file and section. Landing branch: =agents= of =agent-harbor=.
+
+** Campaign Executor Table
+
+| Host | OS | Workspace / Window | Milestone Queue (in order) |
+| --- | --- | --- | --- |
+| =nixos-ci-bare-004= | Linux (NixOS, ZFS) | =~/ah/clickable-identifiers= (=clickable-identifiers@clk-mgr=) | =CLK1=, =CLK2=, =CLK3=, =CLK4=, =CLK5=, =CLK6=, =CLK7=, =CLK8=, =CLK9=, =CLK10= |
+| =m4= | macOS (Apple Silicon) | =~/ah/clickable-identifiers= (=clickable-identifiers@clk-mgr=) | =CLK11= (started after =CLK10= is completed) |
+
+  The Linux host takes every platform-neutral milestone; =m4= is kept for the one milestone that
+  needs macOS. The Linux host is =nixos-ci-bare-004=: it has a ZFS home with ample free space, which
+  a campaign that builds a large Rust workspace needs. The manager may move =CLK3= to another Linux
+  host when one has room, because it depends only on =CLK1=.
+
+  **External steps.** None of the milestones releases, bumps a pin in another repository, creates a
+  repository or applies configuration to a machine.
+
+* Milestones
+
+** CLK1: Check the design against measurements and the existing work
+:PROPERTIES:
+:status: completed
+:complexity: large
+:depends_on:
+:END:
+
+Serves =CLK-AREQ5=, =CLK-AREQ6=, =CLK-AREQ9=. This milestone changes no product behavior. It checks
+the design the spec states against measurements and against what is already on =agents=, and fixes the spec where they disagree.
+
+*** Deliverables
+- [X] Read what is on =agents= and not on =dev=: =specs/WebUI-Terminal-Links.md=, =specs/Session-Handles.md=,
+  =specs/Session-Viewer-Status-Bar.md=, =specs/Terminal-Multiplexers/tmux.md= and their milestones.
+  List the behavior of the existing WebUI terminal links to preserve (TLINK-AREQ3 to TLINK-AREQ9:
+  what a click does, hover text, the keyboard link list, read-only viewers, wrapped lines, wide
+  characters and the alternate screen, the byte stream left untouched, handles) and how each is
+  re-based on the stage's spans; reconcile the tmux backend's split behavior with CLK-AREQ8.
+- [X] Decide where the one filter sits (open question 1). Measure, on the current recorder, the
+  cost of annotating the changed rows of the vt100 grid after each PTY chunk, and the cost of
+  annotating event text, against a registry of realistic size (a workspace file index of
+  100 000 paths, 10 000 milestone, issue and requirement identifiers, 1 000 000 commits, 10 000
+  sessions). Record numbers in the spec.
+- [X] Choose the registry's data structures by measurement (hash set of normalized tokens for
+  exact kinds, a sorted or prefix structure for abbreviated commits) and show lookup cost does not
+  grow with registry size across at least four orders of magnitude (the benchmark of CLK-AREQ5).
+  Set the soft budget for scanning a full screen from the measurements, and record it in
+  CLK-AREQ5 with the measurement (the guide's soft-areq rule: the developer is notified).
+- [X] Specify the registry's sources and how each keeps it current (workspace file index,
+  milestone and issue files, spec headings for requirement identifiers, the repository's
+  commits, the session store through the broker), including what happens when a source changes
+  while a session is running.
+- [X] Settle the viewer wrap divergence (xterm.js wrapping differently from the recorder's grid):
+  how marks are keyed so every viewer places them at the right cells.
+- [X] Settle kind-specific ambiguity (bare milestone IDs repeat across files; short hash
+  prefixes; the minimum length of a short hash that is recognized) and the session identifier
+  format and source (open questions 2 and 3).
+- [X] Decide where the shared style table lives so Rust and TypeScript read one source (open
+  question 4), and the order in which existing split consumers move to the shared routine (open
+  question 5).
+- [X] Revise the spec's Architecture, Opening and Split routine sections wherever the measurements or
+  the reading above show the stated design to be wrong or incomplete, each design element keeping its
+  =Serves: CLK-AREQ<n>= line, and report every change with its file and section. Requirements stay
+  untouched.
+
+*** Verification
+- test_name: bench_registry_lookup_is_independent_of_registry_size
+  description: Benchmark that holds the scanned screen fixed and grows the registry from 1 000 to 10 000 000 entries; lookup time per token stays flat within the measured noise.
+  status: passing
+  file: crates/ah-identifiers/benches/registry_lookup.rs
+  negative_control: The same benchmark run against a linear scan of the registry shows time growing with size, proving the benchmark can fail.
+- test_name: bench_annotate_full_screen_within_budget
+  description: Annotating a full 200x60 screen of realistic agent output against the full-size registry stays within the soft budget recorded in CLK-AREQ5.
+  status: passing
+  file: crates/ah-identifiers/benches/annotate_screen.rs
+- test_name: test_spec_design_sections_serve_requirements
+  description: Every design section of Clickable-Identifiers.md carries a Serves line naming existing CLK-AREQ ids, and no CLK-AREQ is left without a design element (spec lint).
+  status: passing
+  file: crates/ah-cli/tests/spec_areq_coverage.rs
+
+*** Key Source Files
+- specs/Clickable-Identifiers.md - governing spec, design sections rewritten here
+- crates/ah-recorder/src/link_resolver.rs - current resolver and byte-stream scanner (WorkspaceIndex, LinkResolver, TerminalLinkScanner)
+- crates/ah-recorder/src/passthrough_recorder.rs - owns the vt100 TerminalState and the AHR writer
+
+** CLK2: Registry, the single annotation stage, and the file kind on top of it
+:PROPERTIES:
+:status: planned
+:complexity: large
+:depends_on: CLK1
+:END:
+
+Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
+
+*** Deliverables
+- [ ] Implement the identifier registry with the structures chosen in CLK1: kinds register
+  themselves with a normalizer, a source and a candidate list per entry; sources push additions
+  and removals; lookup of a token returns zero, one or many targets in time independent of the
+  registry size.
+- [ ] Implement the one annotation stage in the recorder at the AHR-writer boundary, over the
+  changed rows of the vt100 grid and over the text of every outgoing session event (thoughts,
+  messages, tool results), emitting the existing source-map spans (extended with the kind).
+- [ ] Move the file kind onto the registry and the stage; delete the second resolver at the
+  =ah serve= forwarding seam (FM3, FM4) and the raw-byte scanner, so no code recognizes
+  identifiers outside the stage. No viewer contains identifier detection.
+- [ ] Point the code and generated-API comments that still cite the former spec name
+  (=Click-To-Open-File.md=, in =crates/=, =js-libs/=, =webui/= and the generated =openapi.json=
+  copies) at =specs/Clickable-Identifiers.md=, regenerating the generated files with their generator.
+- [ ] Keep the wire format and the replay property: spans live in the AHR as =RecAgentEvent=
+  records and replay reproduces them.
+- [ ] Every previously passing file-path test still passes unchanged (the file kind's behavior
+  is CLK-AREQ1 and does not change).
+
+*** Verification
+- test_name: test_registry_lookup_zero_one_many
+  description: Known token returns its targets; unknown returns none; a token with two candidates returns both in ranked order; updates and removals from a source are visible to the next lookup.
+  status: pending
+  file: crates/ah-identifiers/tests/registry.rs
+  negative_control: A token of identifier shape that is not registered is never returned as a target.
+- test_name: test_annotation_stage_marks_grid_rows_and_event_text_identically
+  description: The same text delivered once as PTY output and once as a thought event yields the same kind, target and relative span.
+  status: pending
+  file: crates/ah-recorder/tests/annotation_stage.rs
+- test_name: test_no_identifier_detection_outside_the_annotation_stage
+  description: A source scan (the review check of CLK-AREQ9) finds no second path or identifier recognizer in ah-serve, ah-tui or webui.
+  status: pending
+  file: crates/ah-recorder/tests/single_recognition_point.rs
+  falsifying_mutation: Reintroducing a per-seam resolver in handle_recorder_connection makes it fail.
+- test_name: e2e_file_path_click_still_opens_on_every_surface
+  description: The existing real-agent scenario in which a printed path is clicked, run on the native-TUI view, the Agent Activity view, the WebUI timeline and the WebUI terminal, passes on the new mechanism.
+  status: pending
+  file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
+
+*** Key Source Files
+- crates/ah-identifiers/ - new crate: registry and kind registration
+- crates/ah-recorder/src/link_resolver.rs, passthrough_recorder.rs, format.rs - stage, spans, AHR records
+- crates/ah-rest-server/src/handlers/sessions.rs - remove the forwarding-seam resolver
+- crates/ah-rest-api-contract/src/link_map.rs - span contract, extended with the kind
+
+** CLK3: One routine for every split
+:PROPERTIES:
+:status: planned
+:complexity: large
+:depends_on: CLK1
+:END:
+
+Serves =CLK-AREQ8=.
+
+*** Deliverables
+- [ ] Implement the shared split routine: under an outer multiplexer that can split (tmux,
+  zellij, others as the =Multiplexer= trait reports), split through it; otherwise use the
+  built-in =ah-mux-ah=. Layout: the session pane keeps half the window and is never split twice;
+  the first request takes the other half as one side split; each further request subdivides that
+  side split; the routine tags the panes it opened so later requests and closing find them.
+- [ ] Move every existing consumer onto it: the editor open (=editor_mux.rs=), the in-viewer file
+  view, the tool-execution follower panes (=show-sandbox-execution=), the diff viewer and terminal
+  opens, and the status-bar view switcher's views. No consumer calls a multiplexer split itself.
+- [ ] Closing: a view opened through the routine can be closed through it; closing the last view
+  gives the session pane the whole window again.
+- [ ] Update the multiplexer overview spec for the routine and the layout.
+
+*** Verification
+- test_name: test_side_split_layout_arithmetic
+  description: Pure layout test: first request gives the anchor half the window, later requests subdivide only the side half, the anchor is never split twice, for several window sizes and an odd number of requests.
+  status: pending
+  file: crates/ah-mux-ah/tests/side_split_layout.rs
+- test_name: test_split_routine_under_tmux
+  description: Under a real tmux server, opening an editor, a diff view and a terminal in turn leaves the session pane's size unchanged and stacks three panes in the other half; closing them restores the full window.
+  status: pending
+  file: crates/ah-cli/tests/split_routine_tmux.rs
+  vacuity_guard: Asserts the pane count and each pane's geometry read back from tmux, not only the commands issued.
+- test_name: test_split_routine_under_zellij
+  description: The same sequence under a real zellij session.
+  status: pending
+  file: crates/ah-cli/tests/split_routine_zellij.rs
+- test_name: test_split_routine_with_built_in_multiplexer
+  description: Without an outer multiplexer, or under one that cannot split, the same sequence is laid out by ah-mux-ah with identical geometry.
+  status: pending
+  file: crates/ah-mux-ah/tests/split_routine_built_in.rs
+- test_name: test_no_consumer_splits_directly
+  description: Source scan: every split in ah-tui and ah-cli is made through the routine.
+  status: pending
+  file: crates/ah-cli/tests/single_split_routine.rs
+
+*** Key Source Files
+- crates/ah-cli/src/editor_mux.rs - editor dispatch, extended with ah and split placement
+- crates/ah-mux-ah/src/lib.rs - built-in multiplexer blocks
+- crates/ah-tui/src/switchable.rs, compositor.rs - in-viewer views and the view switcher
+- specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md
+
+** CLK4: Marks and click targets always match the displayed content
+:PROPERTIES:
+:status: planned
+:complexity: large
+:depends_on: CLK2
+:END:
+
+Serves =CLK-AREQ6=.
+
+*** Deliverables
+- [ ] Keep the annotations in step with the recorder's grid as it changes: scrolling, in-place
+  redrawing, clearing, resizing, switching between the normal and alternate screen. A mark never
+  outlives its text; a click never opens something else than what is under the pointer.
+- [ ] Make every viewer apply the marks to what it displays at that moment: the terminal
+  SessionViewer (hit zones and overlay follow the viewer's own scroll offset), the WebUI xterm.js
+  terminal (the wrap divergence settled in CLK1).
+- [ ] Add =tui-testing= primitives that drive an agent screen through those changes
+  deterministically (a scripted TUI guest that scrolls, redraws and clears), where the existing
+  primitives are not enough.
+
+*** Verification
+- test_name: e2e_marks_follow_scrolling_agent_output
+  description: A scripted agent prints identifiers and scrolls; after every step the marked cells, read back from the rendered screen, are exactly those of identifiers on the screen, and a click on each opens the identifier under the pointer.
+  status: pending
+  file: crates/ah-tui/tests/e2e_marks_follow_screen.rs
+  vacuity_guard: Asserts at least one mark and one click per step, and a different target before and after each scroll.
+- test_name: e2e_marks_follow_in_place_redraw_and_clear
+  description: The same, for a line overwritten in place, a cleared screen and a full redraw; a mark on overwritten text is gone at once.
+  status: pending
+  file: crates/ah-tui/tests/e2e_marks_follow_screen.rs
+- test_name: e2e_marks_follow_resize_and_alternate_screen
+  description: The same, across a resize and a switch into and out of the alternate screen.
+  status: pending
+  file: crates/ah-tui/tests/e2e_marks_follow_screen.rs
+- test_name: test_webui_terminal_marks_survive_wrap_divergence
+  description: The WebUI terminal places marks correctly when xterm.js wraps a long line differently from the recorder's grid.
+  status: pending
+  file: webui/shared/src/lib/terminal-links.test.ts
+  falsifying_mutation: Placing marks by recorder column instead of the viewer's own grid makes it fail.
+
+*** Key Source Files
+- crates/ah-tui/src/switchable.rs - hit zones and overlay
+- crates/ah-recorder/src/passthrough_recorder.rs - grid change tracking
+- webui/shared/src/lib/terminal-links.ts - xterm.js placement
+- crates/tui-testing/src/runner.rs - test primitives
+
+** CLK5: Milestone, issue and requirement identifiers
+:PROPERTIES:
+:status: planned
+:complexity: medium
+:depends_on: CLK2
+:END:
+
+Serves =CLK-AREQ2=.
+
+*** Deliverables
+- [ ] Register the kinds with the formats of [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] and [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]], and the
+  requirement identifier =<NS>-AREQ<n>=, with sources that read the workspace's milestone files,
+  =issues/= folders and spec headings and keep the registry current when they change.
+- [ ] Ambiguity: a bare milestone id that exists in several files yields several targets, ranked
+  by the session's repository and the plan the session is working on.
+- [ ] The default open target: the file at the heading (a requirement id opens the spec at its
+  heading), through the kind's open command (CLK9).
+
+*** Verification
+- test_name: test_milestone_issue_requirement_sources_populate_registry
+  description: Fixture workspace with two milestone files sharing M1, an issue file and a spec with CLK-AREQ headings; the registry resolves each id, M1 to both candidates, and reflects an edit to a heading without restart.
+  status: pending
+  file: crates/ah-identifiers/tests/doc_sources.rs
+  negative_control: An id-shaped token with no matching milestone, issue or heading (M99, CLK-AREQ99) is not marked.
+- test_name: e2e_printed_requirement_id_is_clickable_on_every_surface
+  description: A scenario in which the agent prints a requirement id, a milestone id and an issue id; on every surface each is marked and a click opens the right file at the right place.
+  status: pending
+  file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
+
+*** Key Source Files
+- crates/ah-identifiers/src/sources/ - document sources
+- ah-lib/specs/Milestones-Files.md, Issue-Files.md - id formats
+
+** CLK6: Git commits and session identifiers
+:PROPERTIES:
+:status: planned
+:complexity: medium
+:depends_on: CLK2
+:END:
+
+Serves =CLK-AREQ2=.
+
+*** Deliverables
+- [ ] Commits: long and short (abbreviated) forms, recognized only when they exist in the
+  session's repository (prefix lookup in the registry; the minimum short length from CLK1); a
+  short hash matching several commits offers all of them.
+- [ ] Sessions: the forms of TLINK-AREQ1 and [[file:../specs/Session-Handles.md][Session-Handles.md]] (full and short ids, names, =<host>:<name>=
+  handles, as settled in CLK1); known sessions, names and handles reach the registry from the
+  broker (others than the session being viewed), replacing the browser's session directory, and the
+  registry follows sessions that start, end or are renamed.
+- [ ] Default open targets: a commit opens as a diff of that commit; a session id, name or handle
+  opens the session in the viewer (=ah session view=) and switches the WebUI to its page.
+
+*** Verification
+- test_name: test_commit_long_and_short_forms_resolve_against_repository
+  description: A fixture repository with known commits; the full hash, a short hash and an ambiguous short hash resolve to one, one and two commits; a hex word that is no commit is not marked.
+  status: pending
+  file: crates/ah-identifiers/tests/commit_source.rs
+  negative_control: Hex-looking words (deadbeef, a pasted checksum) that are not commits stay inert.
+- test_name: test_session_ids_follow_the_broker
+  description: A session started after the registry was built becomes recognized by id, short id, name and handle, a renamed one under its new name only, and an ended one stops being offered as a live target.
+  status: pending
+  file: crates/ah-rest-server/tests/session_identifier_source.rs
+- test_name: e2e_printed_commit_and_session_ids_are_clickable_on_every_surface
+  description: Scenario prints a commit (long and short) and a session id, name and handle; each is marked and opens the commit diff and the session on every surface.
+  status: pending
+  file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
+
+*** Key Source Files
+- crates/ah-identifiers/src/sources/ - git and session sources
+- crates/ah-rest-server/src/handlers/sessions.rs - session feed to the registry
+
+** CLK7: URLs, and retiring the browser-side recognition
+:PROPERTIES:
+:status: planned
+:complexity: medium
+:depends_on: CLK2 CLK6
+:END:
+
+Serves =CLK-AREQ2=, =CLK-AREQ9=. Developer decision of 2026-11-16: the WebUI terminal's own matchers
+([[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], TLINK-AREQ1 and TLINK-AREQ2) are superseded.
+
+*** Deliverables
+- [ ] URL kind in the registry's stage: =http= and =https=, with the boundaries of TLINK-AREQ1
+  (trailing sentence punctuation is not part of the URL; a closing parenthesis only when the URL
+  opened one; a path inside a URL is part of the URL). A URL opens in a new tab in the WebUI and
+  through the URL kind's open command in the TUI.
+- [ ] Re-base the WebUI terminal panel on the stage's spans: delete the matchers and the session
+  directory in the browser (=terminal-link-tokens.ts=, the recognition part of
+  =terminal-buffer-text.ts=, =session-link-directory.ts= and the matching in =terminal-smart-links.ts=);
+  what remains renders the spans and handles hover, click and the keyboard link list.
+- [ ] Preserve TLINK-AREQ3 to TLINK-AREQ9 exactly (the list made in CLK1): the existing TLINK
+  tests pass for the same behavior. A test moves only with a recorded reason and an equivalent
+  assertion; none is weakened, ignored or deleted. The matcher cases of =terminal-link-tokens.test.ts=,
+  =terminal-buffer-text.test.ts= and =session-link-directory.test.ts= become cases of the registry's
+  and the stage's tests, with the same inputs and expected results.
+
+*** Verification
+- test_name: test_url_boundaries
+  description: Trailing punctuation, a parenthesized URL, a URL inside a longer word (xhttps://), a path inside a URL, and a URL in a diff header are recognized exactly as TLINK-AREQ1 states.
+  status: pending
+  file: crates/ah-identifiers/tests/url_kind.rs
+  negative_control: A scheme-less host name and a URL scheme inside a word are not marked.
+- test_name: test_webui_has_no_token_matchers
+  description: Source scan: the WebUI contains no identifier, path, session or URL matcher; it only consumes spans.
+  status: pending
+  file: webui/shared/src/lib/no-recognition.test.ts
+  falsifying_mutation: Reintroducing a regex matcher in terminal-smart-links.ts makes it fail.
+- test_name: e2e_webui_terminal_links_behave_as_before
+  description: The existing browser test against a real daemon of the WebUI-Terminal-Links campaign (click, hover, keyboard link list, read-only viewer, wrapped line, alternate screen, handle switch) passes on the stage's spans.
+  status: pending
+  file: webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts
+
+*** Key Source Files
+- webui/shared/src/lib/terminal-link-tokens.ts, terminal-buffer-text.ts, session-link-directory.ts - to be deleted or reduced
+- webui/app/src/lib/terminal-smart-links.ts - provider glue kept
+- crates/ah-identifiers/src/sources/ - URL kind
+
+** CLK8: Visible marking in one shared style, on every surface
+:PROPERTIES:
+:status: planned
+:complexity: medium
+:depends_on: CLK5 CLK6 CLK7
+:END:
+
+Serves =CLK-AREQ3=, =CLK-AREQ4=.
+
+*** Deliverables
+- [ ] One style definition per kind, in the single place decided in CLK1, read by the Rust TUI
+  viewers and the TypeScript WebUI (color and decoration, adapted only to what each medium can
+  render), with hover and focus emphasis on top.
+- [ ] Marks are visible without hovering in: the native-TUI view and the Agent Activity view of
+  the terminal SessionViewer; the WebUI activity timeline and xterm.js terminal.
+- [ ] The Agent Activity TUI view renders marks from the same stage's output for event text, with
+  no recognition of its own.
+
+*** Verification
+- test_name: test_both_viewers_read_the_same_style_table
+  description: The style table is the only source of per-kind style; a change to one kind's style in it changes the rendering in the TUI test backend and in the WebUI component test, and no other style for marked text exists in either.
+  status: pending
+  file: crates/ah-tui/tests/marking_style.rs
+  falsifying_mutation: Hard-coding a color for one kind in either viewer makes it fail.
+- test_name: e2e_marks_visible_without_hover_on_every_surface
+  description: For each kind, the scenario's screenshot or snapshot on each of the four surfaces shows the mark with the kind's style before any pointer movement; an unmarked non-identifier of the same shape is plain.
+  status: pending
+  file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
+
+*** Key Source Files
+- the style table (location from CLK1)
+- crates/ah-tui/src/switchable.rs, view_model/ - TUI rendering
+- webui/shared/src/components/task-details/LinkifiedText.tsx, webui/shared/src/lib/terminal-links.ts
+
+** CLK9: Per-kind open commands and the WebUI sidebar
+:PROPERTIES:
+:status: planned
+:complexity: medium
+:depends_on: CLK8 CLK3
+:END:
+
+Serves =CLK-AREQ7=, =CLK-AREQ8=.
+
+*** Deliverables
+- [ ] Replace =editor.open-command= and =editor.placement= with per-kind open commands (file,
+  commit, milestone and issue, requirement, session, URL), each with a default, assignable
+  independently, with the old keys honored as the file kind's setting and documented as such in
+  [[file:../specs/Configuration.md][Configuration.md]].
+- [ ] The TUI opens each kind through its command, always through the shared split routine of
+  CLK3.
+- [ ] The WebUI opens every kind in the sidebar that shows the session branch's changes (diff
+  for modified files and commits, read-only content otherwise, the document for milestone, issue
+  and requirement identifiers, the session for session ids, a new tab for URLs).
+
+*** Verification
+- test_name: test_per_kind_open_command_assembly_and_override
+  description: Each kind's default command is built correctly; overriding one kind leaves the others unchanged; the old editor keys still configure the file kind.
+  status: pending
+  file: crates/ah-tui/tests/open_commands.rs
+- test_name: e2e_click_opens_each_kind_through_its_command_in_the_side_split
+  description: In the real viewer under tmux, clicking one identifier of each kind runs that kind's configured command in the side split created by the shared routine; the session pane keeps its size.
+  status: pending
+  file: crates/ah-tui/tests/e2e_open_kinds.rs
+- test_name: e2e_webui_click_opens_each_kind_in_the_sidebar
+  description: Playwright clicks one identifier of each kind and checks the sidebar content.
+  status: pending
+  file: webui/e2e-tests/tests/clickable-identifiers-sidebar.spec.ts
+
+*** Key Source Files
+- crates/ah-tui/src/click_to_open.rs - open decision and command building
+- crates/ah-config-types/src/ui.rs - configuration keys
+- webui/app/src/lib/file-link-opener.ts - sidebar opener, generalized to kinds
+
+** CLK10: Cross-surface acceptance and spec status
+:PROPERTIES:
+:status: planned
+:complexity: medium
+:depends_on: CLK4 CLK9
+:END:
+
+Serves every requirement; this milestone adds no new behavior.
+
+*** Deliverables
+- [ ] The cross-surface matrix runs every kind through every surface with the real agents the
+  harness supports, with the LLM mocked, and the CLK4 screen-change scenarios run on all of them.
+- [ ] A review of the final diff against CLK-AREQ1 to CLK-AREQ9, one by one, recorded in the spec's
+  status line: each requirement marked implemented, with the test that observes it.
+- [ ] Update the spec's "Key implementation files and integration tests" section to the final set,
+  and remove "design not yet written" from its status.
+
+*** Verification
+- test_name: e2e_clickable_identifiers_matrix_all_kinds_all_surfaces_all_agents
+  description: Every identifier kind, on every surface, for each supported agent; marks visible, click opens the right thing, a same-shaped non-identifier is inert.
+  status: pending
+  file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
+- test_name: test_every_areq_has_an_observing_test
+  description: Spec lint: each CLK-AREQ names a passing test in this plan.
+  status: pending
+  file: crates/ah-cli/tests/spec_areq_coverage.rs
+
+*** Key Source Files
+- specs/Clickable-Identifiers.md - status and key files sections
+
+** CLK11: macOS verification
+:PROPERTIES:
+:status: planned
+:complexity: small
+:depends_on: CLK10
+:requires: os.macos
+:END:
+
+Serves =CLK-AREQ6=, =CLK-AREQ8= on macOS, where the PTY and the multiplexers behave differently.
+
+*** Deliverables
+- [ ] Run the CLK4 screen-change scenarios and the CLK3 split-routine tests on macOS, under tmux
+  and under the built-in multiplexer, and fix macOS-only failures.
+
+*** Verification
+- test_name: e2e_marks_follow_screen_on_macos
+  description: The CLK4 scenarios pass on an Apple Silicon host.
+  status: pending
+  file: crates/ah-tui/tests/e2e_marks_follow_screen.rs
+- test_name: test_split_routine_under_tmux_on_macos
+  description: The CLK3 tmux sequence passes on an Apple Silicon host.
+  status: pending
+  file: crates/ah-cli/tests/split_routine_tmux.rs

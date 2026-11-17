@@ -127,6 +127,8 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),
         data_access: Default::default(),
+        person_credentials: Default::default(),
+        approval_surface_hosts: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
         side_effects: Default::default(),
@@ -598,6 +600,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmTraffic(_) => "LlmTraffic",
         // Spend Circuit-Breakers M3: the soft-threshold warning, named as its variant.
         SessionEvent::SpendWarning(_) => "SpendWarning",
+        SessionEvent::BudgetCircuitBreakerTripped(_) => "BudgetCircuitBreakerTripped",
+        SessionEvent::BudgetOverrideApproved(_) => "BudgetOverrideApproved",
         SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
         SessionEvent::ProxySilence(_) => "ProxySilence",
         SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",

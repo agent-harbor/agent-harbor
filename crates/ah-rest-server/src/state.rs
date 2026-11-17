@@ -2457,6 +2457,15 @@ pub struct AppState {
     /// (`crate::data_access`, SDS6).
     pub data_access: Arc<crate::data_access::DataAccess>,
 
+    /// The person credentials of approval requests: OS confirmations bound to
+    /// one request and one UI credential (`crate::person_credential`,
+    /// APR-AREQ6).
+    pub person_credentials: Arc<crate::person_credential::PersonCredentials>,
+
+    /// The browsers hosting approval requests' surfaces, driven over their
+    /// debugging pipes (`crate::approval_surface_hosts`, APR-AREQ6).
+    pub approval_surface_hosts: Arc<crate::approval_surface_hosts::ApprovalSurfaceHosts>,
+
     /// Tenant-scoped in-memory editor window focus broker.
     pub editor_windows: Arc<EditorWindowRegistry>,
 

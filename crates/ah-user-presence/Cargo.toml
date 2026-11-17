@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-user-presence"
-description = "OS user-presence confirmation (LocalAuthentication, Windows Hello) for step-up grants"
+description = "OS user-presence confirmation (LocalAuthentication, Windows Hello, polkit) for step-up grants and the person credential of approval requests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,10 +13,26 @@ repository.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+# polkit's CheckAuthorization and logind's session lookup over the system bus
+# (`PolkitPresence`). zbus 3 is already in the graph (ah-browser-detect,
+# secret-service). Its `tokio` feature is on, as the daemon's graph already
+# turns it on (secret-service's `rt-tokio-crypto-rust`), so the connection runs
+# on the daemon's tokio runtime the same way in this crate's tests as in the
+# daemon (see `polkit`).
+zbus = { version = "3", features = ["tokio"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The private bus of the stand-in polkit in `polkit`'s tests, and its
+# message stream.
+futures = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # LAContext through the Objective-C runtime; the reply block reports the

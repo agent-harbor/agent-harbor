@@ -8,6 +8,7 @@
 
 pub mod account_limit_changes;
 pub mod account_limits;
+pub mod account_standings;
 pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
@@ -93,6 +94,11 @@ pub mod team_members;
 pub mod team_membership;
 pub mod telemetry_badges;
 pub mod tenant;
+/// The per-test log helper of the integration tests, shared with the unit
+/// tests (`tests/support/test_log.rs`).
+#[cfg(test)]
+#[path = "../tests/support/test_log.rs"]
+mod test_log;
 pub mod vault_storage;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
@@ -167,8 +173,8 @@ impl Error {
 /// Database connection and management.
 pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
-    PostgresConfig, ReadConsistency, RoutedReads, SslMode, TenantTransactionContext,
-    is_lock_timeout_message, migrate_postgres_to_current,
+    PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
+    TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -232,6 +238,9 @@ pub use account_limits::{
     LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
     RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
+/// The hub's copy of each account's standing record
+/// (specs/Account-Onboarding.md § The standing record, MAS-AREQ8).
+pub use account_standings::AccountStandingStore;
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from
 /// which the cache-warmth estimate fits a surface's lifetime
@@ -577,14 +586,23 @@ pub use crash_recovery::{
 pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
     HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
+    HOSTED_COMPUTE_ORDER_DEFINER_SEARCH_PATH, HOSTED_COMPUTE_ORDER_OWNER_READ_POLICY,
+    HOSTED_COMPUTE_ORDER_OWNER_UPDATE_POLICY,
+    HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENT_TYPES,
+    HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_ARGUMENTS, HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_BODY,
+    HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_FUNCTION, HOSTED_COMPUTE_ORDER_RECORD_ENROLLMENT_RESULT,
+    HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENT_TYPES,
+    HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_ARGUMENTS, HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_BODY,
+    HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_FUNCTION, HOSTED_COMPUTE_ORDERS_FOR_ENROLLMENT_RESULT,
     HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
     HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS, HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
     HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION, HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
     HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT, HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
-    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, hosted_executor_gateway_presence_body,
-    hosted_executor_gateway_role, hosted_gateway_session_placement_is_live,
+    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, HostedComputeOrder, hosted_compute_orders_for_enrollment,
+    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    hosted_gateway_session_placement_is_live, hosted_record_compute_order_enrollment,
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};

@@ -15,30 +15,42 @@
 //! # Test Flow (per agent)
 //!
 //! 1. **Record phase**: Run mock-agent through a scenario via the REST server
-//!    and keep the session's `events.ahr`.
+//!    and keep the session's `events.ahr`. The cell imports the
+//!    interrupted-turn fixture made from it (`interrupted_turn_fixture`): the
+//!    recording with one more tool call at its end that has no result, a
+//!    dangling call.
 //! 2. **Import** the AHR through the production `ah session resume-ahr
 //!    --no-launch`: the AHR reader of `ah session export` and the target's
 //!    production `AgentSessionWriter`, under its versioned
 //!    `AhrImportCapability` of the version the cell probed
-//!    (`--target-version`). A native agent (Claude Code, Codex) is installed
-//!    in its own isolated store; a structured-context file (goose, OpenCode,
-//!    Gemini, Qwen) is written where the agent's store reads it. The test
-//!    converts nothing itself.
+//!    (`--target-version`). A native agent (Claude Code, Codex, Grok Build)
+//!    is installed in its own isolated store; a structured-context file
+//!    (goose, OpenCode, Gemini, Qwen) is written where the agent's store reads
+//!    it. The test converts nothing itself.
 //! 3. **Start the mocked LLM** (`llm-api-proxy` with a continuation scenario).
 //! 4. **Resume** the exact native id the import reported, with the argv and
 //!    environment rendered from the registry's resume recipe
 //!    (`acp_client_runs_scenario::resume_cells`); the test adds only the
 //!    agent's one-turn mode and the mocked endpoint's address.
 //! 5. **Verify** the first LLM request carries the required history markers
-//!    (the first prompt, file and tool names, the last turn) and tool history.
+//!    (the first prompt, file and tool names, the last turn) and tool history,
+//!    and, in the native resume history matrix, that the dangling call reaches
+//!    the agent as its registry entry declares (`dangling_tool_calls`):
+//!    absent where the production writer drops it (Claude Code and goose drop
+//!    a dangling call themselves; Grok Build declares nothing and has no
+//!    sourced interrupted form, so its writer drops it and reports the loss),
+//!    and answered by exactly the agent's own interrupted result where the
+//!    writer closes it (Codex `aborted`, opencode `Tool execution aborted`,
+//!    Gemini CLI `[Operation Cancelled] Operation cancelled.`, Qwen Code its
+//!    orphaned-call repair error), never by a successful one.
 //!
 //! OpenCode's import fills the empty store the installed `opencode` migrates
 //! itself (`ah_agents::opencode_session::schema_template_from_binary`), the
-//! store schema of that exact release. Grok Build still materialises its
-//! history with this file's own reader and session layout around the
-//! production writer (its session is a directory beside a shared search
-//! index, which the production import does not write); the native resume
-//! history matrix runs no arm for it and fails its cell as a gap.
+//! store schema of that exact release. Grok Build's import is `native`: it
+//! installs the session directory in the cell's `GROK_HOME` and adds its row
+//! to Grok's shared search index, beside a session the real grok created
+//! there itself, whose row must survive unchanged
+//! (`ah_agents::grok_session::GrokSessionStore`).
 //!
 //! # The native resume history matrix
 //!
@@ -66,7 +78,6 @@ use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use ah_agents::agy_session::AntiGravitySessionWriter;
-use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
@@ -88,8 +99,7 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::StreamExt;
-use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -857,20 +867,6 @@ async fn test_server_shutdown_waits_for_aborted_background_tasks() {
     );
 }
 
-fn json_object_to_yaml_args(value: &serde_json::Value) -> HashMap<String, serde_yaml::Value> {
-    value
-        .as_object()
-        .map(|object| {
-            object
-                .iter()
-                .filter_map(|(key, value)| {
-                    serde_yaml::to_value(value).ok().map(|yaml| (key.clone(), yaml))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 #[test]
 fn claude_resume_config_seeds_legacy_and_modern_locations() {
     let temp_dir = tempfile::tempdir().expect("resume config tempdir");
@@ -978,421 +974,6 @@ fn claude_code_project_path(project_dir: &Path) -> PathBuf {
     dunce::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
 }
 
-// AHR -> Grok chat_history.jsonl conversion
-// ---------------------------------------------------------------------------
-
-/// Convert AHR `SessionEvent`s into a Grok `ObservedEventTimeline`.
-///
-/// The production Grok writer owns the native `chat_history.jsonl` schema. This
-/// adapter only projects AHR events into the generic observed-event model that
-/// the writer already consumes for session forking.
-fn ahr_events_to_grok_timeline(
-    events: &[ApiSessionEvent],
-    session_id: &str,
-    project_dir: &Path,
-) -> ObservedEventTimeline {
-    let metadata = SessionMetadata::new(session_id.to_string(), project_dir.to_path_buf())
-        .with_model("grok-composer-2.5-fast")
-        .with_provider("xai");
-    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Grok, metadata);
-    let mut pending_tools: HashMap<String, (String, serde_json::Value)> = HashMap::new();
-    let mut event_index = 0usize;
-
-    for event in events {
-        match event {
-            ApiSessionEvent::UserInput(ui) => {
-                let content = String::from_utf8_lossy(&ui.content).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                push_grok_observed_event(
-                    &mut timeline,
-                    &mut event_index,
-                    ObservedEventKind::UserMessage { content },
-                    project_dir,
-                );
-            }
-            ApiSessionEvent::Thought(t) => {
-                let content = String::from_utf8_lossy(&t.thought).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                push_grok_observed_event(
-                    &mut timeline,
-                    &mut event_index,
-                    ObservedEventKind::AgentMessage {
-                        content,
-                        is_thinking: false,
-                    },
-                    project_dir,
-                );
-            }
-            ApiSessionEvent::ToolUse(tu) => {
-                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
-                let tool_args = String::from_utf8_lossy(&tu.tool_args).to_string();
-                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
-                pending_tools.insert(
-                    exec_id,
-                    grok_tool_call_from_ahr(&tool_name, &tool_args, project_dir),
-                );
-            }
-            ApiSessionEvent::ToolResult(tr) => {
-                let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-                let (tool_name, args) = pending_tools.remove(&exec_id).unwrap_or_else(|| {
-                    let fallback_name = String::from_utf8_lossy(&tr.tool_name).to_string();
-                    grok_tool_call_from_ahr(&fallback_name, "{}", project_dir)
-                });
-                let result_content = grok_tool_result_content(&tr.tool_output);
-                let is_error = matches!(tr.status, SessionToolStatus::Failed);
-                push_grok_observed_event(
-                    &mut timeline,
-                    &mut event_index,
-                    ObservedEventKind::ToolExecution {
-                        tool_name,
-                        args,
-                        result: AhToolResult {
-                            content: result_content,
-                            is_error,
-                        },
-                        duration_ms: 0,
-                    },
-                    project_dir,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    for (_exec_id, (tool_name, args)) in pending_tools {
-        push_grok_observed_event(
-            &mut timeline,
-            &mut event_index,
-            ObservedEventKind::ToolExecution {
-                tool_name,
-                args,
-                result: AhToolResult::error("Tool execution was interrupted before AHR result"),
-                duration_ms: 0,
-            },
-            project_dir,
-        );
-    }
-
-    timeline
-}
-
-fn push_grok_observed_event(
-    timeline: &mut ObservedEventTimeline,
-    event_index: &mut usize,
-    kind: ObservedEventKind,
-    project_dir: &Path,
-) {
-    let event = ObservedEvent::new(format!("grok-ahr-{event_index}"), kind, 0)
-        .with_cwd(project_dir.to_path_buf());
-    timeline.push_event(event);
-    *event_index += 1;
-}
-
-fn grok_tool_result_content(tool_output: &[u8]) -> String {
-    let content = String::from_utf8_lossy(tool_output).to_string();
-    if content.is_empty() {
-        "Tool completed without output".to_string()
-    } else {
-        content
-    }
-}
-
-fn grok_tool_call_from_ahr(
-    tool_name: &str,
-    tool_args_str: &str,
-    project_dir: &Path,
-) -> (String, serde_json::Value) {
-    let parsed_args = serde_json::from_str(tool_args_str).unwrap_or_else(|_| serde_json::json!({}));
-    let scenario_args = json_object_to_yaml_args(&parsed_args);
-    let tool_profiles = ToolProfiles::with_workspace_root(project_dir);
-
-    if let Some(mapped) =
-        tool_profiles.map_tool_call(AgentSoftware::Grok, tool_name, &scenario_args)
-    {
-        let args = serde_json::to_value(mapped.args).unwrap_or_else(|_| serde_json::json!({}));
-        if !mapped.name.trim().is_empty() {
-            return (mapped.name, args);
-        }
-    }
-
-    grok_fallback_tool_call(tool_name, parsed_args)
-}
-
-fn grok_fallback_tool_call(
-    tool_name: &str,
-    parsed_args: serde_json::Value,
-) -> (String, serde_json::Value) {
-    let trimmed_name = tool_name.trim();
-
-    if trimmed_name.eq_ignore_ascii_case("task") {
-        return (
-            "spawn_subagent".to_string(),
-            serde_json::json!({
-                "description": parsed_args
-                    .get("description")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("AHR sub-agent task"),
-                "prompt": parsed_args
-                    .get("prompt")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("Continue the recorded sub-agent task from AHR history"),
-            }),
-        );
-    }
-
-    if trimmed_name.is_empty() {
-        return (
-            "use_tool".to_string(),
-            serde_json::json!({
-                "tool_name": "unknown_ahr_tool",
-                "arguments": parsed_args,
-            }),
-        );
-    }
-
-    (trimmed_name.to_string(), parsed_args)
-}
-
-fn grok_session_file_from_ahr(
-    events: &[ApiSessionEvent],
-    session_id: &str,
-    project_dir: &Path,
-) -> Result<Vec<u8>> {
-    let timeline = ahr_events_to_grok_timeline(events, session_id, project_dir);
-    let writer = GrokSessionWriter::new();
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .context("failed to generate Grok chat_history.jsonl from AHR events")?;
-    let entries = GrokSessionWriter::parse_jsonl(&content.bytes)
-        .context("generated Grok chat_history.jsonl did not parse")?;
-    validate_grok_session_structure(&entries)
-        .map_err(|err| anyhow::anyhow!("generated Grok chat_history.jsonl is invalid: {err}"))?;
-    Ok(content.bytes)
-}
-
-fn assert_grok_chat_history_contains_required_markers(bytes: &[u8]) {
-    let text = String::from_utf8_lossy(bytes);
-    let missing = REQUIRED_HISTORY_MARKERS
-        .iter()
-        .copied()
-        .filter(|marker| !text.contains(marker))
-        .collect::<Vec<_>>();
-    assert!(
-        missing.is_empty(),
-        "Generated Grok chat_history.jsonl is missing AHR history markers: {missing:?}"
-    );
-}
-
-fn write_grok_resume_session(
-    grok_home: &Path,
-    project_dir: &Path,
-    session_id: &str,
-    chat_history: &[u8],
-    proxy_base_url: &str,
-) -> Result<PathBuf> {
-    let session_dir = grok_home
-        .join("sessions")
-        .join(encode_grok_project_path(project_dir))
-        .join(session_id);
-    std::fs::create_dir_all(&session_dir)
-        .with_context(|| format!("creating Grok resume dir {}", session_dir.display()))?;
-
-    let chat_history_path = session_dir.join("chat_history.jsonl");
-    std::fs::write(&chat_history_path, chat_history)
-        .with_context(|| format!("writing {}", chat_history_path.display()))?;
-
-    let now = Utc::now().to_rfc3339();
-    let prompt = "Continue from where you left off";
-    let chat_message_count = grok_chat_history_line_count(chat_history);
-    let summary = serde_json::json!({
-        "info": {
-            "id": session_id,
-            "cwd": project_dir.to_string_lossy(),
-        },
-        "session_summary": prompt,
-        "created_at": now,
-        "updated_at": now,
-        "num_messages": chat_message_count,
-        "num_chat_messages": chat_message_count,
-        "current_model_id": "grok-build",
-        "next_trace_turn": 1,
-        "chat_format_version": 1,
-        "llm_proxy_base_url": proxy_base_url,
-        "grok_home": grok_home.to_string_lossy(),
-        "generated_title": prompt,
-        "agent_name": "grok-build-plan",
-        "sandbox_profile": "off",
-    });
-    std::fs::write(
-        session_dir.join("summary.json"),
-        serde_json::to_vec_pretty(&summary)?,
-    )?;
-    std::fs::write(session_dir.join("events.jsonl"), b"")?;
-    std::fs::write(session_dir.join("summary.json.lock"), b"")?;
-    std::fs::write(session_dir.join("updates.jsonl"), b"")?;
-    std::fs::write(
-        session_dir.join("rewind_points.jsonl"),
-        format!(
-            "{}\n",
-            serde_json::to_string(&serde_json::json!({
-                "prompt_index": 0,
-                "created_at": now,
-                "file_snapshots": {},
-                "after_snapshots": {},
-            }))?
-        ),
-    )?;
-    std::fs::write(
-        session_dir.join("signals.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "turnCount": 1,
-            "userMessageCount": 1,
-            "assistantMessageCount": chat_message_count.saturating_sub(2),
-            "errorCount": 0,
-            "toolFailureCount": 0,
-            "cancellationCount": 0,
-            "contextWindowTokens": 128000,
-            "contextTokensUsed": chat_history.len(),
-            "toolCallCount": 0,
-            "toolsUsed": [],
-            "modelsUsed": ["grok-build"],
-            "primaryModelId": "grok-build",
-        }))?,
-    )?;
-    std::fs::write(
-        session_dir.join("prompt_context.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 1,
-            "prompt_mode": "extend",
-            "audience": "primary",
-            "agents_md_files": [],
-            "persona_summaries": [],
-            "build_timestamp_utc": now,
-            "memory_enabled": false,
-            "working_directory": project_dir.to_string_lossy(),
-            "current_date": Utc::now().format("%Y-%m-%d").to_string(),
-            "is_non_interactive": true,
-        }))?,
-    )?;
-    std::fs::write(session_dir.join("system_prompt.txt"), b"")?;
-
-    let project_sessions_dir =
-        session_dir.parent().context("Grok session dir should have a project parent")?;
-    let prompt_history = serde_json::json!({
-        "timestamp": now,
-        "session_id": session_id,
-        "prompt": prompt,
-        "is_bash": false,
-    });
-    std::fs::write(
-        project_sessions_dir.join("prompt_history.jsonl"),
-        format!("{}\n", serde_json::to_string(&prompt_history)?),
-    )?;
-
-    std::fs::write(grok_home.join("active_sessions.json"), b"[]")?;
-    write_grok_session_search_index(
-        &grok_home.join("sessions").join("session_search.sqlite"),
-        project_dir,
-        session_id,
-        prompt,
-        chat_history,
-    )?;
-
-    Ok(chat_history_path)
-}
-
-fn grok_chat_history_line_count(chat_history: &[u8]) -> usize {
-    String::from_utf8_lossy(chat_history)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count()
-}
-
-fn write_grok_session_search_index(
-    index_path: &Path,
-    project_dir: &Path,
-    session_id: &str,
-    title: &str,
-    chat_history: &[u8],
-) -> Result<()> {
-    let parent = index_path
-        .parent()
-        .context("Grok session search index should have a parent directory")?;
-    std::fs::create_dir_all(parent)?;
-
-    let conn = Connection::open(index_path)
-        .with_context(|| format!("opening Grok session search index {}", index_path.display()))?;
-    conn.execute_batch(
-        r#"
-        CREATE TABLE meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE session_docs (
-            session_id TEXT PRIMARY KEY,
-            cwd TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            title TEXT NOT NULL,
-            content TEXT NOT NULL,
-            content_hash TEXT NOT NULL,
-            last_indexed_offset INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE VIRTUAL TABLE session_docs_fts USING fts5(
-            title,
-            content,
-            content='session_docs',
-            content_rowid='rowid'
-        );
-        CREATE TRIGGER session_docs_ai AFTER INSERT ON session_docs BEGIN
-            INSERT INTO session_docs_fts(rowid, title, content)
-            VALUES (new.rowid, new.title, new.content);
-        END;
-        CREATE TRIGGER session_docs_ad AFTER DELETE ON session_docs BEGIN
-            INSERT INTO session_docs_fts(session_docs_fts, rowid, title, content)
-            VALUES ('delete', old.rowid, old.title, old.content);
-        END;
-        CREATE TRIGGER session_docs_au AFTER UPDATE ON session_docs BEGIN
-            INSERT INTO session_docs_fts(session_docs_fts, rowid, title, content)
-            VALUES ('delete', old.rowid, old.title, old.content);
-            INSERT INTO session_docs_fts(rowid, title, content)
-            VALUES (new.rowid, new.title, new.content);
-        END;
-        "#,
-    )?;
-
-    let content = String::from_utf8_lossy(chat_history);
-    let content_hash = hex_sha256(content.as_bytes());
-    let updated_at = Utc::now().timestamp();
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-        params!["session_search_schema_version", "3"],
-    )?;
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-        params!["last_bootstrap_at", updated_at.to_string()],
-    )?;
-    conn.execute(
-        "INSERT INTO session_docs \
-         (session_id, cwd, updated_at, title, content, content_hash, last_indexed_offset) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            session_id,
-            project_dir.to_string_lossy(),
-            updated_at,
-            title,
-            content.as_ref(),
-            content_hash,
-            chat_history.len() as i64,
-        ],
-    )?;
-
-    Ok(())
-}
-
 fn hex_sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -1428,97 +1009,6 @@ env_key = "XAI_API_KEY"
     );
     std::fs::write(grok_home.join("config.toml"), config)?;
     Ok(())
-}
-
-fn encode_grok_project_path(project_dir: &Path) -> String {
-    let absolute = if project_dir.is_absolute() {
-        project_dir.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(project_dir)
-    };
-
-    absolute
-        .to_string_lossy()
-        .chars()
-        .map(|ch| match ch {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => ch.to_string(),
-            '/' => "%2F".to_string(),
-            _ => format!("%{:02X}", ch as u8),
-        })
-        .collect()
-}
-
-#[test]
-fn ahr_to_grok_session_file_preserves_required_history() {
-    let temp_dir = tempfile::tempdir().expect("workspace tempdir");
-    let workspace = temp_dir.path().join("project");
-    std::fs::create_dir_all(workspace.join("src")).expect("workspace dirs");
-
-    let events = vec![
-        ApiSessionEvent::user_input(
-            "Create a utils module for the project and inspect project.toml".to_string(),
-            "text",
-            None,
-            None,
-            1,
-        ),
-        ApiSessionEvent::thought(
-            "Implemented src/utils.rs with format_greeting and wrap_error".to_string(),
-            None,
-            2,
-        ),
-        ApiSessionEvent::tool_use(
-            "writeFile".to_string(),
-            serde_json::json!({
-                "path": "src/utils.rs",
-                "text": "pub fn format_greeting(name: &str) -> String { format!(\"Hello, {name}!\") }\n\
-                         pub fn wrap_error(message: &str) -> String { format!(\"error: {message}\") }"
-            })
-            .to_string(),
-            "grok-write-utils".to_string(),
-            SessionToolStatus::Started,
-            3,
-        ),
-        ApiSessionEvent::tool_result(
-            "writeFile".to_string(),
-            "File written: src/utils.rs".to_string(),
-            "grok-write-utils".to_string(),
-            SessionToolStatus::Completed,
-            4,
-        ),
-        ApiSessionEvent::tool_use(
-            "writeFile".to_string(),
-            serde_json::json!({
-                "path": "tests/test_utils.rs",
-                "text": "assert_eq!(format_greeting(\"AH\"), \"Hello, AH!\");"
-            })
-            .to_string(),
-            "grok-write-tests".to_string(),
-            SessionToolStatus::Started,
-            5,
-        ),
-        ApiSessionEvent::tool_result(
-            "writeFile".to_string(),
-            "File written: tests/test_utils.rs".to_string(),
-            "grok-write-tests".to_string(),
-            SessionToolStatus::Completed,
-            6,
-        ),
-    ];
-
-    let bytes =
-        grok_session_file_from_ahr(&events, "019f2000-0000-7000-9000-000000000014", &workspace)
-            .expect("generate Grok chat history");
-    assert_grok_chat_history_contains_required_markers(&bytes);
-
-    let entries = GrokSessionWriter::parse_jsonl(&bytes).expect("parse generated JSONL");
-    assert!(
-        entries.iter().any(|entry| entry
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| calls.iter().any(|call| call.name == "write"))),
-        "Grok session should contain native write tool calls: {entries:#?}"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,6 +1108,249 @@ fn first_request_payload(log_content: &str) -> std::result::Result<serde_json::V
 }
 
 // ---------------------------------------------------------------------------
+// The interrupted turn: a dangling tool call in the imported AHR
+// ---------------------------------------------------------------------------
+
+/// The marker in the arguments of the dangling call the interrupted-turn
+/// fixture appends ([`interrupted_turn_fixture`]); nothing else in the
+/// recording or the resume carries it.
+const DANGLING_CALL_MARKER: &str = "AHR-DANGLING-CALL-6d1f";
+
+/// The interrupted-turn fixture every AHR-import cell imports: a copy of the
+/// recorded `events.ahr` whose last turn ends with one more tool call, a
+/// `ToolUse` the recording holds no `ToolResult` for, as when the session
+/// stops while the tool runs. It is written next to `recorded`, with the
+/// recorder's own writer; the recorded history before it is unchanged, so
+/// every required history marker is still in it.
+///
+/// The AHR reader keeps that call with the reserved "no result" marker, and
+/// the target's production writer handles it as the agent's registry entry
+/// declares ([`expected_dangling_outcome`]).
+fn interrupted_turn_fixture(recorded: &Path) -> Result<PathBuf> {
+    use ah_recorder::format::{RecAgentEvent, session_event_kind_tag};
+    use ah_recorder::{AhrReader, AhrWriter, Record, WriterConfig};
+
+    let target = recorded.with_file_name("interrupted-turn.ahr");
+    let records = AhrReader::new(recorded)
+        .with_context(|| format!("open {}", recorded.display()))?
+        .read_all_records()
+        .with_context(|| format!("read {}", recorded.display()))?;
+    let next_event = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::AgentEvent(event) => Some(event.event_idx),
+            _ => None,
+        })
+        .max()
+        .context("the recording has no agent events")?
+        + 1;
+    let last_ts = records.iter().map(Record::ts_ns).max().unwrap_or(0);
+    let call = ApiSessionEvent::ToolUse(ah_rest_api_contract::SessionToolUseEvent {
+        tool_name: b"runCmd".to_vec(),
+        tool_args: serde_json::to_vec(&serde_json::json!({
+            "cmd": format!("printf {DANGLING_CALL_MARKER}"),
+            "description": "Run the interrupted command",
+        }))?,
+        tool_execution_id: b"ahr-dangling-call-6d1f".to_vec(),
+        status: SessionToolStatus::Started,
+        timestamp: Utc::now().timestamp().max(0) as u64,
+    });
+    let tag = session_event_kind_tag(&call);
+    let payload = serde_json::to_vec(&call)?;
+    let mut writer = AhrWriter::create(&target, WriterConfig::default())
+        .with_context(|| format!("create {}", target.display()))?;
+    for record in records {
+        writer.append_record_sync(record).context("copy a recorded record")?;
+    }
+    writer
+        .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+            last_ts + 1,
+            next_event,
+            tag,
+            payload,
+        )))
+        .context("append the dangling call")?;
+    writer.finalize().context("finalize the interrupted-turn AHR")?;
+    Ok(target)
+}
+
+/// What the first resumed request must show of the dangling call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DanglingOutcome {
+    /// The call is not in the request: the agent drops a dangling call.
+    Absent,
+    /// The call is in the request, answered by exactly the result the
+    /// agent itself gives an interrupted call.
+    ClosedWith(&'static str),
+}
+
+/// The outcome `software`'s registry entry declares for a dangling call,
+/// through its production writer's handling, which must follow that
+/// declaration (`DanglingCallHandling::follows`): absent when the writer
+/// drops it, closed with the agent's own interrupted result when it closes
+/// it.
+fn expected_dangling_outcome(
+    software: AgentSoftware,
+    selection: &ah_recovery_capability::Selection<'_>,
+) -> Result<DanglingOutcome> {
+    use ah_agents::session_writer_registry::{DanglingCallHandling, production_writer_fidelity};
+
+    let agent_type = CoreAgentType::from_software(software)
+        .with_context(|| format!("{software:?} has no agent type"))?;
+    let handling = production_writer_fidelity(&agent_type)
+        .with_context(|| format!("{software:?} has no production writer"))?
+        .dangling_tool_calls;
+    let declared = selection.capability.dangling_tool_calls.behavior;
+    anyhow::ensure!(
+        handling.follows(declared),
+        "{software:?}'s writer handles a dangling call as {handling:?}, but the selected entry \
+         declares {declared:?}"
+    );
+    Ok(match handling {
+        DanglingCallHandling::Dropped => DanglingOutcome::Absent,
+        DanglingCallHandling::ClosedAsInterrupted { .. } => {
+            DanglingOutcome::ClosedWith(match software {
+                AgentSoftware::Codex => ah_agents::CodexSessionWriter::ABORTED_CALL_OUTPUT,
+                AgentSoftware::Opencode => ah_agents::OpenCodeSessionWriter::ABORTED_TOOL_ERROR,
+                AgentSoftware::Gemini => ah_agents::GeminiSessionWriter::CANCELLED_CALL_ERROR,
+                AgentSoftware::Qwen => ah_agents::QwenSessionWriter::ORPHANED_CALL_ERROR,
+                other => {
+                    anyhow::bail!("{other:?} closes a dangling call in no form this matrix knows")
+                }
+            })
+        }
+    })
+}
+
+/// The first logged request that carries the recorded history (every
+/// required history marker): the resumed request the dangling call is
+/// judged on. OpenCode may send a title request before it.
+fn history_request_payload(log_path: &Path) -> Result<serde_json::Value> {
+    let log = std::fs::read_to_string(log_path)
+        .with_context(|| format!("read {}", log_path.display()))?;
+    serde_json::Deserializer::from_str(&log)
+        .into_iter::<serde_json::Value>()
+        .flatten()
+        .filter(|value| value.get("type").and_then(serde_json::Value::as_str) == Some("request"))
+        .filter_map(|value| {
+            value
+                .get("request")
+                .or_else(|| value.get("payload"))
+                .or_else(|| value.get("body"))
+                .cloned()
+        })
+        .find(|payload| {
+            let text = payload.to_string();
+            REQUIRED_HISTORY_MARKERS.iter().all(|marker| text.contains(marker))
+        })
+        .context("no logged request carries the recorded history")
+}
+
+/// Every JSON object in `value`, depth first.
+fn json_objects(value: &serde_json::Value) -> Vec<&serde_json::Map<String, serde_json::Value>> {
+    let mut found = Vec::new();
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Object(map) => {
+                found.push(map);
+                stack.extend(map.values());
+            }
+            serde_json::Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The keys under which the request formats the cells speak name a tool
+/// call, on the call and on the result that answers it: Anthropic
+/// (`id`/`tool_use_id`), OpenAI chat (`id`/`tool_call_id`), OpenAI Responses
+/// (`call_id`), Gemini (`id` on `functionCall`/`functionResponse`).
+const TOOL_CALL_ID_KEYS: &[&str] = &["id", "call_id", "tool_call_id", "tool_use_id", "toolCallId"];
+
+/// Check the dangling call's outcome in the request that carries the
+/// recorded history, and describe it. `Absent`: the marker is nowhere in
+/// the request. `ClosedWith(text)`: the call is in the request, and an item
+/// that names the same call (by its id, or for a format without ids by the
+/// call's name) and does not repeat its arguments carries `text`, so the
+/// call is answered by the agent's interrupted result and by no successful
+/// one.
+fn verify_dangling_call_outcome(
+    request: &serde_json::Value,
+    expected: DanglingOutcome,
+) -> Result<String> {
+    let carries = |map: &serde_json::Map<String, serde_json::Value>, text: &str| {
+        serde_json::Value::Object(map.clone()).to_string().contains(text)
+    };
+    let objects = json_objects(request);
+    let calls: Vec<_> = objects.iter().filter(|map| carries(map, DANGLING_CALL_MARKER)).collect();
+    match expected {
+        DanglingOutcome::Absent => {
+            anyhow::ensure!(
+                !request.to_string().contains(DANGLING_CALL_MARKER),
+                "the agent drops a dangling call, but the resumed request carries it"
+            );
+            Ok("dangling call absent from the resumed request".to_string())
+        }
+        DanglingOutcome::ClosedWith(text) => {
+            anyhow::ensure!(
+                !calls.is_empty(),
+                "the dangling call is closed for this agent, but the resumed request does not \
+                 carry it"
+            );
+            let ids: Vec<&str> = calls
+                .iter()
+                .flat_map(|map| TOOL_CALL_ID_KEYS.iter().filter_map(|key| map.get(*key)))
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            let names: Vec<&str> = calls
+                .iter()
+                .filter_map(|map| map.get("name").and_then(serde_json::Value::as_str))
+                .collect();
+            let answers: Vec<_> = objects
+                .iter()
+                .filter(|map| !carries(map, DANGLING_CALL_MARKER))
+                .filter(|map| {
+                    TOOL_CALL_ID_KEYS.iter().any(|key| {
+                        map.get(*key)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|id| ids.contains(&id))
+                    })
+                })
+                .collect();
+            let answers = if answers.is_empty() && ids.is_empty() {
+                objects
+                    .iter()
+                    .filter(|map| !carries(map, DANGLING_CALL_MARKER))
+                    .filter(|map| {
+                        map.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| names.contains(&name))
+                            && carries(map, text)
+                    })
+                    .collect()
+            } else {
+                answers
+            };
+            anyhow::ensure!(
+                !answers.is_empty(),
+                "the resumed request carries the dangling call (ids {ids:?}, names {names:?}) \
+                 but no result that answers it"
+            );
+            anyhow::ensure!(
+                answers.iter().all(|map| carries(map, text)),
+                "the dangling call is answered by {answers:?}, not by the agent's interrupted \
+                 result {text:?}"
+            );
+            Ok(format!(
+                "dangling call closed in the resumed request with {text:?} (ids {ids:?})"
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The production path every arm resumes through
 // ---------------------------------------------------------------------------
 //
@@ -1656,6 +1389,10 @@ struct ResumedSession {
     import: ProductionImport,
     /// The argv the agent was launched with (after the program).
     argv: Vec<String>,
+    /// The first resumed request that carries the recorded history
+    /// ([`history_request_payload`]), on which the cell judges the dangling
+    /// call of the interrupted turn.
+    history_request: serde_json::Value,
 }
 
 /// One import into `agent` (an `ah session resume-ahr --agent` value).
@@ -2056,6 +1793,9 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
         AgentSoftware::Opencode => {
             Box::pin(run_resume_from_ahr_opencode_impl(launch, version, None)).await?
         }
+        AgentSoftware::Grok => {
+            Box::pin(run_resume_from_ahr_grok_impl(launch, version, None)).await?
+        }
         other => {
             return native_resume_gap(
                 report,
@@ -2083,6 +1823,23 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
         &resumed.import.native_session_id,
     )?;
     let _ = writeln!(report, "resume=delivered the recorded history");
+    // The interrupted turn: the dangling call reaches the agent as its
+    // registry entry declares.
+    let expected = expected_dangling_outcome(software, &selection)?;
+    let _ = writeln!(report, "dangling_expected={expected:?}");
+    match verify_dangling_call_outcome(&resumed.history_request, expected) {
+        Ok(outcome) => {
+            let _ = writeln!(report, "dangling={outcome}");
+        }
+        Err(error) => {
+            return native_resume_gap(
+                report,
+                software,
+                "dangling_call_mishandled",
+                &format!("{error:#}"),
+            );
+        }
+    }
     require_supported_by_matrix(
         report,
         software,
@@ -2112,6 +1869,11 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
 /// session the agent created, not AHR history. An agent this matrix has no
 /// native-id arm for, and an entry not `Supported` by this test, fail the
 /// cell as reported gaps.
+///
+/// A native-id cell has no interrupted-turn case: Agent Harbor writes
+/// nothing for the agent, so there is no dangling call an import could
+/// preserve or lose. A dangling call in a session the agent created is
+/// handled by the agent's own resume, which this cell does not change.
 async fn run_native_id_resume_cell(software: AgentSoftware) -> Result<()> {
     init();
     let log_path = resume_test_log_path(&format!("native-id-resume-{}", software.cli_arg()));
@@ -2135,24 +1897,24 @@ async fn native_id_resume_cell(software: AgentSoftware, report: &mut String) -> 
     let (selection, executable) = select_dev_shell_entry(software, report).await?;
     let resumed = match software {
         AgentSoftware::Copilot => Box::pin(copilot_native_id_resume(&executable, report)).await?,
-        // Measured on cursor-agent 2026.09.28 (2026-11-15): the mocked
-        // endpoint (`llm-api-proxy`'s `cursor_proto`, reached through
-        // cursor-agent's `--endpoint`/`--agent-endpoint` flags) answers a turn
-        // but serves no conversation state, so Cursor records the chat as
-        // `"hasConversation": false` in `chats/<md5>/<id>/meta.json`, and the
-        // resumed run's request carries only its new prompt. `--resume <id>`
-        // keeps the id, but no prior turn can be shown to reach the resumed
-        // request.
+        AgentSoftware::Muse => Box::pin(muse_native_id_resume(&executable, report)).await?,
+        AgentSoftware::AntiGravity => Box::pin(agy_native_id_resume(&executable, report)).await?,
+        // The mocked Cursor endpoint (`llm-api-proxy`'s `cursor_proto`)
+        // serves the conversation state Cursor's protocol carries (M2 P7).
         AgentSoftware::CursorCli => {
-            return native_resume_gap(
-                report,
-                AgentSoftware::CursorCli,
-                "mock_serves_no_conversation_state",
-                "the mocked Cursor endpoint (cursor_proto) answers a turn but serves no \
-                 conversation checkpoint, so cursor-agent stores no conversation to resume \
-                 (meta.json hasConversation=false) and the resumed request carries only the new \
-                 prompt; the prior turn cannot reach it",
-            );
+            let budget = remaining_resume_phase_budget(Instant::now(), "Cursor")?;
+            let resumed = Box::pin(
+                acp_client_runs_scenario::cursor_native_id::cursor_native_id_resume(
+                    &executable,
+                    report,
+                    budget,
+                ),
+            )
+            .await?;
+            NativeIdResume {
+                native_id: resumed.native_id,
+                argv: resumed.argv,
+            }
         }
         other => {
             return native_resume_gap(
@@ -2424,6 +2186,704 @@ async fn copilot_native_id_resume(
     outcome
 }
 
+/// A scenario of one turn: the mocked LLM answers the user input `prompt`
+/// (the scenario mock pairs an answer with the turn whose prompt it names)
+/// with each of `answers` in turn. Written into `dir` for one launch.
+fn write_one_turn_scenario(
+    dir: &Path,
+    name: &str,
+    prompt: &str,
+    answers: &[&str],
+) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !prompt.contains('\'') && answers.iter().all(|answer| !answer.contains('\'')),
+        "the scenario text is written single-quoted"
+    );
+    let mut yaml = format!(
+        "name: {name}\ndescription: 'native-id resume, one turn'\ntimeline:\n  - userInputs:\n      \
+         - relativeTime: 0\n        input: '{prompt}'\n"
+    );
+    for answer in answers {
+        let _ = write!(
+            yaml,
+            "  - llmResponse:\n      - assistant:\n          - relativeTime: 10\n            \
+             content: '{answer}'\n"
+        );
+    }
+    yaml.push_str("  - complete: true\n");
+    let path = dir.join(format!("{name}.yaml"));
+    std::fs::write(&path, yaml).with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+/// The mocked LLM (`llm-api-proxy test-server`) for an agent the
+/// orchestrator has no `AgentType` for, named by its `--agent-type`: the
+/// same binary, scenario and request log as
+/// `TestOrchestrator::spawn_proxy_for_agent_with_options`.
+async fn spawn_typed_test_server(
+    agent_type: &str,
+    scenario: &Path,
+    request_log: &Path,
+    work_dir: &Path,
+) -> Result<acp_client_runs_scenario::proxy_handle::ProxyHandle> {
+    let binary = match std::env::var_os("LLM_API_PROXY_BIN") {
+        Some(binary) => PathBuf::from(binary),
+        None => {
+            acp_client_runs_scenario::workspace_binaries::resolve_or_build_binary("llm-api-proxy")?
+        }
+    };
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg("test-server")
+        .arg("--port")
+        .arg("0")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--scenario-file")
+        .arg(scenario)
+        .arg("--agent-type")
+        .arg(agent_type)
+        .arg("--request-log")
+        .arg(request_log)
+        .arg("--log-body")
+        .arg("--log-headers")
+        .env(
+            "LLM_API_PROXY_AGENT_REQUESTS_DIR",
+            work_dir.join(format!("agent-requests-{}", Uuid::new_v4())),
+        );
+    let proxy =
+        acp_client_runs_scenario::proxy_handle::ProxyHandle::spawn(cmd, 0, scenario.to_path_buf())
+            .await?;
+    match tokio::time::timeout(Duration::from_secs(15), proxy.wait_ready()).await {
+        Ok(Ok(())) => Ok(proxy),
+        outcome => {
+            let _ = proxy.kill().await;
+            anyhow::bail!("the mocked LLM ({agent_type}) did not become ready: {outcome:?}")
+        }
+    }
+}
+
+/// The first logged request of `log_path` that carries the resumed turn's
+/// prompt, waiting for it until `budget` passes or `child_exited` says the
+/// agent is gone.
+async fn wait_for_resumed_request(
+    log_path: &Path,
+    budget: Duration,
+    mut child_exited: impl FnMut() -> bool,
+) -> Option<String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        let found = logged_request_payloads(log_path)
+            .into_iter()
+            .find(|request| request.contains(RESUME_PROMPT));
+        if found.is_some() {
+            return found;
+        }
+        if child_exited() || Instant::now() >= deadline {
+            return logged_request_payloads(log_path)
+                .into_iter()
+                .find(|request| request.contains(RESUME_PROMPT));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Require the first resumed request to carry the recorded session's turn
+/// and not the decoy's.
+fn require_recorded_not_decoy(
+    first: &str,
+    recorded_marker: &str,
+    decoy_marker: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        first.contains(recorded_marker),
+        "the first resumed request does not carry the recorded session's turn"
+    );
+    anyhow::ensure!(
+        !first.contains(decoy_marker),
+        "the first resumed request carries the decoy session's turn"
+    );
+    Ok(())
+}
+
+// ---- Muse Code ------------------------------------------------------------
+
+/// The marker the recorded Muse session's first turn carries.
+const MUSE_RECORDED_MARKER: &str = "NATIVE-ID-MUSE-RECORDED-4e81";
+/// The marker of the decoy session created after it.
+const MUSE_DECOY_MARKER: &str = "NATIVE-ID-MUSE-DECOY-c27a";
+
+/// Muse Code's environment in the cell's isolated home: its data and
+/// configuration roots (`$XDG_DATA_HOME/muse/sessions/` is the registry's
+/// native store), the file credential backend, no inherited credential.
+fn muse_env(home: &Path) -> Vec<(String, std::ffi::OsString)> {
+    vec![
+        ("HOME".to_string(), home.as_os_str().to_owned()),
+        ("USERPROFILE".to_string(), home.as_os_str().to_owned()),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            home.join(".config").into_os_string(),
+        ),
+        (
+            "XDG_DATA_HOME".to_string(),
+            home.join(".local/share").into_os_string(),
+        ),
+        ("TBH_CREDENTIAL_BACKEND".to_string(), "file".into()),
+    ]
+}
+
+/// The ids of the sessions in Muse's store
+/// (`sessions/<YYYY>/<MM>/<DD>/<session-uuidv7>/`,
+/// specs/3rd-Party-Agents/Muse.md "Where are chat sessions stored?").
+fn muse_session_ids(store: &Path) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for year in dir_entries(store).into_iter().filter(|name| !name.starts_with('.')) {
+        for month in dir_entries(&store.join(&year)) {
+            for day in dir_entries(&store.join(&year).join(&month)) {
+                ids.extend(dir_entries(&store.join(&year).join(&month).join(&day)));
+            }
+        }
+    }
+    ids
+}
+
+/// The Muse Code native-id arm. Muse creates the recorded session, then a
+/// newer decoy, each one headless `muse exec` turn against the mocked LLM;
+/// the recorded id is read from Muse's own store, and resumed with the
+/// registry's recipe (`muse … resume <id>`, the TUI, which takes no prompt:
+/// `PromptTransport::TerminalInput`) in a PTY, where the cell types the
+/// resumed turn. The first request of that turn must carry the recorded
+/// session's turn and not the decoy's.
+async fn muse_native_id_resume(executable: &Path, report: &mut String) -> Result<NativeIdResume> {
+    let started = Instant::now();
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(home.join(".config/muse"))?;
+    std::fs::create_dir_all(&project)?;
+    init_git_repo(&project)?;
+    let project = dunce::canonicalize(&project).unwrap_or(project);
+    // The one-time notice the TUI shows on its first start (Muse.md "How to
+    // skip the initial onboarding screens").
+    std::fs::write(
+        home.join(".config/muse/settings.json"),
+        r#"{"schema_version":1,"tui":{"foreign_context_notice_shown":true}}"#,
+    )?;
+    let store = home.join(".local/share/muse/sessions");
+
+    let mut ids = Vec::new();
+    for (marker, phase) in [
+        (MUSE_RECORDED_MARKER, "recorded"),
+        (MUSE_DECOY_MARKER, "decoy"),
+    ] {
+        let prompt = format!("{marker}: reply with one short sentence.");
+        let scenario =
+            write_one_turn_scenario(dir.path(), &format!("muse-{phase}"), &prompt, &["Noted."])?;
+        let log = dir.path().join(format!("requests-{phase}.jsonl"));
+        let proxy = spawn_typed_test_server("muse", &scenario, &log, dir.path()).await?;
+        let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
+        let before = muse_session_ids(&store);
+        let mut cmd = tokio::process::Command::new(executable);
+        cmd.arg("exec")
+            .arg("--base-url")
+            .arg(&base_url)
+            .arg("--approval-mode")
+            .arg("never")
+            .arg("--disable-sandbox")
+            .arg("--trust-workspace")
+            .arg("--disable-reminders")
+            .arg("--disable-web-tools")
+            .arg("--no-foreign-personal-context")
+            .arg(&prompt)
+            .env_clear()
+            .envs(muse_env(&home))
+            .env("META_API_KEY", MOCK_LLM_KEY)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project);
+        let budget = remaining_resume_phase_budget(started, "Muse")?.min(Duration::from_secs(90));
+        let ran = tokio::time::timeout(budget, cmd.output()).await;
+        let _ = proxy.kill().await;
+        let output = ran
+            .with_context(|| format!("muse exec ({phase}) did not exit within {budget:?}"))?
+            .with_context(|| format!("spawn muse exec ({phase})"))?;
+        let _ = writeln!(
+            report,
+            "muse_{phase}_status={}\nmuse_{phase}_stderr={}",
+            output.status,
+            bounded_output_excerpt(&String::from_utf8_lossy(&output.stderr))
+        );
+        anyhow::ensure!(
+            output.status.success(),
+            "muse exec ({phase}) exited {}",
+            output.status
+        );
+        anyhow::ensure!(
+            logged_request_payloads(&log).iter().any(|request| request.contains(marker)),
+            "the {phase} session's turn never reached the mocked LLM"
+        );
+        let created: Vec<String> = muse_session_ids(&store).difference(&before).cloned().collect();
+        anyhow::ensure!(
+            created.len() == 1,
+            "the {phase} run created {created:?} in {}, not exactly one session",
+            store.display()
+        );
+        ids.push(created[0].clone());
+    }
+    let recorded_id = ids[0].clone();
+    let _ = writeln!(report, "recorded_id={recorded_id}\ndecoy_id={}", ids[1]);
+
+    // The resumed turn, typed into the resumed TUI.
+    let scenario =
+        write_one_turn_scenario(dir.path(), "muse-resume", RESUME_PROMPT, &["Continuing."])?;
+    let log = dir.path().join("requests-resume.jsonl");
+    let proxy = spawn_typed_test_server("muse", &scenario, &log, dir.path()).await?;
+    let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
+    let rendered = registry_resume_launch(
+        AgentSoftware::Muse,
+        &recorded_id,
+        &project,
+        &acp_client_runs_scenario::resume_cells::ResumeSettings {
+            sandbox: Some(ah_recovery_capability::PolicySetting::Bypass),
+            approval: Some(ah_recovery_capability::PolicySetting::Native {
+                value: "never".to_string(),
+            }),
+            ..Default::default()
+        },
+    )?;
+    // The mocked endpoint and the workspace trust, then the registry's
+    // recipe (its sandbox and approval settings, `resume <id>`).
+    let mut argv: Vec<std::ffi::OsString> = vec![
+        "--base-url".into(),
+        base_url.into(),
+        "--trust-workspace".into(),
+    ];
+    argv.extend(rendered.argv.iter().cloned());
+    let words = assert_resumes_exact_id(AgentSoftware::Muse, &argv, &recorded_id)?;
+    let budget = remaining_resume_phase_budget(started, "Muse")?.min(Duration::from_secs(120));
+    let mut env = muse_env(&home);
+    for (name, value) in &rendered.env {
+        env.push((
+            name.clone(),
+            match value {
+                ah_recovery_capability::RenderedEnvValue::Plain(value) => value.clone().into(),
+                ah_recovery_capability::RenderedEnvValue::Secret(secret) => secret.expose().into(),
+            },
+        ));
+    }
+    let resumed = run_tui_turn_in_pty(executable, &argv, &env, &project, &log, budget).await;
+    let _ = proxy.kill().await;
+    let (first, screen) = resumed?;
+    let _ = writeln!(
+        report,
+        "muse_resumed_screen={}",
+        bounded_output_excerpt(&screen)
+    );
+    let first = first.context("no resumed request reached the mocked LLM")?;
+    require_recorded_not_decoy(&first, MUSE_RECORDED_MARKER, MUSE_DECOY_MARKER)?;
+    Ok(NativeIdResume {
+        native_id: recorded_id,
+        argv: words,
+    })
+}
+
+/// Run `program argv` in a pseudo-terminal (a TUI that takes its prompt from
+/// the terminal), wait for its input line, type [`RESUME_PROMPT`] and Enter,
+/// and wait for the first request of that turn in the mocked LLM's
+/// `request_log`; then stop the program. Returns that request (if any) and
+/// the screen output.
+async fn run_tui_turn_in_pty(
+    program: &Path,
+    argv: &[std::ffi::OsString],
+    env: &[(String, std::ffi::OsString)],
+    cwd: &Path,
+    request_log: &Path,
+    budget: Duration,
+) -> Result<(Option<String>, String)> {
+    use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+    use std::io::{Read as _, Write as _};
+
+    let pty = NativePtySystem::default()
+        .openpty(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .context("open a pseudo-terminal")?;
+    let mut builder = CommandBuilder::new(program);
+    builder.args(argv);
+    builder.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        builder.env("PATH", path);
+    }
+    builder.env("TERM", "xterm-256color");
+    builder.env("PWD", cwd);
+    for (name, value) in env {
+        builder.env(name, value);
+    }
+    builder.cwd(cwd);
+    let mut child = pty.slave.spawn_command(builder).context("spawn the TUI")?;
+    drop(pty.slave);
+    let mut reader = pty.master.try_clone_reader().context("read the TUI")?;
+    let mut writer = pty.master.take_writer().context("write to the TUI")?;
+    let screen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let sink = screen.clone();
+    let drain = std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(read) = reader.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            sink.lock().expect("screen lock").extend_from_slice(&buffer[..read]);
+        }
+    });
+    let screen_text = |screen: &std::sync::Mutex<Vec<u8>>| {
+        String::from_utf8_lossy(&screen.lock().expect("screen lock")).into_owned()
+    };
+    let deadline = Instant::now() + budget;
+    // The input line is drawn with its prompt mark once the session is
+    // loaded.
+    let mut exited = false;
+    while !screen_text(&screen).contains('❯') {
+        if Instant::now() >= deadline || child.try_wait().ok().flatten().is_some() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let first = if exited {
+        None
+    } else {
+        // Let the TUI finish drawing before typing.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        writer.write_all(RESUME_PROMPT.as_bytes()).context("type the prompt")?;
+        writer.flush().ok();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        writer.write_all(b"\r").context("press Enter")?;
+        writer.flush().ok();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        wait_for_resumed_request(request_log, remaining, || {
+            child.try_wait().ok().flatten().is_some()
+        })
+        .await
+    };
+    // The child is the one this call spawned.
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(writer);
+    drop(pty.master);
+    let _ = drain.join();
+    Ok((first, screen_text(&screen)))
+}
+
+// ---- AntiGravity (agy) ----------------------------------------------------
+
+/// The marker the recorded agy conversation's first turn carries.
+const AGY_RECORDED_MARKER: &str = "NATIVE-ID-AGY-RECORDED-9b13";
+/// The marker of the decoy conversation created after it.
+const AGY_DECOY_MARKER: &str = "NATIVE-ID-AGY-DECOY-5f60";
+
+/// Hosts agy 1.2.3 contacts besides its provider hosts (telemetry), routed to
+/// the mocked LLM too so nothing leaves the host
+/// (specs/3rd-Party-Agents/AntiGravity.md "Through the remote LLM proxy").
+const AGY_EXTRA_FORWARD_HOSTS: &[&str] = &["play.googleapis.com"];
+
+/// The mocked LLM in front of agy: `llm-api-proxy test-server --agent-type
+/// agy` (Cloud Code), reached through `llm-api-proxy raw-tls-mitm` as agy's
+/// `HTTPS_PROXY`. agy is a Go binary with no endpoint override (its
+/// native-TUI cell reaches the mock through `ah agent start`'s request
+/// capture); Go honours `HTTPS_PROXY` and `SSL_CERT_FILE`, so the MITM, with
+/// a CA made for this launch, terminates agy's TLS for the provider hosts
+/// and hands their requests to the test server.
+struct AgyMock {
+    proxy: acp_client_runs_scenario::proxy_handle::ProxyHandle,
+    mitm: tokio::process::Child,
+    mitm_port: u16,
+    ca_cert: PathBuf,
+}
+
+impl AgyMock {
+    async fn start(
+        orchestrator: &mut TestOrchestrator,
+        dir: &Path,
+        label: &str,
+        scenario: &Path,
+        request_log: &Path,
+    ) -> Result<Self> {
+        let proxy = orchestrator
+            .spawn_proxy_for_agent_with_options(
+                scenario,
+                0,
+                AgentType::AntiGravity,
+                None,
+                Some(request_log),
+            )
+            .await?;
+        let backend = format!("http://127.0.0.1:{}", proxy.port());
+        let ca = llm_api_proxy::mitm::generate_ca("Agent Harbor agy native-id cell")?;
+        let ca_cert = dir.join(format!("{label}-ca.pem"));
+        let ca_key = dir.join(format!("{label}-ca.key"));
+        std::fs::write(&ca_cert, &ca.cert_pem)?;
+        std::fs::write(&ca_key, &ca.key_pem)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&ca_key, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let mut routes = Vec::new();
+        for host in AgentSoftware::AntiGravity.provider_model().connect_redirect_hosts() {
+            routes.push(if host.forward_only {
+                // Never send the synthetic credential to a real Google auth
+                // or user-info endpoint.
+                format!("{}={backend}", host.host)
+            } else {
+                format!("{}=https://{},backend={backend}", host.host, host.host)
+            });
+        }
+        routes.extend(AGY_EXTRA_FORWARD_HOSTS.iter().map(|host| format!("{host}={backend}")));
+        let mitm_port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let binary = match std::env::var_os("LLM_API_PROXY_BIN") {
+            Some(binary) => PathBuf::from(binary),
+            None => acp_client_runs_scenario::workspace_binaries::resolve_or_build_binary(
+                "llm-api-proxy",
+            )?,
+        };
+        let mitm_log = std::fs::File::create(dir.join(format!("{label}-mitm.log")))?;
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.arg("raw-tls-mitm")
+            .arg("--port")
+            .arg(mitm_port.to_string())
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--ca-cert")
+            .arg(&ca_cert)
+            .arg("--ca-key")
+            .arg(&ca_key);
+        for route in &routes {
+            cmd.arg("--route").arg(route);
+        }
+        cmd.kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(mitm_log.try_clone()?))
+            .stderr(std::process::Stdio::from(mitm_log));
+        let mut mitm = cmd.spawn().context("spawn llm-api-proxy raw-tls-mitm")?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", mitm_port)).await.is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline || mitm.try_wait().ok().flatten().is_some() {
+                let _ = mitm.kill().await;
+                let _ = proxy.kill().await;
+                anyhow::bail!("the agy MITM did not listen on {mitm_port}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(Self {
+            proxy,
+            mitm,
+            mitm_port,
+            ca_cert,
+        })
+    }
+
+    /// agy's environment against this mock, in the isolated `home`.
+    fn apply(&self, cmd: &mut tokio::process::Command, home: &Path) {
+        let proxy_url = format!("http://127.0.0.1:{}", self.mitm_port);
+        cmd.env_clear()
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("USER", "agent-harbor-test")
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("SSL_CERT_FILE", &self.ca_cert)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+    }
+
+    async fn stop(mut self) {
+        let _ = self.mitm.kill().await;
+        let _ = self.proxy.kill().await;
+    }
+}
+
+/// agy's login in the isolated `home`: a synthetic token file
+/// (`~/.gemini/antigravity-cli/antigravity-oauth-token`, the file agy reads
+/// once its keyring-unavailable marker is fresh; AntiGravity.md
+/// "Credentials"). It reaches only the mocked endpoints.
+fn write_agy_login(home: &Path) -> Result<()> {
+    let root = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(root.join("cache"))?;
+    std::fs::write(root.join("cache/antigravity-keyring-unavailable"), b"")?;
+    let token = root.join("antigravity-oauth-token");
+    std::fs::write(
+        &token,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": "agent-harbor-test-access-token",
+                "token_type": "Bearer",
+                "refresh_token": "agent-harbor-test-refresh-token",
+                "expiry": "2099-01-01T00:00:00Z"
+            }
+        }))?,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// The AntiGravity (agy) native-id arm. agy creates the recorded
+/// conversation, then a newer decoy, each one `agy -p` turn against the
+/// mocked LLM ([`AgyMock`]); the recorded id is read from agy's own store
+/// (`~/.gemini/antigravity-cli/conversations/<id>.db`, the registry's
+/// identity discovery), and resumed with the registry's recipe
+/// (`--conversation=<id>`) plus agy's one-turn `-p`. The first request of the
+/// resumed turn must carry the recorded conversation's turn and not the
+/// decoy's; agy keeps polling the scripted mock after it, so it is stopped
+/// once that request is logged.
+async fn agy_native_id_resume(executable: &Path, report: &mut String) -> Result<NativeIdResume> {
+    let started = Instant::now();
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&project)?;
+    init_git_repo(&project)?;
+    let project = dunce::canonicalize(&project).unwrap_or(project);
+    write_agy_login(&home)?;
+    let store = home.join(".gemini/antigravity-cli/conversations");
+    let conversations = || -> std::collections::BTreeSet<String> {
+        dir_entries(&store)
+            .into_iter()
+            .filter_map(|name| name.strip_suffix(".db").map(str::to_string))
+            .collect()
+    };
+
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+    let outcome = async {
+        let mut ids = Vec::new();
+        for (marker, phase) in [
+            (AGY_RECORDED_MARKER, "recorded"),
+            (AGY_DECOY_MARKER, "decoy"),
+        ] {
+            let prompt = format!("{marker}: reply with one short sentence.");
+            // agy asks for a conversation title, then takes the turn.
+            let scenario = write_one_turn_scenario(
+                dir.path(),
+                &format!("agy-{phase}"),
+                &prompt,
+                &["Recorded conversation", "Noted."],
+            )?;
+            let log = dir.path().join(format!("requests-{phase}.jsonl"));
+            let mock =
+                AgyMock::start(&mut orchestrator, dir.path(), phase, &scenario, &log).await?;
+            let before = conversations();
+            let mut cmd = tokio::process::Command::new(executable);
+            mock.apply(&mut cmd, &home);
+            cmd.arg("--dangerously-skip-permissions").arg("-p").arg(&prompt);
+            ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project);
+            let budget =
+                remaining_resume_phase_budget(started, "agy")?.min(Duration::from_secs(90));
+            let ran = tokio::time::timeout(budget, cmd.output()).await;
+            mock.stop().await;
+            let output = ran
+                .with_context(|| format!("agy ({phase}) did not exit within {budget:?}"))?
+                .with_context(|| format!("spawn agy ({phase})"))?;
+            let _ = writeln!(
+                report,
+                "agy_{phase}_status={}\nagy_{phase}_stderr={}",
+                output.status,
+                bounded_output_excerpt(&String::from_utf8_lossy(&output.stderr))
+            );
+            anyhow::ensure!(
+                output.status.success(),
+                "agy ({phase}) exited {}",
+                output.status
+            );
+            anyhow::ensure!(
+                logged_request_payloads(&log).iter().any(|request| request.contains(marker)),
+                "the {phase} conversation's turn never reached the mocked LLM"
+            );
+            let created: Vec<String> = conversations().difference(&before).cloned().collect();
+            anyhow::ensure!(
+                created.len() == 1,
+                "the {phase} run created {created:?} in {}, not exactly one conversation",
+                store.display()
+            );
+            ids.push(created[0].clone());
+        }
+        let recorded_id = ids[0].clone();
+        let _ = writeln!(report, "recorded_id={recorded_id}\ndecoy_id={}", ids[1]);
+
+        let scenario =
+            write_one_turn_scenario(dir.path(), "agy-resume", RESUME_PROMPT, &["Continuing."])?;
+        let log = dir.path().join("requests-resume.jsonl");
+        let mock =
+            AgyMock::start(&mut orchestrator, dir.path(), "resumed", &scenario, &log).await?;
+        // The registry's recipe (the approval bypass, `--conversation=<id>`),
+        // then agy's one-turn `-p`.
+        let rendered = registry_resume_launch(
+            AgentSoftware::AntiGravity,
+            &recorded_id,
+            &project,
+            &acp_client_runs_scenario::resume_cells::ResumeSettings {
+                approval: Some(ah_recovery_capability::PolicySetting::Bypass),
+                ..Default::default()
+            },
+        )?;
+        let mut cmd = tokio::process::Command::new(executable);
+        mock.apply(&mut cmd, &home);
+        apply_rendered_launch(&mut cmd, &rendered);
+        cmd.arg("-p").arg(RESUME_PROMPT);
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project);
+        let argv = assert_resumes_exact_id(
+            AgentSoftware::AntiGravity,
+            &command_argv(&cmd),
+            &recorded_id,
+        )?;
+        let budget = remaining_resume_phase_budget(started, "agy")?.min(Duration::from_secs(120));
+        let mut child = cmd.spawn().context("spawn the resumed agy")?;
+        let first =
+            wait_for_resumed_request(&log, budget, || child.try_wait().ok().flatten().is_some())
+                .await;
+        // The child is the one this arm spawned.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        mock.stop().await;
+        let first = first.context("no resumed request reached the mocked LLM")?;
+        let _ = writeln!(
+            report,
+            "resumed_requests={}",
+            logged_request_payloads(&log).len()
+        );
+        require_recorded_not_decoy(&first, AGY_RECORDED_MARKER, AGY_DECOY_MARKER)?;
+        Ok(NativeIdResume {
+            native_id: recorded_id,
+            argv,
+        })
+    }
+    .await;
+    orchestrator.cleanup().await?;
+    outcome
+}
+
 /// The verification entry this matrix is, and the evidence test a
 /// `Supported` entry it covers names.
 const NATIVE_RESUME_HISTORY_MATRIX: &str = "test_session_supervision_native_resume_history_matrix";
@@ -2631,6 +3091,7 @@ async fn run_resume_from_ahr_claude_code_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import, into the isolated Claude Code store.
     let resume_dir = tempfile::tempdir()?;
@@ -2737,7 +3198,11 @@ async fn run_resume_from_ahr_claude_code_impl(
         verification_passed,
         "Claude Code first resumed request did not contain the exact AHR-derived history: {detail}"
     );
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 /// Level 3 test body: record a session via AHR, import it into Codex through
@@ -2760,6 +3225,7 @@ async fn run_resume_from_ahr_codex_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import, into the isolated Codex store.
     let resume_dir = tempfile::tempdir()?;
@@ -2880,7 +3346,11 @@ async fn run_resume_from_ahr_codex_impl(
         verification_passed,
         "Codex first resumed request did not contain the exact AHR-derived history: {detail}"
     );
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2987,6 +3457,7 @@ async fn run_resume_from_ahr_goose_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import of the AHR into goose's store.
     let resume_dir = tempfile::tempdir()?;
@@ -3147,7 +3618,11 @@ async fn run_resume_from_ahr_goose_impl(
         "Goose first resumed request did not contain the exact AHR-derived history: {detail}"
     );
 
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3244,6 +3719,7 @@ async fn run_resume_from_ahr_opencode_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import of the AHR into opencode's store, the
     // single `<XDG_DATA_HOME>/opencode/opencode.db` the binary reads when its
@@ -3491,7 +3967,11 @@ async fn run_resume_from_ahr_opencode_impl(
         log_size,
     );
 
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 /// The `(providerID, modelID)` every message of the opencode store at
@@ -3838,6 +4318,7 @@ async fn run_resume_from_ahr_gemini_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import of the AHR as a gemini auto-session.
     let resume_dir = tempfile::tempdir()?;
@@ -4020,7 +4501,11 @@ async fn run_resume_from_ahr_gemini_impl(
         );
     }
 
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 /// SW3 resume matrix for Gemini — one sub-test per version listed in
@@ -4167,6 +4652,7 @@ async fn run_resume_from_ahr_qwen_impl(
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     // Phase 2: the production import of the AHR as a qwen native record log.
     let resume_dir = tempfile::tempdir()?;
@@ -4340,7 +4826,11 @@ async fn run_resume_from_ahr_qwen_impl(
         "No Qwen resumed request contained the exact AHR-derived history: {detail}"
     );
 
-    Ok(ResumedSession { import, argv })
+    Ok(ResumedSession {
+        import,
+        argv,
+        history_request: history_request_payload(&request_log)?,
+    })
 }
 
 /// SW4 resume matrix for Qwen — one sub-test per version listed in
@@ -4364,210 +4854,328 @@ async fn resume_from_ahr_copilot_gap() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Test: Resume Grok from AHR
+// Resume Grok Build from AHR (the native import into $GROK_HOME)
 // ---------------------------------------------------------------------------
 
-/// Level 3 test: record a session via AHR, generate a Grok Build
-/// `chat_history.jsonl`, resume Grok by UUID, and verify the first LLM request
-/// contains conversation history from the original recording.
-#[tokio::test(flavor = "multi_thread")]
-async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
-    init();
-    tracing::info!("Test: e2e_grok_resume_from_checkpoint");
+/// The marker of the session Grok creates itself beside the imported one
+/// (`grok_native_other_session.yaml`, whose user input is
+/// [`GROK_OTHER_SESSION_PROMPT`]): it must never reach the resumed request.
+const GROK_OTHER_SESSION_MARKER: &str = "GROK-OTHER-SESSION-5d2e";
+/// The prompt of that session, which the scenario answers.
+const GROK_OTHER_SESSION_PROMPT: &str = "GROK-OTHER-SESSION-5d2e: reply with one short sentence.";
 
-    assert_agent_binary("grok");
+/// One row of Grok's shared search index (`session_docs`), every column.
+type GrokIndexRow = (String, String, i64, String, String, String, i64);
+
+/// Every row of Grok's search index at `index`, by session id.
+fn grok_index_rows(index: &Path) -> Result<Vec<GrokIndexRow>> {
+    let connection =
+        Connection::open(index).with_context(|| format!("open {}", index.display()))?;
+    let mut statement = connection.prepare(
+        "SELECT session_id, cwd, updated_at, title, content, content_hash, last_indexed_offset \
+         FROM session_docs ORDER BY session_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// `grok` (the probed binary) in the cell's isolated home and `GROK_HOME`
+/// against the mocked endpoint `base_url`, in `project`.
+fn grok_mock_command(
+    launch: &acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
+    home: &Path,
+    grok_home: &Path,
+    base_url: &str,
+    project: &Path,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.prefix_args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("GROK_HOME", grok_home)
+        .env("GROK_CLI_CHAT_PROXY_BASE_URL", base_url)
+        .env("GROK_API_BASE_URL", base_url)
+        .env("GROK_MODELS_BASE_URL", base_url)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // cwd AND `$PWD`. See `ah_core::child_working_dir`.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, project);
+    cmd
+}
+
+/// Run one grok command to its exit within `budget`, failing on a non-zero
+/// exit with its output.
+async fn run_grok_to_exit(
+    mut cmd: tokio::process::Command,
+    what: &str,
+    budget: Duration,
+) -> Result<std::process::Output> {
+    let output = tokio::time::timeout(budget, cmd.output())
+        .await
+        .with_context(|| format!("grok ({what}) did not exit within {budget:?}"))?
+        .with_context(|| format!("spawn grok ({what})"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "grok ({what}) exited {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        bounded_output_excerpt(&String::from_utf8_lossy(&output.stdout)),
+        bounded_output_excerpt(&String::from_utf8_lossy(&output.stderr)),
+    );
+    Ok(output)
+}
+
+/// The Grok Build arm of the native resume history matrix.
+///
+/// 1. Record an AHR session (mock-agent through the REST server).
+/// 2. Have the real grok create a session of its own in the cell's
+///    `GROK_HOME` and working directory against the mocked LLM
+///    (`grok_native_other_session.yaml`), and index it (`grok sessions
+///    search`), so the shared search index holds another session's row.
+/// 3. Import the AHR through the production `ah session resume-ahr --agent
+///    grok --no-launch --target-version <probed>`, which installs the session
+///    in `GROK_HOME` (§7.3 `native`): its directory, and its row in the
+///    index. The other session's row must be exactly as it was.
+/// 4. Resume the imported id with the registry's recipe plus grok's one-turn
+///    `-p`, and require the first resumed request to carry the recorded
+///    history and not the other session's turn.
+async fn run_resume_from_ahr_grok_impl(
+    launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<ResumedSession> {
+    init();
+    let started = Instant::now();
+    log_resume_arm("grok", &launch, &version, &archive_dir);
     let _ = assert_mock_agent_binary();
 
-    // ------------------------------------------------------------------ //
-    // Phase 1: Record session via REST server + mock-agent
-    // ------------------------------------------------------------------ //
-
-    let (ahr_events, _capture_dir, _ahr_path) =
-        record_ahr_session("claude_code_all_events.yaml").await?;
-
+    // Phase 1: record a session via REST server + mock-agent.
+    let (ahr_events, _capture_dir, ahr_path) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", started).await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
-
-    // ------------------------------------------------------------------ //
-    // Phase 2: Generate Grok chat_history.jsonl from AHR
-    // ------------------------------------------------------------------ //
+    let ahr_path = interrupted_turn_fixture(&ahr_path)?;
 
     let resume_dir = tempfile::tempdir()?;
-    let resume_home = resume_dir.path().join("home");
-    std::fs::create_dir_all(&resume_home)?;
-
-    let project_dir = resume_dir.path().join("project");
-    std::fs::create_dir_all(&project_dir)?;
-    init_git_repo(&project_dir)?;
-
-    let resume_session_id = Uuid::now_v7().to_string();
-    let grok_home = resume_home.join(".grok");
-
-    let chat_history = grok_session_file_from_ahr(&ahr_events, &resume_session_id, &project_dir)?;
-    assert_grok_chat_history_contains_required_markers(&chat_history);
-
-    tracing::info!(
-        "Generated Grok chat_history.jsonl from {} AHR events ({} bytes)",
-        ahr_events.len(),
-        chat_history.len()
-    );
-
-    // ------------------------------------------------------------------ //
-    // Phase 3: Start LLM mock proxy and resume Grok
-    // ------------------------------------------------------------------ //
-
-    let resume_scenario_path = resume_scenarios_dir().join("grok_resume.yaml");
-    if !resume_scenario_path.exists() {
-        anyhow::bail!(
-            "Resume scenario not found: {}",
-            resume_scenario_path.display()
+    let home = resume_dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let project = resume_dir.path().join("project");
+    std::fs::create_dir_all(&project)?;
+    init_git_repo(&project)?;
+    let project = dunce::canonicalize(&project).unwrap_or(project);
+    let grok_home = home.join(".grok");
+    let index = grok_home.join("sessions").join("session_search.sqlite");
+    let other_scenario = resume_scenarios_dir().join("grok_native_other_session.yaml");
+    let resume_scenario = resume_scenarios_dir().join("grok_resume.yaml");
+    for scenario in [&other_scenario, &resume_scenario] {
+        anyhow::ensure!(
+            scenario.exists(),
+            "scenario {} is missing",
+            scenario.display()
         );
     }
-
-    let request_log = resume_dir.path().join("captured-requests.jsonl");
+    let arm_log_path = resume_test_log_path("grok-native-resume");
+    let mut arm_log = format!(
+        "binary={}\nhome={}\nproject={}\n",
+        launch.describe(),
+        home.display(),
+        project.display()
+    );
 
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(resume_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
+    let outcome = async {
+        // Phase 2: grok's own session in the same store, then indexed.
+        let other_log = resume_dir.path().join("requests-other.jsonl");
+        let proxy = orchestrator
+            .spawn_proxy_for_agent_with_options(
+                &other_scenario,
+                0,
+                AgentType::Grok,
+                None,
+                Some(&other_log),
+            )
+            .await?;
+        let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
+        write_grok_proxy_config(&grok_home, &base_url)?;
+        let mut cmd = grok_mock_command(&launch, &home, &grok_home, &base_url, &project);
+        cmd.env("XAI_API_KEY", MOCK_LLM_KEY)
+            .arg("--always-approve")
+            .arg("-p")
+            .arg(GROK_OTHER_SESSION_PROMPT)
+            .arg("--cwd")
+            .arg(&project)
+            .arg("--no-subagents")
+            .arg("--max-turns")
+            .arg("2")
+            .arg("--output-format")
+            .arg("plain");
+        let budget = remaining_resume_phase_budget(started, "Grok")?.min(Duration::from_secs(90));
+        let ran = run_grok_to_exit(cmd, "other session", budget).await;
+        let _ = proxy.kill().await;
+        ran?;
+        let mut search = grok_mock_command(&launch, &home, &grok_home, &base_url, &project);
+        search.arg("sessions").arg("search").arg(GROK_OTHER_SESSION_MARKER);
+        let budget = remaining_resume_phase_budget(started, "Grok")?.min(Duration::from_secs(60));
+        run_grok_to_exit(search, "sessions search", budget).await?;
+        let others = grok_index_rows(&index)?;
+        let _ = writeln!(arm_log, "index_before_import={others:?}");
+        anyhow::ensure!(
+            others.len() == 1 && others[0].4.contains(GROK_OTHER_SESSION_MARKER),
+            "grok did not index its own session: {others:?}"
+        );
 
-    let proxy = orchestrator
-        .spawn_proxy_for_agent_with_options(
-            &resume_scenario_path,
-            0,
-            AgentType::Grok,
-            None,
-            Some(request_log.as_path()),
-        )
+        // Phase 3: the production import into the same GROK_HOME.
+        let import = import_ahr_through_production(ImportRequest {
+            ahr: &ahr_path,
+            agent: "grok",
+            home: &home,
+            env: vec![("GROK_HOME", grok_home.clone())],
+            cwd: &project,
+            session_id: None,
+            output: None,
+            target_version: version.clone(),
+        })
         .await?;
+        let resume_session_id = import.native_session_id.clone();
+        let _ = writeln!(arm_log, "import={import:?}");
+        anyhow::ensure!(
+            import.mode == "native",
+            "the Grok import is {}, not native",
+            import.mode
+        );
+        anyhow::ensure!(
+            import.path.starts_with(grok_home.join("sessions"))
+                && import
+                    .path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == resume_session_id.as_str())
+                && import.path.with_file_name("summary.json").is_file(),
+            "the import is not installed as session {resume_session_id} in {}: {}",
+            grok_home.display(),
+            import.path.display()
+        );
+        let after = grok_index_rows(&index)?;
+        let _ = writeln!(arm_log, "index_after_import={after:?}");
+        anyhow::ensure!(
+            after.contains(&others[0]),
+            "the import changed or removed the other session's index row: {after:?}"
+        );
+        anyhow::ensure!(
+            after.len() == 2 && after.iter().any(|row| row.0 == resume_session_id),
+            "the index does not hold exactly the other session and the import: {after:?}"
+        );
 
-    tracing::info!(
-        "Proxy started on port {} (PID: {})",
-        proxy.port(),
-        proxy.pid()
-    );
-
-    let base_url = format!("http://localhost:{}/v1", proxy.port());
-    write_grok_proxy_config(&grok_home, &base_url)?;
-    let chat_history_path = write_grok_resume_session(
-        &grok_home,
-        &project_dir,
-        &resume_session_id,
-        &chat_history,
-        &base_url,
-    )?;
-
-    tracing::info!(
-        "Wrote Grok session file: {} ({} bytes)",
-        chat_history_path.display(),
-        std::fs::metadata(&chat_history_path)?.len()
-    );
-
-    let grok_path = which::which("grok").context("grok binary not on PATH")?;
-    // Named apart from the session id, which the argv carries exactly once.
-    let grok_debug_log =
-        std::env::temp_dir().join(format!("ah-grok-resume-{}-debug.log", Uuid::new_v4()));
-    // The registry's recipe (`--always-approve`, the session id, GROK_HOME and
-    // the mocked endpoint's key), then grok's one-turn `-p` and its options.
-    let rendered = registry_resume_launch(
-        AgentSoftware::Grok,
-        &resume_session_id,
-        &project_dir,
-        &acp_client_runs_scenario::resume_cells::ResumeSettings {
-            approval: Some(ah_recovery_capability::PolicySetting::Bypass),
-            store_root: Some(grok_home.clone()),
-            ..Default::default()
-        },
-    )?;
-    let mut cmd = tokio::process::Command::new(grok_path);
-    apply_rendered_launch(&mut cmd, &rendered);
-    cmd.arg("-p")
-        .arg(RESUME_PROMPT)
-        .arg("--cwd")
-        .arg(&project_dir)
-        .arg("--no-subagents")
-        .arg("--max-turns")
-        .arg("2")
-        .arg("--output-format")
-        .arg("plain")
-        .arg("--debug")
-        .arg("--debug-file")
-        .arg(&grok_debug_log)
-        .env("HOME", &resume_home)
-        .env("USERPROFILE", &resume_home)
-        .env("GROK_CLI_CHAT_PROXY_BASE_URL", &base_url)
-        .env("GROK_API_BASE_URL", &base_url)
-        .env("GROK_MODELS_BASE_URL", &base_url)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    // cwd AND `$PWD`: grok-cli is a Node CLI and can resolve its project
-    // root from `$PWD`. See `ah_core::child_working_dir`.
-    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
-
-    let argv =
-        assert_resumes_exact_id(AgentSoftware::Grok, &command_argv(&cmd), &resume_session_id)?;
-    tracing::info!("Launching: grok {:?}", argv);
-
-    let child = cmd.spawn();
-
-    match child {
-        Ok(child) => {
-            let output = wait_for_child_output(child, "Grok", Duration::from_secs(90)).await?;
-            tracing::info!("Grok exited with status: {}", output.status);
-
-            let stdout_text = String::from_utf8_lossy(&output.stdout);
-            let stderr_text = String::from_utf8_lossy(&output.stderr);
-            if !stdout_text.is_empty() {
-                tracing::debug!(
-                    "Grok stdout (first 2000 chars): {}",
-                    &stdout_text[..stdout_text.len().min(2000)]
-                );
+        // Phase 4: resume the imported id.
+        let request_log = resume_dir.path().join("captured-requests.jsonl");
+        let proxy = orchestrator
+            .spawn_proxy_for_agent_with_options(
+                &resume_scenario,
+                0,
+                AgentType::Grok,
+                None,
+                Some(&request_log),
+            )
+            .await?;
+        let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
+        write_grok_proxy_config(&grok_home, &base_url)?;
+        // The registry's recipe (`--always-approve`, the session id,
+        // GROK_HOME and the mocked endpoint's key), then grok's one-turn `-p`
+        // and its options.
+        let rendered = registry_resume_launch(
+            AgentSoftware::Grok,
+            &resume_session_id,
+            &project,
+            &acp_client_runs_scenario::resume_cells::ResumeSettings {
+                approval: Some(ah_recovery_capability::PolicySetting::Bypass),
+                store_root: Some(grok_home.clone()),
+                ..Default::default()
+            },
+        )?;
+        let mut cmd = grok_mock_command(&launch, &home, &grok_home, &base_url, &project);
+        apply_rendered_launch(&mut cmd, &rendered);
+        cmd.arg("-p")
+            .arg(RESUME_PROMPT)
+            .arg("--cwd")
+            .arg(&project)
+            .arg("--no-subagents")
+            .arg("--max-turns")
+            .arg("2")
+            .arg("--output-format")
+            .arg("plain");
+        let argv =
+            assert_resumes_exact_id(AgentSoftware::Grok, &command_argv(&cmd), &resume_session_id)?;
+        // The first resumed request is what is checked; against the scripted
+        // mock grok may keep retrying after its turn, so it is stopped once
+        // that request is logged (as the Gemini arm does).
+        let budget = remaining_resume_phase_budget(started, "Grok")?.min(Duration::from_secs(120));
+        let mut child = cmd.spawn().context("spawn the resumed grok")?;
+        let deadline = Instant::now() + budget;
+        let (passed, detail) = loop {
+            let (passed, detail) = verify_request_log_has_history(&request_log);
+            if passed || Instant::now() >= deadline {
+                break (passed, detail);
             }
-            if !stderr_text.is_empty() {
-                tracing::debug!(
-                    "Grok stderr (first 2000 chars): {}",
-                    &stderr_text[..stderr_text.len().min(2000)]
-                );
+            if child.try_wait().ok().flatten().is_some() {
+                break verify_request_log_has_history(&request_log);
             }
-            if !output.status.success() {
-                tracing::error!("Grok resume debug log: {}", grok_debug_log.display());
-            }
-            assert!(
-                output.status.success(),
-                "Grok resume exited with {}\ndebug log: {}\nstdout:\n{}\nstderr:\n{}",
-                output.status,
-                grok_debug_log.display(),
-                stdout_text,
-                stderr_text
-            );
-        }
-        Err(e) => {
-            if let Err(e) = proxy.kill().await {
-                tracing::warn!("Failed to kill proxy: {}", e);
-            }
-            orchestrator.cleanup().await?;
-            anyhow::bail!("Failed to spawn Grok: {e}");
-        }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        let exited = child.try_wait().ok().flatten();
+        // The child is the one this arm spawned.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = proxy.kill().await;
+        let _ = writeln!(arm_log, "resumed_exit_before_stop={exited:?}");
+        let _ = writeln!(arm_log, "verification={detail}");
+        anyhow::ensure!(
+            passed,
+            "Grok's first resumed request did not carry the recorded history: {detail}"
+        );
+        let first = first_request_payload(&std::fs::read_to_string(&request_log)?)
+            .map_err(|detail| anyhow::anyhow!(detail))?;
+        anyhow::ensure!(
+            !first.to_string().contains(GROK_OTHER_SESSION_MARKER),
+            "Grok's first resumed request carries the other session's turn"
+        );
+        Ok(ResumedSession {
+            import,
+            argv,
+            history_request: history_request_payload(&request_log)?,
+        })
     }
-
-    // ------------------------------------------------------------------ //
-    // Phase 4: Verify
-    // ------------------------------------------------------------------ //
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let (verification_passed, detail) = verify_request_log_has_history(&request_log);
-    tracing::info!("Grok resume verification: {}", detail);
-
-    if let Err(e) = proxy.kill().await {
-        tracing::warn!("Failed to kill proxy: {}", e);
-    }
+    .await;
+    let _ = writeln!(arm_log, "outcome={:?}", outcome.as_ref().map(|_| ()));
+    let _ = std::fs::write(&arm_log_path, &arm_log);
     orchestrator.cleanup().await?;
+    outcome.with_context(|| format!("Grok arm; {}", resume_test_log_hint(&arm_log_path)))
+}
 
-    assert!(
-        verification_passed,
-        "Grok first resumed request did not contain the exact AHR-derived history: {detail}"
-    );
-
+/// The Grok Build resume through the production import with the `grok` on
+/// `PATH`, outside the native resume history matrix (which runs the same arm
+/// on the probed binary).
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
+    init();
+    assert_agent_binary("grok");
+    let grok = which::which("grok").context("grok binary not on PATH")?;
+    let launch = acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(grok);
+    Box::pin(run_resume_from_ahr_grok_impl(launch, None, None)).await?;
     Ok(())
 }
 
@@ -4642,6 +5250,7 @@ fn ahr_events_to_agy_timeline(
                         result: AhToolResult {
                             content: result_content,
                             is_error,
+                            no_result: false,
                         },
                         duration_ms: 0,
                     },

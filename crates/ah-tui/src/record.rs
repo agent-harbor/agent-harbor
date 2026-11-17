@@ -3239,29 +3239,40 @@ fn session_event_from_rate_limit_absorbed(
     )
 }
 
-/// The AHR spend event of one soft-threshold spend signal
-/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): `SpendWarning`.
-///
-/// The breaker-armed signal (`kind == 1`) has no AHR session event in M3; its
-/// `BudgetCircuitBreakerTripped` event belongs to M5 and is not in the
-/// contract yet, so this returns `None` for it.
+/// The AHR spend event of one spend signal
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): `SpendWarning` for a
+/// soft threshold (`kind == 0`) and `BudgetCircuitBreakerTripped` for a hard
+/// one (`kind == 1`), which the server answers by pausing the session
+/// (§"Graceful Pause"). An unknown kind, from a newer proxy, writes nothing.
 fn session_event_from_spend_signal(
     data: &ah_core::expected_events_client::SpendSignalData,
 ) -> Option<SessionEvent> {
-    if data.kind != 0 {
-        return None;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match data.kind {
+        0 => Some(SessionEvent::SpendWarning(
+            ah_rest_api_contract::SessionSpendWarningEvent {
+                scope: data.scope.clone(),
+                window: data.window.clone(),
+                unit: data.unit.clone(),
+                limit: data.limit,
+                spent: data.spent,
+                soft_warn_percent: data.soft_warn_percent,
+                timestamp: data.recorded_at_ms / 1_000,
+            },
+        )),
+        1 => Some(SessionEvent::BudgetCircuitBreakerTripped(
+            ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+                &text(&data.scope),
+                &text(&data.window),
+                &text(&data.unit),
+                data.limit,
+                data.spent,
+                data.hard_limit_percent,
+                data.recorded_at_ms,
+            ),
+        )),
+        _ => None,
     }
-    Some(SessionEvent::SpendWarning(
-        ah_rest_api_contract::SessionSpendWarningEvent {
-            scope: data.scope.clone(),
-            window: data.window.clone(),
-            unit: data.unit.clone(),
-            limit: data.limit,
-            spent: data.spent,
-            soft_warn_percent: data.soft_warn_percent,
-            timestamp: data.recorded_at_ms / 1_000,
-        },
-    ))
 }
 
 /// The Class 1 publisher a session-silence incident is delivered through,
@@ -4628,6 +4639,38 @@ fn render_live_viewer(
     hold.release();
     let committed = terminal.backend_mut().flush();
     drawn.and(committed)
+}
+
+/// The shortest time between two frames of the live viewer (about 30 per
+/// second). A full-screen render costs tens of milliseconds while an agent's
+/// output arrives every few; see [`crate::frame_pacer`].
+const LIVE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Draw one live-viewer frame through the relay. While the terminal is still
+/// taking an earlier frame this one is skipped, unless `last`: the next is
+/// drawn once it drains. The `last` frame (the live view is closing, and no
+/// next one follows) is queued behind whatever the terminal has not taken
+/// yet, which [`crate::live_relay::LiveRelay::finish`] then waits for.
+fn draw_relayed_live_frame(
+    switchable: &mut SwitchableSession,
+    viewer_config: &ViewerConfig,
+    terminal: &mut LiveTerminal,
+    relay: &mut crate::live_relay::LiveRelay,
+    last: bool,
+) {
+    if !last && !relay.begin_draw() {
+        return;
+    }
+    if relay.take_full_redraw() {
+        let _ = terminal.clear();
+        // A refused frame may have carried a shape change.
+        switchable.forget_cursor_shape();
+    }
+    let hold = relay.frame_hold();
+    if let Err(e) = render_live_viewer(switchable, viewer_config, terminal, &hold) {
+        error!("Failed to render viewer: {}", e);
+        relay.frame_refused();
+    }
 }
 
 /// What the agent asks of the mouse, for the live viewer's mouse mirror and
@@ -12428,7 +12471,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Always created (even in headless mode) so that TUI frame scrollback is captured
     // and can be dumped to stdout on exit for scrollable dead panes.
     let recording_terminal_state = std::rc::Rc::new(std::cell::RefCell::new(
-        TerminalState::new_with_scrollback(pty_rows, pty_cols, 1_000_000),
+        TerminalState::new_with_scrollback(pty_rows, pty_cols, ah_recorder::LIVE_SCROLLBACK_LINES),
     ));
     let mut activity_viewer_config: Option<ViewerConfig> = None;
 
@@ -12439,6 +12482,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let pty_input_status = recorder.input_status();
 
     // Create recording session
+    let pty_backlog = recorder.backlog();
     let (recorder_handle, child_killer, pty_control) = recorder.start_capture_and_get_killer();
     debug!("About to create RecordingSession");
     let mut session = RecordingSession::new(
@@ -12449,6 +12493,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         writer,
         Some(recording_terminal_state.clone()),
     );
+    session.attach_backlog(pty_backlog);
     debug!("RecordingSession created");
     // The upgrade driver counts every write to the agent's PTY (the input rule
     // of Live-Upgrades "Stop and resume", step 2).
@@ -12798,7 +12843,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let viewer_config = ViewerConfig {
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
-            scrollback: 1_000_000, // Match the terminal state scrollback
+            scrollback: ah_recorder::LIVE_SCROLLBACK_LINES, // Match the terminal state scrollback
             is_replay_mode: false,
         };
         activity_viewer_config = Some(viewer_config.clone());
@@ -13155,6 +13200,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // The keys of the terminal-input burst being handled, written to the
     // agent together (§4.1 "Input keeps the pieces the terminal sent").
     let mut key_burst = OperatorKeyBurst::default();
+    // Output arrives faster than a full-screen render is worth drawing: frames
+    // are drawn at most once per `LIVE_FRAME_INTERVAL`, whatever has arrived
+    // by then, and the loop spends the time between them on the next events.
+    let mut frame_pacer = crate::frame_pacer::FramePacer::new(LIVE_FRAME_INTERVAL);
     'relay: loop {
         trace!("Main loop tick start");
 
@@ -13187,7 +13236,25 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // latency is independent of recorder startup or earlier idle periods.
         let recording_flush_deadline = session.recording_flush_deadline();
         let tui_submit_due = tui_injection.submit_due();
+        // While the relay defers a frame for a terminal still taking the last
+        // one, the `drained` arm brings the loop back instead: waking it each
+        // interval would only have the frame deferred again. Once the
+        // terminal has drained, the timer runs again (the `drained` wake-up
+        // may have come before the frame fell due).
+        let frame_due_at = frame_pacer.due_at().filter(|_| {
+            !live_relay
+                .as_ref()
+                .is_some_and(|relay| relay.redraw_deferred() && relay.terminal_busy())
+        });
         tokio::select! {
+                    // A frame is owed and its interval has passed: the loop
+                    // comes back round and draws it.
+                    _ = async {
+                        match frame_due_at {
+                            Some(at) => tokio::time::sleep_until(at.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {}
                     _ = async {
                         match recording_flush_deadline {
                             Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
@@ -13474,14 +13541,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                     }
                                     Event::Paste(text) => {
-                                        // The command palette's search takes a paste, and
-                                        // one after the leader is discarded
+                                        // An open status-row popup drops a paste
+                                        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ11),
+                                        // the command palette's search takes one, and one
+                                        // after the leader is discarded
                                         // (`specs/ah-agent-record.md` §6.0.5).
                                         let taken_by_leader = switchable.handle_live_paste(&text);
                                         let activity_shown = switchable.active().is_activity();
                                         let view_model = switchable.native_mut();
                                         if taken_by_leader {
-                                            debug!("Paste taken by the command palette or leader mode");
+                                            debug!("Paste taken by a status-row popup, the command palette or leader mode");
                                         } else if activity_shown {
                                             // The Agent Activity view has no composer and
                                             // keys there never reach the agent.
@@ -13593,7 +13662,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                                     let viewer_config = ViewerConfig {
                                                         terminal_cols: outer_cols,
                                                         terminal_rows: outer_rows,
-                                                        scrollback: 1_000_000,
+                                                        scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
                                                         is_replay_mode: false,
                                                     };
                                                     let view_model = build_session_viewer_view_model(
@@ -15381,24 +15450,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             viewer_setup.as_ref().is_some_and(|(s, _, _)| s.context_breakdown_changed());
 
         if needs_redraw {
+            frame_pacer.request();
+        }
+        if frame_pacer.take_if_due(std::time::Instant::now()) {
             if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
-                // While the terminal is still taking an earlier frame, skip
-                // this one: the next is drawn once it drains.
                 if let Some(relay) = live_relay.as_mut() {
-                    if relay.begin_draw() {
-                        if relay.take_full_redraw() {
-                            let _ = terminal.clear();
-                            // A refused frame may have carried a shape change.
-                            switchable.forget_cursor_shape();
-                        }
-                        let hold = relay.frame_hold();
-                        if let Err(e) =
-                            render_live_viewer(switchable, viewer_config, terminal, &hold)
-                        {
-                            error!("Failed to render viewer: {}", e);
-                            relay.frame_refused();
-                        }
-                    }
+                    draw_relayed_live_frame(switchable, viewer_config, terminal, relay, false);
                 }
             } else if record_mode == RecordMode::Overlay {
                 // Render the overlay viewer (headless mode with overlay active).
@@ -15419,6 +15476,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                 }
             }
+            // The interval to the next frame runs from the end of this one
+            // (see `crate::frame_pacer`).
+            frame_pacer.drawn(std::time::Instant::now());
+        }
+    }
+
+    // A frame still owed when the loop ended (paced, or deferred while the
+    // terminal took an earlier one) holds the agent's last output: draw it,
+    // so the screen the session leaves behind shows everything it printed.
+    if let (Some((switchable, viewer_config, terminal)), Some(relay)) =
+        (&mut viewer_setup, live_relay.as_mut())
+    {
+        if frame_pacer.due_at().is_some() || relay.redraw_deferred() {
+            draw_relayed_live_frame(switchable, viewer_config, terminal, relay, true);
         }
     }
 
@@ -15792,7 +15863,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
-            scrollback: 1_000_000,
+            scrollback: ah_recorder::LIVE_SCROLLBACK_LINES,
             is_replay_mode: true,
         });
         // Initial active view resolved from the flag (both remain reachable at
@@ -22180,7 +22251,7 @@ mod deep_research_event_tests {
 /// The recorder's mapping of spend signals to session events (Spend
 /// Circuit-Breakers M3, Deliverable 3): a soft-threshold signal becomes
 /// `SessionEvent::SpendWarning` with the signal's fields, and the breaker-armed
-/// signal writes no session event until M5 adds its event.
+/// signal becomes `SessionEvent::BudgetCircuitBreakerTripped` (M5).
 #[cfg(test)]
 mod spend_signal_tests {
     use super::*;
@@ -22218,7 +22289,29 @@ mod spend_signal_tests {
     }
 
     #[test]
-    fn the_breaker_armed_signal_writes_no_session_event_before_m5() {
-        assert!(session_event_from_spend_signal(&signal(1)).is_none());
+    fn the_breaker_armed_signal_maps_to_budget_circuit_breaker_tripped() {
+        let mut tripped = signal(1);
+        tripped.spent = 300_400;
+        match session_event_from_spend_signal(&tripped) {
+            Some(SessionEvent::BudgetCircuitBreakerTripped(event)) => {
+                let pause = event.budget_pause();
+                assert_eq!(pause.scope, "role:implementer");
+                assert_eq!(pause.window, "per_branch");
+                assert_eq!(pause.unit, "usd");
+                assert_eq!(pause.limit_value, 300_000);
+                assert_eq!(pause.spent_value, 300_400);
+                assert_eq!(pause.tripped_at_ms, 1_800_000_000_999);
+                // A quarter of the cap above what was spent.
+                assert_eq!(pause.suggested_top_up, 400 + 75_000);
+                assert_eq!(event.hard_limit_percent, 100);
+                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+            }
+            other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_spend_signal_kind_writes_no_session_event() {
+        assert!(session_event_from_spend_signal(&signal(7)).is_none());
     }
 }

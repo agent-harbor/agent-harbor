@@ -1094,12 +1094,50 @@ impl RecordingAggregator {
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         let event = SessionEvent::status(DISCONNECTED_RECORDER_STATUS, ts);
         self.write_event(session_id, &event);
+        self.end_row_of_a_lost_recorder(session_id, ts).await;
         // The marker is terminal: the session has ended, so its writer closes
         // and what its runner said about an upgrade is dropped.
         self.inner.registry.finalize_session(session_id);
         self.inner.upgrade_frames.forget(session_id);
         self.inner.version_transitions.forget(session_id);
         self.sync_recordings_index(session_id).await;
+    }
+
+    /// End the row of `session_id`, whose recorder the disconnect marker just
+    /// marked lost at `at_ms`, when its recorder is gone for good: a handle is
+    /// held while its session's row is not terminal, so a row left `running`
+    /// keeps the session's name from the next launch, which is then refused
+    /// until it passes `--replace` (`specs/Session-Handles.md` SH-AREQ5).
+    ///
+    /// The startup reconciliation's rule decides whether the recorder is gone
+    /// for good: neither its recorded process nor its runner lives. A
+    /// recorder still running can reconnect after the marker's grace (its
+    /// control link backs off for up to seconds), and the session it
+    /// reconnects is not revived from this marker, so ending its row would
+    /// free the name of a session that runs on. Its row stays as it was, as
+    /// before; the recording holds the marker, which the session view does
+    /// not let decide while the recorder lives.
+    ///
+    /// The check and the write are made under the adoption lock, after
+    /// checking again that no recorder connection registered in the
+    /// meantime, as the startup reconciliation does.
+    async fn end_row_of_a_lost_recorder(&self, session_id: &str, at_ms: u64) {
+        let _adoption = self.inner.adoption.lock().await;
+        if self.session_has_active_connection(session_id)
+            || crate::session_adoption::recorded_recorder_alive(
+                &self.inner.recordings_dir,
+                session_id,
+            )
+            || self.runner_lives(session_id)
+        {
+            debug!(
+                session_id = %session_id,
+                "the lost recorder's process or runner still lives, or it reconnected; its row is kept"
+            );
+            return;
+        }
+        self.update_session_row(session_id, SessionRowChange::Interrupted { at_ms })
+            .await;
     }
 
     /// The direct sessions this daemon's database holds (sessions another
@@ -2121,7 +2159,8 @@ fn log_local_session_registered(session_id: &str, kind: &'static str, reconnect:
 /// row.
 #[derive(Debug, Clone, Copy)]
 enum SessionRowChange {
-    /// The startup reconciliation interrupted the session at `at_ms`.
+    /// The startup reconciliation, or the disconnect marker for a recorder
+    /// that is gone for good, interrupted the session at `at_ms`.
     Interrupted { at_ms: u64 },
     /// Its recorder returned: running again, with no end.
     Revived,
@@ -4652,6 +4691,179 @@ mod tests {
             "stopped",
             "the operator's row is kept"
         );
+    }
+
+    /// A session whose recorder is lost (the wrapper was killed: the OOM
+    /// killer, a `kill -9`) ends in the daemon database too, so the name it
+    /// held is free for the next launch (`specs/Session-Handles.md` SH-AREQ5:
+    /// "a session that has ended releases its handle").
+    ///
+    /// The disconnect marker appended `interrupted` to the recording, which
+    /// `ah session list` shows, but left the row `running`. A handle is held
+    /// while its session's row is not terminal, so relaunching under the same
+    /// `--name` was refused ("held by live session ...") until the operator
+    /// passed `--replace`. Real SQLite (in memory) as the daemon database.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Handles.md#sh-areq5-a-name-is-unique-among-the-live-sessions-of-its-scope
+    #[tokio::test]
+    async fn a_session_whose_recorder_is_lost_frees_its_name_for_the_next_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let tenant = ah_local_db::TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        let named = |id: &str| {
+            let mut record = ah_local_db::SessionRecord::new(id, "running", "2026-11-16T00:00:00Z");
+            record.runtime_config = Some(
+                serde_json::json!({ "workspace": { "host": "test-host" }, "session_name": "rp1" })
+                    .to_string(),
+            );
+            record
+        };
+        sessions.insert(&named("sess-killed")).await.unwrap();
+
+        let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+            tmp.path().to_path_buf(),
+            Some(db.pool().clone()),
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = agg.clone();
+        let accept = listener.accept_with_peer();
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        let (stream, peer) = accept.await.unwrap();
+        let server =
+            tokio::spawn(async move { agg_clone.handle_connection_from(stream, peer).await });
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-killed".to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        // The recorder dies: its connection closes with no terminal status.
+        drop(client);
+        server.await.unwrap().unwrap();
+
+        // The marker runs after the 10 ms grace; poll for the row's end.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let row = loop {
+            let row = sessions.get("sess-killed").await.unwrap().unwrap();
+            if row.status != "running" || std::time::Instant::now() > deadline {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            row.status, "interrupted",
+            "the lost recorder's session must end in the daemon database, not only in its recording"
+        );
+        assert!(
+            row.ended_at.is_some(),
+            "the ended row records when it ended"
+        );
+
+        // The next launch under the same name is not refused.
+        sessions
+            .insert(&named("sess-relaunched"))
+            .await
+            .expect("the name of a session whose recorder was lost is free for the next launch");
+    }
+
+    /// A recorder whose connections closed but whose process still runs (its
+    /// control link backs off for seconds before it reconnects, longer than
+    /// the marker's grace) keeps its session's row and name: the marker is
+    /// not revived when that recorder returns, so ending the row would free
+    /// the name of a session that runs on (`specs/Session-Handles.md`
+    /// SH-AREQ5). The recorded recorder process is this test's own, alive.
+    /// Real SQLite (in memory) as the daemon database.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Handles.md#sh-areq5-a-name-is-unique-among-the-live-sessions-of-its-scope
+    #[tokio::test]
+    async fn a_disconnected_recorder_that_still_runs_keeps_its_session_s_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let tenant = ah_local_db::TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        let named = |id: &str| {
+            let mut record = ah_local_db::SessionRecord::new(id, "running", "2026-11-16T00:00:00Z");
+            record.runtime_config = Some(
+                serde_json::json!({ "workspace": { "host": "test-host" }, "session_name": "rp2" })
+                    .to_string(),
+            );
+            record
+        };
+        sessions.insert(&named("sess-reconnecting")).await.unwrap();
+        crate::session_adoption::record_recorder_process(
+            tmp.path(),
+            "sess-reconnecting",
+            std::process::id(),
+        )
+        .unwrap();
+
+        let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+            tmp.path().to_path_buf(),
+            Some(db.pool().clone()),
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = agg.clone();
+        let accept = listener.accept_with_peer();
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        let (stream, peer) = accept.await.unwrap();
+        let server =
+            tokio::spawn(async move { agg_clone.handle_connection_from(stream, peer).await });
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-reconnecting".to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        drop(client);
+        server.await.unwrap().unwrap();
+
+        // Wait until the marker has run: it appends `interrupted` to the
+        // recording, and decides the row in the same pass.
+        let events_path = events_ahr_path(tmp.path(), "sess-reconnecting");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let marked = reconstruct_session_events(&events_path).is_ok_and(|events| {
+                events.iter().any(|event| {
+                    matches!(event, SessionEvent::Status(status)
+                        if status.status == SessionStatus::Interrupted)
+                })
+            });
+            assert!(std::time::Instant::now() < deadline, "the marker never ran");
+            if marked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            sessions.get("sess-reconnecting").await.unwrap().unwrap().status,
+            "running",
+            "a recorder that still runs may reconnect: its session's row is kept"
+        );
+        sessions
+            .insert(&named("sess-second"))
+            .await
+            .expect_err("the name stays held while its session's recorder runs");
     }
 
     /// NI-OD5: a recorder whose connection fails with a read error rather

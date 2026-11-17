@@ -657,7 +657,18 @@ DESCRIPTION
   object of `--output-format json|stream-json`). An interactive TUI's byte
   stream, `codex exec --json` and an ACP launch are not read. The next action
   sends a reader to `--detail` when the final message was recovered, and to
-  the log (`--artifacts`) when it was not. The final message is never carried
+  the log (`--artifacts`) when it was not.
+
+  A run that ended `failed` or `interrupted` with a recorded failure reason
+  states that reason in the next action, ahead of everything above, and
+  names the log beside it: that reason is the answer to the question such a
+  run raises. An `interrupted` run's reason is worded as the end of an
+  execution that can be resumed, not as "it failed": a crash keeps its
+  failure reason (operator decisions of 2026-11-12,
+  [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 2), and is not a failure. A `stopped` or `cancelled` run states no
+  reason, because the error its signalled process tree ended with is the
+  stop's, not the run's. The final message is never carried
   in `session.finished`. Only the last 256 KiB of the log are read, the
   message keeps its last 200 lines and 16 KiB, and every escape sequence and
   control character other than newline and tab is removed from it both when it
@@ -1184,7 +1195,12 @@ DESCRIPTION
     directory under `ah agent record --headless`, recording the
     continuation to --record-to (default
     <AHR stem>.continuation-<id>.ahr beside the AHR).
-  - goose, opencode, gemini, qwen, grok (structured_context): the agent's
+  - grok (native): installed in $GROK_HOME/sessions/<encoded cwd>/<id>/
+    under a fresh UUIDv7 (or --session-id), with its row in Grok's search
+    index when one exists, never replacing a session there; it is not
+    launched (its resume command is printed), so --output, --prompt,
+    --non-interactive, --record-to and agent arguments are refused.
+  - goose, opencode, gemini, qwen (structured_context): the agent's
     session file is written to --output (default: the AHR's directory,
     <session-id>.<ext>); nothing is installed or launched, so --prompt,
     --non-interactive, --record-to and agent arguments are refused.
@@ -1201,7 +1217,8 @@ ARGS
 OPTIONS
   --agent <AGENT>              The agent to resume in
   --session-id <ID>            Native session ID (default: a fresh UUID for
-                               claude-code and codex, else the source's)
+                               claude-code, codex and grok, else the
+                               source's)
   --cwd <DIR>                  Working directory (default: the recording's)
   --allow-missing-cwd          Accept a working directory that does not exist
   --target-version <VERSION>   Agent version to stamp (default: the installed

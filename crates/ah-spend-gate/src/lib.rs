@@ -34,10 +34,12 @@ use std::sync::Arc;
 use ah_domain_types::TokenUsageSource;
 use ah_domain_types::spend::{SpendScopeKind, SpendTurnUsage, SpendUnit};
 use ah_llm_cost::{
-    PriceTable, ScopeSpend, SpendEnforcer, SpendEnforcerPolicy, SpendLimit, SpendRefusal,
-    SpendUtilization, TurnAdmission, TurnRequest, UsageBreakdown, UsageDialect,
+    DispatchAdmission, DispatchScope, PriceTable, RoleReservation, ScopeSpend, SpendEnforcer,
+    SpendEnforcerPolicy, SpendLimit, SpendRefusal, SpendUtilization, TurnAdmission, TurnRequest,
+    UsageBreakdown, UsageDialect,
 };
 use ah_local_db::{AnyPool, SpendLedgerStore, SpendRecordOutcome, SpendTurn, SpendTurnScopes};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Result type of the gate: its failures are the ledger's.
@@ -217,6 +219,175 @@ impl SpendGate {
             breakers,
         })
     }
+}
+
+impl SpendGate {
+    /// The breaker a turn refusal stands for, for the session's recorder
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 1: a refused
+    /// turn signals the recorder so the session parks in `PausedByBudget`).
+    ///
+    /// A refused turn of a session whose own settlement never armed the
+    /// breaker is how a campaign's running sibling learns that a shared cap
+    /// tripped: it finished its turn, and its next one is refused here.
+    /// `Some` for a tripped USD or token cap of this gate, with that limit's
+    /// thresholds; `None` for a subscription-window or unpriced-model
+    /// refusal, which no budget approval clears.
+    pub fn refused_breaker(&self, refusal: &SpendRefusal) -> Option<BudgetEvent> {
+        let SpendRefusal::BudgetExhausted(utilization) = refusal else {
+            return None;
+        };
+        let limit = self.limits.iter().find(|limit| {
+            limit.scope_kind == utilization.scope_kind
+                && limit.scope_id == utilization.scope_id
+                && limit.window == utilization.window
+        })?;
+        Some(BudgetEvent {
+            utilization: utilization.clone(),
+            soft_warn_percent: limit.soft_warn_percent,
+            hard_limit_percent: limit.hard_limit_percent,
+        })
+    }
+
+    /// The committed spend of every limit's scope and window at `now_ms`,
+    /// read per limit from the ledger (`SpendLedgerStore::rollup`). A limit
+    /// with no row has spent nothing and is absent from the result.
+    ///
+    /// Unlike [`SpendGate::admit`]'s reads, this does not walk the turn's own
+    /// rollup keys: a dispatch or a warning concerns limits whose scope is not
+    /// the turn's (a role's cap evaluated for a child that has no turn yet).
+    pub async fn committed_by_limit(&self, now_ms: i64) -> Result<Vec<ScopeSpend>> {
+        let store = SpendLedgerStore::new(&self.pool);
+        let org_id = self.scopes.org_id.as_str();
+        let mut committed = Vec::new();
+        for limit in &self.limits {
+            let Some(key) =
+                self.scopes.rollup_key(limit.scope_kind, &limit.scope_id, limit.window, now_ms)
+            else {
+                continue;
+            };
+            if let Some(row) = store.rollup(org_id, &key).await? {
+                committed.push(ScopeSpend {
+                    scope_kind: row.key.scope_kind,
+                    scope_id: row.key.scope_id,
+                    window: row.key.window_kind,
+                    spent_microdollars: row.spent_microdollars,
+                    spent_tokens: row.spent_tokens,
+                });
+            }
+        }
+        Ok(committed)
+    }
+
+    /// The dispatch decision for work that would run as this gate's scopes
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 1): whether
+    /// `role` may start, given the committed spend of its scopes and the
+    /// `reserved` amounts of sibling sub-sessions already admitted.
+    ///
+    /// `reserved` is built by the caller from its own view of in-flight work,
+    /// because only the caller knows which sessions are still running.
+    pub async fn admit_dispatch(
+        &self,
+        reserved: &[ScopeSpend],
+        role: &RoleReservation,
+        now_ms: i64,
+    ) -> Result<DispatchAdmission> {
+        let committed = self.committed_by_limit(now_ms).await?;
+        Ok(self.enforcer().check_dispatch_admission(
+            &DispatchScope {
+                committed: &committed,
+                reserved,
+            },
+            role,
+        ))
+    }
+
+    /// The soft warning due at `now_ms`: the most used scope-window that is
+    /// at or above its `soft_warn_percent` and below its hard threshold
+    /// ([`active_warning`]). `None` when no scope is in that band.
+    pub async fn warning(&self, now_ms: i64) -> Result<Option<BudgetWarning>> {
+        let committed = self.committed_by_limit(now_ms).await?;
+        Ok(active_warning(&self.limits, &committed))
+    }
+}
+
+/// The soft warning a set of committed spend puts a campaign's scopes in, as
+/// `GET /api/v1/tasks/{taskId}/budget` reports it and the Manager's context
+/// carries it (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetWarning {
+    /// The scope in its wire spelling: `branch`, `campaign`, `role:<id>`,
+    /// `department:<id>` or `org`.
+    pub scope: String,
+    /// The window: `per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`.
+    pub window: String,
+    /// The most used unit of that scope and window, as a percentage of its cap.
+    pub used_percent: f64,
+    /// What is left of the scope's USD cap in this window, in dollars; `None`
+    /// when the window has no USD cap.
+    pub remaining_usd: Option<f64>,
+    /// What is left of the scope's token cap in this window; `None` when it
+    /// has no token cap.
+    pub remaining_tokens: Option<u64>,
+}
+
+/// The most used scope-window whose committed spend is at or above its
+/// `soft_warn_percent` and below its `hard_limit_percent`, or `None`.
+///
+/// Exact integer arithmetic (`spent * 100 >= cap * percent`), as the turn gate
+/// uses. A scope at or past its hard threshold is not a warning: it is
+/// refused, and the refusal reports it.
+pub fn active_warning(limits: &[SpendLimit], committed: &[ScopeSpend]) -> Option<BudgetWarning> {
+    let mut best: Option<(&SpendLimit, f64, u64)> = None;
+    for limit in limits {
+        let row = committed.iter().find(|row| {
+            row.scope_kind == limit.scope_kind
+                && row.scope_id == limit.scope_id
+                && row.window == limit.window
+        });
+        let spent_usd = row.map_or(0, |row| row.spent_microdollars);
+        let spent_tokens = row.map_or(0, |row| row.spent_tokens);
+        for (cap, spent) in [
+            (limit.usd_microdollars, spent_usd),
+            (limit.tokens, spent_tokens),
+        ] {
+            let Some(cap) = cap else { continue };
+            let in_band = u128::from(spent) * 100
+                >= u128::from(cap) * u128::from(limit.soft_warn_percent)
+                && u128::from(spent) * 100 < u128::from(cap) * u128::from(limit.hard_limit_percent);
+            if !in_band {
+                continue;
+            }
+            let used = if cap == 0 {
+                f64::INFINITY
+            } else {
+                spent as f64 * 100.0 / cap as f64
+            };
+            if best.as_ref().is_none_or(|(_, best_used, _)| used > *best_used) {
+                best = Some((limit, used, cap));
+            }
+        }
+    }
+    let (limit, used_percent, _) = best?;
+    let remaining = |cap: Option<u64>, spent: fn(&ScopeSpend) -> u64| {
+        cap.map(|cap| {
+            let row = committed.iter().find(|row| {
+                row.scope_kind == limit.scope_kind
+                    && row.scope_id == limit.scope_id
+                    && row.window == limit.window
+            });
+            cap.saturating_sub(row.map_or(0, spent))
+        })
+    };
+    let remaining_usd = remaining(limit.usd_microdollars, |row| row.spent_microdollars);
+    let remaining_tokens = remaining(limit.tokens, |row| row.spent_tokens);
+    Some(BudgetWarning {
+        scope: scope_name(limit.scope_kind, &limit.scope_id),
+        window: limit.window.as_str().to_string(),
+        used_percent,
+        remaining_usd: remaining_usd.map(|micro| micro as f64 / 1_000_000.0),
+        remaining_tokens,
+    })
 }
 
 /// The token usage of a completed response body, normalized the way every

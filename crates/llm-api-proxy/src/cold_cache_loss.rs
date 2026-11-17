@@ -1,0 +1,848 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cold Cache Loss (CCL): which completed turns paid to write a prompt cache
+//! that a cache read would have served, and what that cost
+//! (`specs/Loss-Metrics.md` § LOSS-AREQ3, milestone LSM4).
+//!
+//! The module is a pure library over the account cache ledger
+//! ([`crate::account_cache`]). Nothing here needs the Prometheus exporter, a
+//! clock or the network:
+//!
+//! - [`classify_turn`] decides one turn from its predecessor in the session.
+//! - [`ColdCacheLossTracker`] folds ledger entries, in completion order, into
+//!   the three counters the exporter publishes.
+//! - [`ColdCacheLossSnapshot`] is the exporter's read-only view of those
+//!   counters (`remote::observability::render_cold_cache_loss`).
+//!
+//! # The rule
+//!
+//! A served turn is **cold** when all of the following hold:
+//!
+//! 1. the session has a previous served turn,
+//! 2. this turn **continues** that turn (see below: the cacheable prefix the
+//!    previous turn left is still the start of this request, so a read was
+//!    possible),
+//! 3. that turn left something in the cache (it read or wrote tokens),
+//! 4. this turn read no cached token, and
+//! 5. this turn wrote the cache again.
+//!
+//! Everything else is not a loss: the first turn of a session, a turn with a
+//! new prefix (one that does not continue its predecessor), a turn that read its cache, a turn that wrote nothing, and a
+//! turn that answered an error (a refused turn reaches no cache). Condition 3
+//! is a narrowing of the spec's text: a prefix that was never cached (below
+//! the provider's minimum, or caching off) is first-time creation, not a
+//! lost cache, and counting it would invent a loss (LOSS-INV1).
+//!
+//! # Continuation
+//!
+//! A conversation's next turn appends the assistant's answer and a new user
+//! message to the previous request, so its own `prefix_fingerprint` (the
+//! chain entry through the second-to-last block) is a different block's and
+//! never equals the previous turn's. Comparing the two would match only a
+//! resend of the same history, which real agent traffic hardly ever is.
+//!
+//! The ledger therefore records the tail of each request's fingerprint chain
+//! (`AccountCacheLedgerEntry::prefix_chain_tail`), whose last entry is the
+//! fingerprint of the request's own full prefix (the "tip"). Entry `i` of a
+//! hash chain depends only on blocks `0..=i`, so a request that extends the
+//! previous one contains the previous turn's tip in its chain, and a request
+//! whose earlier content was edited diverges at the edit and does not. A turn
+//! **continues** its predecessor when either
+//!
+//! - the predecessor's tip is in this turn's chain: the previous request is
+//!   the start of this one, so the cache entry it wrote could be read (a
+//!   follow-up); or
+//! - the two share `prefix_fingerprint`: the same cacheable prefix with the
+//!   last block replaced (a resend).
+//!
+//! (LOSS-AREQ3, LOSS-T-15.) A request that appends a block where the
+//! predecessor's last block was, such as a new file before the question,
+//! satisfies neither: the entry the predecessor wrote ends at a block this
+//! request does not have. A ledger that predates the tail has no tip, so it
+//! classifies by the second form only and never invents a continuation.
+//!
+//! # The cause
+//!
+//! - `account_switch`: the ledger says the turn moved to another account
+//!   (`account_switched` or `cross_account_cache_cold_reset`). Providers
+//!   partition caches by account, so the switch explains the miss whatever
+//!   the gap was.
+//! - `gap`: the time since the previous turn exceeded the cache lifetime of
+//!   the provider and tier ([`CacheLifetimeTable`]). Only a configured
+//!   lifetime can give this cause.
+//! - `unknown`: anything else, including a lifetime that is not configured,
+//!   a gap that does not exceed it (the cache should have been warm, and the
+//!   ledger cannot say why it was not), and timestamps that do not parse. The
+//!   classifier never guesses (LOSS-INV1).
+//!
+//! # The loss
+//!
+//! Counted in **input-token equivalents** (the price of one uncached input
+//! token), never in money (LOSS-INV4; money is applied in the dashboard). For
+//! a cold turn that wrote `w_t` tokens in tier `t`:
+//!
+//! ```text
+//! loss = sum_t  w_t * (write_ratio_t - read_ratio)
+//! ```
+//!
+//! that is, the prefix cost paid (`w_t * write_ratio_t`) minus the cost a
+//! cache read of the same tokens would have been (`w_t * read_ratio`). With
+//! the ratios of [`PriceRatios`] (read 0.1, 5-minute write 1.25, 1-hour write
+//! 2.0), hand-checked:
+//!
+//! - 10,000 tokens written to a 5-minute entry: `10000 * 1.25 - 10000 * 0.1`
+//!   = 12,500 - 1,000 = 11,500.
+//! - 20,000 tokens written to a 1-hour entry: `20000 * 2.0 - 20000 * 0.1`
+//!   = 40,000 - 2,000 = 38,000.
+//!
+//! The ratios are held in thousandths and the counters in thousandths of an
+//! input-token equivalent, so the arithmetic is exact integer arithmetic and
+//! a counter can never drift down through float rounding.
+//!
+//! # Series bound
+//!
+//! LOSS-INV3 allows at most [`MAX_SERIES`] (300) series for cold-cache loss
+//! **as a whole**: the three families together, one series per label set in
+//! each. A label set is `(agent, account, cause)`, so that is 100 label sets.
+//! The tracker names at most [`MAX_NAMED_ACCOUNTS`] (32) `(agent, account)`
+//! pairs, in the order each first paid a cold-turn loss, which is
+//! 32 x 3 causes = 96 label sets; every later pair is folded into the one
+//! pair `agent="other", account="other"` (3 label sets more, 99 in all, 297
+//! series). The fold adds to the same counters, so the totals across series
+//! are exactly what they would be unbounded (nothing is dropped), and a
+//! named pair keeps its series for the life of the process, so no counter
+//! ever disappears or decreases. Admission follows ledger order, so a rebuild
+//! from the ledger reproduces the same names. A fleet of 35 accounts therefore
+//! shows 32 by name and 3 as `other`.
+//!
+//! # Rebuild
+//!
+//! Counters must never decrease, and must survive the ledger being rebuilt
+//! (LOSS-T-12). The design is that the **ledger file is the persistent
+//! state** and the counters are a deterministic fold of it: the classifier
+//! needs only the previous served turn of each session, which a fold carries
+//! as it goes, so [`ColdCacheLossTracker::from_entries`] over the persisted
+//! JSONL ([`read_ledger_file`]) reproduces every counter exactly. A rebuilt
+//! tracker therefore reports at least what the earlier one did (equal when
+//! no entry was lost), instead of a second piece of state to keep in step
+//! with the ledger. [`ColdCacheLossTracker::observe`] insists on strictly
+//! increasing `seq`, so feeding one entry twice cannot double count.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+    sync::Mutex,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use crate::account_cache::{
+    AccountCacheLedger, AccountCacheLedgerEntry, ObservedExchange, parse_ledger_text,
+};
+use ah_llm_cost::UsageDialect;
+
+// ---------------------------------------------------------------------------
+// Price ratios
+// ---------------------------------------------------------------------------
+
+/// The price of a cache token relative to an uncached input token, in
+/// thousandths (so `1250` is 1.25).
+///
+/// Source: Anthropic prompt-caching pricing, as recorded in
+/// `docs/research/Prompt-Cache-Lifetimes/Anthropic.md` ("Warm vs cold resume
+/// cost"): read 0.1x, 5-minute write 1.25x, 1-hour write 2x of the base input
+/// price. The spec fixes these three numbers (LOSS-AREQ3); the research notes
+/// that newer models read at 0.05x or less, which this table does not model:
+/// the model enters only through this table and the spec chose one row for all
+/// of them. The default (single-lifetime) write is OpenAI's: 1.0x, "no write
+/// charge" (`OpenAI-Azure-xAI-Groq.md`, pricing table). The table lives in the
+/// library, never in a label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriceRatios {
+    /// A cache read.
+    pub read_per_mille: u64,
+    /// A write to a 5-minute entry.
+    pub write_5m_per_mille: u64,
+    /// A write to a 1-hour entry.
+    pub write_1h_per_mille: u64,
+    /// A write at the provider's single default lifetime.
+    pub write_default_per_mille: u64,
+}
+
+impl PriceRatios {
+    /// The ratios of `specs/Loss-Metrics.md` (LOSS-AREQ3).
+    pub const SPEC: Self = Self {
+        read_per_mille: 100,
+        write_5m_per_mille: 1250,
+        write_1h_per_mille: 2000,
+        write_default_per_mille: 1000,
+    };
+
+    fn write_per_mille(&self, tier: CacheTier) -> u64 {
+        match tier {
+            CacheTier::Write5m => self.write_5m_per_mille,
+            CacheTier::Write1h => self.write_1h_per_mille,
+            CacheTier::WriteDefault => self.write_default_per_mille,
+        }
+    }
+}
+
+impl Default for PriceRatios {
+    fn default() -> Self {
+        Self::SPEC
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache lifetimes
+// ---------------------------------------------------------------------------
+
+/// The lifetime tier a cache write was made at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CacheTier {
+    /// Anthropic's default 5-minute entry.
+    Write5m,
+    /// Anthropic's `"ttl": "1h"` entry.
+    Write1h,
+    /// A provider's single lifetime, or a write the ledger cannot tier.
+    WriteDefault,
+}
+
+/// How long a prompt-cache entry stays usable after the last request, per
+/// provider and tier. A pair that is not configured has **no** lifetime, and a
+/// loss that depends on it gets `cause="unknown"` (LOSS-INV1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheLifetimeTable {
+    entries: BTreeMap<(String, CacheTier), Duration>,
+}
+
+impl CacheLifetimeTable {
+    /// A table with nothing configured: every cold turn is `unknown`.
+    pub fn empty() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// This table plus one configured lifetime. `provider` is the name the
+    /// price table uses (`UsageDialect::provider`).
+    pub fn with(mut self, provider: &str, tier: CacheTier, lifetime: Duration) -> Self {
+        self.entries.insert((provider.to_string(), tier), lifetime);
+        self
+    }
+
+    /// The configured lifetime, or `None`.
+    pub fn lifetime(&self, provider: &str, tier: CacheTier) -> Option<Duration> {
+        self.entries.get(&(provider.to_string(), tier)).copied()
+    }
+}
+
+impl Default for CacheLifetimeTable {
+    /// The lifetimes the research documents, and nothing else.
+    ///
+    /// Source: `docs/research/Prompt-Cache-Lifetimes/Anthropic.md` (§1 and
+    /// "Implications for a cache-warmth timer"): the 5-minute tier lives 5
+    /// minutes and the 1-hour tier 60 minutes, measured from the start of the
+    /// request that last wrote or read the entry; the expiry is sliding.
+    ///
+    /// Deliberately absent, so they resolve to `unknown`:
+    ///
+    /// - OpenAI and Codex: the dossier gives no per-surface lifetime that a
+    ///   (provider, tier) key can hold. It depends on the model generation
+    ///   (30 minutes on GPT-5.6 and later; "5 to 10 minutes, up to one hour"
+    ///   in memory on older models), which the ledger does not key by, and
+    ///   `docs/research/Prompt-Cache-Lifetimes/README.md` lists Codex on a
+    ///   ChatGPT plan as measured only to "between 3 and 6 minutes". OpenAI
+    ///   also makes no write charge, so a cold OpenAI turn is rare.
+    /// - Google and every other provider: implicit-caching surfaces publish no
+    ///   lifetime (README, "What has not been measured").
+    fn default() -> Self {
+        Self::empty()
+            .with("anthropic", CacheTier::Write5m, Duration::from_secs(5 * 60))
+            .with(
+                "anthropic",
+                CacheTier::Write1h,
+                Duration::from_secs(60 * 60),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+/// Why a cold turn was cold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColdCause {
+    /// The gap since the previous turn exceeded the configured lifetime.
+    Gap,
+    /// The session moved to another account.
+    AccountSwitch,
+    /// Neither is established; never a guess.
+    Unknown,
+}
+
+impl ColdCause {
+    /// The `cause` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gap => "gap",
+            Self::AccountSwitch => "account_switch",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why a turn is not a loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotLossReason {
+    /// The provider answered an error: nothing was written or read.
+    NotServed,
+    /// The first served turn of the session.
+    FirstTurn,
+    /// The request does not continue the previous turn's prefix: earlier
+    /// content differs, or the previous turn has no fingerprint, so a
+    /// continuation is not shown.
+    NewPrefix,
+    /// The previous turn left nothing in the cache, so nothing was lost.
+    NothingWasWarm,
+    /// The turn read its cache.
+    CacheRead,
+    /// The turn wrote nothing, so it paid no prefix.
+    NoCacheWrite,
+}
+
+/// A cold turn and what it cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColdTurn {
+    pub cause: ColdCause,
+    /// Tokens the turn wrote to the cache.
+    pub write_tokens: u64,
+    /// The loss in thousandths of an input-token equivalent.
+    pub loss_milli_equivalents: u64,
+}
+
+/// The verdict on one turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnClass {
+    NotLoss(NotLossReason),
+    Cold(ColdTurn),
+}
+
+/// Cache writes of one turn, by tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TierTokens {
+    write_5m: u64,
+    write_1h: u64,
+    write_default: u64,
+}
+
+impl TierTokens {
+    /// The tier split of an entry. A ledger that predates the split has only
+    /// the total; it is taken as an untiered write, never as a guessed tier.
+    fn of(entry: &AccountCacheLedgerEntry) -> Self {
+        let tiered = entry
+            .cache_creation_5m_tokens
+            .saturating_add(entry.cache_creation_1h_tokens)
+            .saturating_add(entry.cache_creation_default_tokens);
+        Self {
+            write_5m: entry.cache_creation_5m_tokens,
+            write_1h: entry.cache_creation_1h_tokens,
+            write_default: entry
+                .cache_creation_default_tokens
+                .saturating_add(entry.cache_creation_tokens.saturating_sub(tiered)),
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.write_5m.saturating_add(self.write_1h).saturating_add(self.write_default)
+    }
+
+    /// The tiers with a nonzero write.
+    fn tiers(&self) -> impl Iterator<Item = CacheTier> + '_ {
+        [
+            (CacheTier::Write5m, self.write_5m),
+            (CacheTier::Write1h, self.write_1h),
+            (CacheTier::WriteDefault, self.write_default),
+        ]
+        .into_iter()
+        .filter(|(_, tokens)| *tokens > 0)
+        .map(|(tier, _)| tier)
+    }
+
+    /// `sum_t tokens_t * (write_ratio_t - read_ratio)`, in thousandths of an
+    /// input-token equivalent. A write cheaper than a read cannot make a
+    /// negative loss: the term floors at zero.
+    fn loss_milli_equivalents(&self, ratios: &PriceRatios) -> u64 {
+        [
+            (CacheTier::Write5m, self.write_5m),
+            (CacheTier::Write1h, self.write_1h),
+            (CacheTier::WriteDefault, self.write_default),
+        ]
+        .into_iter()
+        .fold(0u64, |total, (tier, tokens)| {
+            let excess = ratios.write_per_mille(tier).saturating_sub(ratios.read_per_mille);
+            total.saturating_add(tokens.saturating_mul(excess))
+        })
+    }
+}
+
+/// What the classifier remembers of a session's previous served turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorTurn {
+    /// When the turn's request started (completion minus latency): the cache
+    /// lifetime runs from the start of the request that wrote or read the
+    /// entry (`Anthropic.md` §1, "Expiry semantics"). `None` if the ledger's
+    /// timestamp does not parse.
+    started_at: Option<DateTime<Utc>>,
+    prefix_fingerprint: Option<String>,
+    /// The fingerprint of the turn's own full prefix: the last entry of its
+    /// recorded chain tail (`None` for a ledger written without one).
+    tip: Option<String>,
+    left_warm: bool,
+    writes: TierTokens,
+}
+
+impl PriorTurn {
+    /// Remember `entry` as a session's previous turn.
+    pub fn of(entry: &AccountCacheLedgerEntry) -> Self {
+        Self {
+            started_at: request_start(entry),
+            prefix_fingerprint: entry.prefix_fingerprint.clone(),
+            tip: entry.prefix_chain_tail.last().cloned(),
+            left_warm: entry.cache_read_tokens > 0 || entry.cache_creation_tokens > 0,
+            writes: TierTokens::of(entry),
+        }
+    }
+}
+
+/// Whether `entry` continues the conversation `prior` is the previous turn
+/// of. Two forms, see the module documentation, "Continuation": the same
+/// cacheable prefix (equal `prefix_fingerprint`, a resend), or the previous
+/// request is the start of this one (its tip is in this turn's chain tail, a
+/// follow-up). Without a fingerprint on either side nothing shows a shared
+/// prefix.
+fn continues(prior: &PriorTurn, entry: &AccountCacheLedgerEntry) -> bool {
+    let same_prefix = matches!(
+        (&prior.prefix_fingerprint, &entry.prefix_fingerprint),
+        (Some(before), Some(now)) if before == now
+    );
+    let extends = prior
+        .tip
+        .as_deref()
+        .is_some_and(|tip| entry.prefix_chain_tail.iter().any(|fingerprint| fingerprint == tip));
+    same_prefix || extends
+}
+
+fn request_start(entry: &AccountCacheLedgerEntry) -> Option<DateTime<Utc>> {
+    let completed = DateTime::parse_from_rfc3339(&entry.recorded_at).ok()?.with_timezone(&Utc);
+    let latency = chrono::Duration::milliseconds(i64::try_from(entry.latency_ms).ok()?);
+    completed.checked_sub_signed(latency)
+}
+
+fn is_served(entry: &AccountCacheLedgerEntry) -> bool {
+    (200..300).contains(&entry.status)
+}
+
+/// Classify `entry` against the previous served turn of its session.
+///
+/// Pure: no clock, no I/O, no state. `prior` is `None` for the first served
+/// turn of a session. See the module documentation for the rule, the cause and
+/// the loss formula.
+pub fn classify_turn(
+    prior: Option<&PriorTurn>,
+    entry: &AccountCacheLedgerEntry,
+    lifetimes: &CacheLifetimeTable,
+    ratios: &PriceRatios,
+) -> TurnClass {
+    if !is_served(entry) {
+        return TurnClass::NotLoss(NotLossReason::NotServed);
+    }
+    let Some(prior) = prior else {
+        return TurnClass::NotLoss(NotLossReason::FirstTurn);
+    };
+    if !continues(prior, entry) {
+        return TurnClass::NotLoss(NotLossReason::NewPrefix);
+    }
+    if !prior.left_warm {
+        return TurnClass::NotLoss(NotLossReason::NothingWasWarm);
+    }
+    if entry.cache_read_tokens > 0 {
+        return TurnClass::NotLoss(NotLossReason::CacheRead);
+    }
+    let writes = TierTokens::of(entry);
+    if writes.total() == 0 {
+        return TurnClass::NotLoss(NotLossReason::NoCacheWrite);
+    }
+    TurnClass::Cold(ColdTurn {
+        cause: cold_cause(prior, entry, &writes, lifetimes),
+        write_tokens: writes.total(),
+        loss_milli_equivalents: writes.loss_milli_equivalents(ratios),
+    })
+}
+
+fn cold_cause(
+    prior: &PriorTurn,
+    entry: &AccountCacheLedgerEntry,
+    writes: &TierTokens,
+    lifetimes: &CacheLifetimeTable,
+) -> ColdCause {
+    // The account moved: the provider partitions caches by account, so the
+    // switch is the cause however long the gap was.
+    if entry.account.account_switched || entry.account.cross_account_cache_cold_reset {
+        return ColdCause::AccountSwitch;
+    }
+    let Some(provider) = UsageDialect::from_path(&entry.path).provider() else {
+        return ColdCause::Unknown;
+    };
+    let (Some(before), Some(now)) = (prior.started_at, request_start(entry)) else {
+        return ColdCause::Unknown;
+    };
+    // A negative gap is a clock fault, not a long wait.
+    let Ok(gap) = (now - before).to_std() else {
+        return ColdCause::Unknown;
+    };
+    // Which entry went cold is the one the previous turn left; if it left
+    // none of its own (it only read), the tier this turn rewrote at stands in.
+    let tiers: Vec<CacheTier> = if prior.writes.total() > 0 {
+        prior.writes.tiers().collect()
+    } else {
+        writes.tiers().collect()
+    };
+    // This turn read nothing, so every entry the session held was gone: the
+    // gap must exceed the LONGEST lifetime among them. If any tier has no
+    // configured lifetime we cannot tell, and say so.
+    let mut longest = Duration::ZERO;
+    for tier in tiers {
+        match lifetimes.lifetime(provider, tier) {
+            Some(lifetime) => longest = longest.max(lifetime),
+            None => return ColdCause::Unknown,
+        }
+    }
+    if gap > longest {
+        ColdCause::Gap
+    } else {
+        // Inside the lifetime and still cold: the ledger cannot explain it.
+        ColdCause::Unknown
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counters
+// ---------------------------------------------------------------------------
+
+/// The labels of a series. Only `agent`, `account` and (added by the key)
+/// `cause`: never a model, session, prompt or path (LOSS-INV3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ColdCacheLabels {
+    pub agent: String,
+    pub account: String,
+}
+
+/// Maps a ledger entry to its series labels.
+pub type LabelResolver = fn(&AccountCacheLedgerEntry) -> ColdCacheLabels;
+
+/// The default labels: the credential id is the account, and the agent is the
+/// session agent the wire dialect implies (`claude`, `codex`, `gemini`; an
+/// unrecognised path is `unknown`). The ledger does not record the session
+/// agent itself; a deployment that knows it passes its own resolver.
+pub fn default_labels(entry: &AccountCacheLedgerEntry) -> ColdCacheLabels {
+    let agent = match UsageDialect::from_path(&entry.path) {
+        UsageDialect::AnthropicMessages => "claude",
+        UsageDialect::OpenAiChatCompletions | UsageDialect::OpenAiResponses => "codex",
+        UsageDialect::GeminiGenerateContent => "gemini",
+        UsageDialect::Unknown => "unknown",
+    };
+    ColdCacheLabels {
+        agent: agent.to_string(),
+        account: entry.credential_id.clone(),
+    }
+}
+
+/// LOSS-INV3: the most series cold-cache loss may export, all three families
+/// together.
+pub const MAX_SERIES: usize = 300;
+
+/// The metric families cold-cache loss exports.
+const FAMILIES: usize = 3;
+
+/// The values of the `cause` label.
+const CAUSES: usize = 3;
+
+/// How many `(agent, account)` pairs are named in the series; later ones are
+/// folded into [`OTHER`]. See the module documentation, "Series bound".
+pub const MAX_NAMED_ACCOUNTS: usize = 32;
+
+/// The `agent` and `account` label value of the folded pairs.
+pub const OTHER: &str = "other";
+
+// The bound is a property of these constants, so the compiler checks it: the
+// named pairs plus the one folded pair, each with every cause, in every
+// family.
+const _: () = assert!((MAX_NAMED_ACCOUNTS + 1) * CAUSES * FAMILIES <= MAX_SERIES);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SeriesTotals {
+    turns: u64,
+    write_tokens: u64,
+    loss_milli_equivalents: u64,
+}
+
+/// One exported series (a label set with its three counters).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ColdCacheSeries {
+    pub agent: String,
+    pub account: String,
+    pub cause: ColdCause,
+    pub turns: u64,
+    pub write_tokens: u64,
+    /// Input-token equivalents (thousandths converted to a fraction).
+    pub loss_input_token_equivalents: f64,
+}
+
+/// A point-in-time copy of the counters, sorted by label set.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ColdCacheLossSnapshot {
+    pub series: Vec<ColdCacheSeries>,
+}
+
+impl ColdCacheLossSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.series.is_empty()
+    }
+}
+
+/// Folds ledger entries into the cold-cache counters.
+///
+/// Counters only ever add (saturating), so none decreases. Entries must be
+/// observed in ledger order; see the module documentation for why that, and
+/// the persisted ledger, are what make the counters survive a rebuild.
+#[derive(Debug, Clone)]
+pub struct ColdCacheLossTracker {
+    lifetimes: CacheLifetimeTable,
+    ratios: PriceRatios,
+    labels: LabelResolver,
+    last_seq: Option<u64>,
+    prior_by_session: HashMap<String, PriorTurn>,
+    /// The pairs named in the series so far (at most [`MAX_NAMED_ACCOUNTS`]).
+    named: BTreeSet<ColdCacheLabels>,
+    totals: BTreeMap<(ColdCacheLabels, ColdCause), SeriesTotals>,
+}
+
+impl ColdCacheLossTracker {
+    /// A tracker with the research lifetimes, the spec ratios and the default
+    /// labels.
+    pub fn new() -> Self {
+        Self::with_config(
+            CacheLifetimeTable::default(),
+            PriceRatios::SPEC,
+            default_labels,
+        )
+    }
+
+    /// A tracker with its own lifetime table, ratios and labelling.
+    pub fn with_config(
+        lifetimes: CacheLifetimeTable,
+        ratios: PriceRatios,
+        labels: LabelResolver,
+    ) -> Self {
+        Self {
+            lifetimes,
+            ratios,
+            labels,
+            last_seq: None,
+            prior_by_session: HashMap::new(),
+            named: BTreeSet::new(),
+            totals: BTreeMap::new(),
+        }
+    }
+
+    /// The labels a loss of `entry` is counted under: its own while the pair is
+    /// named or there is room to name it, else the folded pair.
+    fn series_labels(&mut self, entry: &AccountCacheLedgerEntry) -> ColdCacheLabels {
+        let labels = (self.labels)(entry);
+        if self.named.contains(&labels) {
+            return labels;
+        }
+        if self.named.len() < MAX_NAMED_ACCOUNTS {
+            self.named.insert(labels.clone());
+            return labels;
+        }
+        ColdCacheLabels {
+            agent: OTHER.to_string(),
+            account: OTHER.to_string(),
+        }
+    }
+
+    /// Fold `entries` (in ledger order) into a fresh tracker.
+    pub fn from_entries(
+        entries: &[AccountCacheLedgerEntry],
+        lifetimes: CacheLifetimeTable,
+    ) -> Result<Self> {
+        let mut tracker = Self::with_config(lifetimes, PriceRatios::SPEC, default_labels);
+        for entry in entries {
+            tracker.observe(entry)?;
+        }
+        Ok(tracker)
+    }
+
+    /// Classify one completed turn and add it to the counters if it is cold.
+    ///
+    /// Errors, and changes nothing, when `entry.seq` does not exceed the last
+    /// observed one: an entry fed twice or out of order would double count or
+    /// pair a turn with the wrong predecessor.
+    pub fn observe(&mut self, entry: &AccountCacheLedgerEntry) -> Result<TurnClass> {
+        if self.last_seq.is_some_and(|last| entry.seq <= last) {
+            bail!(
+                "ledger entry seq {} is not after the last observed seq {:?}",
+                entry.seq,
+                self.last_seq
+            );
+        }
+        self.last_seq = Some(entry.seq);
+        let prior = self.prior_by_session.get(&entry.session_id);
+        let class = classify_turn(prior, entry, &self.lifetimes, &self.ratios);
+        if let TurnClass::Cold(cold) = class {
+            let key = (self.series_labels(entry), cold.cause);
+            let totals = self.totals.entry(key).or_default();
+            totals.turns = totals.turns.saturating_add(1);
+            totals.write_tokens = totals.write_tokens.saturating_add(cold.write_tokens);
+            totals.loss_milli_equivalents =
+                totals.loss_milli_equivalents.saturating_add(cold.loss_milli_equivalents);
+        }
+        // Only a served turn moves the session's reference point; a refused
+        // turn left the cache as it was.
+        if is_served(entry) {
+            self.prior_by_session.insert(entry.session_id.clone(), PriorTurn::of(entry));
+        }
+        Ok(class)
+    }
+
+    /// The counters now, sorted by (agent, account, cause).
+    pub fn snapshot(&self) -> ColdCacheLossSnapshot {
+        ColdCacheLossSnapshot {
+            series: self
+                .totals
+                .iter()
+                .map(|((labels, cause), totals)| ColdCacheSeries {
+                    agent: labels.agent.clone(),
+                    account: labels.account.clone(),
+                    cause: *cause,
+                    turns: totals.turns,
+                    write_tokens: totals.write_tokens,
+                    loss_input_token_equivalents: totals.loss_milli_equivalents as f64 / 1000.0,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Default for ColdCacheLossTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Read a persisted ledger (`AccountCacheLedger::create`'s JSONL) back.
+///
+/// Fails, naming the line, on a line that is not an entry: a counter derived
+/// from a silently shortened ledger would be wrong in the quiet direction.
+/// The one exception is an unterminated last line, a write that never
+/// finished ([`crate::account_cache::parse_ledger_text`]).
+pub fn read_ledger_file(path: &Path) -> Result<Vec<AccountCacheLedgerEntry>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read account cache ledger {}", path.display()))?;
+    parse_ledger_text(&text)
+}
+
+// ---------------------------------------------------------------------------
+// The live feed
+// ---------------------------------------------------------------------------
+
+/// The cold-cache loss of a long-lived process: a persisted account cache
+/// ledger and the counters folded from it (milestone LSM4, production wiring).
+///
+/// Every completed inference exchange is recorded in the ledger
+/// ([`AccountCacheLedger::record`]) and the resulting entry is classified at
+/// once, under one lock so the entries reach the tracker in `seq` order. The
+/// ledger file is the persistent state: [`Self::open`] replays it into a new
+/// tracker, so a restart reports at least what the process reported before
+/// (LOSS-INV2) and never starts the counters from zero.
+pub struct ColdCacheFeed {
+    state: Mutex<FeedState>,
+}
+
+struct FeedState {
+    ledger: AccountCacheLedger,
+    tracker: ColdCacheLossTracker,
+}
+
+impl std::fmt::Debug for ColdCacheFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColdCacheFeed").finish_non_exhaustive()
+    }
+}
+
+impl Default for ColdCacheFeed {
+    /// A feed that keeps nothing across a restart ([`Self::in_memory`]).
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+impl ColdCacheFeed {
+    /// A feed with no file: the counters live as long as the process.
+    pub fn in_memory() -> Self {
+        Self {
+            state: Mutex::new(FeedState {
+                ledger: AccountCacheLedger::in_memory(),
+                tracker: ColdCacheLossTracker::new(),
+            }),
+        }
+    }
+
+    /// A feed over the ledger at `path`, created if absent. Entries already
+    /// in it are folded into the counters, so they are what a restarted
+    /// process reports. Fails, and changes nothing, if the file cannot be
+    /// read as a ledger.
+    pub fn open(path: &Path, lifetimes: CacheLifetimeTable) -> Result<Self> {
+        let (ledger, entries) = AccountCacheLedger::resume(path)?;
+        let tracker = ColdCacheLossTracker::from_entries(&entries, lifetimes)?;
+        Ok(Self {
+            state: Mutex::new(FeedState { ledger, tracker }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FeedState> {
+        // The state is only ever appended to: a panic elsewhere while the
+        // lock was held leaves it usable.
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record one completed exchange and classify it.
+    pub fn record(&self, exchange: ObservedExchange<'_>) -> Result<TurnClass> {
+        self.record_at(exchange, chrono::Utc::now())
+    }
+
+    /// [`Self::record`] with the completion time given (see
+    /// [`AccountCacheLedger::record_at`]).
+    pub fn record_at(
+        &self,
+        exchange: ObservedExchange<'_>,
+        completed_at: DateTime<Utc>,
+    ) -> Result<TurnClass> {
+        let mut state = self.lock();
+        let entry = state.ledger.record_at(exchange, completed_at)?;
+        state.tracker.observe(&entry)
+    }
+
+    /// The counters now.
+    pub fn snapshot(&self) -> ColdCacheLossSnapshot {
+        self.lock().tracker.snapshot()
+    }
+}

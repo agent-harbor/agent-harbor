@@ -1,0 +1,450 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The inputs and the answer of stage 2 of `MAS-INV1` inside the selection
+//! library: the five-hour (binding-window) admission gate of
+//! [`crate::admission`] applied to the candidates of
+//! [`crate::selection::select_assignments_admitted`].
+//!
+//! `specs/Credentials-Management.md` § Integration into selection, "Inputs
+//! added to `select_assignments`": per account the window reading and its
+//! age, `C-hat`, the live sessions with their burn and the gate state; per
+//! slot the session forecast and the launch class. This module turns what the
+//! two selection sites know today into those inputs:
+//!
+//! - the window reading is the account-wide `rolling_5h` row of the account
+//!   limits telemetry ([`crate::account_limits::AccountLimits`]), the latest
+//!   reading either site holds; an account whose 5-hour limit is `absent`
+//!   has no such row to test and gets none invented (`AL48-SEL`, `OD-5`);
+//! - `C-hat` is the window's `requests_limit` when the provider reports
+//!   counts; a percent-only window (a subscription window that reports only
+//!   a used percentage) has `C-hat` = [`PERCENT_WINDOW_CAPACITY`] = 100, one
+//!   percentage point being one unit, so every burn and spend on it is in
+//!   points (operator ruling 2026-11-15, via the campaign manager; MAS-AREQ2
+//!   and `#mas-admission` § Inputs). A caller-supplied calibrated capacity
+//!   ([`AdmissionInputs::calibrated_capacity`]) replaces the 100 when given;
+//! - the live sessions are the account's live count, each at the rung-4
+//!   default burn of `#mas-burn` (no per-session burn series exists yet), and
+//!   the candidate is the caller's forecast or the same rung-4 default;
+//! - the gate state is the caller's closed-state rows (in memory at the proxy
+//!   host; none locally, where an absent row means open).
+//!
+//! Everything here is a pure function of its inputs and of the selection's
+//! own `now` (`MAS-INV7`): no wall clock, no I/O.
+
+use std::collections::HashMap;
+
+use crate::account_limits::AccountLimits;
+use crate::admission::{
+    AccountGateInput, AdmissionConfig, FIVE_HOUR_WINDOW_MS, GateStateRow, GateWindow, LiveSession,
+    ResetRule, SessionForecast, UnavailableReason, WindowReading, admission_windows,
+    default_forecast,
+};
+use crate::types::RateLimitInfo;
+use ah_account_limits::WindowKind;
+
+/// The shipped per-account concurrency cap (`max-concurrent-per-account`'s
+/// default): while an account's gate is unavailable it bounds a larger
+/// configured cap (`OD-10`: "the shipped cap of 2 stays as the no-telemetry
+/// fallback"; [`AdmissionInputs::no_telemetry_cap`]).
+pub const SHIPPED_MAX_CONCURRENT_PER_ACCOUNT: u32 = 2;
+
+/// `C-hat` of a percent-only window: 100, so one percentage point is one unit
+/// and the gate's burns, spends and drain on such a window are in points
+/// (operator ruling 2026-11-15, via the campaign manager; MAS-AREQ2 and
+/// `#mas-admission` § Inputs of `specs/Credentials-Management.md`).
+pub const PERCENT_WINDOW_CAPACITY: f64 = 100.0;
+
+/// The class of a launch (`MAS-AREQ4`, `#mas-admission` § When no account
+/// passes): what happens when the gate admits no account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchClass {
+    /// An `ah` launch in a terminal or the TUI, or any opening that does not
+    /// say otherwise: never refused. With no admitted account it is placed on
+    /// the lowest-load account with `five_hour_override` and a warning.
+    Interactive,
+    /// Scheduled work: with no admitted account it waits (`Wait { eta }`
+    /// locally, `409 remote_proxy_admission_deferred` at the proxy host).
+    Scheduled,
+    /// Automated work: as [`LaunchClass::Scheduled`].
+    Automated,
+}
+
+impl LaunchClass {
+    /// The wire spelling (`launch_class` of the capture-session request).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Scheduled => "scheduled",
+            Self::Automated => "automated",
+        }
+    }
+
+    /// Whether a launch of this class is never refused (it is overridden
+    /// onto the lowest-load account instead of waiting).
+    pub fn is_interactive(self) -> bool {
+        self == Self::Interactive
+    }
+}
+
+/// What stage 2 reads besides the candidates (`#mas-integration`, "Inputs
+/// added to `select_assignments`").
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmissionInputs {
+    /// The launch class of the slots.
+    pub launch_class: LaunchClass,
+    /// `C-hat` of each account's 5-hour window by account name, in the
+    /// account's units, for a window that reports only a used percentage,
+    /// replacing the [`PERCENT_WINDOW_CAPACITY`] such a window otherwise has.
+    /// Empty at both sites: no calibration of `#mas-forecast` exists, so a
+    /// percent-only window is gated in percentage points.
+    pub calibrated_capacity: HashMap<String, f64>,
+    /// The closed-state rows (`account_gate_state`) by account name; an
+    /// absent row is open.
+    pub gate_states: HashMap<String, GateStateRow>,
+    /// The candidate session's forecast, when the caller has one (a device's
+    /// `burn_hint`); `None` uses the rung-4 default of each account.
+    pub candidate: Option<SessionForecast>,
+    /// The gate's tunables.
+    pub config: AdmissionConfig,
+    /// The cap that applies while an account's gate is unavailable
+    /// (`MAS-INV4`): `Some(n)` is `min(configured, n)`; `None` is the
+    /// configured cap (`max-concurrent-per-account`). [`AdmissionInputs::new`]
+    /// and both selection sites use `Some(`
+    /// [`SHIPPED_MAX_CONCURRENT_PER_ACCOUNT`]`)`: an account without admission
+    /// is never above the shipped cap of 2 (`OD-10`, "the shipped cap of 2
+    /// stays as the no-telemetry fallback"; the manager's decision of
+    /// 2026-11-15).
+    pub no_telemetry_cap: Option<u32>,
+}
+
+impl AdmissionInputs {
+    /// The inputs for a launch of `launch_class` with nothing calibrated, no
+    /// closed-state row, no forecast and the spec's defaults.
+    pub fn new(launch_class: LaunchClass) -> Self {
+        Self {
+            launch_class,
+            calibrated_capacity: HashMap::new(),
+            gate_states: HashMap::new(),
+            candidate: None,
+            config: AdmissionConfig::default(),
+            no_telemetry_cap: Some(SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
+        }
+    }
+}
+
+/// How one placed slot passed stage 2 (`#mas-admission` § Observability:
+/// `Admitted`, `Unavailable { why }`, `Overridden { overshoot }`). A denial
+/// never places a slot, so it is not a slot outcome; the denied accounts are
+/// in [`AdmittedSelection::denied`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SlotAdmission {
+    /// The gate admitted the slot; `load` is the binding gate load.
+    Admitted {
+        /// `L_a` with the slot included.
+        load: f64,
+    },
+    /// The gate could not decide; the slot was placed under the shipped cap.
+    Unavailable {
+        /// Why the gate could not decide.
+        why: UnavailableReason,
+    },
+    /// No account passed and the launch is never refused: the slot was placed
+    /// on the account with the lowest load (`five_hour_override`).
+    Overridden {
+        /// `L_a` of the account with the slot included.
+        load: f64,
+        /// `L_a - 1`: how far the projected spend exceeds the budget.
+        overshoot: f64,
+        /// The live sessions on the account before the slot (they would lose
+        /// their caches if the account hits its limit).
+        live_sessions: u32,
+        /// When the account would admit the slot, milliseconds after now.
+        eta_ms: Option<i64>,
+    },
+}
+
+impl SlotAdmission {
+    /// A stable identifier for logs and decision reasons.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admitted { .. } => "five_hour_admitted",
+            Self::Unavailable { .. } => "five_hour_unavailable",
+            Self::Overridden { .. } => "five_hour_override",
+        }
+    }
+
+    /// The warning an override carries (`#mas-admission` § When no account
+    /// passes): by how much the projected spend exceeds the capacity, how
+    /// many live sessions share the account, and the earliest admission
+    /// time. `None` for every other outcome.
+    pub fn warning(&self) -> Option<String> {
+        let Self::Overridden {
+            overshoot,
+            live_sessions,
+            eta_ms,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let percent = if overshoot.is_finite() {
+            format!("{:.1}%", overshoot * 100.0)
+        } else {
+            "an unbounded share".to_string()
+        };
+        let eta = match eta_ms {
+            Some(ms) => format!(
+                "; it would admit in about {} min",
+                ms.saturating_add(59_999) / 60_000
+            ),
+            None => String::new(),
+        };
+        Some(format!(
+            "no account passes the five-hour admission gate: the projected spend is {percent} \
+             over this account's remaining capacity, and {live_sessions} running session(s) \
+             share it{eta}"
+        ))
+    }
+}
+
+/// A launch that waits: no account passed and the launch class is not
+/// interactive (`Wait { eta, cause }` locally, `409
+/// remote_proxy_admission_deferred` with `retry_after_ms` at the proxy host).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmissionWait {
+    /// The earliest an account the gate denied would admit the slot,
+    /// milliseconds after now (at least 1): an upper bound on the wait.
+    pub retry_after_ms: i64,
+    /// The account that eta belongs to.
+    pub account_name: String,
+    /// Why: always [`ADMISSION_DEFERRED_CAUSE`] here.
+    pub cause: &'static str,
+}
+
+/// The `cause` of a wait that the five-hour gate decided.
+pub const ADMISSION_DEFERRED_CAUSE: &str = "five_hour_admission";
+
+/// The answer of [`crate::selection::select_assignments_admitted`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AdmittedSelection {
+    /// One assignment per placed slot, in slot order.
+    pub assignments: Vec<crate::selection::AccountAssignment>,
+    /// How each placed slot passed stage 2, index-aligned with
+    /// [`Self::assignments`].
+    pub admissions: Vec<SlotAdmission>,
+    /// Set when a slot could not be placed because nothing passed and the
+    /// launch waits; the slots after it are not placed either.
+    pub deferred: Option<AdmissionWait>,
+    /// The accounts the gate denied for the first slot, with their load,
+    /// including those also at their concurrency bound (manager decision
+    /// 2026-11-16): never placed on except by an override, and never by a
+    /// caller's fallback (`MAS-INV2`).
+    pub denied: Vec<(String, f64)>,
+    /// The closed-state row of every account the gate decided on, as it
+    /// stands after the call (`None`: open). The caller stores them.
+    pub gate_states: Vec<(String, Option<GateStateRow>)>,
+}
+
+/// The gate inputs of one account from its account-limits telemetry, and the
+/// rung-4 default forecast of a session on it (`None` without a capacity).
+///
+/// - The gated window is the account-wide `rolling_5h` row, unless the
+///   account's 5-hour limit is `absent` ([`admission_windows`], `AL48-SEL`):
+///   the telemetry holds no other window of 24 hours or less, so such an
+///   account has no binding window and the gate is unavailable.
+/// - `C-hat` is the row's `requests_limit` when it reports counts; for a
+///   percent-only row it is `calibrated_capacity` when given, else
+///   [`PERCENT_WINDOW_CAPACITY`] (one point, one unit). With neither counts
+///   nor a percentage there is no reading and no capacity.
+/// - The reading's used share is `(limit - remaining) / limit` when the row
+///   reports counts, else its `usage_percent`; with neither there is no
+///   reading. A row at its limit (nothing remaining, or 100 %) is `limited`.
+/// - Each of the `live_sessions` burns the rung-4 default `b_def` with an
+///   unbounded total, `n_cap` being the configured cap, so that on a fresh
+///   window the gate admits exactly the sessions that cap allows
+///   (`#mas-burn`, `SEL-T-121`). With no capacity their burn is 0: the gate
+///   is `Unavailable { NoCapacity }` before it reads them.
+pub fn gate_input_from_limits(
+    limits: &AccountLimits,
+    live_sessions: u32,
+    calibrated_capacity: Option<f64>,
+    n_cap: u32,
+    margin: f64,
+) -> (AccountGateInput, Option<SessionForecast>) {
+    let windows: Vec<GateWindow> = limits
+        .rolling_5h
+        .as_ref()
+        .map(|rl| five_hour_gate_window(rl, calibrated_capacity))
+        .into_iter()
+        .collect();
+    let windows = admission_windows(limits.five_hour_limit, windows);
+    let forecast = windows
+        .iter()
+        .find_map(|window| default_forecast(window.capacity?, window.length_ms, margin, n_cap));
+    let live_burn = forecast.map_or(0.0, |f| f.burn_p90);
+    let live = (0..live_sessions)
+        .map(|_| LiveSession {
+            burn_per_hour: live_burn,
+            spent: 0.0,
+            total: None,
+        })
+        .collect();
+    (
+        AccountGateInput {
+            windows,
+            live,
+            background_drain_per_hour: None,
+        },
+        forecast,
+    )
+}
+
+/// The gate window of an account-wide `rolling_5h` row.
+fn five_hour_gate_window(rl: &RateLimitInfo, calibrated_capacity: Option<f64>) -> GateWindow {
+    let counts = match (rl.requests_limit, rl.requests_remaining) {
+        (Some(limit), Some(remaining)) if limit > 0 => Some((limit, remaining.min(limit))),
+        _ => None,
+    };
+    let capacity = match counts {
+        Some((limit, _)) => Some(limit as f64),
+        None if rl.usage_percent.is_some() => {
+            Some(calibrated_capacity.unwrap_or(PERCENT_WINDOW_CAPACITY))
+        }
+        None => calibrated_capacity,
+    };
+    let used_percent = match counts {
+        Some((limit, remaining)) => Some(100.0 * (limit - remaining) as f64 / limit as f64),
+        None => rl.usage_percent.map(f64::from),
+    };
+    let readings = used_percent
+        .map(|used_percent| WindowReading {
+            observed_at_ms: rl.observed_at.timestamp_millis(),
+            used_percent,
+            limited: used_percent >= 100.0,
+            reset_at_ms: rl.reset_at.map(|reset| reset.timestamp_millis()),
+        })
+        .into_iter()
+        .collect();
+    let length_ms = rl
+        .window_seconds
+        .filter(|seconds| *seconds > 0)
+        .map_or(FIVE_HOUR_WINDOW_MS, |seconds| i64::from(seconds) * 1_000);
+    GateWindow {
+        kind: WindowKind::Rolling5h,
+        length_ms,
+        // The providers' 5-hour windows reset at an instant they report; a
+        // reading without one is "none open" (`window_state`).
+        reset_rule: ResetRule::Fixed,
+        capacity,
+        readings,
+        first_request_after_reset_ms: None,
+        served_since_reset: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_account_limits::FiveHourLimitState;
+    use chrono::{DateTime, Utc};
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(secs, 0).expect("timestamp")
+    }
+
+    fn five_hour(limit: Option<u64>, remaining: Option<u64>, percent: Option<u8>) -> AccountLimits {
+        AccountLimits {
+            rolling_5h: Some(RateLimitInfo {
+                requests_limit: limit,
+                requests_remaining: remaining,
+                usage_percent: percent,
+                reset_at: Some(at(1_800_003_600)),
+                observed_at: at(1_800_000_000),
+                ..RateLimitInfo::default()
+            }),
+            ..AccountLimits::default()
+        }
+    }
+
+    /// Counts give the capacity and the used share; a percent-only row has
+    /// capacity 100 (points), or the caller's calibrated one when given;
+    /// an absent 5-hour limit has no gated window (AL48-SEL); live sessions
+    /// burn the rung-4 default of the configured cap.
+    #[test]
+    fn gate_inputs_come_from_the_account_limits_telemetry() {
+        let (input, forecast) =
+            gate_input_from_limits(&five_hour(Some(1_000), Some(250), None), 3, None, 25, 0.15);
+        assert_eq!(input.windows.len(), 1);
+        assert_eq!(input.windows[0].capacity, Some(1_000.0));
+        assert_eq!(input.windows[0].readings[0].used_percent, 75.0);
+        assert_eq!(
+            input.windows[0].readings[0].observed_at_ms,
+            1_800_000_000_000
+        );
+        let burn = forecast.expect("rung 4").burn_p90;
+        assert!(
+            (burn - 0.85 * 1_000.0 / (5.0 * 25.0)).abs() < 1e-12,
+            "{burn}"
+        );
+        assert_eq!(input.live.len(), 3);
+        assert!(input.live.iter().all(|s| s.burn_per_hour == burn && s.total.is_none()));
+
+        let (percent_only, none) =
+            gate_input_from_limits(&five_hour(None, None, Some(40)), 1, None, 25, 0.15);
+        // Operator ruling 2026-11-15: a percent-only window has C-hat = 100.
+        assert_eq!(percent_only.windows[0].capacity, Some(100.0));
+        assert_eq!(percent_only.windows[0].readings[0].used_percent, 40.0);
+        let points = none.expect("rung 4 in points").burn_p90;
+        assert!(
+            (points - 0.85 * 100.0 / (5.0 * 25.0)).abs() < 1e-12,
+            "{points}"
+        );
+        assert_eq!(percent_only.live[0].burn_per_hour, points);
+
+        let (calibrated, some) =
+            gate_input_from_limits(&five_hour(None, None, Some(40)), 0, Some(5_000.0), 2, 0.15);
+        assert_eq!(calibrated.windows[0].capacity, Some(5_000.0));
+        assert!(some.is_some());
+
+        let absent = AccountLimits {
+            five_hour_limit: FiveHourLimitState::Absent,
+            ..five_hour(Some(1_000), Some(1_000), None)
+        };
+        let (input, forecast) = gate_input_from_limits(&absent, 0, None, 2, 0.15);
+        assert!(input.windows.is_empty() && forecast.is_none());
+
+        let (spent, _) =
+            gate_input_from_limits(&five_hour(Some(10), Some(0), None), 0, None, 2, 0.15);
+        assert!(spent.windows[0].readings[0].limited);
+
+        let nothing = AccountLimits {
+            rolling_5h: Some(RateLimitInfo::default()),
+            ..AccountLimits::default()
+        };
+        let (no_reading, forecast) = gate_input_from_limits(&nothing, 0, None, 2, 0.15);
+        assert_eq!(no_reading.windows[0].capacity, None);
+        assert!(no_reading.windows[0].readings.is_empty() && forecast.is_none());
+    }
+
+    /// The override's warning names the overshoot, the shared sessions and
+    /// the eta; no other outcome warns.
+    #[test]
+    fn only_an_override_warns() {
+        let warning = SlotAdmission::Overridden {
+            load: 1.0588,
+            overshoot: 0.0588,
+            live_sessions: 2,
+            eta_ms: Some(19 * 60_000 + 40_000),
+        }
+        .warning()
+        .expect("warning");
+        assert!(
+            warning.contains("5.9%") && warning.contains("2 running") && warning.contains("20 min")
+        );
+        assert!(SlotAdmission::Admitted { load: 0.5 }.warning().is_none());
+        assert_eq!(LaunchClass::Scheduled.as_str(), "scheduled");
+        assert!(LaunchClass::Interactive.is_interactive());
+    }
+}

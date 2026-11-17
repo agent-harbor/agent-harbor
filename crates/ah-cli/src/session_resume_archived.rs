@@ -26,18 +26,21 @@
 //! 2. **Write** a session through the agent's production
 //!    [`ah_core::AgentSessionWriter`], in the import mode of its
 //!    [`ah_agents::ahr_import::AhrImportCapability`]:
-//!    * `native` (Claude Code, Codex): installed in the agent's own store
-//!      (`$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`,
-//!      `$CODEX_HOME/sessions/…/rollout-…-<thread>.jsonl`) under a fresh ID,
-//!      never replacing a session already there;
-//!    * `structured_context` (goose, opencode, Gemini CLI, Qwen Code, Grok
-//!      Build): the agent's session file written where `--output` says,
-//!      nothing installed and nothing launched.
-//! 3. **Launch** (native only, unless `--no-launch`): the agent's own resume
-//!    (`claude --resume <id>`, `codex resume <thread>`; `claude -p` and
-//!    `codex exec resume` with `--non-interactive`) in the session's working
-//!    directory, wrapped in `ah agent record`, so the continuation is
-//!    recorded.
+//!    * `native` (Claude Code, Codex, Grok Build): installed in the agent's
+//!      own store (`$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`,
+//!      `$CODEX_HOME/sessions/…/rollout-…-<thread>.jsonl`,
+//!      `$GROK_HOME/sessions/<encoded cwd>/<id>/` with its search-index row)
+//!      under a fresh ID, never replacing a session already there;
+//!    * `structured_context` (goose, opencode, Gemini CLI, Qwen Code): the
+//!      agent's session file written where `--output` says, nothing
+//!      installed and nothing launched.
+//! 3. **Launch** (Claude Code and Codex, unless `--no-launch`): the agent's
+//!    own resume (`claude --resume <id>`, `codex resume <thread>`; `claude
+//!    -p` and `codex exec resume` with `--non-interactive`) in the session's
+//!    working directory, wrapped in `ah agent record`, so the continuation is
+//!    recorded. A Grok Build session is installed and its resume command
+//!    printed, not launched: `ah agent record` follows only Claude Code's and
+//!    Codex's transcripts ([`launches_under_record`]).
 //! 4. **Register** (`ah session resume` only): the continuation becomes a new
 //!    session on the server whose `continues_from` is the resumed one
 //!    (`POST /api/v1/sessions/{id}/continuations`), and its recording is
@@ -113,9 +116,10 @@ pub struct ResumeAhrArgs {
     /// session's `events.ahr`, or `ah session recording --format ahr`).
     pub ahr_file: PathBuf,
     /// The agent to resume in, which may differ from the one that wrote the
-    /// session. claude-code and codex get a native session in their own
-    /// store; goose, opencode, gemini, qwen and grok get their session file
-    /// written to --output (structured context), without launching.
+    /// session. claude-code, codex and grok get a native session in their
+    /// own store (grok's is not launched: its resume command is printed);
+    /// goose, opencode, gemini and qwen get their session file written to
+    /// --output (structured context), without launching.
     #[arg(long, value_enum)]
     pub agent: SessionFileAgent,
     #[command(flatten)]
@@ -241,10 +245,11 @@ pub struct ArchivedResumeResult {
 impl ResumeAhrArgs {
     pub async fn run(self, json: bool) -> Result<()> {
         let capability = capability_of(self.agent)?;
-        let launches = capability.mode == AhrImportMode::Native && !self.no_launch;
-        if capability.mode != AhrImportMode::Native {
-            refuse_launch_flags(self.agent, &self)?;
-        } else if self.output.is_some() {
+        let launches = launches_under_record(self.agent) && !self.no_launch;
+        if !launches_under_record(self.agent) {
+            refuse_launch_flags(self.agent, capability.mode, &self)?;
+        }
+        if capability.mode == AhrImportMode::Native && self.output.is_some() {
             bail!(
                 "--output names where a structured-context session file goes; {} sessions are \
                  installed in its own store",
@@ -287,8 +292,20 @@ impl ResumeAhrArgs {
     }
 }
 
+/// Whether `ah session resume-ahr` launches `agent` after the import: only
+/// the agents whose transcript `ah agent record` follows
+/// ([`ARCHIVED_RESUME_AGENTS`], Claude Code and Codex). Grok Build's import
+/// is `native` too, but it is installed and its resume command printed.
+pub fn launches_under_record(agent: SessionFileAgent) -> bool {
+    ARCHIVED_RESUME_AGENTS.contains(&agent.as_str())
+}
+
 /// The flags that only mean something when the agent is launched.
-fn refuse_launch_flags(agent: SessionFileAgent, args: &ResumeAhrArgs) -> Result<()> {
+fn refuse_launch_flags(
+    agent: SessionFileAgent,
+    mode: AhrImportMode,
+    args: &ResumeAhrArgs,
+) -> Result<()> {
     let given = [
         ("--prompt", args.prompt.is_some()),
         ("--non-interactive", args.non_interactive),
@@ -296,6 +313,14 @@ fn refuse_launch_flags(agent: SessionFileAgent, args: &ResumeAhrArgs) -> Result<
         ("-- <agent args>", !args.agent_args.is_empty()),
     ];
     if let Some((flag, _)) = given.iter().find(|(_, given)| *given) {
+        if mode == AhrImportMode::Native {
+            bail!(
+                "{flag} launches the agent, but {} is not launched by `ah session resume-ahr`: \
+                 its session is installed in its own store and the command that resumes it is \
+                 printed",
+                agent.as_str()
+            );
+        }
         bail!(
             "{flag} launches the agent, but {} is resumed through structured_context: its \
              session file is written and nothing is launched",
@@ -318,9 +343,8 @@ pub fn capability_of(agent: SessionFileAgent) -> Result<AhrImportCapability> {
     let agent_type = agent.to_agent_type();
     ahr_import_capability(&agent_type).ok_or_else(|| {
         anyhow!(
-            "{} cannot resume an AHR recording: {}. Resume it in claude-code or codex \
-             (a native session), or in goose, opencode, gemini, qwen or grok (structured \
-             context)",
+            "{} cannot resume an AHR recording: {}. Resume it in claude-code, codex or grok \
+             (a native session), or in goose, opencode, gemini or qwen (structured context)",
             agent.as_str(),
             ahr_import_unsupported_reason(&agent_type)
         )
@@ -371,7 +395,12 @@ pub async fn write_resumable_session(
     let native = capability.mode == AhrImportMode::Native;
     let mut overrides = overrides.clone();
     if native && overrides.session_id.is_none() {
-        overrides.session_id = Some(uuid::Uuid::new_v4().to_string());
+        // Grok Build names its sessions by time-ordered UUIDv7s
+        // (specs/3rd-Party-Agents/Grok-Build.md, "Session ID format").
+        overrides.session_id = Some(match agent {
+            SessionFileAgent::Grok => uuid::Uuid::now_v7().to_string(),
+            _ => uuid::Uuid::new_v4().to_string(),
+        });
     }
     let identity = resolve_target_identity(&source_identity, &overrides, agent)?;
     let target_version = resolve_target_version(agent, target_version).await?;
@@ -426,6 +455,21 @@ pub async fn write_resumable_session(
             let command = codex_resume_command(cwd, &thread, launch.prompt.as_deref())
                 .map_err(|error| anyhow!("cannot print the resume command: {error}"))?;
             (path, thread, Some(command), Some(argv))
+        }
+        SessionFileAgent::Grok => {
+            let cwd = required_cwd(&identity)?;
+            let store = ah_agents::grok_session::GrokSessionStore::from_env()?;
+            let installed = store.install(cwd, &identity.session_id, &content.bytes, || {
+                grok_index_schema(target_version.as_ref())
+            })?;
+            let command = grok_resume_command(&store, cwd, &identity.session_id)
+                .map_err(|error| anyhow!("cannot print the resume command: {error}"))?;
+            (
+                installed.chat_history,
+                identity.session_id.clone(),
+                Some(command),
+                None,
+            )
         }
         _ => {
             let output = match output {
@@ -507,6 +551,60 @@ fn resumable_session_writer(
     ))
 }
 
+/// The schema of Grok's search index as the grok that will resume the
+/// session creates it: the binary `--target-version` resolution found, else
+/// the first `grok` on `PATH`
+/// ([`ah_agents::grok_session::GrokIndexSchema::from_binary`]). Asked only
+/// when the store already has an index.
+fn grok_index_schema(
+    target_version: Option<&TargetVersion>,
+) -> Result<ah_agents::grok_session::GrokIndexSchema> {
+    let binary = match target_version.and_then(|version| version.binary.clone()) {
+        Some(binary) => binary,
+        None => which::which("grok").context(
+            "no installed grok to read the schema of its search index from; install grok, or \
+             import into a GROK_HOME that has no search index yet",
+        )?,
+    };
+    ah_agents::grok_session::GrokIndexSchema::from_binary(
+        &binary,
+        ah_agents::grok_session::INDEX_SCHEMA_TIMEOUT,
+    )
+}
+
+/// The copy-pasteable command that resumes the installed Grok Build session
+/// `session_id` in `cwd`: the registry's direct resume
+/// ([`ah_agents::claude_code::session_store::resume_display_command`]), with
+/// `GROK_HOME` named when the store is not grok's default, so the command
+/// finds the session where it was installed.
+fn grok_resume_command(
+    store: &ah_agents::grok_session::GrokSessionStore,
+    cwd: &Path,
+    session_id: &str,
+) -> std::result::Result<String, String> {
+    let cwd = ah_agents::grok_session::canonical_working_directory(cwd);
+    let command = ah_agents::claude_code::session_store::resume_display_command(
+        ah_domain_types::AgentSoftware::Grok,
+        &cwd,
+        session_id,
+        None,
+    )?;
+    let default_home = dirs::home_dir().map(|home| home.join(".grok"));
+    if default_home.as_deref() == Some(store.grok_home.as_path()) {
+        return Ok(command);
+    }
+    let home = ah_agents::claude_code::session_store::posix_single_quote(
+        &store.grok_home.to_string_lossy(),
+    );
+    Ok(match command.split_once(" && ") {
+        Some((cd, resume)) => format!(
+            "{cd} && {}={home} {resume}",
+            ah_agents::grok_session::GROK_HOME_ENV
+        ),
+        None => command,
+    })
+}
+
 /// `sha256:<hex>` of the file at `path`: the digest of an import's written
 /// artifact, read back from where it was written.
 pub fn artifact_digest(path: &Path) -> Result<String> {
@@ -540,6 +638,7 @@ fn record_writer_fidelity(
     coverage.record_writer_losses(&capability.losses_in(timeline));
     if let Some(writer) = production_writer_fidelity(agent_type) {
         coverage.record_tool_renames(writer.renamed_tools(timeline));
+        coverage.record_dangling_tool_call_handling(writer.dangling_tool_calls);
     }
 }
 
@@ -858,11 +957,11 @@ pub async fn resume_archived_session(
     json: bool,
 ) -> Result<()> {
     let executor = ExecutorTarget::from_flag(request.executor.as_deref())?;
-    if capability_of(request.agent)?.mode != AhrImportMode::Native {
+    capability_of(request.agent)?;
+    if !launches_under_record(request.agent) {
         bail!(
-            "`ah session resume --agent` resumes in {}; {} takes the session through \
-             structured_context, so use `ah session resume-ahr --agent {}` on the downloaded \
-             recording",
+            "`ah session resume --agent` resumes in {}; {} is not launched under `ah agent \
+             record`, so use `ah session resume-ahr --agent {}` on the downloaded recording",
             ARCHIVED_RESUME_AGENTS.join(" or "),
             request.agent.as_str(),
             request.agent.as_str()
@@ -1924,7 +2023,7 @@ mod tests {
             error.contains("antigravity cannot resume an AHR"),
             "{error}"
         );
-        assert!(error.contains("claude-code or codex"), "{error}");
+        assert!(error.contains("claude-code, codex or grok"), "{error}");
         let error = capability_of(SessionFileAgent::Cursor).unwrap_err().to_string();
         assert!(error.contains("no writer"), "{error}");
         assert_eq!(

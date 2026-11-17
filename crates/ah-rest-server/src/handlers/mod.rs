@@ -5,6 +5,7 @@
 
 pub mod account_limits;
 pub mod account_picker;
+pub mod account_standings;
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;
@@ -26,6 +27,7 @@ pub mod chat_test;
 pub mod chat_tools;
 pub mod chat_webhook;
 pub mod config_reload;
+pub mod connector_catalog;
 pub mod context_breakdown;
 pub mod context_files;
 pub mod history;
@@ -34,6 +36,7 @@ pub mod screen_activity;
 // never plaintext; Refresh-now via M2+M5).
 pub mod approval_surfaces;
 pub mod approvals;
+pub mod compute_orders;
 pub mod credentials;
 pub mod delegated_agent_drafts;
 pub mod delegated_agent_inbound;

@@ -602,6 +602,58 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
     }
 }
 
+/// The conversation a launch runs under by its own passthrough arguments,
+/// which the launcher pins instead of a new one: the Claude Code session it
+/// resumes in place (a live agent upgrade, `specs/Live-Upgrades.md` § Stop and
+/// resume) or the one it starts with `--session-id <uuid>` (the Manager's
+/// proxy-fed baseline, `specs/Manager-Agent.md` § "the proxy-fed baseline
+/// host"). `None` for every other launch and agent: the launcher then pins a
+/// new id.
+pub(crate) fn launch_own_conversation(
+    agent: AgentSoftware,
+    passthrough: &[String],
+) -> Option<String> {
+    (agent == AgentSoftware::Claude)
+        .then(|| ah_agents::passthrough_args::claude_own_conversation_id(passthrough))
+        .flatten()
+}
+
+/// The Manager's feed stage (FM-AREQ36) answers Anthropic Messages turns in the
+/// capture proxy of a launch on this host, so a launch that names one is
+/// refused for any other agent, for a launch handed to a server (its task
+/// carries no feed spec) and for one run in a devcontainer or VM (it never
+/// reaches the capture wrapper).
+pub(crate) fn manager_feed_launch_check(
+    agent: AgentSoftware,
+    spec: Option<&ah_domain_types::manager_feed::ManagerFeedSpec>,
+    handed_to_server: bool,
+    in_container: bool,
+) -> anyhow::Result<()> {
+    if spec.is_none() {
+        return Ok(());
+    }
+    if agent != AgentSoftware::Claude {
+        anyhow::bail!(
+            "--manager-feed is for Claude Code launches only: the Manager's feed stage answers \
+             Anthropic Messages turns, and this launch is {}",
+            agent.display_name()
+        );
+    }
+    if handed_to_server {
+        anyhow::bail!(
+            "--manager-feed is not carried to a server (--server, --api-base-url): the task it \
+             creates would run its baseline without the feed stage"
+        );
+    }
+    if in_container {
+        anyhow::bail!(
+            "--manager-feed is not carried into a devcontainer or VM sandbox: the baseline would \
+             run without the feed stage"
+        );
+    }
+    Ok(())
+}
+
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -3633,6 +3685,11 @@ pub struct AgentStartArgs {
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
 
+    /// Print what this launch would need handed to it, as JSON, and exit. A server
+    /// asks before it launches (`ah_proc_contain::launch_secrets`).
+    #[arg(long, hide = true)]
+    pub print_launch_secret_needs: bool,
+
     /// Remove an Extra (by name, version-agnostic) from the effective set for
     /// this launch. Repeatable. Removals always win. See `--with`.
     #[arg(long = "without", value_name = "EXTRA")]
@@ -3693,6 +3750,19 @@ pub struct AgentStartArgs {
     /// scrub, not a flag.
     #[arg(skip)]
     pub monitor_bootstrap: Option<ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec>,
+
+    /// The Manager's proxy-fed baseline feed stage for this launch
+    /// (`specs/Manager-Agent.md` FM-AREQ36): the JSON of a `ManagerFeedSpec`.
+    /// Only Claude Code takes it, and only behind a capture proxy that runs
+    /// the stage: a launch that cannot give it one fails rather than make
+    /// model turns on a baseline.
+    #[arg(
+        long = "manager-feed",
+        value_name = "JSON",
+        hide = true,
+        value_parser = ah_domain_types::manager_feed::ManagerFeedSpec::from_json
+    )]
+    pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
 
     /// The launch's durable account affinity (`RAR4`), filled by `run` from the
     /// daemon session registry before credentials are resolved (not a CLI
@@ -3938,6 +4008,7 @@ fn scrub_internal_env_vars() {
     // Read before it goes: the launch still needs it after the scrub.
     #[cfg(unix)]
     let _ = launch_tree_signal_sender();
+    crate::agent_launchers::withhold_shield_values_from_the_environment();
     for var in INTERNAL_ENV_VARS {
         std::env::remove_var(var);
     }
@@ -4742,6 +4813,29 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
         .into_owned()
 }
 
+/// Whether `agent` needs a credential to run non-interactively on a remote
+/// executor (a VM or devcontainer): an LLM key or a login of its own. A
+/// remote launch of such an agent without one is refused before anything
+/// boots, by `ah agent start` and by the REST `cloud-vm-image` route
+/// (`crate::agent::cloud_image_task_backend`).
+pub(crate) fn agent_needs_scoped_credentials(agent: AgentSoftware) -> bool {
+    matches!(
+        agent,
+        AgentSoftware::Claude
+            | AgentSoftware::Codex
+            | AgentSoftware::Gemini
+            | AgentSoftware::Qwen
+            | AgentSoftware::Goose
+            | AgentSoftware::Opencode
+            | AgentSoftware::Grok
+            | AgentSoftware::Muse
+            | AgentSoftware::AntiGravity
+            | AgentSoftware::Copilot
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Cursor
+    )
+}
+
 impl AgentStartArgs {
     /// AQ6 (`specs/Browser-Automation/Browser-Command.md` § "From inside a
     /// sandbox"): start the browser session of a sandboxed launch granted a
@@ -4866,6 +4960,32 @@ impl AgentStartArgs {
             .flatten()
             .map(str::trim)
             .filter(|backend| !backend.is_empty())
+    }
+
+    /// Whether this launch's LLM traffic passes through the session's
+    /// shielding proxy, the transparent-capture wrapper (Department SaaS
+    /// Connectors M7f): not behind the remote LLM proxy's device relay, which
+    /// does not shield, and not when capture is off for the launch.
+    fn llm_traffic_route(
+        &self,
+        agent_software: AgentSoftware,
+    ) -> crate::agent::extras_launch::LlmTrafficRoute {
+        use crate::agent::extras_launch::LlmTrafficRoute;
+        if self.remote_llm_proxy.is_some() {
+            return LlmTrafficRoute::Unshielded {
+                why: "the agent's LLM traffic goes through the remote LLM proxy's device relay, \
+                      which applies no shield patterns"
+                    .to_string(),
+            };
+        }
+        if !self.request_capture_should_wrap_agent(agent_software) {
+            return LlmTrafficRoute::Unshielded {
+                why: "transparent request capture is off for this launch, so the agent is not \
+                      wrapped in the session's llm-api-proxy"
+                    .to_string(),
+            };
+        }
+        LlmTrafficRoute::ShieldingProxy
     }
 
     /// Whether this launch wraps the agent with transparent request capture.
@@ -5078,6 +5198,10 @@ impl AgentStartArgs {
         Ok(codex_home)
     }
 
+    // Each argument is something this launch owns until the command has exited
+    // and must settle before `process::exit`; bundling them would add a type for
+    // this one caller without removing any of them.
+    #[allow(clippy::too_many_arguments)]
     async fn run_prepared_command_and_exit(
         mut cmd: tokio::process::Command,
         context: &'static str,
@@ -5086,6 +5210,7 @@ impl AgentStartArgs {
         adopted_session_row: Option<&crate::session_priority::AdoptedRowLocation>,
         git_worktree: Option<PreparedWorkspace>,
         limit_rollover: Option<crate::agent::limit_rollover::LimitRolloverWatch>,
+        shield_secrets_file: Option<crate::agent_launchers::ShieldSecretsFile>,
     ) -> anyhow::Result<()> {
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
@@ -5174,6 +5299,11 @@ impl AgentStartArgs {
                 .code()
                 .unwrap_or(1),
         };
+        // The command has exited, and `process::exit` below skips every `Drop`:
+        // remove the shield's secrets file now if the proxy did not take it (it
+        // ended before it could). An error returned above drops the guard,
+        // which removes it as well.
+        crate::agent_launchers::remove_before_exit(shield_secrets_file);
         if let Some((agent, home_dir)) = agent_home_cleanup {
             Self::prune_agent_home_session_artifacts(agent, &home_dir).await;
         }
@@ -5349,12 +5479,33 @@ impl AgentStartArgs {
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
-    ) -> anyhow::Result<(tokio::process::Command, bool)> {
+    ) -> anyhow::Result<PreparedAgentCommand> {
         // Remote LLM proxy (milestone M5): the agent runs behind the device
         // relay instead, whatever `--no-monitoring` says. The relay is a
         // wrapper with an `--out-dir` like the capture wrapper, which the
         // sandbox arms make visible to it.
+        // Department SaaS Connectors M7f: patterns this launch's connectors
+        // declared (exported by `apply_launch_extras`) must reach a shielding
+        // proxy. Every route below that does not build the capture wrapper
+        // with them refuses the launch instead of running it unshielded.
+        let department_shield_patterns =
+            crate::agent::extras_launch::exported_department_shield_patterns();
+        let refuse_unshielded = |why: &str| -> anyhow::Error {
+            anyhow::anyhow!(
+                "refusing to launch: this launch's connectors declare shield_patterns {:?}, \
+                 which run in the session's LLM proxy, but {why}; the connectors' data would \
+                 reach the provider untokenized",
+                department_shield_patterns
+            )
+        };
         if let Some(remote) = &self.remote_llm_proxy {
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "the agent runs behind the remote LLM proxy's device relay, which applies \
+                     no shield patterns",
+                ));
+            }
             // Boxed: this future is inlined into every caller of this function
             // and from there into `ah`'s entry future, whose debug-build frame
             // sits within a few kilobytes of the entrypoint stack
@@ -5378,7 +5529,7 @@ impl AgentStartArgs {
                 ),
             ))
             .await?;
-            return Ok((command, true));
+            return Ok((command, true, None));
         }
         // Behind the remote proxy (above) the credential is the proxy's, so
         // only a launch that authenticates locally is checked.
@@ -5389,6 +5540,16 @@ impl AgentStartArgs {
             return Err(refusal);
         }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
+        // FM-AREQ36: a baseline without its feed stage would make model turns,
+        // so a launch that names one and is not captured fails, whatever
+        // `--no-monitoring` says.
+        if self.manager_feed.is_some() && !capture_requested {
+            Self::release_host_home_projections_of_this_process().await;
+            anyhow::bail!(
+                "--manager-feed needs the capture proxy that runs the Manager's feed stage, \
+                 and this launch does not request request capture"
+            );
+        }
         // Decision Q108: the local proxy's device CA is read now, before
         // anything is prepared for the agent. A launch of an agent that needs
         // it and cannot have it (agy, after an upgrade nobody approved yet)
@@ -5462,7 +5623,14 @@ impl AgentStartArgs {
         // command of the agent's (`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`).
         ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
         if !capture_requested {
-            return Ok((prepared, false));
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "transparent request capture is off for this launch, so no llm-api-proxy \
+                     wraps the agent",
+                ));
+            }
+            return Ok((prepared, false, None));
         }
         if codex_placeholder_capture {
             let codex_home = Self::request_capture_codex_home(&session_id)
@@ -5493,8 +5661,13 @@ impl AgentStartArgs {
             )
             .unwrap_or_default();
         for (key, value) in &secret_shield_exports {
-            std::env::set_var(key, value);
+            if crate::agent_launchers::SHIELD_VALUE_VARS.contains(&key.as_str()) {
+                crate::agent_launchers::withhold_shield_value(key, value.clone());
+            } else {
+                std::env::set_var(key, value);
+            }
         }
+        crate::agent_launchers::withhold_shield_values_from_the_environment();
 
         // Resolve the running agent's version so the transparent request-capture
         // tee can stamp `--agent-version` onto every recorded request (feeding
@@ -5520,7 +5693,28 @@ impl AgentStartArgs {
                 self.sandbox && self.sandbox_type == "local",
             ),
         );
-        let Some((proxy_program, proxy_args, notification_endpoint)) = wrapped else {
+        let Some(crate::agent_launchers::TransparentCaptureWrapper {
+            program: proxy_program,
+            args: proxy_args,
+            notification_endpoint,
+            shield_secrets_file,
+        }) = wrapped
+        else {
+            // M7f: not with connector data to shield, though.
+            if !department_shield_patterns.is_empty() {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refuse_unshielded(
+                    "no transparent capture wrapper (the session's llm-api-proxy) could be built \
+                     on this host for this agent",
+                ));
+            }
+            if self.manager_feed.is_some() {
+                Self::release_host_home_projections_of_this_process().await;
+                anyhow::bail!(
+                    "no transparent capture wrapper was available for this launch, and \
+                     --manager-feed will not run a baseline without its feed stage"
+                );
+            }
             // Fail open: a trusted session still launches, without capture.
             // The agent's `AH_MONITORING_CAPABILITIES` keeps the uncaptured
             // profile `build_agent_config` gave it, and the recorder reports
@@ -5531,8 +5725,25 @@ impl AgentStartArgs {
                 "Request capture was requested but no transparent capture wrapper was available; \
                  the session runs without request capture"
             );
-            return Ok((prepared, false));
+            return Ok((prepared, false, None));
         };
+        // M7f: the wrapper's command line must carry every pattern; a wrapper
+        // built without them would run the session unshielded.
+        // Only the wrapper's own options count, not the agent's arguments
+        // after `--`.
+        let wrapper_options: Vec<&String> =
+            proxy_args.iter().take_while(|arg| arg.as_str() != "--").collect();
+        let carried: Vec<&str> = wrapper_options
+            .windows(2)
+            .filter(|pair| pair[0] == "--shield-department-pattern")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        if department_shield_patterns.iter().any(|name| !carried.contains(&name.as_str())) {
+            Self::release_host_home_projections_of_this_process().await;
+            return Err(refuse_unshielded(
+                "the capture wrapper's command line does not carry them",
+            ));
+        }
         // RLP-AREQ2 and decision Q108: the device CA read above, its key
         // handed to the wrapper on a pipe in the wrapper's output directory.
         let proxy_args = match &device_ca {
@@ -5543,6 +5754,18 @@ impl AgentStartArgs {
                     &session_id,
                 ))?,
             ),
+            None => proxy_args,
+        };
+        // FM-AREQ36: and the Manager's feed stage, which fails the launch when
+        // the wrapper has nowhere to carry it.
+        let proxy_args = match &self.manager_feed {
+            Some(spec) => match crate::agent_launchers::with_manager_feed_args(proxy_args, spec) {
+                Ok(args) => args,
+                Err(refusal) => {
+                    Self::release_host_home_projections_of_this_process().await;
+                    return Err(refusal);
+                }
+            },
             None => proxy_args,
         };
         // Agent Notification Channel M9: the wrapper's MITM is the proxy this
@@ -5612,7 +5835,9 @@ impl AgentStartArgs {
         // subprocess sees the same `AH_SECRET_SHIELD_*` values used to build its
         // launch flags, even if the parent env was scrubbed in between.
         for (key, value) in &secret_shield_exports {
-            wrapper.env(key, value);
+            if !crate::agent_launchers::SHIELD_VALUE_VARS.contains(&key.as_str()) {
+                wrapper.env(key, value);
+            }
         }
         for (key, value) in account_limits_env {
             wrapper.env(key, value);
@@ -5631,7 +5856,7 @@ impl AgentStartArgs {
             "Executing agent through transparent request-capture wrapper"
         );
 
-        Ok((wrapper, true))
+        Ok((wrapper, true, shield_secrets_file))
     }
 
     async fn exec_agent_with_optional_request_capture(
@@ -5653,12 +5878,17 @@ impl AgentStartArgs {
         let holds_host_home_projection =
             !host_home_projection::homes_held_by_this_process().is_empty();
         // Nor does a launch in a Git worktree it prepared: it removes the
-        // worktree once the agent has exited.
+        // worktree once the agent has exited. Nor a Manager-feed launch
+        // (FM-AREQ36): the capture check that refuses one without its feed
+        // stage is in `prepare_agent_command_with_optional_request_capture`,
+        // and a baseline exec'd past it would send its feed turns to the
+        // model.
         if !self.request_capture_should_wrap_agent(agent_software)
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
             && git_worktree.is_none()
+            && self.manager_feed.is_none()
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -5676,7 +5906,7 @@ impl AgentStartArgs {
             unreachable!("exec() should replace the current process")
         }
 
-        let (command, capture_wrapped) = self
+        let (command, capture_wrapped, shield_secrets_file) = self
             .prepare_agent_command_with_optional_request_capture(agent, agent_software, config)
             .await?;
         let limit_rollover = if capture_wrapped {
@@ -5697,6 +5927,7 @@ impl AgentStartArgs {
             self.adopted_session_row.as_ref(),
             git_worktree,
             limit_rollover,
+            shield_secrets_file,
         )
         .await
     }
@@ -7082,22 +7313,7 @@ impl AgentStartArgs {
             return Ok(());
         }
 
-        let needs_scoped_auth = matches!(
-            agent,
-            AgentSoftware::Claude
-                | AgentSoftware::Codex
-                | AgentSoftware::Gemini
-                | AgentSoftware::Qwen
-                | AgentSoftware::Goose
-                | AgentSoftware::Opencode
-                | AgentSoftware::Grok
-                | AgentSoftware::Muse
-                | AgentSoftware::AntiGravity
-                | AgentSoftware::Copilot
-                | AgentSoftware::CursorCli
-                | AgentSoftware::Cursor
-        );
-        if !needs_scoped_auth
+        if !agent_needs_scoped_credentials(agent)
             || !credential_files.is_empty()
             || Self::remote_credential_env_has_agent_auth(agent, config, credential_env)
         {
@@ -8458,6 +8674,20 @@ impl AgentStartArgs {
 
     /// Run the agent start command.
     pub async fn run(mut self) -> anyhow::Result<()> {
+        if self.print_launch_secret_needs {
+            let needs = self.launch_secret_needs()?;
+            // The command's answer, on stdout (a server reads it); written through
+            // `Write` so that a closed stdout is an error, not a panic
+            // (specs/Logging-Guidelines.md).
+            use std::io::Write as _;
+            writeln!(
+                std::io::stdout().lock(),
+                "{}",
+                serde_json::to_string(&needs)?
+            )
+            .context("writing the launch's secret needs to stdout")?;
+            return Ok(());
+        }
         // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or
         // bare: reduced to the bare name every reader below takes, or refused
         // with the reason, before any side effect (a remote proxy would
@@ -8469,6 +8699,12 @@ impl AgentStartArgs {
         // launch's agent follows the resolved account exactly as it does for
         // a bare name (`effective_agent_for_account` below). The ACP client's
         // bridged agent, when known, must be served by the label's account.
+        manager_feed_launch_check(
+            self.agent,
+            self.manager_feed.as_ref(),
+            self.direct_remote_base_url().is_some(),
+            self.skips_host_workspace_prep_for_remote_sandbox(),
+        )?;
         if let Some(given) = self.account.take() {
             let account = super::account_resolution::LaunchAccount::parse(&given)?;
             // The ACP client's bridged agent, and a placed session's agent
@@ -9126,11 +9362,7 @@ impl AgentStartArgs {
             session_binding.as_ref(),
             turn_delivery,
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
-            (agent_software == AgentSoftware::Claude)
-                .then(|| {
-                    ah_agents::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
-                })
-                .flatten(),
+            launch_own_conversation(agent_software, &config.passthrough_args),
         )
         .await
         {
@@ -9868,7 +10100,9 @@ impl AgentStartArgs {
                     )?;
 
                 // Prepare command to get env vars and args
-                let (cmd, capture_wrapped) = self
+                // The secrets file the wrapper's arguments name, if any, kept to
+                // the end of this launch (see `ShieldSecretsFile`).
+                let (cmd, capture_wrapped, _shield_secrets_file) = self
                     .prepare_agent_command_with_optional_request_capture(
                         agent.as_ref(),
                         agent_software,
@@ -10274,7 +10508,7 @@ impl AgentStartArgs {
                 // request capture's exact --out-dir, including its generated
                 // default, is writable inside the sandbox.
                 tracing::debug!("Linux sandbox: preparing agent launch command");
-                let (mut cmd, capture_wrapped) = self
+                let (mut cmd, capture_wrapped, _shield_secrets_file) = self
                     .prepare_agent_command_with_optional_request_capture(
                         agent.as_ref(),
                         agent_software,
@@ -11037,7 +11271,7 @@ impl AgentStartArgs {
                 }
 
                 tracing::debug!("Windows sandbox: preparing agent launch command");
-                let (cmd, _) = self
+                let (cmd, _, _shield_secrets_file) = self
                     .prepare_agent_command_with_optional_request_capture(
                         agent.as_ref(),
                         agent_software,
@@ -11279,6 +11513,14 @@ impl AgentStartArgs {
 
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             {
+                // FM-AREQ36: this `exec` reaches no capture wrapper, so a
+                // Manager-feed baseline would send its feed turns to the model.
+                if self.manager_feed.is_some() {
+                    anyhow::bail!(
+                        "--manager-feed needs the capture proxy that runs the Manager's feed \
+                         stage, which this platform's launch does not have"
+                    );
+                }
                 tracing::warn!(
                     "Sandboxing is not supported on this platform. Running without sandbox."
                 );
@@ -11294,7 +11536,7 @@ impl AgentStartArgs {
                 tracing::info!("Using spawn+wait path (desktop session requires cleanup on exit)");
                 let agent_home_cleanup =
                     self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
-                let (mut command, _) = self
+                let (mut command, _, shield_secrets_file) = self
                     .prepare_agent_command_with_optional_request_capture(
                         agent.as_ref(),
                         agent_software,
@@ -11331,6 +11573,9 @@ impl AgentStartArgs {
                 if let Some(guard) = extras_teardown_guard.as_mut() {
                     guard.teardown_now();
                 }
+                // Both exits below skip every `Drop`, the secrets file's guard
+                // among them (as on the main spawn-wait-exit path).
+                crate::agent_launchers::remove_before_exit(shield_secrets_file);
                 let cleaned = match workspace_cleanup {
                     Ok(()) => true,
                     Err(error) => {
@@ -12563,11 +12808,21 @@ impl AgentStartArgs {
         // single production chokepoint feeding both the local materialization and
         // the remote-executor delivery — so an UNENTITLED paid Extra is refused
         // (fail-closed) before any materialization / bundling.
-        let entitlement_source = extras_entitlement::PlatformEntitlementSource::new(
+        let platform_source = extras_entitlement::PlatformEntitlementSource::new(
             config_result.config.network().service_base_url.clone(),
             extras_entitlement::platform_token_from_env(),
         );
-        let org = extras_entitlement::platform_org_from_env();
+        // Asking what the launch needs comes before there is a token to check
+        // with, so every paid Extra counts; the launch itself still checks.
+        let assume_entitled = AssumeEntitled;
+        let entitlement_source: &(dyn ah_extras::EntitlementSource + Send + Sync) =
+            if self.print_launch_secret_needs {
+                &assume_entitled
+            } else {
+                &platform_source
+            };
+        let org = extras_entitlement::platform_org_from_env()
+            .or_else(|| self.print_launch_secret_needs.then(|| "assumed".to_string()));
 
         // LIVE launch resolution off the EX3 floor array: the EX12 enablement
         // resolver over the merged `extensions` fragment (union base +
@@ -12582,7 +12837,7 @@ impl AgentStartArgs {
             &self.without_extras,
             &store,
             &revocations,
-            &entitlement_source,
+            entitlement_source,
             org.as_deref(),
             &describe_scope,
         )?;
@@ -12609,6 +12864,21 @@ impl AgentStartArgs {
             launch.resolved,
             launch.merged,
         )))
+    }
+
+    /// What the effective Extension set needs handed over: the vault passphrase
+    /// if it declares credentials, the platform token if it holds a paid Extra.
+    fn launch_secret_needs(
+        &self,
+    ) -> anyhow::Result<ah_proc_contain::launch_secrets::LaunchSecretNeeds> {
+        let resolved = self.resolve_effective_extras()?.map(|(_, _, resolved, _)| resolved);
+        let resolved = resolved.unwrap_or_default();
+        Ok(ah_proc_contain::launch_secrets::LaunchSecretNeeds {
+            vault_passphrase: resolved
+                .iter()
+                .any(|item| !item.extra.manifest.credentials.is_empty()),
+            platform_token: resolved.iter().any(|item| item.extra.paid_sku().is_some()),
+        })
     }
 
     /// Refuse a launch whose Extension enablement fails the **final
@@ -12717,6 +12987,9 @@ impl AgentStartArgs {
         };
 
         let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
+        // M7f: no department patterns unless this launch's connectors declare
+        // them below; a previous launch in this process leaves none behind.
+        extras_launch::export_department_shield_patterns(&[]);
 
         // Remote executors (devcontainer / VM / cloud) deliver + materialize the
         // effective Extra set INSIDE the executor where the agent runs (see
@@ -12756,6 +13029,16 @@ impl AgentStartArgs {
             tracing::info!(target: "ah::agent::extras", "{note}");
         }
 
+        // Department SaaS Connectors M7f (decision E): the connectors'
+        // `shield_patterns` run in the session's LLM proxy. Resolved here,
+        // before anything is materialized or injected: an unknown pattern name
+        // refuses the launch, and so does a launch whose LLM traffic does not
+        // pass through the shielding proxy while a connector declares one.
+        let department_shield_patterns = extras_launch::department_shield_for_launch(
+            &resolved,
+            &self.llm_traffic_route(agent_software),
+        )?;
+
         let caps = agent_software.extra_translation_capability();
         let version = caps.verified_version;
         let root = config.working_dir.clone();
@@ -12787,6 +13070,25 @@ impl AgentStartArgs {
 
         for diagnostic in &materialized.unsupported {
             tracing::warn!(target: "ah::agent::extras", "{diagnostic}");
+        }
+        // The capture wrapper's command line carries them to the proxy
+        // (`secret_shielding_launch_args`), and the wrapper step refuses the
+        // launch if it cannot build a wrapper that does
+        // (`prepare_agent_command_with_optional_request_capture`).
+        debug_assert_eq!(
+            materialized.department_shield_patterns,
+            department_shield_patterns
+        );
+        extras_launch::export_department_shield_patterns(&department_shield_patterns);
+        if !department_shield_patterns.is_empty() {
+            tracing::info!(
+                target: "ah::agent::extras",
+                patterns = ?department_shield_patterns
+                    .iter()
+                    .map(|pattern| pattern.name())
+                    .collect::<Vec<_>>(),
+                "Connector shield patterns passed to the session's LLM proxy"
+            );
         }
 
         // Effective-set provenance for audit (names, versions, credential
@@ -13082,7 +13384,12 @@ impl AgentStartArgs {
                 );
             }
         }
-        crate::credentials::vault_unlock::unlock_vault(&mut vault, None)?;
+        // A server's launch has no passphrase in its environment: it comes on the
+        // launch's descriptor when the effective set declares credentials
+        // (`ah_proc_contain::launch_secrets`). A person's run unlocks as ever.
+        let handed_over =
+            ah_proc_contain::launch_secrets::held().and_then(|held| held.vault_passphrase.clone());
+        crate::credentials::vault_unlock::unlock_vault(&mut vault, handed_over)?;
         let injection =
             crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
         tracing::info!(
@@ -13878,12 +14185,19 @@ impl AgentStartArgs {
                 let opened = super::remote_llm_proxy::open_capture_session(
                     launch
                         .with_session_context(llm_policy, hint)
-                        .with_continued_native_session(continued),
+                        .with_continued_native_session(continued)
+                        .with_manager_feed(self.manager_feed.clone()),
                     self.session_id.as_deref(),
                     self.account.as_deref(),
                     true,
                 )
                 .await?;
+                if opened.is_none() && self.manager_feed.is_some() {
+                    anyhow::bail!(
+                        "--manager-feed needs a remote LLM proxy capture session to carry the \
+                         Manager's feed stage, and this launch opened none"
+                    );
+                }
                 if opened.is_none() {
                     // A Q31 direct launch: it selects locally, under the policy
                     // evaluated against this device's accounts.
@@ -20280,6 +20594,20 @@ fn command_redirect_from_config(config: &AgentLaunchConfig) -> ah_running_agent:
     }
 }
 
+/// Answers every paid Extra entitled, only to learn what a launch would need
+/// ([`AgentStartArgs::launch_secret_needs`]); it never gates a launch.
+struct AssumeEntitled;
+
+impl ah_extras::EntitlementSource for AssumeEntitled {
+    fn is_entitled(
+        &self,
+        _org: &str,
+        _sku: &str,
+    ) -> anyhow::Result<ah_extras::EntitlementDecision> {
+        Ok(ah_extras::EntitlementDecision::Entitled)
+    }
+}
+
 fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLaunchConfig {
     let Ok(redirects) = std::env::var("AH_CMDTRACE_CONNECT_REDIRECTS") else {
         return config;
@@ -20430,3 +20758,14 @@ mod host_home_projection;
 #[cfg(test)]
 #[path = "start_tests.rs"]
 mod tests;
+
+/// What `prepare_agent_command_with_optional_request_capture` prepares: the
+/// command to run, whether it is the request-capture wrapper, and the shield's
+/// secrets file the wrapper's arguments name, if any. The caller keeps the
+/// file's guard until the command has exited (or `exec`s the command, which
+/// hands the file over), so a launch that fails first leaves no file behind.
+type PreparedAgentCommand = (
+    tokio::process::Command,
+    bool,
+    Option<crate::agent_launchers::ShieldSecretsFile>,
+);

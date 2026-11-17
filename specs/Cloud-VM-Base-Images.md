@@ -5,7 +5,7 @@
 
 title: Cloud VM Base Images — naming, versioning, and per-cloud distribution
 status: SC13 (shipped) — adapters live; image-publishing pipeline still Phase-2 (CV15)
-last_updated: 2026-06-15
+last_updated: 2026-11-15
 
 ---
 
@@ -93,8 +93,14 @@ agent-harbor-base-<arch>     # alias → newest non-deprecated agent-harbor-base
 
 For clouds without first-class families, the adapter implements the
 same semantic in software: query images by tag `ah-channel=stable`
-and pick the highest `ah-version` (lexicographic on the normalized
-`YYYY.MM.DD[.HHMM]` form).
+and pick the highest `ah-version`, compared field by field as numbers
+on the normalized `YYYY.MM.DD[.HHMM]` form (so `2026.06.10.1430` is
+newer than `2026.06.10`). Equal versions are ordered by the cloud's
+creation time, newest first, then by the cloud-native id, so the pick
+never depends on the order the cloud lists images in. When no image
+matches, the lookup fails and lists every candidate it saw with the
+reason it was passed over. The AWS lookup is specified in
+[Cloud-VM-Adapters.md § "Base image lookup"](Cloud-VM-Adapters.md#base-image-lookup).
 
 ## 2. Versioning and lifecycle
 
@@ -182,6 +188,39 @@ described in layered-image-architecture.md §"Headless dev-mode
 activation" pre-baked (Packer-side AppleScript provisioner clicks
 through the dev-mode dialog at build time).
 
+### 3.0 The AWS session base image
+
+The AWS image is built by the Packer template
+`infra/packer/aws-session-base.pkr.hcl` (builder `amazon-ebs`) from
+Canonical's Ubuntu 24.04 LTS AMI. It carries the `ah` CLI
+(`/usr/bin/ah`), the bootstrap unit (`ah-bootstrap-from-carrier.service`)
+and the enrollment agent (`ah-server-enrollment-agent.service`), and the
+template applies these tags to the AMI and its snapshots, which the AWS
+launcher selects by:
+
+| Tag          | Value                                |
+| ------------ | ------------------------------------ |
+| `Name`       | `agent-harbor-base-<arch>-<version>` |
+| `ah-name`    | `agent-harbor-base-<arch>`           |
+| `ah-arch`    | `<arch>` (`x86_64`, `aarch64`)       |
+| `ah-channel` | `edge`, `stable` or `lts`            |
+| `ah-version` | `YYYY.MM.DD[.HHMM]`                  |
+
+A new image is published to `edge`; `stable` and `lts` are promotions
+(§2.2). The template's provisioning steps are the scripts that provision
+every Ubuntu (Family B) session guest, so the AMI, the Family B OCI image
+(§3.1) and a local test VM cannot drift apart: `infra/packer/scripts/install-ah.sh`
+installs `ah` (from the release channel, or a given build), and
+`packaging/sc27-base-images/ubuntu/install-ah-session-services.sh` creates
+the accounts, the sudoers bridge and the units; `harden-ssh.sh` and
+`cleanup.sh` then remove cloud-init state, host keys and the build's SSH
+key. The template validates offline (`tests/packer-session-image/run.sh`),
+and the scripts are proven on a local VM booted from the same Ubuntu cloud
+image, whose guest enrolls with a local server and runs a session
+(`tests/nsp10-session-guest/run.sh`). The other components of the table
+above (Nix toolchain closure, spire-agent, metadata shim, IMDS firewall)
+are not yet part of this image.
+
 <!-- cspell:ignore buildx -->
 
 ### 3.1 Linux image flavors (SC27)
@@ -225,18 +264,18 @@ each cloud's native primitives. The "Discovery" column lists how an
 adapter resolves `image_ref = "agent-harbor-base-<arch>"` at
 `provision` time.
 
-| Cloud        | Storage primitive                                                | Publishing tool                                                | Discovery (how adapter resolves `image_ref`)                                                                                                               | Cross-region replication                                                                                  | Sharing                                                                                                                            |
-| ------------ | ---------------------------------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| AWS          | AMI in account `agent-harbor-public`                             | `cloud-publish/aws.sh` (Packer `amazon-ebs`)                   | `DescribeImages --filters Name=tag:ah-name,Values=agent-harbor-base-x86_64 Name=tag:ah-channel,Values=stable`; pick newest `ah-version` tag.               | `aws ec2 copy-image` to top-3 regions (us-east-1, us-west-2, eu-central-1) per default; opt-in expansion. | Community AMI (`ModifyImageAttribute --launch-permission Group=all`). No Marketplace listing in Phase 3.                           |
-| GCP          | GCE Image in project `agent-harbor-public`                       | `cloud-publish/gcp.sh` (Packer `googlecompute`)                | GCE **Image Family** `agent-harbor-base-<arch>` resolves to newest non-deprecated. Adapter passes `--image-family=… --image-project=agent-harbor-public`.  | Global by default; GCE handles regional caching transparently.                                            | `roles/compute.imageUser` granted to `allAuthenticatedUsers`.                                                                      |
-| Azure        | ACG Image Version under gallery `ahgallery`                      | `cloud-publish/azure.sh` (Packer `azure-arm` → ACG)            | ACG version path with `latest`: `/.../galleries/ahgallery/images/agent-harbor-base-<arch>/versions/latest`.                                                | Per-region replica count (default 1 each in 3 regions); ACG replicates on publish.                        | Tenant-public RBAC role; for cross-tenant, Azure Marketplace listing (deferred).                                                   |
-| Oracle (OCI) | OCI Image in tenancy `agentharbor`, regional                     | `cloud-publish/oci.sh` (Packer `oracle-oci`)                   | Tag query: `--lifecycle-state=AVAILABLE --display-name-contains=agent-harbor-base-<arch>`; newest by `time-created`.                                       | `oci compute image export` → import per region (top-3).                                                   | `ALL TENANTS` IAM policy; no Marketplace listing in Phase 3.                                                                       |
-| Hetzner      | Tenant snapshot (no marketplace; see §6 fallback)                | `cloud-publish/hetzner.sh` (uses `hcloud-upload-image`)        | Per-tenant snapshot import on first use. Adapter caches a `meta.json` keyed by `<arch>-<version>` and resolves the local snapshot id.                      | None native; per-location upload via `hcloud-upload-image --location fsn1,nbg1,hel1`.                     | **Not possible** cross-tenant. Each AH user's account pulls from §6 OCI fallback.                                                  |
-| OVH          | Glance image in customer project (OpenStack-based)               | `cloud-publish/ovh.sh` (qcow2 → `image-create`)                | OVH-curated catalog has no AH entry; adapter falls back to per-project import (§6 OCI fallback) and caches the resulting Glance UUID.                      | Per-region (`GRA`, `SBG`, `WAW`) upload; no global namespace.                                             | Project-private by default; `image add project member` for sharing.                                                                |
-| DigitalOcean | DO custom image (account-scoped)                                 | `cloud-publish/do.sh` (URL-based `POST /v2/images`)            | `GET /v2/images?type=custom` filtered by `description` containing `agent-harbor-base-<arch>`; newest by `created_at`.                                      | `POST /v2/images/{id}/actions {"type":"transfer","region":"…"}` to top-3 regions.                         | Per-account only; Marketplace 1-Click is partner-only. AH publishes a tutorial that points users at §5's `build_image` URL-import. |
-| Kubernetes   | OCI container at `ghcr.io/agent-harbor/cloud-vm-base-<arch>`     | `cloud-publish/k8s.sh` (build container-disk image)            | KubeVirt `containerDisk` source: `image: ghcr.io/agent-harbor/cloud-vm-base-<arch>:<version>`. CDI handles pull + import.                                  | OCI manifest is multi-arch; GHCR is globally CDN-fronted. **No per-region work.**                         | Public GHCR image; no credentials needed for pull.                                                                                 |
-| Nomad        | HTTPS artifact at `dist.agent-harbor.com/cloud-vm/<version>/...` | `cloud-publish/nomad.sh` (publish qcow2 + sha256 + cosign sig) | Jobspec `artifact { source = "https://…/<version>/agent-harbor-base-<arch>.qcow2" checksum = "sha256:…" }`. Adapter resolves `<version>` once and pins it. | CDN-fronted (Cloudflare R2 / S3). No per-region work.                                                     | Public HTTPS; checksum + cosign verified at fetch.                                                                                 |
-| OpenStack    | Glance image in operator project (or per-tenant via §6 fallback) | `cloud-publish/openstack.sh` (Glance v2 upload)                | `openstack image list --tag agent-harbor-base-<arch> --tag stable`; newest by `created_at`.                                                                | Per-region Glance upload (operator-defined regions).                                                      | Image visibility `community` (preferred) or `public` per operator policy.                                                          |
+| Cloud        | Storage primitive                                                | Publishing tool                                                                       | Discovery (how adapter resolves `image_ref`)                                                                                                                                                                                                                                                                                                    | Cross-region replication                                                                                  | Sharing                                                                                                                            |
+| ------------ | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| AWS          | AMI in account `agent-harbor-public`                             | `cloud-publish/aws.sh` (Packer `amazon-ebs`, `infra/packer/aws-session-base.pkr.hcl`) | `DescribeImages --owners self --filters Name=tag-key,Values=ah-name Name=architecture,Values=<ec2 arch>`; select by the `ah-name`, `ah-arch`, `ah-channel` and `ah-version` tags; newest `ah-version` whose `deprecationTime` is not past, unless the version is pinned (§1.1, [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#base-image-lookup)). | `aws ec2 copy-image` to top-3 regions (us-east-1, us-west-2, eu-central-1) per default; opt-in expansion. | Community AMI (`ModifyImageAttribute --launch-permission Group=all`). No Marketplace listing in Phase 3.                           |
+| GCP          | GCE Image in project `agent-harbor-public`                       | `cloud-publish/gcp.sh` (Packer `googlecompute`)                                       | GCE **Image Family** `agent-harbor-base-<arch>` resolves to newest non-deprecated. Adapter passes `--image-family=… --image-project=agent-harbor-public`.                                                                                                                                                                                       | Global by default; GCE handles regional caching transparently.                                            | `roles/compute.imageUser` granted to `allAuthenticatedUsers`.                                                                      |
+| Azure        | ACG Image Version under gallery `ahgallery`                      | `cloud-publish/azure.sh` (Packer `azure-arm` → ACG)                                   | ACG version path with `latest`: `/.../galleries/ahgallery/images/agent-harbor-base-<arch>/versions/latest`.                                                                                                                                                                                                                                     | Per-region replica count (default 1 each in 3 regions); ACG replicates on publish.                        | Tenant-public RBAC role; for cross-tenant, Azure Marketplace listing (deferred).                                                   |
+| Oracle (OCI) | OCI Image in tenancy `agentharbor`, regional                     | `cloud-publish/oci.sh` (Packer `oracle-oci`)                                          | Tag query: `--lifecycle-state=AVAILABLE --display-name-contains=agent-harbor-base-<arch>`; newest by `time-created`.                                                                                                                                                                                                                            | `oci compute image export` → import per region (top-3).                                                   | `ALL TENANTS` IAM policy; no Marketplace listing in Phase 3.                                                                       |
+| Hetzner      | Tenant snapshot (no marketplace; see §6 fallback)                | `cloud-publish/hetzner.sh` (uses `hcloud-upload-image`)                               | Per-tenant snapshot import on first use. Adapter caches a `meta.json` keyed by `<arch>-<version>` and resolves the local snapshot id.                                                                                                                                                                                                           | None native; per-location upload via `hcloud-upload-image --location fsn1,nbg1,hel1`.                     | **Not possible** cross-tenant. Each AH user's account pulls from §6 OCI fallback.                                                  |
+| OVH          | Glance image in customer project (OpenStack-based)               | `cloud-publish/ovh.sh` (qcow2 → `image-create`)                                       | OVH-curated catalog has no AH entry; adapter falls back to per-project import (§6 OCI fallback) and caches the resulting Glance UUID.                                                                                                                                                                                                           | Per-region (`GRA`, `SBG`, `WAW`) upload; no global namespace.                                             | Project-private by default; `image add project member` for sharing.                                                                |
+| DigitalOcean | DO custom image (account-scoped)                                 | `cloud-publish/do.sh` (URL-based `POST /v2/images`)                                   | `GET /v2/images?type=custom` filtered by `description` containing `agent-harbor-base-<arch>`; newest by `created_at`.                                                                                                                                                                                                                           | `POST /v2/images/{id}/actions {"type":"transfer","region":"…"}` to top-3 regions.                         | Per-account only; Marketplace 1-Click is partner-only. AH publishes a tutorial that points users at §5's `build_image` URL-import. |
+| Kubernetes   | OCI container at `ghcr.io/agent-harbor/cloud-vm-base-<arch>`     | `cloud-publish/k8s.sh` (build container-disk image)                                   | KubeVirt `containerDisk` source: `image: ghcr.io/agent-harbor/cloud-vm-base-<arch>:<version>`. CDI handles pull + import.                                                                                                                                                                                                                       | OCI manifest is multi-arch; GHCR is globally CDN-fronted. **No per-region work.**                         | Public GHCR image; no credentials needed for pull.                                                                                 |
+| Nomad        | HTTPS artifact at `dist.agent-harbor.com/cloud-vm/<version>/...` | `cloud-publish/nomad.sh` (publish qcow2 + sha256 + cosign sig)                        | Jobspec `artifact { source = "https://…/<version>/agent-harbor-base-<arch>.qcow2" checksum = "sha256:…" }`. Adapter resolves `<version>` once and pins it.                                                                                                                                                                                      | CDN-fronted (Cloudflare R2 / S3). No per-region work.                                                     | Public HTTPS; checksum + cosign verified at fetch.                                                                                 |
+| OpenStack    | Glance image in operator project (or per-tenant via §6 fallback) | `cloud-publish/openstack.sh` (Glance v2 upload)                                       | `openstack image list --tag agent-harbor-base-<arch> --tag stable`; newest by `created_at`.                                                                                                                                                                                                                                                     | Per-region Glance upload (operator-defined regions).                                                      | Image visibility `community` (preferred) or `public` per operator policy.                                                          |
 
 **Live-publishing status across all rows above.** No row has shipped
 a live publish yet. Each row's `Publishing tool` column describes what

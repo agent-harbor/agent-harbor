@@ -285,6 +285,12 @@ OPTIONS (fleet QUIC service)
                               so executors reconnect as soon as a
                               server is listening again
                               (Self-Hosted-Fleet.md §3.3).
+                              SIGHUP stops it as SIGTERM does. On any
+                              stop it retires the process groups of
+                              the ACP adapters its access point
+                              started, and they end within 4 s if the
+                              server is killed (ACP.md § Adapter
+                              Process Lifetime).
   --fleet-name <NAME>         Fleet name reported in inventory responses.
   --fleet-config <PATH>       YAML/JSON file with follower definitions
                               used for inventory resolution.
@@ -393,11 +399,48 @@ ENVIRONMENT (REST authentication)
   AH_JWT_SECRET               HS256 session secret (see
                               `--server-token-key` for the default).
 
+ENVIRONMENT (hub database)
+  AH_HUB_POSTGRES_URL         Selects the single-owner PostgreSQL
+                              deployment mode: the hub's own database
+                              (what `daemon.sqlite` holds on the SQLite
+                              hub) is this PostgreSQL database, served
+                              as one owner with API-key authentication,
+                              no JWT tenancy and no row-level security
+                              (One-Click-Cloud-Launchers.md § Database
+                              Profile Selection). The value is a
+                              `postgres://` or `postgresql://` URL, for
+                              example the local socket with peer
+                              authentication,
+                              `postgresql:///ah?host=/run/postgresql&user=ah`.
+                              This variable is the only selector: a
+                              PostgreSQL URL in `--db-url` (the shared
+                              fleet-gateway database) or anywhere else
+                              never selects it, and `--db-path` /
+                              `AH_DAEMON_DB_PATH` always name a file.
+                              Unset keeps the SQLite hub. The server
+                              refuses to start, with the cause named and
+                              any password masked, when the variable is
+                              empty or not a PostgreSQL URL, the database
+                              cannot be reached, it carries the hosted
+                              multi-tenant security layer, or its
+                              migration fails; it never falls back to
+                              SQLite. Every start migrates the database
+                              to the current schema.
+                              With it set, the fleet QUIC service
+                              keeps its durable state in the same
+                              database, `--db-path` stops naming a
+                              database, and `--db-url` is refused.
+
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
                               (default: platform-specific).
   --acp-agent-cmd <CMD>       Launch an external ACP-capable agent
-                              process (repeatable, shell-split).
+                              process (repeatable, shell-split). Its
+                              processes are pooled per account and
+                              retired after 600 s with no session
+                              (AH_ACCESS_POINT_ADAPTER_IDLE_TIMEOUT_SECS)
+                              and on every stop of the server (ACP.md
+                              § Adapter Process Lifetime).
   --acp-standard-agents <BOOL>
                               Auto-discover well-known ACP agents
                               (`opencode-local`, `goose`) on PATH and

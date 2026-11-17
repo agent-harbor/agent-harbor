@@ -406,6 +406,50 @@ impl crate::account_limits::IngestPoster for ServerClient {
     }
 }
 
+/// The hub's stored limit history, for the unspent-limits-loss counters
+/// (milestone LSM2, `specs/Loss-Metrics.md` LOSS-INV2): `GET
+/// /api/v1/account-limits/{account_id}/history` with the service token. The
+/// route is a data read, so the token needs the read scope of the
+/// `account-limits` source; without it the server answers `401`/`403`, the
+/// read fails and `super::loss_metrics` skips the window and logs it.
+impl ah_credentials::unspent_loss::LimitHistorySource for ServerClient {
+    fn history<'a>(
+        &'a self,
+        account_id: &'a str,
+        window_kind: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<ah_rest_api_contract::AccountLimitHistory>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let mut url = self.url("/api/v1/account-limits/");
+            url.path_segments_mut()
+                .map_err(|()| anyhow::anyhow!("the server URL cannot carry a path"))?
+                // One segment: `claude:work` is not a path of two.
+                .pop_if_empty()
+                .push(account_id)
+                .push("history");
+            url.query_pairs_mut().append_pair("window_kind", window_kind).append_pair(
+                "limit",
+                &ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_MAX_LIMIT.to_string(),
+            );
+            let response = self
+                .http
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .send()
+                .await
+                // reqwest's error text names the URL, never a header or body.
+                .context("read the limit history from the Agent Harbor server")?;
+            let status = response.status();
+            if !status.is_success() {
+                anyhow::bail!(
+                    "the Agent Harbor server answered HTTP {status} to the limit history read"
+                );
+            }
+            response.json().await.context("the limit history answer is malformed")
+        })
+    }
+}
+
 /// The remote proxy's usage records (`specs/LLM-Request-Capture.md` LRC-AREQ1):
 /// `POST /api/v1/llm-proxy/usage` with the service token, which the server
 /// takes only with the `llm-usage:write` scope; it forwards each record on

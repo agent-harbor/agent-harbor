@@ -560,6 +560,24 @@ pub struct ApprovalDocument {
     /// A granted step waiting out its cancel window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_grant: Option<PendingGrant>,
+    /// Categories a decider must hold besides `category` (a lease needs
+    /// `legal.approve` besides `spend.approve`). One person holding all of
+    /// them decides; a session covers the request alone only when it holds a
+    /// grant for each required category (`pay` and `sign` for a lease), each
+    /// within its limits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_requires: Vec<String>,
+    /// The grants that covered the categories of `also_requires`, once the
+    /// step completed on grants (`covered_by` is the grant of `category`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_covered_by: Vec<String>,
+    // Boxed: most requests carry no order, and the document is held across
+    // awaits by many request futures, whose size an inline order would grow
+    // by hundreds of bytes each (it overflowed a test thread's stack).
+    /// The prepared compute order this request carries (FBAL-AREQ9), and
+    /// whether its machines have enrolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Box<crate::compute_orders::PreparedOrder>>,
     /// The append-only audit trail.
     #[serde(default)]
     pub audit: Vec<ApprovalAuditEntry>,
@@ -626,6 +644,10 @@ pub struct ApprovalRequest {
     /// The capability grant that covered it, when no person had to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered_by: Option<String>,
+    /// The grants that covered the further categories it required (the
+    /// signing grant of a lease), when no person had to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_covered_by: Vec<String>,
     /// A granted step waiting out its cancel window; a person can cancel it
     /// (`withdraw`) until `runsAt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1010,6 +1032,11 @@ pub struct PendingGrant {
     pub capability: Capability,
     /// When the step runs unless cancelled (ISO 8601).
     pub runs_at: String,
+    /// The grants that cover the further categories the request requires
+    /// (the signing grant of a lease); their uses are given back with the
+    /// main grant's when the step is cancelled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_grant_ids: Vec<String>,
 }
 
 /// Links of a grant.

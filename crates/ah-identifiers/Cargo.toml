@@ -1,0 +1,46 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-identifiers"
+description = "Registry of the identifiers Agent Harbor knows, and the annotation of text against it (specs/Clickable-Identifiers.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+# Deterministic synthetic registries and realistic agent-output screens for
+# the benchmarks in `benches/` and for measurements in other crates (the
+# recorder's annotation-cost bench). Never enabled by production code.
+fixtures = []
+
+[dependencies]
+# Hash for every registry index: keyed and randomly seeded per process, so a
+# token cannot be crafted to collide (unlike FxHash), and faster than std's
+# SipHash on short keys (https://github.com/tkaitchuck/aHash#comparison-with-other-hashers).
+ahash = { workspace = true }
+
+[dev-dependencies]
+# Enables `fixtures` for this crate's own benches and tests, so a plain
+# `cargo nextest run -p ah-identifiers` builds and runs them (a
+# `required-features` gate would silently skip them instead).
+ah-identifiers = { path = ".", features = ["fixtures"] }
+
+# The benchmarks are libtest targets whose `#[test]` functions measure and
+# ASSERT, so they fail on growth or a budget violation instead of only
+# printing. `test = true` makes `cargo nextest run -p ah-identifiers` (and so
+# `just test-rust-package ah-identifiers`) run them with the crate's other
+# tests. (`cargo bench` would list them as ignored: libtest's bench mode runs
+# only `#[bench]` functions.) Each file's header says how to run them on an
+# optimized build and where their measurements are logged.
+[[bench]]
+name = "registry_lookup"
+harness = true
+test = true
+
+[[bench]]
+name = "annotate_screen"
+harness = true
+test = true

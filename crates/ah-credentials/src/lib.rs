@@ -10,6 +10,7 @@
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
+pub mod account_bindings;
 pub mod account_health;
 pub mod account_limits;
 pub mod account_policy;
@@ -49,6 +50,10 @@ pub mod login_mail_channel;
 pub mod login_mailboxes;
 pub mod login_posture;
 pub mod login_sender_profiles;
+// The ULL backtest over the recorded series (milestone LSM5): test support,
+// same gate as the replay reader it reads.
+#[cfg(any(test, feature = "test-support"))]
+pub mod loss_backtest;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;
@@ -63,6 +68,7 @@ pub mod registry;
 pub mod remote_policy;
 // The replay reader of recorded proxy series (milestone EWS2): test support of
 // the expiry-weighted selection backtests, not part of the product.
+pub mod overdue_settings;
 #[cfg(any(test, feature = "test-support"))]
 pub mod replay;
 pub mod reset;
@@ -70,16 +76,21 @@ pub mod rotation;
 pub mod routing;
 pub mod secret_patterns;
 pub mod selection;
+// The inputs and answer of the admission stage the selection library runs
+// (milestone EWS8, step 2).
+pub mod selection_admission;
 // The closed-loop selection simulator of the expiry-weighted selection
 // backtest and property runs (milestone EWS6): test support, not product.
 #[cfg(any(test, feature = "test-support"))]
 pub mod selection_sim;
+pub mod standing;
 pub mod storage;
 pub mod switch_shim;
 pub mod switch_strategy;
 pub mod traffic_redaction;
 pub mod two_factor;
 pub mod types;
+pub mod unspent_loss;
 pub mod validation;
 pub mod vault_account;
 pub mod vault_payload;
@@ -144,6 +155,7 @@ pub use login_posture::LoginBrowserPosture;
 pub use login_sender_profiles::{
     DeploymentProfileDefinition, LoginSenderProfile, LoginSenderProfiles, SenderProfileError,
 };
+pub use overdue_settings::{OverdueBoostSettings, OverdueSettingsError};
 pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
 pub use provider_login::{
     CodexLoginAdapter, ConsentPolicy, CopilotPatAdapter, CursorApiKeyAdapter,
@@ -165,14 +177,21 @@ pub use registry::AccountRegistry;
 pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
+    ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
+    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, gate_input_from_limits,
+    reset_ordering_decided_admitted, select_assignments_admitted,
+    select_assignments_admitted_with_repo_policy,
+};
+pub use selection::{
     AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
     LiveSessionCounts, LoadFallbackDecider, NoPermittedAccountError, PolicyFilteredCandidates,
     PolicyWeights, ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
     overdue_boost, plan_concentrate_to_unlock, plan_reset_spend, rank_load_fallback,
     reset_ordering_decided, reset_ordering_decided_with_tiers, reset_spend_priority, score_account,
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
-    select_assignments_with_tiers, select_permitted_fallback,
+    select_assignments_with_tiers, select_permitted_fallback, weekly_expiry,
 };
+pub use standing::{AccountStanding, StandingSource, StandingState};
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,
     LoginRequestSink, RecordingLoginRequestSink, VaultFactorAuthenticator, VaultTwoFactorStore,

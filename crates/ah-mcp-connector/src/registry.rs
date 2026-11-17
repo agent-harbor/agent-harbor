@@ -6,8 +6,8 @@
 //!
 //! The list is compiled in: a connector is code reviewed with this crate, not
 //! something a workspace or manifest can add. It holds the M4 finance
-//! connectors and the M5 marketing and CRM connectors
-//! ([`crate::connectors`]); the legal ones are M6. A build with the
+//! connectors, the M5 marketing and CRM connectors and the M6 legal and
+//! knowledge connectors ([`crate::connectors`]). A build with the
 //! `test-hooks` feature also serves the `fixture` connector of
 //! [`crate::test_support`].
 
@@ -61,6 +61,18 @@ const BUILTIN: &[(&str, Constructor)] = &[
     (
         crate::connectors::cms_social::CONNECTOR,
         crate::connectors::cms_social::build,
+    ),
+    (
+        crate::connectors::google_workspace::CONNECTOR,
+        crate::connectors::google_workspace::build,
+    ),
+    (
+        crate::connectors::notion::CONNECTOR,
+        crate::connectors::notion::build,
+    ),
+    (
+        crate::connectors::docusign_pandadoc::CONNECTOR,
+        crate::connectors::docusign_pandadoc::build,
     ),
 ];
 

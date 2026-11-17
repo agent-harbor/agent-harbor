@@ -440,6 +440,22 @@ async fn run_sync(
             },
         );
     }
+    // Every sync is a contact with the hub for the account standing records
+    // (`specs/Account-Onboarding.md` § Synchronised): a record set while the
+    // hub was unreachable is shared now. An unreachable hub does not fail the
+    // vault's sync; the records stay applied here and are sent again.
+    match crate::credentials::standing_hub::share(config, credentials_config).await {
+        Ok(None | Some(ah_credentials::standing::Sharing::Shared { .. })) => {}
+        Ok(Some(ah_credentials::standing::Sharing::NotYetShared { reason })) => {
+            bridge.warnings.push(format!(
+                "the account standings are applied on this device but not yet shared with the \
+                 hub: {reason}"
+            ));
+        }
+        Err(error) => bridge.warnings.push(format!(
+            "the account standings were not shared with the hub: {error:#}"
+        )),
+    }
 
     print_report(
         &report,

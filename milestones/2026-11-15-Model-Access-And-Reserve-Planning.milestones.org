@@ -830,18 +830,22 @@
    :PROPERTIES:
    :status: planned
    :depends_on: MRP2
+   :external_prereqs: ASC2 ASC3
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] The durable standing record per account (=active=, =suspended=,
-      =payment_expired=, =disabled=, =credential_revoked=, =unknown=; reason code, secret-free
-      detail, since, source), stored beside the registry entry and in the hub's database
-      (MAS-INV29), set from the provider's usage body, a 403 fault whose body says suspended,
-      billing or subscription (today =classify_upstream_fault= folds it into the 401 episode and
-      drops the words), the second-channel check, and =ah credentials standing set|clear= for the
-      operator; cleared only by an active answer after =since= or by the operator.
+    - [ ] The automatic sources of the standing record: the provider's usage body, a 403
+      fault whose body says suspended, billing or subscription (today =classify_upstream_fault=
+      folds it into the 401 episode and drops the words) and the second-channel check each call
+      the record's library API =set_standing=, =clear_standing=, =standing_of= (ASC2:
+      =AccountStanding= with state, detail, since, source and actor, stored beside the registry
+      entry, in the vault object and in the hub's database, MAS-INV29). The operator source is
+      =ah accounts disable|enable= (ASC3, =specs/Account-Onboarding.md=; the earlier
+      =ah credentials standing set|clear= is dropped). This milestone does not define the record
+      or the verbs again. The record is cleared only by an active answer after =since= or by the
+      operator.
     - [ ] A read of what each provider answers for a suspended or payment-expired account, taken
       from the proxy's recorded faults (no live call): the status and body shape for
       =zahary-karadjov-agent-harbor-dev=, recorded in the Notes as the fixture for the

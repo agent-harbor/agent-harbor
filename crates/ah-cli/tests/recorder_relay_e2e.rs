@@ -31,6 +31,12 @@
 //!   screen catches up; the footer said "terminal not draining" meanwhile and
 //!   no longer does. Before the fix the recorder blocked in its draw, so the
 //!   keys never arrived.
+//! * `a_chatty_agent_s_exit_ends_the_recorder_promptly`: the agent prints as
+//!   fast as it can for eight seconds, then exits. The recorder exits soon
+//!   after it, and its screen showed the agent's last line. Before the fix
+//!   the recorder drew a full frame for every chunk of output, fell behind
+//!   the agent, and its exit waited behind minutes of queued frames (the
+//!   frame pacer, `ah_tui::frame_pacer`, draws at most one per interval).
 //!
 //! Every run gets its own HOME, AH_HOME, XDG_RUNTIME_DIR, XDG_CACHE_HOME,
 //! AH_SOCKET_DIR and AH_LOG_FILE. `ah agent record` without a session starts
@@ -80,6 +86,9 @@ struct Received {
     bytes: Vec<u8>,
     screen: vt100::Parser,
     notices_seen: Vec<&'static str>,
+    /// Text to look for on the screen after every read, and whether the
+    /// screen has shown it at any point.
+    watched: Option<(String, bool)>,
 }
 
 impl Received {
@@ -97,6 +106,11 @@ impl Received {
                 {
                     self.notices_seen.push(notice);
                 }
+            }
+        }
+        if let Some((text, seen)) = &mut self.watched {
+            if !*seen && self.screen.screen().contents().contains(text.as_str()) {
+                *seen = true;
             }
         }
     }
@@ -135,6 +149,7 @@ impl TestTerminal {
             bytes: Vec::new(),
             screen: vt100::Parser::new(ROWS, COLS, 0),
             notices_seen: Vec::new(),
+            watched: None,
         }));
         let paused = Arc::new(AtomicBool::new(false));
         {
@@ -178,6 +193,21 @@ impl TestTerminal {
     /// Whether the footer showed `notice` at any point so far.
     fn notice_seen(&self, notice: &str) -> bool {
         self.received.lock().expect("received").notices_seen.contains(&notice)
+    }
+
+    /// Note from now on whether the screen ever shows `text`.
+    fn watch_for(&self, text: &str) {
+        self.received.lock().expect("received").watched = Some((text.to_string(), false));
+    }
+
+    /// Whether the screen showed the text given to [`Self::watch_for`].
+    fn watched_seen(&self) -> bool {
+        self.received
+            .lock()
+            .expect("received")
+            .watched
+            .as_ref()
+            .is_some_and(|(_, seen)| *seen)
     }
 
     fn type_bytes(&self, bytes: &[u8]) {
@@ -576,4 +606,79 @@ fn a_terminal_that_stops_draining_blocks_neither_output_nor_keys() {
     terminal.wait_for(&mut log, "the notice clears", RELAY_TIMEOUT, |screen| {
         !screen.contains(NOT_DRAINING)
     });
+}
+
+/// A stand-in agent that prints numbered lines as fast as the shell can for
+/// eight seconds (every `printf` its own small write), prints its last line,
+/// creates `$DONE` and exits.
+const CHATTY_AGENT: &str = r#"printf 'AGENT-READY\r\n'
+fill=$(printf '%0100d' 0)
+i=0
+end=$((SECONDS + 8))
+while [ $SECONDS -lt $end ]; do
+  i=$((i + 1))
+  printf 'line %06d %s\r\n' "$i" "$fill"
+done
+printf 'AGENT-LAST-LINE %06d\r\n' "$i"
+: > "$DONE"
+"#;
+
+#[test]
+fn a_chatty_agent_s_exit_ends_the_recorder_promptly() {
+    let name = "a_chatty_agent_s_exit_ends_the_recorder_promptly";
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let done = world.path("done");
+
+    let mut terminal =
+        TestTerminal::start(world.recorder(CHATTY_AGENT, &[("DONE", done.display().to_string())]));
+    terminal.watch_for("AGENT-LAST-LINE");
+    // Any of its lines: the agent may be thousands of lines in by the time
+    // the first frame is read.
+    terminal.wait_for(&mut log, "the agent prints", START_TIMEOUT, |screen| {
+        screen.contains("line 0") || screen.contains("AGENT-LAST-LINE")
+    });
+
+    // The agent prints for eight seconds; with backpressure it may take
+    // longer, as its writes wait for the recorder.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !done.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        done.exists(),
+        "the agent never finished printing; log: {}",
+        log.path.display()
+    );
+    let agent_done = Instant::now();
+
+    // The recorder ends with its agent. A recorder behind its agent's output
+    // handles the exit only after everything queued before it.
+    const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+    let mut status = None;
+    while agent_done.elapsed() < EXIT_TIMEOUT {
+        if let Ok(Some(exited)) = terminal.child.try_wait() {
+            status = Some(exited);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let lag = agent_done.elapsed();
+    let last_line_drawn = terminal.watched_seen();
+    log.line(format!(
+        "recorder exit {status:?} {lag:?} after the agent; last line drawn: {last_line_drawn}; \
+         {} bytes received",
+        terminal.received_len()
+    ));
+    assert!(
+        status.is_some(),
+        "the recorder was still running {lag:?} after its agent exited: it fell behind \
+         the agent's output; log: {}",
+        log.path.display()
+    );
+    assert!(
+        last_line_drawn,
+        "the screen never showed the agent's last line; log: {}",
+        log.path.display()
+    );
 }

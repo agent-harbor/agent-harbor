@@ -240,10 +240,7 @@ fn test_tool_execution_serialization() {
             "path": "src/main.rs",
             "encoding": "utf-8"
         }),
-        result: ToolResult {
-            content: "fn main() {}".to_string(),
-            is_error: false,
-        },
+        result: ToolResult::success("fn main() {}"),
         duration_ms: 42,
     };
 

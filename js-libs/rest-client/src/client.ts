@@ -75,6 +75,10 @@ import type {
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
   WorkspaceTemplateCatalogResponse,
+  ConnectorCatalogResponse,
+  ConnectorProposal,
+  ConnectorProposalListQuery,
+  ConnectorProposalListResponse,
   ApplyWorkspaceTemplateRequest,
   ApplyWorkspaceTemplateResponse,
   EnrollWorkspaceRequest,
@@ -194,6 +198,8 @@ import type {
   ApprovalRequest,
   ApprovalRequestListResponse,
   ApprovalDecisionRequest,
+  ComputeOrder,
+  CreateComputeOrder,
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
@@ -341,6 +347,8 @@ import type {
   SessionUsageSummary,
   UsageSummaryEnd,
   UsageSummaryStreamHandlers,
+  ContextBreakdown,
+  ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
 import { USAGE_SUMMARY_END_SSE_EVENT, USAGE_SUMMARY_SSE_EVENT } from './types.js';
@@ -1841,6 +1849,27 @@ export class ApiClient {
    */
   async getSessionUsageSummary(id: string): Promise<SessionUsageSummary> {
     return this.request(`/sessions/${encodeURIComponent(id)}/usage-summary`);
+  }
+
+  /**
+   * The context breakdown of a session's request: the files still in the context
+   * with their line ranges, the parts, the largest results and the cache
+   * (`GET /api/v1/sessions/{id}/context-breakdown`, REST-Service/API.md
+   * § Context Breakdown). The component holding the request counts it, so the
+   * call may take seconds. A refusal (`401`, `404`, `409`, `410`, `422`, `429`,
+   * `502` to `504`) throws `ApiClientError`; {@link readContextBreakdownRefusal}
+   * reads its `code` and its own fields.
+   */
+  async getContextBreakdown(
+    id: string,
+    query: ContextBreakdownQuery = {},
+  ): Promise<ContextBreakdown> {
+    const params = new URLSearchParams();
+    if (query.requestId !== undefined) params.set('requestId', query.requestId);
+    if (query.refresh) params.set('refresh', 'true');
+    const text = params.toString();
+    const suffix = text ? `?${text}` : '';
+    return this.request(`/sessions/${encodeURIComponent(id)}/context-breakdown${suffix}`);
   }
 
   /** The URL of a session's usage-summary stream, for an `EventSource`. */
@@ -3546,6 +3575,55 @@ export class ApiClient {
    */
   async listWorkspaceTemplates(): Promise<WorkspaceTemplateCatalogResponse> {
     return this.request('/extensions?category=workspace-template');
+  }
+
+  /**
+   * Lists the installed and built-in Department SaaS Connectors
+   * (`GET /api/v1/extensions?category=saas-connector`) with their connector
+   * policy summary. It carries no credential status.
+   *
+   * @returns The connector catalog and any unreadable-manifest problems
+   */
+  async listSaasConnectors(): Promise<ConnectorCatalogResponse> {
+    return this.request('/extensions?category=saas-connector');
+  }
+
+  /**
+   * Lists the installed and built-in Department Presets
+   * (`GET /api/v1/extensions?category=department-preset`) with their members.
+   *
+   * @returns The preset catalog and any unreadable-manifest problems
+   */
+  async listDepartmentPresets(): Promise<ConnectorCatalogResponse> {
+    return this.request('/extensions?category=department-preset');
+  }
+
+  /**
+   * Lists write-gated connector tool proposals, oldest first
+   * (`GET /api/v1/proposals`). Served by single-user servers only; a
+   * multi-tenant server answers 404.
+   *
+   * @param query - Optional department and status filters
+   * @returns The matching proposals
+   */
+  async listConnectorProposals(
+    query: ConnectorProposalListQuery = {},
+  ): Promise<ConnectorProposalListResponse> {
+    const params = new URLSearchParams();
+    if (query.department) params.set('department', query.department);
+    if (query.status) params.set('status', query.status);
+    const suffix = params.toString();
+    return this.request(suffix ? `/proposals?${suffix}` : '/proposals');
+  }
+
+  /**
+   * One write-gated connector tool proposal (`GET /api/v1/proposals/{id}`).
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @returns The proposal
+   */
+  async getConnectorProposal(id: string): Promise<ConnectorProposal> {
+    return this.request(`/proposals/${encodeURIComponent(id)}`);
   }
 
   /**
@@ -6182,6 +6260,43 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
     });
+  }
+
+  // ===========================================================================
+  // Prepared compute orders (specs/Fleet-Balance/Compute-Remedies.md § 7,
+  // FBAL-AREQ9)
+  // ===========================================================================
+
+  /**
+   * Prepares the order of an acquisition review's recommendation and raises it
+   * as an approval request (FBAL-AREQ9).
+   *
+   * Backed by `POST /api/v1/compute-orders`. The request needs `spend.approve`,
+   * and a lease, colocation or contract also needs `legal.approve`. A person
+   * holding every required category decides it, unless the session holds a
+   * grant for each: `pay` (within its caps and payees) for `spend.approve`, and
+   * `sign` for `legal.approve`; then it completes on those grants after their
+   * cancel window (`request.coveredBy`, `request.alsoCoveredBy`). With `pay`
+   * alone a lease still waits for a person. The delivery or hosting details
+   * come from the organization's acquisition document, never from the body;
+   * without that document the server answers `409`.
+   */
+  async createComputeOrder(body: CreateComputeOrder): Promise<ComputeOrder> {
+    return this.request('/compute-orders', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Reads a compute order: its approval request and whether the machines it
+   * bought have enrolled (`order.verification`).
+   *
+   * Backed by `GET /api/v1/compute-orders/{id}`, where `id` is the approval
+   * request's id; `404` when that request carries no order.
+   */
+  async getComputeOrder(id: string): Promise<ComputeOrder> {
+    return this.request(`/compute-orders/${encodeURIComponent(id)}`);
   }
 
   /**

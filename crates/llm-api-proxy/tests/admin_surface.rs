@@ -270,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 30] = [
+const SERVE_REMOTE_FAMILIES: [&str; 35] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -278,6 +278,8 @@ const SERVE_REMOTE_FAMILIES: [&str; 30] = [
     "rate_limit_wait_seconds_total",
     "account_healthy",
     "account_health_state",
+    // MAS-AREQ7 (EWS5): new bindings by decision reason and days to the weekly reset.
+    "account_bindings_total",
     // RLP-AREQ7: an account its organization refuses and the re-checks of it.
     "account_health_cause",
     "account_refused_since_timestamp_seconds",
@@ -301,6 +303,12 @@ const SERVE_REMOTE_FAMILIES: [&str; 30] = [
     "ingest_rejected_total",
     "token_verifier_last_good_tokens",
     "token_verifier_stale_acceptances_total",
+    // LOSS-AREQ1: the unspent limits of the windows that ended.
+    "account_unspent_limit_loss_ratio_total",
+    "account_windows_ended_total",
+    // LOSS-AREQ2: the at-risk gauges of the windows that still run.
+    "account_unspent_ratio",
+    "account_hours_to_reset",
     "ca_not_after_timestamp_seconds",
 ];
 
@@ -605,6 +613,12 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
         json["sessions"]["live_tokens"] == 0,
         "no device connection is open now",
     );
+    // MAS-AREQ7 (EWS5): the binding counts are metrics only; the status document
+    // gains no field.
+    log.check(
+        json.get("bindings").is_none(),
+        "the status document carries no binding counts",
+    );
     let accounts = json["accounts"].as_array().cloned().unwrap_or_default();
     let claude = accounts
         .iter()
@@ -706,6 +720,151 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
         "metrics reports the CA expiry",
     );
     assert_secret_free(&mut log, "metrics", &text);
+}
+
+/// A conversation the way an agent resends it (system block, `exchanges`
+/// finished user/assistant exchanges, one new user message): each turn
+/// extends the previous one, so its second-to-last block differs.
+fn conversation_body(exchanges: usize) -> String {
+    let mut messages = Vec::new();
+    for index in 0..exchanges {
+        messages.push(serde_json::json!({"role": "user", "content": [
+            {"type": "text", "text": format!("question number {index}")}]}));
+        messages.push(serde_json::json!({"role": "assistant", "content": [
+            {"type": "text", "text": format!("answer number {index}")}]}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": [
+        {"type": "text", "text": format!("question number {exchanges}")}]}));
+    serde_json::json!({
+        "model": "test-model",
+        "system": [{"type": "text", "text": "You are a careful coding agent."}],
+        "messages": messages,
+    })
+    .to_string()
+}
+
+/// The three cold-cache loss families (LOSS-AREQ3), with their prefix.
+const COLD_CACHE_FAMILIES: [&str; 3] = [
+    "ah_llm_proxy_cold_cache_turns_total",
+    "ah_llm_proxy_cold_cache_write_tokens_total",
+    "ah_llm_proxy_cold_cache_loss_input_token_equivalents_total",
+];
+
+/// LOSS-T-16: a real `serve-remote` that completes turns exports the
+/// cold-cache loss series, none before any turn, and the same counters after
+/// a restart on the same state directory (LOSS-INV2).
+///
+/// Mocks: the simulated provider (see the module documentation), which here
+/// answers every request with a usage block that writes 10,000 tokens to the
+/// 5-minute cache and reads none; a real provider cannot be made to forget
+/// its cache on demand, and a test must not call one. Everything else (the
+/// binary, its ledger file, the classifier, the exposition) is real.
+#[tokio::test]
+async fn serve_remote_exports_cold_cache_loss_after_a_turn_and_after_a_restart() {
+    let mut log =
+        TestLog::new("serve_remote_exports_cold_cache_loss_after_a_turn_and_after_a_restart");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start_with(
+        work.path(),
+        Arc::new(|_: &ObservedRequest| {
+            let mut response = SimResponse::ok();
+            response.body = serde_json::json!({
+                "type": "message",
+                "usage": {
+                    "input_tokens": 40,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 10_000,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 10_000,
+                        "ephemeral_1h_input_tokens": 0,
+                    },
+                    "output_tokens": 50,
+                },
+            })
+            .to_string()
+            .into_bytes();
+            response
+        }),
+    )
+    .await;
+    let mut setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    let hashes = write_admin_hashes(work.path());
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", hashes.display()),
+    ]);
+    let metrics_of = |proxy_addr, ca_pem: String| async move {
+        fetch(
+            proxy_addr,
+            &ca_pem,
+            &get_with(
+                "/.well-known/agent-harbor/metrics",
+                &[("Authorization", bearer(ADMIN_TOKEN).as_str())],
+            ),
+        )
+        .await
+        .body_text()
+    };
+
+    let proxy = setup.start(&mut log, "first").await;
+    // The CA is generated by the first start.
+    let ca_pem = setup.ca_pem();
+    let before = metrics_of(proxy.addr(), ca_pem.clone()).await;
+    log.check(
+        !before.contains("cold_cache"),
+        "no cold-cache series before any turn",
+    );
+
+    // Two turns of one conversation: the second extends the first, reads
+    // nothing and writes the cache again.
+    let session = proxy.session_auth(&ca_pem).await;
+    for exchanges in [0, 1] {
+        let response = fetch(
+            proxy.addr(),
+            &ca_pem,
+            &post(
+                &format!("/p/{PROVIDER_HOST}/v1/messages"),
+                Some(&session),
+                &conversation_body(exchanges),
+            ),
+        )
+        .await;
+        log.check(response.status == 200, "the proxied turn succeeded");
+    }
+    let after = metrics_of(proxy.addr(), ca_pem.clone()).await;
+    log.line(format!("metrics after two turns:\n{after}"));
+    for family in COLD_CACHE_FAMILIES {
+        log.check(
+            after.contains(&format!("# TYPE {family} counter")),
+            format!("{family} has its TYPE line"),
+        );
+    }
+    // Inside the cache lifetime and still cold: the cause is `unknown`.
+    let labels = format!("agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",cause=\"unknown\"");
+    let expected = [
+        format!("ah_llm_proxy_cold_cache_turns_total{{{labels}}} 1"),
+        format!("ah_llm_proxy_cold_cache_write_tokens_total{{{labels}}} 10000"),
+        format!("ah_llm_proxy_cold_cache_loss_input_token_equivalents_total{{{labels}}} 11500"),
+    ];
+    for line in &expected {
+        log.check(
+            after.lines().any(|candidate| candidate == line),
+            format!("metrics has {line:?}"),
+        );
+    }
+    assert_secret_free(&mut log, "metrics", &after);
+    drop(proxy);
+
+    // A restart on the same state directory: the counters come back from the
+    // ledger before any new turn.
+    let restarted = setup.start(&mut log, "second").await;
+    let rebuilt = metrics_of(restarted.addr(), ca_pem.clone()).await;
+    for line in &expected {
+        log.check(
+            rebuilt.lines().any(|candidate| candidate == line),
+            format!("after a restart metrics has {line:?}"),
+        );
+    }
 }
 
 #[tokio::test]

@@ -3157,6 +3157,116 @@ async fn e2e_the_sync_pull_serves_stored_rows_changed_since_a_cursor() {
 }
 
 // ---------------------------------------------------------------------------
+// Account standing records (Account-Onboarding.md § Synchronised, ASC2)
+// ---------------------------------------------------------------------------
+
+/// Milestone ASC2 (`specs/Account-Onboarding.md` § "Where the record lives"):
+/// `POST /account-limits/standings` is mounted on the real server, stores each
+/// posted record in the `account_standings` table by the record's merge rule
+/// (read back through a second, independent database handle, so nothing but
+/// the rows can answer, `MAS-INV29`), answers every stored record, refuses a
+/// secret-looking detail without storing anything, and is a data endpoint.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_the_hub_stores_account_standings_in_its_database() {
+    use ah_domain_types::account_standing::{
+        AccountStanding, AccountStandingRecord, AccountStandingsExchange, StandingSource,
+        StandingState,
+    };
+    use ah_local_db::AccountStandingStore;
+
+    let mut log = FailureLog::new("account_limits_api", "asc2_standings");
+    let server = start_server(Some(API_KEY)).await;
+    let record = |state: StandingState, detail: &str, since_ms: i64| AccountStandingRecord {
+        account_id: "claude:asc2-standing".to_string(),
+        standing: AccountStanding {
+            state,
+            detail: detail.to_string(),
+            since_ms,
+            source: Some(StandingSource::Operator),
+            actor: "device-a/alice".to_string(),
+        },
+    };
+    let post = |records: Vec<AccountStandingRecord>, authorization: Option<String>| {
+        let mut request = client()
+            .post(server.url("/standings"))
+            .json(&AccountStandingsExchange { records });
+        if let Some(authorization) = authorization {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        async move { read(request.send().await.expect("post standings")).await }
+    };
+    let api_key = || Some(format!("ApiKey {API_KEY}"));
+    let stored = || async {
+        AccountStandingStore::new(server.proxy_db.pool())
+            .list(ah_local_db::DEFAULT_TENANT_ID)
+            .await
+            .expect("read the hub's rows")
+    };
+
+    let expired = record(StandingState::PaymentExpired, "card expired", 1_000);
+    let (status, body, _) = post(vec![expired.clone()], api_key()).await;
+    log.record(format_args!("first post: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: AccountStandingsExchange = serde_json::from_str(&body).expect("the answer");
+    assert_eq!(
+        answer.records,
+        vec![expired.clone()],
+        "the answer is the stored rows"
+    );
+    assert_eq!(
+        stored().await,
+        vec![expired.clone()],
+        "a row in the database"
+    );
+
+    // An equal-since active loses, a later one wins (the record's merge).
+    let (status, body, _) = post(vec![record(StandingState::Active, "", 1_000)], api_key()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored().await,
+        vec![expired.clone()],
+        "equal since keeps the non-active state"
+    );
+    let enabled = record(StandingState::Active, "", 2_000);
+    let (status, body, _) = post(vec![enabled.clone()], api_key()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored().await,
+        vec![enabled.clone()],
+        "the later since wins"
+    );
+
+    // A secret-looking detail is refused and nothing of the exchange is stored.
+    let (status, body, _) = post(
+        vec![
+            record(StandingState::Suspended, "fine", 3_000),
+            record(StandingState::Disabled, "password = hunter2now", 3_000),
+        ],
+        api_key(),
+    )
+    .await;
+    log.record(format_args!("secret post: {status} {body}"));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        !body.contains("hunter2"),
+        "the refusal never echoes the detail"
+    );
+    assert_eq!(
+        stored().await,
+        vec![enabled],
+        "a refused exchange stores nothing"
+    );
+
+    let (status, _, _) = post(vec![expired], None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the exchange is a data endpoint"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Manual refresh (milestone AL11)
 // ---------------------------------------------------------------------------
 

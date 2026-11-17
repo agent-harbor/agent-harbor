@@ -1224,6 +1224,22 @@ OPTIONS
   --json                        Output JSON confirmation
 ```
 
+### ah credentials disable / enable
+
+```text
+ah credentials disable <ACCOUNT> [--reason <state>] [--detail <text>] [--json]
+ah credentials enable  <ACCOUNT> [--force] [--from-vault] [--dry-run] [--json]
+```
+
+The same two verbs as `ah accounts disable` and `ah accounts enable`, with the same behaviour,
+exit codes and `--json` (`standing`): record or clear an account's synced standing (`state`,
+`detail`, `since`, `source`) and, with `enable --from-vault`, re-register an account whose sealed
+objects are in the vault but in no registry. Specified in
+[Account-Onboarding.md § `ah accounts disable` and `ah accounts enable`](../Account-Onboarding.md#ah-accounts-disable-and-ah-accounts-enable-milestones-ob9-to-ob11);
+the requirement is `MAS-AREQ8` of [Credentials-Management.md](../Credentials-Management.md).
+`ah credentials note` is unchanged: a host-local free-text note, no state. `retire` is not a
+disable: it removes the secret from every device.
+
 ### ah credentials retire
 
 ```text

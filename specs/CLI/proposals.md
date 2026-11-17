@@ -9,6 +9,11 @@
 > [Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md#read-only-default-vs-write-gated-tool-policies);
 > the server side is
 > [REST-Service/API.md](../REST-Service/API.md#proposals-write-gated-connector-tool-calls).
+> ☐ Proposed, approval pending (2026-11-16): `list` shows each proposal's
+> capability in place of its approval category, with a `--capability <NAME>`
+> filter, and `show` prints the capability, its grant bundle and the condition
+> that selected it
+> ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
 
 A write-gated tool of a Department SaaS connector (a Stripe refund, a QuickBooks
 journal entry, a CMS post, a DocuSign envelope) is never run by the agent that
@@ -191,6 +196,12 @@ DESCRIPTION
   credential brokering exists (`specs/Department-SaaS-Connectors.md`, "The
   interceptor").
 
+  In a `third-party-no-store` session a read-only or write-gated call whose
+  `arguments` carry an `[AH_TKN_<12 hex>]` placeholder (connector data the
+  session's LLM proxy tokenized) is refused with a tool error and is neither
+  forwarded nor held: nothing in that session can restore the placeholder. A
+  forbidden call is refused as before.
+
 OPTIONS
   --extension <NAME>         The connector Extension whose policy governs the
                              tools
@@ -199,6 +210,13 @@ OPTIONS
                              the workspace it recorded for that session. Both
                              launch paths pass the launch's session id. Without
                              it a write-gated call is refused, not held
+  --session-trust-class <CLASS>
+                             trusted-local | third-party-no-store. The launch
+                             passes third-party-no-store under a third-party
+                             grant. AH_THIRD_PARTY_GRANT in the gateway's
+                             environment is a floor: without the flag it
+                             decides, and trusted-local under a grant refuses
+                             to start
   --server <NAME|URL>        The server that holds the proposals (default: this
                              machine's daemon)
 ```

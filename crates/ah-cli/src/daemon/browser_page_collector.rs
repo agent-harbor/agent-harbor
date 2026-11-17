@@ -209,6 +209,7 @@ impl AhBrowserRunner {
 
     fn command(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.ah);
+        ah_core::server_secrets::scrub_tokio(&mut command);
         command
             .args(args)
             .stdin(Stdio::null())
@@ -747,6 +748,15 @@ impl AccountLimitCollector for BrowserPageCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_collector_inherits_no_server_secret() {
+        let command = AhBrowserRunner::new("ah").command(&["browser"]);
+        assert!(ah_core::server_secrets::command_is_scrubbed(
+            command.as_std()
+        ));
+    }
 
     /// The run's bounds are the spec's.
     #[test]

@@ -94,6 +94,11 @@
   - After it the load test measures introspection at p99 21 ms, worst
     275 ms (bound: p99 250 ms, worst 2 s); before it, p99 714 ms, worst 7.2 s.
 
+* Deployed (2026-11-16)
+
+  The hub on macbook-2012 runs dotfiles pin 21 (agent-harbor =0957d4d60c=),
+  which contains the FSA13 fix (=0548aafc7ed6=).
+
 * Next
 
   The hub on macbook-2012 runs the fix (FSA13 =NEEDS-OPERATOR= hub upgrade),

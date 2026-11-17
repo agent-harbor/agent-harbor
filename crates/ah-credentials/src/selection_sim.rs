@@ -26,13 +26,22 @@
 //! 2. sessions whose departure has come end;
 //! 3. the selector's view of each account's windows is refreshed
 //!    ([`Telemetry`]);
-//! 4. arriving sessions are bound, one at a time in session order, by
-//!    [`place`]: the **real** selection library (`select_assignments_with_tiers`,
-//!    then `rank_load_fallback`) composed the way the proxy host composes
-//!    steps 4 and 5 of `specs/Remote-LLM-Proxy-Account-Selection.md` § Which
-//!    account a session gets (`crates/llm-api-proxy/src/remote/selection.rs`,
-//!    `rank_candidates`), with the shipped hard exclusions and the cap of
-//!    [`crate::PolicyWeights::max_concurrent_per_account`];
+//! 4. arriving sessions (first those that waited for admission and ask
+//!    again) are bound, one at a time in session order, by
+//!    [`place_admitted`]: the **real** selection library composed the way the
+//!    proxy host composes steps 4 and 5 of
+//!    `specs/Remote-LLM-Proxy-Account-Selection.md` § Which account a session
+//!    gets (`crates/llm-api-proxy/src/remote/selection.rs`, `rank_candidates`).
+//!    Without the admission stage ([`SimConfig::admission`] `None`) that is
+//!    `select_assignments_with_tiers`, then `rank_load_fallback`, with the
+//!    shipped hard exclusions and the cap of
+//!    [`crate::PolicyWeights::max_concurrent_per_account`]; with it, it is
+//!    `select_assignments_admitted` (the five-hour gate of `MAS-INV1` stage 2
+//!    before the scores and the boost, the configured cap as the fail-safe,
+//!    the shipped cap of 2 while an account's gate is unavailable), then
+//!    `rank_load_fallback` over the accounts the gate did not deny, as
+//!    `candidate_order_admitted` does, with the closed-state rows kept from
+//!    one decision to the next;
 //! 5. every live session on an account that is not at a limit spends its
 //!    account's per-session share of the weekly window and, where the
 //!    account has one, of the 5-hour window, which opens at the first spend
@@ -67,11 +76,12 @@
 //! [`SimOutcome`] carries the counts of measures (a) to (d) of `MAS-AREQ7`
 //! under [`MeasureDefinition`], and the window ends `FM-23` sums.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 
 use crate::account_limits::AccountLimits;
+use crate::admission::GateStateRow;
 use crate::replay::{
     CompletedWindow, FIVE_HOUR_WINDOW, LimitReading, LoadBucket, Metric, RESET_TOLERANCE_SECONDS,
     Recording, WEEKLY_WINDOW,
@@ -79,8 +89,9 @@ use crate::replay::{
 use crate::rotation::RotationState;
 use crate::selection::{
     AccountCandidate, LoadFallbackDecider, PolicyWeights, rank_load_fallback,
-    select_assignments_with_tiers,
+    select_assignments_admitted, select_assignments_with_tiers,
 };
+use crate::selection_admission::{AdmissionInputs, AdmissionWait, LaunchClass, SlotAdmission};
 use crate::types::{Account, AccountStatus, AgentSoftware, RateLimitInfo};
 
 /// The length of the weekly window, seconds.
@@ -821,6 +832,12 @@ pub struct DecisionView<'a> {
     pub weights: &'a PolicyWeights,
     pub rotation: &'a RotationState,
     pub agent: &'a AgentSoftware,
+    /// The five-hour admission stage (`MAS-INV1` stage 2), as the proxy host
+    /// passes it to `candidate_order_admitted`: the opening's launch class,
+    /// the closed-state rows it holds and the shipped cap of 2 while an
+    /// account's gate is unavailable. `None` is the selection without the
+    /// stage (the cap of [`PolicyWeights::max_concurrent_per_account`]).
+    pub admission: Option<&'a AdmissionInputs>,
 }
 
 impl DecisionView<'_> {
@@ -845,13 +862,26 @@ impl DecisionView<'_> {
             .filter(|i| !self.limited.get(*i).copied().unwrap_or(false))
             .collect()
     }
+
+    /// The candidates and tiers at `indices`, in that order.
+    fn subset(&self, indices: &[usize]) -> (Vec<AccountCandidate>, Vec<usize>) {
+        (
+            indices.iter().map(|i| self.candidates[*i].clone()).collect(),
+            indices.iter().map(|i| self.tiers.get(*i).copied().unwrap_or(0)).collect(),
+        )
+    }
 }
 
 /// Which stage bound the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementKind {
-    /// Step 4: the scored selection.
+    /// Step 4: the scored selection (admitted by the gate, or under the cap
+    /// while the gate is unavailable).
     Scored,
+    /// Step 4 when the gate admitted no account and the opening is never
+    /// refused: the denied account with the lowest load
+    /// (`five_hour_override`, `#mas-admission` § When no account passes).
+    FiveHourOverride,
     /// Step 5: the load fallback, with the key that put the account first.
     LoadFallback(LoadFallbackDecider),
 }
@@ -863,54 +893,144 @@ pub struct Placement {
     pub kind: PlacementKind,
 }
 
+/// The whole answer of one decision ([`place_admitted`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AdmittedPlacement {
+    /// The account bound; `None` when no account is eligible or the opening
+    /// waits ([`Self::deferred`]).
+    pub placement: Option<Placement>,
+    /// How the scored binding passed stage 2 (`None` without the stage, and
+    /// for a load-fallback binding, which is not gated: `MAS-INV5`).
+    pub admission: Option<SlotAdmission>,
+    /// The opening waits: nothing passed the gate and the launch class is
+    /// not interactive (`409 remote_proxy_admission_deferred` at the proxy
+    /// host, with `retry_after_ms`).
+    pub deferred: Option<AdmissionWait>,
+    /// The candidates (indices into [`DecisionView::candidates`]) the gate
+    /// denied for this opening: never bound except by the override.
+    pub denied: Vec<usize>,
+    /// The closed-state rows the gate left, as the proxy host stores them in
+    /// its limit book (`None`: open).
+    pub gate_states: Vec<(String, Option<GateStateRow>)>,
+}
+
 /// The account the proxy host binds (the first of its candidate order with
-/// no named account, affinity or hint): the scored selection
-/// (`select_assignments_with_tiers`) over the eligible accounts the limit
-/// book does not hold, else the first of the load fallback
-/// (`rank_load_fallback`) over every eligible account, a held one only when
-/// the decision is not a runtime switch. `None` when no account is eligible.
+/// no named account, affinity or hint). `None` when no account is eligible
+/// or the opening waits. See [`place_admitted`].
 pub fn place(view: &DecisionView<'_>) -> Option<Placement> {
+    place_admitted(view).placement
+}
+
+/// The first account of the proxy host's candidate order with no named
+/// account, affinity or hint, composed from the production library as
+/// `rank_candidates` (`crates/llm-api-proxy/src/remote/selection.rs`)
+/// composes steps 4 and 5 of `specs/Remote-LLM-Proxy-Account-Selection.md`
+/// § Which account a session gets:
+///
+/// * without [`DecisionView::admission`]: the scored selection
+///   (`select_assignments_with_tiers`) over the eligible accounts the limit
+///   book does not hold, else the first of the load fallback
+///   (`rank_load_fallback`) over every eligible account;
+/// * with it (`candidate_order_admitted`): the scored selection is
+///   `select_assignments_admitted` over the same pool, so the gate tests
+///   every account before the scores and the boost rank it. Its answer is
+///   final when it binds an account (admitted, under the cap while the gate
+///   is unavailable, or overridden) or defers the opening; otherwise the load
+///   fallback ranks every eligible account the gate did not deny
+///   (`MAS-INV2`). A runtime switch fails open: it is offered the
+///   interactive override whatever the opening's class (SEL-T-114).
+///
+/// In both, the load fallback of a runtime switch never takes a held
+/// account. Nothing of the gate is computed here: every admission decision
+/// is the library's.
+pub fn place_admitted(view: &DecisionView<'_>) -> AdmittedPlacement {
     let pool = view.scored_pool();
-    let subset = |indices: &[usize]| -> (Vec<AccountCandidate>, Vec<usize>) {
-        (
-            indices.iter().map(|i| view.candidates[*i].clone()).collect(),
-            indices.iter().map(|i| view.tiers.get(*i).copied().unwrap_or(0)).collect(),
-        )
-    };
-    let (pool_candidates, pool_tiers) = subset(&pool);
-    if let Some(first) = select_assignments_with_tiers(
-        &pool_candidates,
-        1,
-        view.weights,
-        view.rotation,
-        view.agent,
-        view.now,
-        &pool_tiers,
-    )
-    .into_iter()
-    .next()
-    {
-        let position = pool_candidates
+    let (pool_candidates, pool_tiers) = view.subset(&pool);
+    let position_of = |name: &str| {
+        pool_candidates
             .iter()
-            .position(|candidate| candidate.account.name == first.account_name)?;
-        return Some(Placement {
-            account: pool[position],
-            kind: PlacementKind::Scored,
-        });
+            .position(|candidate| candidate.account.name == name)
+            .map(|position| pool[position])
+    };
+    let mut out = AdmittedPlacement::default();
+    match view.admission {
+        None => {
+            if let Some(first) = select_assignments_with_tiers(
+                &pool_candidates,
+                1,
+                view.weights,
+                view.rotation,
+                view.agent,
+                view.now,
+                &pool_tiers,
+            )
+            .into_iter()
+            .next()
+            {
+                out.placement = position_of(&first.account_name).map(|account| Placement {
+                    account,
+                    kind: PlacementKind::Scored,
+                });
+                return out;
+            }
+        }
+        // The proxy runs no scored pass over an empty pool.
+        Some(admission) if !pool.is_empty() => {
+            let fail_open;
+            let admission = if view.alternates_only() && !admission.launch_class.is_interactive() {
+                fail_open = AdmissionInputs {
+                    launch_class: LaunchClass::Interactive,
+                    ..admission.clone()
+                };
+                &fail_open
+            } else {
+                admission
+            };
+            let selection = select_assignments_admitted(
+                &pool_candidates,
+                1,
+                view.weights,
+                view.rotation,
+                view.agent,
+                view.now,
+                &pool_tiers,
+                admission,
+            );
+            out.denied =
+                selection.denied.iter().filter_map(|(name, _)| position_of(name)).collect();
+            out.gate_states = selection.gate_states;
+            if selection.deferred.is_some() {
+                out.deferred = selection.deferred;
+                return out;
+            }
+            if let Some(first) = selection.assignments.first() {
+                out.admission = selection.admissions.first().copied();
+                let kind = match out.admission {
+                    Some(SlotAdmission::Overridden { .. }) => PlacementKind::FiveHourOverride,
+                    _ => PlacementKind::Scored,
+                };
+                out.placement =
+                    position_of(&first.account_name).map(|account| Placement { account, kind });
+                return out;
+            }
+        }
+        Some(_) => {}
     }
-    let eligible = view.eligible();
-    let (rest, rest_tiers) = subset(&eligible);
+    let eligible: Vec<usize> =
+        view.eligible().into_iter().filter(|i| !out.denied.contains(i)).collect();
+    let (rest, rest_tiers) = view.subset(&eligible);
     let flags: Vec<bool> = eligible
         .iter()
         .map(|i| view.limited.get(*i).copied().unwrap_or(false))
         .collect();
-    rank_load_fallback(&rest, &flags, &rest_tiers, view.weights)
+    out.placement = rank_load_fallback(&rest, &flags, &rest_tiers, view.weights)
         .into_iter()
         .find(|(index, _)| !(view.alternates_only() && flags[*index]))
         .map(|(index, decider)| Placement {
             account: eligible[index],
             kind: PlacementKind::LoadFallback(decider),
-        })
+        });
+    out
 }
 
 /// Sees every decision of a run.
@@ -935,8 +1055,15 @@ pub enum Telemetry {
     Fresh,
     /// The view of an account is refreshed only in a step after it served a
     /// session or when it reaches a limit; an idle account keeps its last
-    /// reading, past its reset too (the lagging end-of-window readings of
-    /// EWS2).
+    /// reading, with its observation time, past its reset too (the lagging
+    /// end-of-window readings of EWS2). This is the proxy host's cadence:
+    /// readings arrive with served responses. The EWS2 recording shows it:
+    /// of the 25,583 five-minute steps in which a Claude account's
+    /// `rolling_5h` gauge had no live session at either end, the reading
+    /// changed in 3, and in 16,403 its reset had already passed. So an
+    /// account idle for longer than `telemetry-max-age` has a stale reading
+    /// for the admission gate (`Unavailable`, the shipped cap) until it
+    /// serves again.
     UntilUsed,
 }
 
@@ -983,26 +1110,47 @@ impl Default for MeasureDefinition {
 /// How a run is configured.
 #[derive(Debug, Clone)]
 pub struct SimConfig {
+    /// The selection weights; [`PolicyWeights::max_concurrent_per_account`]
+    /// is the configured `max-concurrent-per-account` (the cap without the
+    /// admission stage, the fail-safe with it).
     pub weights: PolicyWeights,
     pub telemetry: Telemetry,
     pub measures: MeasureDefinition,
+    /// The five-hour admission stage, with the launch class of every
+    /// arrival; `None` runs the selection without it (the shipped cap).
+    ///
+    /// With the stage every decision passes the proxy host's inputs
+    /// ([`AdmissionInputs::new`] of the class: the spec's margin, hysteresis
+    /// band and `telemetry-max-age`, no calibrated capacity, so a
+    /// percent-only window has `C-hat` = 100, the shipped cap of 2 while an
+    /// account's gate is unavailable) plus the closed-state rows the run
+    /// keeps from the previous decisions, as the proxy's limit book does. The
+    /// clock is the simulated one. An arrival nothing admits is overridden
+    /// when interactive; otherwise it waits `retry_after_ms` (rounded up to
+    /// the next step) and asks again, until it binds or its departure comes
+    /// (it is then abandoned, [`SimOutcome::abandoned`]).
+    pub admission: Option<LaunchClass>,
 }
 
 impl SimConfig {
-    /// `weights` with fresh telemetry and the default measures.
+    /// `weights` with fresh telemetry, the default measures and no admission
+    /// stage.
     pub fn new(weights: PolicyWeights) -> Self {
         Self {
             weights,
             telemetry: Telemetry::Fresh,
             measures: MeasureDefinition::default(),
+            admission: None,
         }
     }
 }
 
 /// Measure (a): the bindings of new sessions where at least two admitted
 /// candidates (eligible, not held, not backed off, with a current weekly
-/// reading) hold at least the minimum unspent share and their resets differ
-/// by at least the minimum gap.
+/// reading, and with the admission stage not denied by the gate for this
+/// opening: `MAS-AREQ7`'s "admitted candidates", among which "admission
+/// ... of `MAS-INV1`" passed) hold at least the minimum unspent share and
+/// their resets differ by at least the minimum gap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OrderingTally {
     /// Bindings that count.
@@ -1012,7 +1160,9 @@ pub struct OrderingTally {
     /// Bound to a counted candidate whose reset is less than the minimum gap
     /// after the earliest one (a looser reading, reported beside it).
     pub within_gap: u64,
-    /// Not the earliest, and every earliest candidate was at the cap.
+    /// Not the earliest, and every earliest candidate was at the cap (with
+    /// the admission stage: at its concurrency bound, the fail-safe or the
+    /// shipped cap while its gate is unavailable).
     pub missed_at_cap: u64,
     /// Not the earliest for another reason (the other score terms or the
     /// load fallback's order).
@@ -1034,6 +1184,9 @@ pub struct FiveHourTally {
     pub windows_with_binding: u64,
     pub limited_with_binding: u64,
     pub limited: u64,
+    /// Of [`Self::limited_with_binding`], the windows with at least one
+    /// `five_hour_override` binding (reported apart, `MAS-AREQ2`).
+    pub limited_with_override: u64,
 }
 
 impl FiveHourTally {
@@ -1063,12 +1216,30 @@ pub struct SimOutcome {
     pub load_fallback: u64,
     /// Arrivals left unbound (no eligible account).
     pub unbound: u64,
+    /// Arrivals bound by the `five_hour_override` (no account passed the
+    /// gate; an interactive opening).
+    pub overridden: u64,
+    /// Scored arrivals the gate admitted, and those placed under the cap
+    /// because the gate was unavailable on the account.
+    pub admitted: u64,
+    pub unavailable: u64,
+    /// Openings that waited (each deferral of a non-interactive arrival), the
+    /// arrivals that waited at least once, those whose departure came while
+    /// they waited, and the seconds waited by the arrivals that were bound.
+    pub deferrals: u64,
+    pub waited: u64,
+    pub abandoned: u64,
+    pub waited_seconds: f64,
     /// Sessions moved by the runtime switch.
     pub rebinds: u64,
     /// Session-steps spent on a held account.
     pub stalled_session_steps: u64,
     pub weekly_limit_hits: u64,
     pub ordering: OrderingTally,
+    /// Measure (a) with the candidates the gate denied counted as admitted (a
+    /// denied earliest reset then is a miss); the same as [`Self::ordering`]
+    /// without the admission stage. Reported beside it.
+    pub ordering_counting_denied: OrderingTally,
     pub five_hour: FiveHourTally,
     pub ended_windows: Vec<EndedWindow>,
     /// (d) under [`MeasureDefinition::load_max_used`].
@@ -1170,6 +1341,7 @@ struct FiveHourWindow {
     used: f64,
     closes_at: f64,
     bindings: u64,
+    overrides: u64,
     limited: bool,
 }
 
@@ -1181,6 +1353,7 @@ struct AccountState {
     next_reset: usize,
     five: Option<FiveHourWindow>,
     pending_bindings: u64,
+    pending_overrides: u64,
     sessions: BTreeSet<usize>,
     served_last_step: bool,
     seen_weekly: Option<RateLimitInfo>,
@@ -1266,6 +1439,14 @@ struct Run<'a> {
     states: Vec<AccountState>,
     /// The account each session is bound to.
     bound: Vec<Option<usize>>,
+    /// The closed-state rows of the admission gate by account name, as the
+    /// proxy host's limit book keeps them between openings (absent: open).
+    gate_states: HashMap<String, GateStateRow>,
+    /// Arrivals that wait for admission: (when they ask again, session), in
+    /// the order they first asked.
+    waiting: Vec<(i64, usize)>,
+    /// Every session that waited at least once.
+    waited_sessions: BTreeSet<usize>,
     outcome: SimOutcome,
 }
 
@@ -1334,6 +1515,7 @@ impl Run<'_> {
                     ..AccountLimits::default()
                 },
                 concurrent_sessions: state.sessions.len() as u32,
+                overdue_target_seconds: None,
             });
             snapshot.limited.push(held.is_some());
             snapshot.tiers.push(account.tier);
@@ -1342,7 +1524,7 @@ impl Run<'_> {
         snapshot
     }
 
-    fn bind(&mut self, session: usize, account: usize, snapshot: &mut Snapshot) {
+    fn bind(&mut self, session: usize, account: usize, overridden: bool, snapshot: &mut Snapshot) {
         if let Some(previous) = self.bound[session].replace(account) {
             self.states[previous].sessions.remove(&session);
             if let Some(position) = snapshot.position(previous) {
@@ -1353,8 +1535,14 @@ impl Run<'_> {
         let state = &mut self.states[account];
         state.sessions.insert(session);
         match state.five.as_mut() {
-            Some(window) => window.bindings += 1,
-            None => state.pending_bindings += 1,
+            Some(window) => {
+                window.bindings += 1;
+                window.overrides += u64::from(overridden);
+            }
+            None => {
+                state.pending_bindings += 1;
+                state.pending_overrides += u64::from(overridden);
+            }
         }
         if let Some(position) = snapshot.position(account) {
             snapshot.candidates[position].concurrent_sessions += 1;
@@ -1368,7 +1556,13 @@ impl Run<'_> {
         exclude: Option<usize>,
         snapshot: &Snapshot,
         observer: &mut dyn SimObserver,
-    ) -> Option<Placement> {
+    ) -> AdmittedPlacement {
+        // The proxy host's admission inputs: the opening's class and the
+        // closed-state rows of its limit book.
+        let admission = self.config.admission.map(|class| AdmissionInputs {
+            gate_states: self.gate_states.clone(),
+            ..AdmissionInputs::new(class)
+        });
         let view = DecisionView {
             now: time(at as f64),
             purpose,
@@ -1379,18 +1573,30 @@ impl Run<'_> {
             weights: &self.config.weights,
             rotation: &self.rotation,
             agent: &self.agent,
+            admission: admission.as_ref(),
         };
-        let placement = place(&view);
-        observer.on_decision(&view, placement.as_ref());
-        if purpose == DecisionPurpose::Arrival {
+        let decision = place_admitted(&view);
+        observer.on_decision(&view, decision.placement.as_ref());
+        // An opening that waits is not a binding; it is counted when it
+        // binds.
+        if purpose == DecisionPurpose::Arrival && decision.deferred.is_none() {
+            let measures = &self.config.measures;
+            tally_ordering(&view, &decision, true, measures, &mut self.outcome.ordering);
             tally_ordering(
                 &view,
-                placement.as_ref(),
-                &self.config.measures,
-                &mut self.outcome.ordering,
+                &decision,
+                false,
+                measures,
+                &mut self.outcome.ordering_counting_denied,
             );
         }
-        placement
+        for (name, row) in &decision.gate_states {
+            match row {
+                Some(row) => self.gate_states.insert(name.clone(), *row),
+                None => self.gate_states.remove(name),
+            };
+        }
+        decision
     }
 
     /// Re-binds the sessions of `accounts` (held, or gone from the fleet)
@@ -1412,20 +1618,70 @@ impl Run<'_> {
                 if !alternate {
                     break;
                 }
-                let Some(placement) = self.decide(
-                    at,
-                    DecisionPurpose::Rebind,
-                    Some(*account),
-                    &snapshot,
-                    observer,
-                ) else {
+                let Some(placement) = self
+                    .decide(
+                        at,
+                        DecisionPurpose::Rebind,
+                        Some(*account),
+                        &snapshot,
+                        observer,
+                    )
+                    .placement
+                else {
                     break;
                 };
                 let target = snapshot.accounts[placement.account];
-                self.bind(session, target, &mut snapshot);
+                let overridden = placement.kind == PlacementKind::FiveHourOverride;
+                self.bind(session, target, overridden, &mut snapshot);
                 self.outcome.rebinds += 1;
             }
         }
+    }
+
+    /// One opening of session `index` at `at`: bound, unbound, or waiting
+    /// for admission until `retry_after_ms` has passed.
+    fn arrive(
+        &mut self,
+        at: i64,
+        index: usize,
+        snapshot: &mut Snapshot,
+        observer: &mut dyn SimObserver,
+    ) {
+        let decision = self.decide(at, DecisionPurpose::Arrival, None, snapshot, observer);
+        if let Some(wait) = &decision.deferred {
+            let step = self.trace.step_seconds.max(1);
+            // The device asks again once `retry_after_ms` has passed: at the
+            // first step at or after it.
+            let wait_seconds = (wait.retry_after_ms.max(1) + 999) / 1000;
+            let again = at + (wait_seconds + step - 1) / step * step;
+            self.outcome.deferrals += 1;
+            if self.waited_sessions.insert(index) {
+                self.outcome.waited += 1;
+            }
+            self.waiting.push((again, index));
+            return;
+        }
+        let Some(placement) = decision.placement else {
+            self.outcome.unbound += 1;
+            return;
+        };
+        match placement.kind {
+            PlacementKind::Scored => self.outcome.scored += 1,
+            PlacementKind::FiveHourOverride => self.outcome.overridden += 1,
+            PlacementKind::LoadFallback(_) => self.outcome.load_fallback += 1,
+        }
+        match decision.admission {
+            Some(SlotAdmission::Admitted { .. }) => self.outcome.admitted += 1,
+            Some(SlotAdmission::Unavailable { .. }) => self.outcome.unavailable += 1,
+            _ => {}
+        }
+        if self.waited_sessions.contains(&index) {
+            self.outcome.waited_seconds += (at - self.trace.sessions[index].arrival) as f64;
+        }
+        let account = snapshot.accounts[placement.account];
+        self.outcome.accounts[account].bindings += 1;
+        let overridden = placement.kind == PlacementKind::FiveHourOverride;
+        self.bind(index, account, overridden, snapshot);
     }
 
     fn step(
@@ -1478,6 +1734,7 @@ impl Run<'_> {
                             used,
                             closes_at,
                             bindings: 0,
+                            overrides: 0,
                             limited: used >= 1.0,
                         });
                     }
@@ -1522,8 +1779,19 @@ impl Run<'_> {
             }
         }
         self.rebind(at, &gone, observer);
-        // 4. Arrivals.
+        // 4. Arrivals: first the openings that waited for admission and
+        // ask again now, in the order they first asked, then the new ones.
         let mut snapshot = self.snapshot(at);
+        let (retry, still_waiting): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.waiting).into_iter().partition(|(when, _)| *when <= at);
+        self.waiting = still_waiting;
+        for (_, index) in retry {
+            if trace.sessions[index].departure <= at {
+                self.outcome.abandoned += 1;
+                continue;
+            }
+            self.arrive(at, index, &mut snapshot, observer);
+        }
         while *next_arrival < trace.sessions.len() && trace.sessions[*next_arrival].arrival <= at {
             let index = *next_arrival;
             *next_arrival += 1;
@@ -1532,22 +1800,11 @@ impl Run<'_> {
                 continue;
             }
             if let Some(account) = session.initial_account.filter(|a| self.present(*a, at)) {
-                self.bind(index, account, &mut snapshot);
+                self.bind(index, account, false, &mut snapshot);
                 continue;
             }
             self.outcome.arrivals += 1;
-            match self.decide(at, DecisionPurpose::Arrival, None, &snapshot, observer) {
-                Some(placement) => {
-                    match placement.kind {
-                        PlacementKind::Scored => self.outcome.scored += 1,
-                        PlacementKind::LoadFallback(_) => self.outcome.load_fallback += 1,
-                    }
-                    let account = snapshot.accounts[placement.account];
-                    self.outcome.accounts[account].bindings += 1;
-                    self.bind(index, account, &mut snapshot);
-                }
-                None => self.outcome.unbound += 1,
-            }
+            self.arrive(at, index, &mut snapshot, observer);
         }
         // 5. Spending.
         let hours = step as f64 / 3600.0;
@@ -1560,12 +1817,14 @@ impl Run<'_> {
             state.served_last_step = false;
             if !present || sessions == 0.0 {
                 state.pending_bindings = 0;
+                state.pending_overrides = 0;
                 continue;
             }
             self.outcome.accounts[index].session_hours += sessions * hours;
             if held {
                 self.outcome.stalled_session_steps += state.sessions.len() as u64;
                 state.pending_bindings = 0;
+                state.pending_overrides = 0;
                 continue;
             }
             state.served_last_step = true;
@@ -1583,10 +1842,12 @@ impl Run<'_> {
             }
             if let Some(model) = &account.five_hour {
                 let pending = std::mem::take(&mut state.pending_bindings);
+                let pending_overrides = std::mem::take(&mut state.pending_overrides);
                 let window = state.five.get_or_insert(FiveHourWindow {
                     used: 0.0,
                     closes_at: at as f64 + FIVE_HOURS_SECONDS,
                     bindings: pending,
+                    overrides: pending_overrides,
                     limited: false,
                 });
                 window.used += sessions * model.burn_per_session_hour * hours;
@@ -1599,6 +1860,7 @@ impl Run<'_> {
                 }
             }
             state.pending_bindings = 0;
+            state.pending_overrides = 0;
             if state.held_until(account, at).is_some() {
                 // The 429 carries the limit headers: the view is current.
                 state.refresh_view(account, at);
@@ -1667,21 +1929,28 @@ fn close_five_hour(window: &FiveHourWindow, tally: &mut FiveHourTally) {
         tally.windows_with_binding += 1;
         if window.limited {
             tally.limited_with_binding += 1;
+            if window.overrides > 0 {
+                tally.limited_with_override += 1;
+            }
         }
     }
 }
 
-/// Counts one arrival for measure (a).
+/// Counts one arrival for measure (a). With `exclude_denied` a candidate
+/// the gate denied for this opening is not an admitted candidate.
 fn tally_ordering(
     view: &DecisionView<'_>,
-    placement: Option<&Placement>,
+    decision: &AdmittedPlacement,
+    exclude_denied: bool,
     measures: &MeasureDefinition,
     tally: &mut OrderingTally,
 ) {
+    let placement = decision.placement.as_ref();
     let now_ms = view.now.timestamp_millis();
     let counted: Vec<(usize, f64)> = view
         .scored_pool()
         .into_iter()
+        .filter(|i| !(exclude_denied && decision.denied.contains(i)))
         .filter(|i| {
             let telemetry = &view.candidates[*i].account.telemetry;
             telemetry.next_verify_after.is_none_or(|after| view.now >= after)
@@ -1718,14 +1987,41 @@ fn tally_ordering(
     let all_earliest_at_cap = counted
         .iter()
         .filter(|(_, reset)| reset - earliest <= measures.same_reset_seconds)
-        .all(|(i, _)| {
-            view.candidates[*i].concurrent_sessions >= view.weights.max_concurrent_per_account
-        });
+        .all(|(i, _)| !decision.denied.contains(i) && at_concurrency_bound(view, *i));
     if all_earliest_at_cap {
         tally.missed_at_cap += 1;
     } else {
         tally.missed_other += 1;
     }
+}
+
+/// Whether candidate `index` of `view` is at its concurrency bound: without
+/// the admission stage the cap; with it the bound the library applies under
+/// the account's gate outcome (the fail-safe, or the shipped cap while the
+/// gate is unavailable). With the stage it asks the library itself, offering
+/// the account alone one interactive slot: a candidate below its bound is
+/// bound (admitted, unavailable under the cap, or overridden), one at it is
+/// not. A diagnostic of measure (a) only; it decides no binding.
+fn at_concurrency_bound(view: &DecisionView<'_>, index: usize) -> bool {
+    let candidate = &view.candidates[index];
+    let Some(admission) = view.admission else {
+        return candidate.concurrent_sessions >= view.weights.max_concurrent_per_account;
+    };
+    select_assignments_admitted(
+        std::slice::from_ref(candidate),
+        1,
+        view.weights,
+        view.rotation,
+        view.agent,
+        view.now,
+        &[view.tiers.get(index).copied().unwrap_or(0)],
+        &AdmissionInputs {
+            launch_class: LaunchClass::Interactive,
+            ..admission.clone()
+        },
+    )
+    .assignments
+    .is_empty()
 }
 
 /// Runs `trace` under `config`, showing every decision to `observer`.
@@ -1751,6 +2047,9 @@ pub fn simulate(trace: &Trace, config: &SimConfig, observer: &mut dyn SimObserve
         base,
         states: vec![AccountState::default(); trace.accounts.len()],
         bound: vec![None; trace.sessions.len()],
+        gate_states: HashMap::new(),
+        waiting: Vec::new(),
+        waited_sessions: BTreeSet::new(),
         outcome: SimOutcome {
             step_seconds: trace.step_seconds,
             accounts: trace

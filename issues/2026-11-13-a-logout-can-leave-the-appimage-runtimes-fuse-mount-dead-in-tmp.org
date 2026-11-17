@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-16
   :recorded: 2026-11-13
   :observed_in: the x64 AppImage 0.6.17 built from bg-packaging (sha256 0571bc81b699839f979bbc1924f1f7c2b07db5acf8960f7bc6978559d1246930), whose runtime is electron-builder's AppImageKit type-2 runtime with Ubuntu 24.04's libfuse2t64 2.9.9 and fuse3 3.14 (fusermount); just test-linux-appimage-runtime-incus in an unprivileged Incus container
   :area: the AppImage runtime (electron-builder's), at logout; the Background Process unit's control group
@@ -199,6 +200,67 @@
 
   Nothing has been filed upstream.
 
+* Next steps: design D (2026-11-15)
+
+  The operator (Zahary Karadjov) chose D on 2026-11-15: upgrade
+  electron-builder to the type2-runtime toolset, build type2-runtime with
+  the teardown fixed ourselves, ship it through electron-builder, and
+  submit the fix upstream as a pull request. He asked for the spec change
+  first. It is in specs/Agent-Harbor-GUI.md, "Our own AppImage runtime
+  (design D)", and specs/Packaging.md, "The AppImage runtime and the
+  electron-builder toolset". Status: approved 2026-11-16 by Zahary
+  Karadjov (operator answer in the bg-packaging driver session). He also
+  decided that BPP-M2i verifies the macOS and Windows packages built by
+  electron-builder 26.18.1 through a release dry run before it closes, and
+  that the fork is agent-harbor/type2-runtime.
+
+  What the research behind it found (facts D1 to D10 there):
+  - The toolset needs electron-builder 26.8.0 or later; 26.18.1 is the
+    newest stable release, and 27 is alpha. So D is a major upgrade from
+    25.1.8 for every platform, not only a Linux toolset switch.
+  - The supported way to supply our runtime is APPIMAGE_TOOLS_PATH, a
+    toolset directory. 25.1.8 has none.
+  - 26.x's AppRun adds --no-sandbox before the arguments on hosts that
+    restrict user namespaces, so the dispatcher must accept
+    "--no-sandbox --background-process".
+  - The fix is one change to runtime.c fusefs_main: ignore SIGHUP, SIGINT,
+    SIGTERM and SIGPIPE from the end of the session loop through the
+    unmount. It applies unchanged on upstream main and on PRs #154 and #138.
+
+  Next, in order:
+  1. Done: the operator approved the spec text on 2026-11-16.
+  2. Test-first: the runtime teardown test, toolset checks and dispatcher
+     cases, each seen to fail before the code; the runtime is built in Nix
+     from a pinned fork commit.
+  3. The electron-builder upgrade and the toolset, then the smoke and the
+     Incus run: zero dead mounts over at least 10 cycles, SIGTERM races
+     included, without libfuse2. A release dry run then builds the macOS
+     and Windows packages with 26.18.1 and passes their existing checks
+     (BPP-M2i deliverable 6).
+  4. The upstream pull request, after the operator has seen the fork, the
+     commit and the PR text (the spec's "The upstream pull request").
+
+* Implementation of design D (2026-11-16)
+
+  Implemented and staged for review (BPP-M2i deliverable 5): our runtime is
+  type2-runtime built in nix/appimage-runtime.nix from the fork commit
+  agent-harbor/type2-runtime a7e83f3 (the teardown fix alone, on upstream
+  fedfad5), shipped through electron-builder 26.18.1's AppImage toolset.
+  - Runtime teardown test, 200 rounds of each kind: 0 dead mounts with our
+    runtime; 23, 137 and 23 with the unpatched build.
+  - Incus, on the x64 image built with it (sha256 e2a668d0...): the FUSE part
+    of the full run left no dead mount over its logouts and its
+    =systemctl --user stop=; the closing cycles alone (=--cycles-only=: 4
+    =loginctl terminate-user= logouts and 2 session logouts, 3 stops, 3
+    =systemctl --user kill --kill-whom=all --signal=SIGTERM= rounds) left 0;
+    the same cycles on the same image behind the unpatched runtime left 2
+    (after two kill rounds).
+  - Not resolved yet: the full Incus run must pass, and it stops at its
+    extract-mode check on another runtime defect
+    (issues/2026-11-16-the-type2-runtime-never-removes-its-extract-and-run-directory.org),
+    which awaits the operator. Its stock-session logouts with the GUI's own
+    mounts therefore have not run with the new runtime.
+
 * Notes
 
   The first note here, before the root cause was found, guessed that the
@@ -208,3 +270,18 @@
   observations in .result/test-logs/appimage-runtime-incus-uab3031p/evidence/evidence.json
   and its 99-final/journal.txt, copied to the BPP-M2i scratchpad
   (bpp-m2i-incus/run3).
+
+* Resolution (2026-11-16)
+
+  Resolved by design D (57fcf2dfbc3) with the runtime of
+  agent-harbor/type2-runtime 54e022d9a6a5 (the teardown fix and the
+  extract-and-run cleanup fix, BPP-M2i deliverable 7). The full Incus run on
+  the x64 image sha256 21a2ad30... passed all 370 checks with no dead FUSE
+  mount in any step: 4 =loginctl terminate-user= logouts, the session
+  logouts, 3 =systemctl --user stop= and 3
+  =systemctl --user kill --kill-whom=all --signal=SIGTERM= rounds included
+  (.result/test-logs/appimage-runtime-incus-75zcnnzy). The runtime teardown
+  test on that runtime: 0 dead mounts in 200 rounds of each kind, control 11,
+  194 and 1. Upstream's runtime keeps the race until the teardown PR (bundle
+  upstream-patches/type2-runtime-ignore-termination-signals-during-teardown/)
+  is merged and released.

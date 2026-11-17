@@ -1,0 +1,120 @@
+#+TITLE: The release-ref check fails on a persistent runner whose workspace keeps another job's submodule worktrees
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-16
+  :resolved: 2026-11-16
+  :observed_in: release dry run https://github.com/agent-harbor/agent-harbor/actions/runs/43763516415, dispatched on =agents= at 1b900fed609, job "Check release ref ancestry" on the persistent runner agent-harbor-001
+  :area: =.github/workflows/release.yml= (=release-ref-check=), =.github/workflows/publish-release.yml= (=publish=), =scripts/check-release-ref-ancestry.sh --require-clean=
+  :END:
+
+* Observed
+
+  The dry run failed in its first job:
+
+  #+begin_example
+  check-release-ref-ancestry: the checkout is not clean; a release build needs a clean tree:
+   M agent-harbor-public
+   M platform
+  #+end_example
+
+  The runner's workspace
+  (=/var/lib/github-runner-work/agent-harbor-001/agent-harbor/agent-harbor=)
+  was left by an earlier job that had checked out =stable= (78bd7df79b)
+  with =submodules: recursive=, so =agent-harbor-public= and =platform=
+  were initialized at that commit's pins. =release-ref-check= checks out
+  without =submodules:=. actions/checkout@v5 then runs =git clean -ffdx= and
+  =git reset --hard HEAD= on the superproject only (=prepareExistingDirectory=
+  in its =git-directory-helper.ts=) and checks out the new commit, so both
+  submodule worktrees stayed at the old commits. =git status
+  --ignore-submodules=none= reports a submodule whose worktree HEAD differs
+  from the gitlink as modified. The earlier dry run 43430295696 (2026-11-13)
+  passed, on a workspace with no initialized submodules: the verdict
+  depended on which job the runner had run before.
+
+* Expected
+
+  specs/Local-State-Channels.md § Build channels: the release workflow checks
+  "that the checkout is clean" before any build job runs. That is a property
+  of the commit being released and of this job's checkout. A job's result
+  must not depend on what an earlier job on the same runner left behind. The
+  check must still fail for a modified file of the commit and for a changed
+  submodule pin (a gitlink in the index that differs from the commit): the
+  pins of the submodules the build uses decide what is built.
+
+* Cause
+
+  Not in =--require-clean=, whose =--ignore-submodules=none= is deliberate
+  (its comment: "Every kind of change counts: staged, unstaged, untracked and
+  submodule changes"). The job's checkout was not deterministic on a reused
+  workspace: a submodule-less actions/checkout leaves submodule worktrees as
+  it finds them.
+
+  The runner side was checked too. metacraft-labs/infra
+  =services/github-runners/runner-lifecycle-cleanup.sh= (the job-started and
+  job-completed hook on agent-harbor-001) removes a workspace only when it is
+  not a valid git work tree. Valid workspaces are kept by design, so that
+  checkouts and the clones cache stay warm. Making the job's own checkout
+  deterministic is the job's duty, and needs no infra change.
+
+* Other jobs with the same exposure
+
+  Every job that checks out without submodules on a persistent runner and
+  then runs a =git status= based check:
+  - =release.yml= =release-ref-check= (this failure);
+  - =publish-release.yml= =publish= (=check-release-ref-ancestry.sh
+    --require-clean= on the published runs' commits, on
+    =[self-hosted, linux, x64]=).
+  Not exposed: the =sync-*.yml= workflows run =git diff --quiet= in the
+  public repository's checkout, which has no submodules, and
+  =update-public-submodule.yml= checks out with =submodules: recursive=.
+  Jobs with =submodules: recursive= reset each submodule to its pin
+  (=git submodule update --init --force=).
+
+  A related exposure without a =git status= check: submodule-less jobs that
+  read files under =platform/= see whatever an earlier job left there. ci.yml
+  documents two instances that were fixed by checking the submodule out
+  (=embed-protocol=, =commitlint=). This fix does not change those jobs.
+
+* Resolution
+
+  =scripts/deinit-unrequested-submodules.sh= (new) runs =git submodule
+  deinit --all --force= and fails if any submodule worktree remains. That
+  leaves the checkout as a fresh clone without submodules leaves it, keeps
+  =.git/modules/= for later recursive checkouts, and never touches the
+  superproject's index or HEAD. Both jobs run it as the step "Drop submodule
+  worktrees left by earlier jobs", right after their checkout and before the
+  ancestry check. =--require-clean= is unchanged.
+
+  Tests, written first:
+  - =tests/release_channel_ancestry_contract.py=,
+    =release_check_ignores_stale_submodule_worktrees=: executes every step
+    of =release-ref-check= between the checkout and the ancestry step, as
+    written in the workflow, in a superproject whose =platform= submodule an
+    earlier "job" left at a non-pinned commit with an untracked file in it,
+    after the superproject-only clean and reset that actions/checkout does.
+    The job must pass. Negative controls: a modified superproject file, and a
+    gitlink moved in the superproject's index, must still fail. Before the
+    fix it failed exactly as the runner did (" M platform"). Five mutations
+    are rejected: no normalisation step, a no-op script, a script that skips
+    the deinit, and =--ignore-submodules=all= with or without the step (the
+    moved-pin control rejects the latter).
+  - =tests/publish_release_workflow_contract.py=: the step must run between
+    the checkout and the ancestry step, in every mode. The job simulation
+    runs the real script in a git workspace. Two mutations (step removed,
+    step only in a full publish) are rejected.
+
+  Independent review (2026-11-16): both contracts pass, and the new test
+  fails on the unfixed workflow with the runner's failure. One test defect
+  was fixed. With no normalisation step, the negative controls ran an empty
+  list of preceding steps, which raised "no job steps to run". So the
+  =--ignore-submodules=all= mutation without the step was rejected for that
+  reason and not by the moved-pin control. The controls now skip an empty
+  prefix, and the moved-pin control rejects that mutation. Further mutations
+  were rejected: the step after the check, a conditional step, a script
+  without =--force=, a script that ignores what remains,
+  =--ignore-submodules=dirty=, the check without =--require-clean=, and a
+  recursive checkout. The script also passed by hand with no submodules,
+  with an uninitialized =.gitmodules= entry, with a dirty submodule, and run
+  from a subdirectory. It left HEAD and the index unchanged.

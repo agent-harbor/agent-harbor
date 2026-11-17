@@ -6,7 +6,7 @@
 //! Generates `chat_history.jsonl` files from [`ObservedEventTimeline`] data for
 //! Agent Time Travel / session forking.
 
-use crate::session_writer_registry::WriterLoss;
+use crate::session_writer_registry::{DanglingCallHandling, WriterLoss};
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -119,7 +119,17 @@ impl GrokSessionWriter {
         WriterLoss::TerminalCommand,
         WriterLoss::SubAgentBoundary,
         WriterLoss::LlmRequest,
+        WriterLoss::DanglingToolCall,
     ];
+
+    /// How this writer handles a dangling tool call (`ToolResult::no_result`).
+    /// The registry declares no dangling-call behavior for Grok Build
+    /// (`NotApplicable`), and no source establishes the form Grok Build
+    /// records for an interrupted call (`specs/3rd-Party-Agents/Grok-Build.md`
+    /// documents `tool_result` lines for completed tools only), so the writer
+    /// drops the call and reports the loss. It never writes a result the tool
+    /// did not produce.
+    pub const DANGLING_TOOL_CALLS: DanglingCallHandling = DanglingCallHandling::Dropped;
 
     /// Create a new Grok session writer with the default system prompt.
     pub fn new() -> Self {
@@ -308,6 +318,8 @@ impl GrokSessionWriter {
                         entries.push(Self::assistant_text_entry_value(content, &model_id));
                     }
                 }
+                // A dangling call is dropped (`Self::DANGLING_TOOL_CALLS`).
+                ObservedEventKind::ToolExecution { result, .. } if result.is_no_result() => {}
                 ObservedEventKind::ToolExecution {
                     tool_name,
                     args,

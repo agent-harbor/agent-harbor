@@ -69,6 +69,7 @@ pub mod browser_pages;
 pub mod collector;
 pub mod coverage;
 pub mod exercise;
+pub mod expiry;
 pub mod five_hour_limit;
 pub mod freshness;
 pub mod headers;
@@ -119,6 +120,10 @@ pub use bodies::{
     parse_copilot_plan, parse_deepseek_balance, parse_gemini_retrieve_user_quota,
     parse_minimax_remains, parse_moonshot_balance, parse_openrouter_key, parse_usage_body,
     parse_zai_plan, parse_zai_quota_limit, read_usage_reading,
+};
+pub use expiry::{
+    DAYS_TO_RESET_BUCKETS, DAYS_UNKNOWN, LatestBinding, WeeklyExpiry, days_to_reset_bucket,
+    unspent_share_from_used_percent, weekly_expiry,
 };
 pub use five_hour_limit::{
     ClaudePlanTier, FIVE_HOUR_LIMIT_API_SCOPE, FIVE_HOUR_LIMIT_PAGE_SCOPE,

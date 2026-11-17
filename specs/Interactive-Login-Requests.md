@@ -1,7 +1,7 @@
 ---
 title: Interactive Login Requests
 status: Draft
-last_updated: 2026-07-15
+last_updated: 2026-11-16
 ---
 
 # Interactive Login Requests
@@ -547,6 +547,20 @@ A granted step is announced in the inbox and waits a cancel window before it
 happens; the person can cancel it there. The window is configurable per
 capability. A window of `0` is a valid setting, never the default: the step
 happens at once and is not announced in the inbox (it is still audited).
+
+☐ _Proposed, approval pending (2026-11-16, Department SaaS Connectors decisions
+P and O):_ the list of capabilities also holds the connector capabilities of
+[Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)
+(`cms.draft.create`, `contracts.send`, …), each with a bundle (the category a
+person needs) and a class. A session can be granted only a connector
+capability of class `draft`, and the policies and grant requests refuse the
+others. When such a grant covers a held connector call, the call is settled by
+the grant: it is announced, waits the cancel window and is audited as a use of
+the grant. Granting a capability, and approving a request whose step needs one,
+requires a person who holds the capability
+([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
+directly, through a grant bundle or through its category, rather than only
+the category.
 
 ### APR-AREQ5: Payments use a vault payment method the agent never sees `[status:approved]`
 

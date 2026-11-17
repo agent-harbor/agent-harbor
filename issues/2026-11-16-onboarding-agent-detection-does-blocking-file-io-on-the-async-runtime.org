@@ -1,0 +1,47 @@
+#+TITLE: Onboarding agent detection does blocking file and PATH I/O on the async runtime
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-16
+  :observed_in: agent-harbor @ 45a1b0231a0 (agents), code reading
+  :area: crates/ah-core/src/onboard/detection.rs (=detect_agents=, =detect_agents_in=, =stored_credentials=, =check_*_auth=), crates/ah-vault/src/vault.rs (=Vault::read_sync_state=)
+  :END:
+
+* Observed
+
+  =detect_agents= and =detect_agents_in= are =async fn=s, awaited on the
+  REST server's Tokio runtime (=GET /api/onboard/status= through
+  =crates/ah-core/src/onboard/types.rs:143=) and on the TUI wizard's runtime
+  (=crates/ah-cli/src/onboard/mod.rs:436=, =wizard.rs:560= and =:809=). On
+  that runtime thread they call, synchronously:
+
+  - =onboarding_credentials_config()= (=detection.rs:264=), which runs
+    =config_core::paths::discover_paths= and =config_core::load_all=: file
+    reads and TOML parsing of the system and user configuration;
+  - =ah_vault::Vault::read_sync_state()= inside =stored_credentials=
+    (=detection.rs=, the sync-ledger read), which calls =fs::read_to_string=
+    on =vault/sync-state.toml= (=crates/ah-vault/src/vault.rs:1365=);
+  - =which::which= for each of the six agents (=detect_agents_in=, the
+    =available= check), a =stat= per =PATH= entry;
+  - =Path::exists()= in each =check_*_auth= (=detection.rs:609-648=),
+    though those functions are themselves =async=.
+
+  Only the version probe is moved off the runtime
+  (=tokio::task::spawn_blocking= in =get_agent_version=), and the registry
+  read uses the async =ah_credentials::storage::load_registry=.
+
+  Each call is small on a local disk, so this is a latent defect rather than
+  a measured stall. It matters when the configuration or credentials
+  directory is on a slow or network filesystem, or when =PATH= is long:
+  each blocking call holds a runtime worker thread, and in the REST server
+  that delays the other requests and sessions scheduled on it.
+
+* Expected
+
+  Not specified by a product spec. [[file:../../metacraft-dev-guidelines/policies/code-quality-guidelines.md][Code Quality Guidelines]]
+  ask for defensive code, but name no async rule. *Proposed:* run the
+  synchronous part of detection (configuration resolution, the ledger read,
+  the =which= and =exists= checks) inside one =tokio::task::spawn_blocking=,
+  or use =tokio::fs= for the file reads, as =get_agent_version= already does
+  for the probe.

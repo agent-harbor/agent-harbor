@@ -69,8 +69,13 @@
 //! - **Idle TTL.** A session not used for `idle_ttl` expires. "Used" means
 //!   bound by a `CONNECT` / base-URL request, or carrying a request inside a
 //!   tunnel (every HTTP/1.1 request, HTTP/2 stream and WebSocket upgrade).
-//! - **Maximum age.** A session expires `max_age` after it was issued,
-//!   however busy it is.
+//! - **Maximum age (opt-in).** By default a session has no maximum age: a
+//!   busy session never expires for being old (operator decision
+//!   2026-11-14, `specs/LLM-Request-Capture.md` § Capture-session bounds).
+//!   The idle TTL, the per-device cap and a relay that opens a new session
+//!   itself when its own is closed (LRC-AREQ5) already bound the table.
+//!   Only when `max_age` is configured (`--capture-session-max-age`) does a
+//!   session expire `max_age` after it was issued, however busy it is.
 //! - **Per-device cap.** A device holds at most `max_per_device` sessions.
 //!   Issuing one more first drops every expired session (of any device), then
 //!   evicts the device's **least recently used** sessions (ties: the older,
@@ -99,6 +104,8 @@ use std::time::Duration;
 
 use ah_credentials::remote_policy::PortableRepoLlmPolicy;
 use ah_domain_types::AgentSoftware;
+use ah_domain_types::manager_feed::ManagerFeedSpec;
+use ah_domain_types::prefix_normalization::PrefixNormalizationSpec;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -123,6 +130,12 @@ pub const SESSION_AFFINITY_DIR: &str = "session-affinity";
 /// decision Q119): the account that last served a request naming an agent's
 /// own conversation id.
 pub const NATIVE_SESSION_AFFINITY_DIR: &str = "native-session-affinity";
+
+/// Directory, under the state directory, of the Manager feed stage's
+/// per-baseline cache records (`specs/Active-Proxy.md` § "Journal-feed turns
+/// (Manager proxy-fed baseline)"), one subdirectory per device. The device's
+/// own `state_dir` names a path on the device and is never used here.
+pub const MANAGER_FEED_DIR: &str = "manager-feed";
 
 /// How many conversations one capture session records
 /// ([`CaptureSession::conversations`]). A Claude Code session names one
@@ -167,8 +180,10 @@ const REQUESTS_FILE: &str = "requests.jsonl";
 pub struct CaptureSessionLimits {
     /// A session unused this long expires.
     pub idle_ttl: Duration,
-    /// A session this old expires.
-    pub max_age: Duration,
+    /// A session this old expires, however busy it is. `None` (the default)
+    /// sets no maximum age: only the idle TTL and the per-device cap end a
+    /// session.
+    pub max_age: Option<Duration>,
     /// Most sessions one device holds at a time (at least 1).
     pub max_per_device: usize,
 }
@@ -176,8 +191,6 @@ pub struct CaptureSessionLimits {
 impl CaptureSessionLimits {
     /// Default idle TTL: a day, longer than an agent session normally idles.
     pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-    /// Default maximum age: a week.
-    pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     /// Default per-device cap: room for many concurrent agent launches on
     /// one device, with one small entry each.
     pub const DEFAULT_MAX_PER_DEVICE: usize = 64;
@@ -187,7 +200,7 @@ impl Default for CaptureSessionLimits {
     fn default() -> Self {
         Self {
             idle_ttl: Self::DEFAULT_IDLE_TTL,
-            max_age: Self::DEFAULT_MAX_AGE,
+            max_age: None,
             max_per_device: Self::DEFAULT_MAX_PER_DEVICE,
         }
     }
@@ -228,6 +241,32 @@ pub struct CaptureSessionRequest {
     /// it in its canonical spelling ([`native_conversation_id`]).
     #[serde(default)]
     pub continues_native_session: Option<String>,
+    /// The Manager proxy-fed baseline's feed stage for this session
+    /// (`specs/Active-Proxy.md` § "Journal-feed turns (Manager proxy-fed
+    /// baseline)"): in fleet mode this proxy's interception answers the
+    /// baseline's feed turns. Its `state_dir` is the device's and is
+    /// replaced by this proxy's own ([`MANAGER_FEED_DIR`]).
+    #[serde(default)]
+    pub manager_feed: Option<ManagerFeedSpec>,
+    /// The Manager forks' prefix-normalization stage for this session
+    /// (`specs/Active-Proxy.md` § "Prefix normalization (Manager forks)"):
+    /// in fleet mode this proxy's interception rewrites the rules' details
+    /// before forwarding, each rewrite recorded in the session's ledger.
+    #[serde(default)]
+    pub prefix_normalization: Option<PrefixNormalizationSpec>,
+    /// The launch's class (`interactive`, `scheduled` or `automated`;
+    /// interactive when absent): a non-interactive opening that no account
+    /// admits is answered `409 remote_proxy_admission_deferred`
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` step 4,
+    /// `specs/Credentials-Management.md` § Placement, "Opening protocol").
+    /// Any other value refuses the request as invalid.
+    #[serde(default)]
+    pub launch_class: Option<ah_credentials::LaunchClass>,
+    /// How long the launch has waited so far, in milliseconds (a retried
+    /// deferral). Accepted and not read yet: the queue order it serves is the
+    /// scheduler's (`MAS-AREQ4`).
+    #[serde(default)]
+    pub deferral_age_ms: Option<u64>,
 }
 
 /// An agent conversation id in its canonical spelling (a lowercase,
@@ -263,6 +302,15 @@ pub struct CaptureSessionRecord {
     /// The session's portable repository LLM policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_policy: Option<PortableRepoLlmPolicy>,
+    /// The session's Manager feed spec, its `state_dir` this proxy's own, so
+    /// a session reloaded after a restart keeps its feed stage: a baseline
+    /// that lost it would forward its feed turns to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_feed: Option<ManagerFeedSpec>,
+    /// The session's prefix-normalization spec, so a session reloaded after
+    /// a restart keeps its stage (its rules' memory starts afresh).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_normalization: Option<PrefixNormalizationSpec>,
     /// When the session was issued.
     pub created_at: DateTime<Utc>,
 }
@@ -375,6 +423,17 @@ pub struct CaptureSession {
     conversations: Mutex<HashMap<String, String>>,
     /// Told when the session closes.
     observer: Arc<ClosedObserverSlot>,
+    /// The Manager stages the session was issued with
+    /// ([`Self::manager_feed`], [`Self::prefix_normalization`]).
+    stages: SessionStages,
+}
+
+/// The Manager request stages a capture session was issued with, built by
+/// [`CaptureSessions`] from the session's request (or its stored record).
+#[derive(Debug, Default, Clone)]
+struct SessionStages {
+    manager_feed: Option<Arc<crate::manager_feed::FeedStage>>,
+    prefix_normalization: Option<Arc<crate::prefix_normalization::PrefixNormalizer>>,
 }
 
 /// One line of `requests.jsonl`.
@@ -473,6 +532,7 @@ impl CaptureSession {
         limits: CaptureSessionLimits,
         last_used: DateTime<Utc>,
         observer: Arc<ClosedObserverSlot>,
+        stages: SessionStages,
     ) -> Self {
         let binding = Binding {
             account: record.account.clone(),
@@ -489,7 +549,26 @@ impl CaptureSession {
             append: Mutex::new(()),
             conversations: Mutex::new(HashMap::new()),
             observer,
+            stages,
         }
+    }
+
+    /// The session's Manager feed stage (`specs/Active-Proxy.md` §
+    /// "Journal-feed turns (Manager proxy-fed baseline)"), when its
+    /// capture-session request enabled one: the interception of every
+    /// connection of the session applies it.
+    pub fn manager_feed(&self) -> Option<Arc<crate::manager_feed::FeedStage>> {
+        self.stages.manager_feed.clone()
+    }
+
+    /// The session's prefix-normalization stage (`specs/Active-Proxy.md` §
+    /// "Prefix normalization (Manager forks)"), when its capture-session
+    /// request enabled one: the interception of every connection of the
+    /// session applies it, so one stage sees a baseline and its forks.
+    pub fn prefix_normalization(
+        &self,
+    ) -> Option<Arc<crate::prefix_normalization::PrefixNormalizer>> {
+        self.stages.prefix_normalization.clone()
     }
 
     /// The session id.
@@ -627,7 +706,8 @@ impl CaptureSession {
         *self.last_used.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether the session is past its idle TTL or its maximum age at `now`.
+    /// Whether the session is past its idle TTL, or its maximum age when one
+    /// is configured, at `now`.
     fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
         is_expired(&self.record, self.last_used(), &self.limits, now)
     }
@@ -906,15 +986,21 @@ fn record_is_bound_to(record: &CaptureSessionRecord, device: &AuthenticatedDevic
     record.device_id == device.identity.device_id && record.token_sha256 == device.token_sha256
 }
 
-/// The expiry rule: idle for `idle_ttl`, or `max_age` old.
+/// The expiry rule: idle for `idle_ttl`, or `max_age` old when a maximum
+/// age is configured. With no maximum age (the default) a session's age
+/// never expires it, including a session reloaded after a restart, which is
+/// then judged by its idle time only.
 fn is_expired(
     record: &CaptureSessionRecord,
     last_used: DateTime<Utc>,
     limits: &CaptureSessionLimits,
     now: DateTime<Utc>,
 ) -> bool {
-    now.signed_duration_since(last_used) >= chrono_duration(limits.idle_ttl)
-        || now.signed_duration_since(record.created_at) >= chrono_duration(limits.max_age)
+    let idle = now.signed_duration_since(last_used) >= chrono_duration(limits.idle_ttl);
+    let too_old = limits.max_age.is_some_and(|max_age| {
+        now.signed_duration_since(record.created_at) >= chrono_duration(max_age)
+    });
+    idle || too_old
 }
 
 /// What the state directory holds for a session id.
@@ -933,6 +1019,8 @@ pub struct CaptureSessions {
     root: PathBuf,
     affinity_root: PathBuf,
     native_affinity_root: PathBuf,
+    /// The Manager feed stage's records ([`MANAGER_FEED_DIR`]).
+    manager_feed_root: PathBuf,
     /// When the conversation records were last pruned.
     native_pruned_at: Mutex<std::time::Instant>,
     limits: CaptureSessionLimits,
@@ -954,10 +1042,16 @@ impl CaptureSessions {
         let native_affinity_root = state_dir.join(NATIVE_SESSION_AFFINITY_DIR);
         create_private_dir(&native_affinity_root)?;
         prune_records_older_than(&native_affinity_root, NATIVE_AFFINITY_RETENTION);
+        // Absolute, because the feed stage requires an absolute record
+        // directory and a relative proxy state directory is the proxy's own
+        // configuration, never a fault of the device's request.
+        let manager_feed_root = manager_feed_root(state_dir)?;
+        prune_manager_feed_records(&manager_feed_root);
         Ok(Self {
             root,
             affinity_root,
             native_affinity_root,
+            manager_feed_root,
             native_pruned_at: Mutex::new(std::time::Instant::now()),
             limits: CaptureSessionLimits {
                 max_per_device: limits.max_per_device.max(1),
@@ -976,9 +1070,9 @@ impl CaptureSessions {
     }
 
     /// Whether capture session `id`, which this proxy holds in memory, is
-    /// closed or past its idle TTL or maximum age at `now`. A session this
-    /// proxy does not hold in memory (never issued here, or issued before a
-    /// restart) is not known to have ended.
+    /// closed or past its idle TTL or (when one is configured) its maximum
+    /// age at `now`. A session this proxy does not hold in memory (never
+    /// issued here, or issued before a restart) is not known to have ended.
     pub fn is_ended_at(&self, id: &str, now: DateTime<Utc>) -> bool {
         self.lock()
             .get(id)
@@ -1145,6 +1239,7 @@ impl CaptureSessions {
             *pruned_at = std::time::Instant::now();
         }
         prune_records_older_than(&self.native_affinity_root, NATIVE_AFFINITY_RETENTION);
+        prune_manager_feed_records(&self.manager_feed_root);
     }
 
     /// `native-session-affinity/<sha256("<agent>:<conversation id>")>.json`.
@@ -1216,7 +1311,83 @@ impl CaptureSessions {
         if let Some(policy) = &request.llm_policy {
             policy.validate().map_err(CaptureSessionError::InvalidRequest)?;
         }
+        if let Some(spec) = request.manager_feed.take() {
+            request.manager_feed = Some(spec.validated().map_err(|_| {
+                CaptureSessionError::InvalidRequest(
+                    "invalid manager_feed: baseline_conversation is a UUID, state_dir an \
+                     absolute path without `.` or `..`, and fork_margin_blocks below 20",
+                )
+            })?);
+        }
+        if let Some(spec) = request.prefix_normalization.take() {
+            request.prefix_normalization = Some(spec.validated().map_err(|_| {
+                CaptureSessionError::InvalidRequest(
+                    "invalid prefix_normalization: name at least one rule, each once",
+                )
+            })?);
+        }
         Ok(request)
+    }
+
+    /// The prefix-normalization stage of a session whose spec is `spec`,
+    /// recording in the session's own ledger
+    /// (`<session dir>/synthesized-turns.jsonl`).
+    fn prefix_normalization_stage(
+        spec: &PrefixNormalizationSpec,
+        session_dir: &Path,
+    ) -> Result<Arc<crate::prefix_normalization::PrefixNormalizer>, CaptureSessionError> {
+        let ledger = crate::monitor_bootstrap::SynthesizedTurnLedger::open(
+            &session_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+        )
+        .map_err(|error| CaptureSessionError::Storage(std::io::Error::other(error)))?;
+        // The spec was validated by `parse_request` (or when the session was
+        // first issued), so a failure here is this proxy's storage.
+        crate::prefix_normalization::PrefixNormalizer::new(spec.clone(), Arc::new(ledger))
+            .map(Arc::new)
+            .map_err(|error| {
+                CaptureSessionError::Storage(std::io::Error::other(format!("{error:#}")))
+            })
+    }
+
+    /// The Manager feed stage of a session of `device_id` whose spec is
+    /// `spec`, with this proxy's own record directory (one per device, named
+    /// by a digest of the device id) and the session's own ledger
+    /// (`<session dir>/synthesized-turns.jsonl`). Returns the spec as stored
+    /// with the stage.
+    fn manager_feed_stage(
+        &self,
+        device_id: &str,
+        spec: &ManagerFeedSpec,
+        session_dir: &Path,
+    ) -> Result<(ManagerFeedSpec, Arc<crate::manager_feed::FeedStage>), CaptureSessionError> {
+        use sha2::Digest as _;
+        create_private_dir(&self.manager_feed_root).map_err(CaptureSessionError::Storage)?;
+        let device_dir = self
+            .manager_feed_root
+            .join(hex::encode(sha2::Sha256::digest(device_id.as_bytes())));
+        create_private_dir(&device_dir).map_err(CaptureSessionError::Storage)?;
+        let spec = ManagerFeedSpec {
+            state_dir: device_dir,
+            ..spec.clone()
+        };
+        let ledger = crate::monitor_bootstrap::SynthesizedTurnLedger::open(
+            &session_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+        )
+        .map_err(|error| CaptureSessionError::Storage(std::io::Error::other(error)))?;
+        // The device's part of the spec was validated by `parse_request`
+        // (or when the session was first issued), so a failure here is this
+        // proxy's: its state directory or the session directory.
+        let storage = |error: anyhow::Error| {
+            CaptureSessionError::Storage(std::io::Error::other(format!("{error:#}")))
+        };
+        let stage = crate::manager_feed::FeedStage::new(spec.clone(), Some(Arc::new(ledger)))
+            .and_then(|stage| {
+                // A fork keeps its launch snapshot and first-turn state with
+                // the session, so a reload after a restart keeps both.
+                stage.with_fork_state_file(session_dir.join(crate::manager_feed::FORK_STATE_FILE))
+            })
+            .map_err(storage)?;
+        Ok((spec, Arc::new(stage)))
     }
 
     /// The account selection `request` names.
@@ -1271,10 +1442,33 @@ impl CaptureSessions {
             account: Some(account.to_string()),
             account_source: Some(reason.as_str().to_string()),
             llm_policy: request.llm_policy.clone().filter(PortableRepoLlmPolicy::restricts),
+            manager_feed: None,
+            prefix_normalization: request.prefix_normalization.clone(),
             created_at: now,
         };
         let dir = self.root.join(&id);
         create_private_dir(&dir).map_err(CaptureSessionError::Storage)?;
+        // The feed stage is built before the record is written: a baseline
+        // whose stage cannot be built is not issued, since its feed turns
+        // would otherwise reach the model.
+        let prefix_normalization = request
+            .prefix_normalization
+            .as_ref()
+            .map(|spec| Self::prefix_normalization_stage(spec, &dir))
+            .transpose()?;
+        let (record, manager_feed) = match &request.manager_feed {
+            Some(spec) => {
+                let (stored, stage) = self.manager_feed_stage(&record.device_id, spec, &dir)?;
+                (
+                    CaptureSessionRecord {
+                        manager_feed: Some(stored),
+                        ..record
+                    },
+                    Some(stage),
+                )
+            }
+            None => (record, None),
+        };
         let json = serde_json::to_vec_pretty(&record)
             .map_err(|error| CaptureSessionError::Storage(std::io::Error::other(error)))?;
         open_private(&dir.join(SESSION_FILE), OpenMode::CreateNew)
@@ -1287,6 +1481,10 @@ impl CaptureSessions {
             self.limits,
             now,
             Arc::clone(&self.observer),
+            SessionStages {
+                manager_feed,
+                prefix_normalization,
+            },
         ));
         let mut sessions = self.lock();
         self.sweep_expired(&mut sessions, now);
@@ -1341,6 +1539,17 @@ impl CaptureSessions {
                 let Ok(agent) = record.agent.parse::<AgentSoftware>() else {
                     return Err(CaptureSessionError::Rejected);
                 };
+                // A session issued with a feed stage gets it back; one whose
+                // stage cannot be rebuilt is not served.
+                let manager_feed = match &record.manager_feed {
+                    Some(spec) => Some(self.manager_feed_stage(&record.device_id, spec, &dir)?.1),
+                    None => None,
+                };
+                let prefix_normalization = record
+                    .prefix_normalization
+                    .as_ref()
+                    .map(|spec| Self::prefix_normalization_stage(spec, &dir))
+                    .transpose()?;
                 let session = Arc::new(CaptureSession::new(
                     record,
                     agent,
@@ -1348,6 +1557,10 @@ impl CaptureSessions {
                     self.limits,
                     last_used,
                     Arc::clone(&self.observer),
+                    SessionStages {
+                        manager_feed,
+                        prefix_normalization,
+                    },
                 ));
                 session.touch_at(now)?;
                 self.make_room(&mut sessions, &device.identity.device_id, now);
@@ -1596,6 +1809,28 @@ fn prune_records_older_than(dir: &Path, retention: Duration) {
     }
 }
 
+/// `<state_dir>/manager-feed` as an absolute path (relative to the working
+/// directory when `state_dir` is relative); nothing is created.
+fn manager_feed_root(state_dir: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(state_dir.join(MANAGER_FEED_DIR))
+}
+
+/// Prune the Manager feed stage's per-baseline records
+/// (`manager-feed/<device>/<record>.json`) not written for
+/// [`NATIVE_AFFINITY_RETENTION`]: a baseline idle that long has no provider
+/// cache left to keep warm (`specs/3rd-Party-Agents/Prompt-Caching.md`), and
+/// its record would only make its next warm call later than needed.
+fn prune_manager_feed_records(root: &Path) {
+    let Ok(devices) = std::fs::read_dir(root) else {
+        return;
+    };
+    for device in devices.flatten() {
+        if device.file_type().is_ok_and(|kind| kind.is_dir()) {
+            prune_records_older_than(&device.path(), NATIVE_AFFINITY_RETENTION);
+        }
+    }
+}
+
 /// Create `dir` (`0700`) unless it exists as a real directory.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
@@ -1778,6 +2013,231 @@ mod tests {
             reopened.native_affinity(AgentSoftware::Claude, &ids[0]).as_deref(),
             Some("beta")
         );
+    }
+
+    /// `specs/Active-Proxy.md` § "Journal-feed turns": a capture session
+    /// issued with `manager_feed` carries the feed stage, with this proxy's
+    /// own record directory (never the device's `state_dir`) and the
+    /// session's own ledger, and keeps it across a reload; a malformed spec
+    /// is refused naming the field.
+    #[test]
+    fn a_manager_feed_session_carries_its_stage_in_the_proxys_own_state() {
+        const CONVERSATION: &str = "6F9A1C2E-1111-4222-8333-944455556666";
+        let state = tempfile::tempdir().expect("tempdir");
+        let body = serde_json::json!({
+            "ah_session_id": "feed-baseline", "agent": "claude",
+            "manager_feed": {"role": "baseline", "baseline_conversation": CONVERSATION,
+                             "state_dir": "/on/the/device"}
+        });
+        let request = CaptureSessions::parse_request(body.to_string().as_bytes()).expect("parses");
+        let owner = device("device-a", "aa");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let session = sessions
+            .issue(&owner, &request, "alpha", SelectionReason::Policy)
+            .expect("issue");
+        let stage = session.manager_feed().expect("a feed stage");
+        assert_eq!(
+            stage.spec().baseline_conversation,
+            CONVERSATION.to_ascii_lowercase()
+        );
+        assert!(stage.spec().state_dir.starts_with(state.path().join(MANAGER_FEED_DIR)));
+        assert!(!Path::new("/on/the/device").exists());
+        let id = session.id().to_string();
+        drop(sessions);
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        let reloaded = reopened.bind(&id, &owner).expect("bind after reopen");
+        assert_eq!(
+            reloaded.manager_feed().map(|stage| stage.spec().clone()),
+            Some(stage.spec().clone()),
+            "the stage survives a reload"
+        );
+        // A session without one has none.
+        let plain = reopened
+            .issue(
+                &owner,
+                &request_with_no_feed(),
+                "alpha",
+                SelectionReason::Policy,
+            )
+            .expect("issue");
+        assert!(plain.manager_feed().is_none());
+
+        let malformed = serde_json::json!({
+            "ah_session_id": "feed-bad", "agent": "claude",
+            "manager_feed": {"role": "baseline", "baseline_conversation": "baseline",
+                             "state_dir": "/on/the/device"}
+        });
+        let error = CaptureSessions::parse_request(malformed.to_string().as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid manager_feed"), "{error}");
+    }
+
+    /// `specs/Active-Proxy.md` § "Prefix normalization": a capture session
+    /// issued with `prefix_normalization` carries the stage, recording in the
+    /// session's own ledger, and keeps it across a reload; a session without
+    /// one has none; a spec without rules, or naming an unknown rule, is
+    /// refused naming the field.
+    #[test]
+    fn a_prefix_normalization_session_carries_its_stage_across_a_reload() {
+        use ah_domain_types::prefix_normalization::PrefixRule;
+        let state = tempfile::tempdir().expect("tempdir");
+        let body = serde_json::json!({
+            "ah_session_id": "agy-manager", "agent": "agy",
+            "prefix_normalization": {"rules": ["agy_conversation_id", "agy_fork_notice"]}
+        });
+        let request = CaptureSessions::parse_request(body.to_string().as_bytes()).expect("parses");
+        let owner = device("device-a", "aa");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let session = sessions
+            .issue(&owner, &request, "alpha", SelectionReason::Policy)
+            .expect("issue");
+        let stage = session.prefix_normalization().expect("a prefix-normalization stage");
+        assert_eq!(
+            stage.spec(),
+            &PrefixNormalizationSpec::agy_in_process_fork(),
+        );
+        assert!(
+            session.manager_feed().is_none(),
+            "the two stages are independent"
+        );
+        // The stage records in the session's own ledger.
+        let mut notice = serde_json::json!({"request": {"contents": [
+            {"role": "user", "parts": [{"text": "q"}]},
+            {"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE><fork_notice>x</fork_notice></SYSTEM_MESSAGE>"}]}
+        ]}});
+        let outcome = stage.normalize(&mut notice);
+        assert_eq!(outcome.rewrote, [PrefixRule::AgyForkNotice]);
+        stage.record("/v1internal:streamGenerateContent", &outcome).expect("recorded");
+        let ledger = std::fs::read_to_string(
+            state
+                .path()
+                .join(CAPTURE_SESSIONS_DIR)
+                .join(session.id())
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
+        );
+        assert!(
+            ledger.as_deref().is_ok_and(|text| text.contains("agy_fork_notice")),
+            "{ledger:?}"
+        );
+        let id = session.id().to_string();
+        drop(sessions);
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        let reloaded = reopened.bind(&id, &owner).expect("bind after reopen");
+        assert_eq!(
+            reloaded.prefix_normalization().map(|stage| stage.spec().clone()),
+            Some(PrefixNormalizationSpec::agy_in_process_fork()),
+            "the stage survives a reload"
+        );
+        let plain = reopened
+            .issue(
+                &owner,
+                &request_with_no_feed(),
+                "alpha",
+                SelectionReason::Policy,
+            )
+            .expect("issue");
+        assert!(plain.prefix_normalization().is_none());
+
+        let parse = |rules: serde_json::Value| {
+            let body = serde_json::json!({
+                "ah_session_id": "agy-bad", "agent": "agy",
+                "prefix_normalization": {"rules": rules}
+            });
+            CaptureSessions::parse_request(body.to_string().as_bytes()).map(|_| ())
+        };
+        let error = parse(serde_json::json!([])).unwrap_err().to_string();
+        assert!(error.contains("prefix_normalization"), "{error}");
+        // A rule this proxy does not know is refused as a malformed request.
+        assert!(parse(serde_json::json!(["codex_item_id"])).is_err());
+    }
+
+    /// A fork's capture session that the proxy reloads after a restart
+    /// keeps its "first turn observed" state: a later request of the fork,
+    /// which carries the fork's own work, is not read as its first turn.
+    #[test]
+    fn a_reloaded_fork_session_stays_observed() {
+        const CONVERSATION: &str = "6f9a1c2e-1111-4222-8333-944455556666";
+        let state = tempfile::tempdir().expect("tempdir");
+        let body = serde_json::json!({
+            "ah_session_id": "feed-fork", "agent": "claude",
+            "manager_feed": {"role": "fork", "baseline_conversation": CONVERSATION,
+                             "state_dir": "/on/the/device"}
+        });
+        let request = CaptureSessions::parse_request(body.to_string().as_bytes()).expect("parses");
+        let owner = device("device-a", "aa");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let session = sessions
+            .issue(&owner, &request, "alpha", SelectionReason::Policy)
+            .expect("issue");
+        let stage = session.manager_feed().expect("a feed stage");
+        let first_turn = serde_json::json!({"messages": [
+            {"role": "user", "content": "entry"}, {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "question"}
+        ]});
+        let own = vec![(
+            "x-claude-code-session-id".to_string(),
+            "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa".to_string(),
+        )];
+        stage.observe_forwarded("POST", "/v1/messages", &own, &first_turn);
+        assert!(!stage.reads_forwarded_bodies());
+        let id = session.id().to_string();
+        drop((stage, session, sessions));
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        let reloaded = reopened.bind(&id, &owner).expect("bind after reopen");
+        assert!(
+            !reloaded.manager_feed().expect("the stage").reads_forwarded_bodies(),
+            "the reloaded fork is still observed"
+        );
+    }
+
+    /// The feed stage's records are pruned like the conversation records.
+    #[test]
+    fn manager_feed_records_are_pruned() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let device_dir = state.path().join(MANAGER_FEED_DIR).join("device");
+        std::fs::create_dir_all(&device_dir).expect("record directory");
+        let stale = device_dir.join("stale.json");
+        let fresh = device_dir.join("fresh.json");
+        for path in [&stale, &fresh] {
+            std::fs::write(path, b"{}").expect("record");
+        }
+        let old =
+            std::time::SystemTime::now() - NATIVE_AFFINITY_RETENTION - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .and_then(|file| file.set_modified(old))
+            .expect("age the record");
+        let _sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        assert!(!stale.exists(), "a stale record is pruned");
+        assert!(fresh.exists(), "a fresh record is kept");
+    }
+
+    /// A proxy state directory given as a relative path yields an absolute
+    /// feed record directory, which the feed stage requires: a relative
+    /// proxy configuration must never surface as the device's "invalid
+    /// manager_feed". Pure path arithmetic: nothing is created.
+    #[test]
+    fn a_relative_proxy_state_dir_gives_an_absolute_feed_root() {
+        let root = manager_feed_root(Path::new("relative-proxy-state")).expect("absolute");
+        assert!(root.is_absolute(), "{}", root.display());
+        assert!(root.ends_with(Path::new("relative-proxy-state").join(MANAGER_FEED_DIR)));
+        assert!(
+            !Path::new("relative-proxy-state").exists(),
+            "nothing is created"
+        );
+    }
+
+    fn request_with_no_feed() -> CaptureSessionRequest {
+        request(None)
     }
 
     #[test]
@@ -2109,7 +2569,7 @@ mod tests {
     fn limits(idle_secs: u64, max_age_secs: u64, max_per_device: usize) -> CaptureSessionLimits {
         CaptureSessionLimits {
             idle_ttl: Duration::from_secs(idle_secs),
-            max_age: Duration::from_secs(max_age_secs),
+            max_age: Some(Duration::from_secs(max_age_secs)),
             max_per_device,
         }
     }
@@ -2196,6 +2656,60 @@ mod tests {
             sessions.bind_at(idle.id(), &device("device-b", "bb"), at(220)),
             Err(CaptureSessionError::Rejected)
         ));
+    }
+
+    /// Operator decision 2026-11-14 (`specs/LLM-Request-Capture.md` §
+    /// Capture-session bounds): with the default limits a busy session never
+    /// expires for being old. A configured maximum age still ends it, and the
+    /// idle TTL ends an unused session either way.
+    #[test]
+    fn busy_session_outlives_seven_days_without_a_configured_max_age() {
+        const DAY: i64 = 24 * 60 * 60;
+        let defaults = CaptureSessionLimits::default();
+        let seven_days = CaptureSessionLimits {
+            max_age: Some(Duration::from_secs(7 * 24 * 60 * 60)),
+            ..defaults
+        };
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(state.path(), defaults).expect("open");
+        let record = sessions
+            .issue_at(
+                &device("device-a", "aa"),
+                &request(None),
+                "work",
+                SelectionReason::Policy,
+                at(0),
+            )
+            .expect("issue")
+            .record();
+        assert_eq!(record.created_at, at(0), "the session was issued at at(0)");
+        let now = at(8 * DAY);
+        let idle_ttl = i64::try_from(defaults.idle_ttl.as_secs()).expect("idle TTL fits");
+
+        // Vacuity guard: a session unused for longer than the idle TTL is
+        // expired under both limits, so a rule that never expires anything
+        // fails here.
+        let long_unused = at(8 * DAY - idle_ttl - 1);
+        assert!(
+            is_expired(&record, long_unused, &defaults, now),
+            "idle past the TTL, default limits"
+        );
+        assert!(
+            is_expired(&record, long_unused, &seven_days, now),
+            "idle past the TTL, seven-day maximum age"
+        );
+
+        // Eight days old and used a minute ago: alive by default...
+        let busy = at(8 * DAY - 60);
+        assert!(
+            !is_expired(&record, busy, &defaults, now),
+            "a busy eight-day-old session is not expired without a configured maximum age"
+        );
+        // ...and expired once a seven-day maximum age is configured.
+        assert!(
+            is_expired(&record, busy, &seven_days, now),
+            "a busy eight-day-old session is expired under a seven-day maximum age"
+        );
     }
 
     #[test]

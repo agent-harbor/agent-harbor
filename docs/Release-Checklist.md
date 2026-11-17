@@ -139,27 +139,27 @@ git push origin v1.0.0
 3. Monitor job progress:
 
 ```
-build-linux ─────────────────┐
-                             ├── verify-linux-packages ── build-and-upload-repos ──┐
-build-docker-amd64 ──────────┤                                                     │
-                             ├── create-docker-manifest ───────────────────────────┼── publish
-build-docker-arm64 ──────────┘                                                     │
+build-linux ─────────────────┬── verify-linux-packages ── build-and-upload-repos ──┐
+                             │                                                     │
+                             └── build-docker-amd64 ─┐                             │
+                                                     ├── create-docker-manifest ───┼── publish
+build-docker-arm64 ──────────────────────────────────┘                             │
                                                                                    │
 build-macos ───────────────────────────────────────────────────────────────────────┘
 ```
 
 **Expected job durations:**
 
-| Job                    | Typical Duration |
-| ---------------------- | ---------------- |
-| build-linux            | 15-25 min        |
-| build-docker-amd64     | 10-15 min        |
-| build-docker-arm64     | 15-20 min        |
-| build-macos            | 20-30 min        |
-| verify-linux-packages  | 5-10 min         |
-| build-and-upload-repos | 5-10 min         |
-| create-docker-manifest | 1-2 min          |
-| publish                | 2-5 min          |
+| Job                    | Typical Duration            |
+| ---------------------- | --------------------------- |
+| build-linux            | 15-25 min                   |
+| build-docker-amd64     | 5-10 min, after build-linux |
+| build-docker-arm64     | 15-20 min                   |
+| build-macos            | 20-30 min                   |
+| verify-linux-packages  | 5-10 min                    |
+| build-and-upload-repos | 5-10 min                    |
+| create-docker-manifest | 1-2 min                     |
+| publish                | 2-5 min                     |
 
 ### 3. Troubleshooting Failed Jobs
 

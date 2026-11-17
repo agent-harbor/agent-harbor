@@ -830,8 +830,11 @@ impl ManagerItemEvaluator {
             }
             // An approval is a person's decision (APR-AREQ2): no agent, the
             // Manager included, approves a request an agent raised.
+            // A budget approval needs a person's `spend.approve` authority
+            // (`specs/Spend-Circuit-Breakers.md` § "Authority Check").
             InboxItemKind::LoginRequest
             | InboxItemKind::ApprovalRequest
+            | InboxItemKind::BudgetApprovalRequired
             | InboxItemKind::AsyncFeedback => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
@@ -843,6 +846,30 @@ impl ManagerItemEvaluator {
         // evaluation scheduler, "What the Manager is shown").
         let mut context = DecisionContext::with_curve(String::new(), self.curve);
         context.spec_root = None;
+        // The Manager turn is a dispatch into the session's campaign, admitted
+        // against every spend cap of its hierarchy before the Manager is asked
+        // (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 1). A refused
+        // turn defers the item: nothing is asked or delivered, and a top-up
+        // lets a later evaluation run. An admitted turn's context carries the
+        // campaign's soft spend warning (item 2).
+        let admitter = crate::spend_dispatch::ManagerTurnAdmitter::new(
+            self.state.clone(),
+            stored.session.clone(),
+        );
+        match ah_manager_agent::spend::DispatchAdmitter::admit(&admitter, "manager.evaluate").await
+        {
+            Ok(warning) => context.spend_warning = warning,
+            Err(ah_manager_agent::ToolError::BudgetExhausted { detail }) => {
+                return Ok(EvaluationOutcome::Deferred(format!(
+                    "budget_exhausted: {detail}"
+                )));
+            }
+            Err(error) => {
+                return Ok(EvaluationOutcome::NotEvaluated(format!(
+                    "the spend caps could not be read: {error}"
+                )));
+            }
+        }
         let entered_ms = u64::try_from(item.entered_at.timestamp_millis()).unwrap_or_default();
         // The bias is the curve's at the elapsed schedule's time, which a
         // hold does not advance.

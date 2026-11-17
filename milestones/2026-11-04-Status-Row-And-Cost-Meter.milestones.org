@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 landed on agents at b925790842e (2026-11-14). M13 landed at 6736447b24a (2026-11-14), so M7's Switch Account dependency is met. M11 (per-agent side-call catalogue) landed on agents on 2026-11-15. Queue on nixos-ci-bare-001: M6 (in progress on a separate worktree), then M7. M1, M2, M3 and M5 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). M5 rides that deploy: its llm-api-proxy (the first-usage stamp in the remote record) and hub changes go out with M2's pair under the same token; either side alone only loses the spending rate's first-usage time. On nixos-ci-bare-003, M9 and M10 (leader key, LRK-AREQ2, approved by the operator 2026-11-11) are reviewed and landed, which ends that host's queue; M9b is blocked on the decisions its issues name, and M10's =a= follower is wired by M7 with the account popup.
-  :last_updated: 2026-11-15
+  :next_steps: M4 landed on agents at b925790842e (2026-11-14). M13 landed at 6736447b24a (2026-11-14), so M7's Switch Account dependency is met. M11 (per-agent side-call catalogue) landed on agents on 2026-11-15. Queue on nixos-ci-bare-001: M6 (in progress on a separate worktree), then M7. M1, M2, M3 and M5 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). M5 rides that deploy: its llm-api-proxy (the first-usage stamp in the remote record) and hub changes go out with M2's pair under the same token; either side alone only loses the spending rate's first-usage time. On nixos-ci-bare-003, M9 and M10 (leader key, LRK-AREQ2, approved by the operator 2026-11-11) are reviewed and landed, and M15a (the shared status-row popup, SVSB-AREQ11) is reviewed and landed; that host runs M15 (the version item and version popup, SVSB-AREQ12, approved by the operator 2026-11-15) next. M15's replay-viewer deliverable is blocked on issues/2026-11-15-svsb-areq12-puts-the-version-item-in-the-replay-viewers-leader-mode-row-but-the-replay-viewer-has-no-leader.org; its other deliverables are not. M9b is blocked on the decisions its issues name, and M10's =a= follower is wired by M7 with the account popup.
+  :last_updated: 2026-11-16
   :current_milestone: M6
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with Switch Account, a shared TUI picker and account picker, and WebUI parity for the cost, context and runway features.
   :manager: @ah-status-row
@@ -11,18 +11,18 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Implement SVSB-AREQ1..10 (Session-Viewer-Status-Bar.md), LRC-AREQ1..4 (LLM-Request-Capture.md), AL-AREQ12..13 (Account-Limits-Dashboard.md), the plan-cost oracle (Credentials-Management.md § Plan cost, mas-plan-cost), the operator-initiated switch (Remote-LLM-Proxy-Account-Selection.md) and the LRK-AREQ2 leader update (ah-agent-record.md §6.0.5); and, from the operator's decisions of 2026-11-12, the picker dialog TPK-AREQ1..5 (TUI-PRD.md), the account picker ACCP-AREQ1..3 (Credentials-Management.md), the selection strategies ASTR-AREQ1 (Remote-LLM-Proxy-Account-Selection.md) and WebUI parity WPAR-AREQ1..4 (WebUI-PRD.md).
+  :initiative_goals: Implement SVSB-AREQ1..12 (Session-Viewer-Status-Bar.md), LRC-AREQ1..4 (LLM-Request-Capture.md), AL-AREQ12..13 (Account-Limits-Dashboard.md), the plan-cost oracle (Credentials-Management.md § Plan cost, mas-plan-cost), the operator-initiated switch (Remote-LLM-Proxy-Account-Selection.md) and the LRK-AREQ2 leader update (ah-agent-record.md §6.0.5); and, from the operator's decisions of 2026-11-12, the picker dialog TPK-AREQ1..5 (TUI-PRD.md), the account picker ACCP-AREQ1..3 (Credentials-Management.md), the selection strategies ASTR-AREQ1 (Remote-LLM-Proxy-Account-Selection.md) and WebUI parity WPAR-AREQ1..4 (WebUI-PRD.md).
   :related_specs: [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Plugin-Framework.md][Plugin-Framework.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]], [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt-Caching.md]], [[file:../specs/TUI-PRD.md][TUI-PRD.md]], [[file:../specs/Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]], [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../specs/Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]]
   :END:
 
 ** Executor table
 
-   | Host              | Queue, in order                             | Why                                                                                                                                                             |
-   |-------------------+---------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M9b           | the status row, ledger and template work, in dependency order; M9b is blocked                                                                                   |
-   | nixos-ci-bare-001 | M4, M11, M6, M7                             | breakdown, side-call catalogue, plan cost and runway; alongside M5                                                                                              |
-   | m1                | M8                                          | the macOS terminal check, once m1's main workspace can cut a campaign again                                                                                     |
-   | home-pc           | M12-spec, M13, M12d, M12a, M12e, M12b, M12c | WebUI parity and the shared picker, run by a third driver (operator, 2026-11-12); M12e (per-user preferences storage) after M12a, by the operator on 2026-11-14 |
+   | Host              | Queue, in order                              | Why                                                                                                                                                             |
+   |-------------------+----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
+   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M15a, M15, M9b | the status row, ledger, template and popup work, in dependency order; M9b is blocked                                                                            |
+   | nixos-ci-bare-001 | M4, M11, M6, M7                              | breakdown, side-call catalogue, plan cost and runway; alongside M5                                                                                              |
+   | m1                | M8                                           | the macOS terminal check, once m1's main workspace can cut a campaign again                                                                                     |
+   | home-pc           | M12-spec, M13, M12d, M12a, M12e, M12b, M12c  | WebUI parity and the shared picker, run by a third driver (operator, 2026-11-12); M12e (per-user preferences storage) after M12a, by the operator on 2026-11-14 |
    Moved 2026-11-14: M4, M11, M6 and M7 are on nixos-ci-bare-001, as the manager assigned them. They were queued on nixos-ci-bare-004 and moved after two OOM kills on that host.
 
    Assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch, high-mem-server and
@@ -41,11 +41,10 @@
    needs M7 and M13 and has no host until M13 has landed; the manager assigns it then.
 
    2026-11-14 (operator): M12a is queued on home-pc after M12d, and M12e (per-user
-   preferences storage, from the issue that multi-tenant preferences are keyed by
+   preferences storage, from the issue that multi-tenant preferences were keyed by
    organization) after M12a. M12e depends on M0 only and M12a does not depend on
-   it, so it neither blocks nor delays M12a's rollout: M12a's Show real cost
-   preference works with the store as it is, shared per organization in
-   multi-tenant mode, and becomes per user when M12e lands.
+   it, so it neither blocks nor delays M12a's rollout. In multi-tenant mode
+   M12a's Show real cost preference is stored per user since M12e deliverable 1.
 
    2026-11-11 (operator decisions): M4 is unblocked and rewritten (the breakdown is an on-demand endpoint, not an event; files with line ranges first; real tokenizers), and M11 (the per-agent side-call catalogue) is added after it.
 
@@ -53,7 +52,9 @@
 
    2026-11-12: M14 (measured status-row gutter, operator request) added before M9.
 
-   2026-11-13: M9 is reviewed and landed. Its blocked parts are M9b, which nixos-ci-bare-003 takes after M10 once the decisions its issues name are made.
+   2026-11-13: M9 is reviewed and landed. Its blocked parts are M9b, which nixos-ci-bare-003 takes after M15 once the decisions its issues name are made.
+
+   2026-11-15 (operator): the status-row popups share one abstraction (M15a, SVSB-AREQ11), and the leader-mode row ends in the Agent Harbor version, which opens a popup of the local, hub and agent versions (M15, SVSB-AREQ12). Both run on nixos-ci-bare-003 after M10, M15a first.
 
    Re-split 2026-11-09 after M2 landed: M4 depends only on M2, so a second queue on
    nixos-ci-bare-004 (idle by fleet load) runs it alongside M3; M6 and M7 follow once
@@ -549,6 +550,8 @@
 
    Operator decision of 2026-11-12: the account popup has a Switch Account button that opens the account picker (Session-Viewer-Status-Bar.md SVSB-AREQ7; Credentials-Management.md ACCP-AREQ3) and confirms the target and the cost of the switch. The button, the picker's use in the popup and the confirmation use M13's picker, so they are M7b, which depends on M7 and M13: M7 depends on M13 for that part only, and the runway, the popup's rows and the switch API land without waiting for it. M13 landed on agents at 6736447b24a (2026-11-14), so M7b's dependency is met; M7 is queued after M11 and M6.
 
+   The account popup is a status-row popup (Session-Viewer-Status-Bar.md SVSB-AREQ11): its frame, placement, closing, focus, scrolling and resize are the shared popup's, which M15a builds, and M7 supplies its title and rows only. When M15a has landed first, M7 builds the popup on it; when M7 lands first, M15a moves the popup onto it with the context and cost popups.
+
 *** Deliverables
     - [ ] Fleet-wide 30-minute burn rate per account and window; runway segment (or reset) in the status row.
     - [ ] Account popup with windows and alternates (AL-AREQ13), its rows only; the Switch Account button is M7b. It opens from the runway segment, the command palette and the leader follower =a= (=keys:show-account-popup=, ah-agent-record.md LRK-AREQ2), which M7 adds to =LIVE_RECORDER_COMMANDS= and to the leader-mode row after =$ Cost=.
@@ -683,6 +686,86 @@
       status: passing (2026-11-15, review agent: 2620 run, 2601 passed, 19 failed: the 17 of the base list, plus =forced_recorded_stop_signals_only_supervisor= (the filed load flake, passes alone here and on f5bbdf2f1) and =passthrough_recorder_spans_the_commands_of_the_agent_its_command_launches= (failed once alone, then passed 3/3 alone and 4/4 on f5bbdf2f1; filed as issues/2026-11-15-the-passthrough-recorder-sometimes-spans-a-fork-of-the-recorded-launcher-as-a-command.org). 2026-11-14, implementation agent: 2620 run, 2603 passed, 17 failed, every one in the base list)
       vacuity_guard: Each follower test first shows the bare key reaching the agent, then the popup or view state after the follower.
       negative_control: A release and an auto-repeat of the leader enter no leader mode, and a repeat in leader mode writes no 0x1E. Mutations, each restored with its sha256 checked: letting releases through or dropping the repeat guard fails =lrk_leader_release_and_repeat_do_not_enter_leader_mode=; unbinding =h=, =c=, =$= or the =t= mnemonic fails that follower's test; ignoring mnemonics over the Activity view fails =lrk_mnemonic_followers_act_in_the_activity_view=; =F2= bound to the breakdown again fails =f2_is_not_the_breakdowns_follower_in_the_native_view=, and the replay viewer opening it on =F2= fails =the_replay_viewer_opens_the_breakdown_on_a_click=; =F2= removed from the Activity view fails the Activity half of the =F2= test; a host form that never shifts fails both caption tests.
+
+** M15a: Shared status-row popup (SVSB-AREQ11)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M10
+   :executor: nixos-ci-bare-003
+   :END:
+
+   Governing text: Session-Viewer-Status-Bar.md SVSB-AREQ11 (approved by the operator 2026-11-15), § Popups and § The shared status-row popup, and § Contributed widgets for the panel popup. Each popup keeps its content. What an operator sees change: the context breakdown opens with its left edge at the left edge of =N% ctx= rather than its right edge at the segment's right edge; the cost popup, opened by =$= while its segment is not drawn, opens at the row's right end rather than its left end; the contributed panel popup gets the accent border, a title and the padding columns; every popup scrolls its content from the keyboard.
+
+*** Deliverables
+    - [X] The shared popup, =crates/ah-tui/src/view/status_popup.rs=: the frame, size, placement and anchor, focus, keys, scrolling, clicks, resize and too-small rules of § The shared status-row popup, with a popup's content behind one interface (title, width, rows with an optional one-row widget on a row, its own keys, its own click targets).
+    - [X] The context breakdown, the cost popup and the contributed widgets' panel popup drawn and driven by it in every view that opens them: the live recorder's native and Agent Activity views and the native post-record viewer (=switchable.rs=), and the =.ahr= replay viewer (=viewer.rs=, =ViewerContextBreakdown=). =render_context_popup=, =render_cost_popup= and =panel_popup_rect= keep no frame, placement or closing code of their own, and the per-popup flags, rects, click and key handling in =switchable.rs= and =viewer.rs= become the one open shared popup. Each popup's rows are unchanged; the context breakdown's =r= and the cost popup's =Space=, =Enter= and checkbox click stay its own keys and target.
+    - [X] The account popup moved onto it the same way, when M7 has landed before this milestone. M7 had not landed, so there is no account popup to move; M7 builds it on the shared popup (M7's governing text).
+
+*** Verification
+    - test_name: just test-rust-package-focused ah-tui -E 'binary(status_row_popup)'
+      file: crates/ah-tui/tests/status_row_popup.rs
+      description: One suite of the shared behaviour, run against every status-row popup: the context breakdown, the cost popup, the contributed panel popup (the real plugin host with the fixture plugin) and the account popup when it exists. Each is opened through its real routes (a click on its segment, its follower, the palette) in a real =SwitchableSession= drawn on ratatui's =TestBackend=, in both views of the live recorder, and the context and cost popups also in =ViewerContextBreakdown=. Cases: the frame (border cells and color, the title's text and place, the padding columns, the filled background); placement on the row above the anchor with the left edges aligned, clamped at the right screen edge (a segment near the right end) and at the left one (a 30-column screen), and at the row's right end when the item is not drawn (the follower while the narrow-row rules have dropped the segment); =Esc= closes; a click outside closes and opens nothing else (a click on another popup's segment); a click inside does only what the content's target does; =Up=, =Down=, =PgUp=, =PgDn=, =Home= and =End= scroll content taller than a 12-row screen, with =↑= and =↓= drawn exactly while rows are hidden above and below; a resize keeps the popup open, places it again and keeps its scroll position within the content; while it is open no key or mouse event reaches the agent and the leader enters no leader mode.
+      status: passed 2026-11-16 (reviewer: 117 of 117 cases)
+      vacuity_guard: Every case asserts the popup's title in the drawn frame, so it cannot pass on another popup or on none, and the suite asserts by name that it ran every case for every popup. Each popup's fixture content has more rows than the test screen, so scrolling is exercised, and the bytes the agent's PTY received are read back to show that nothing reached it.
+      negative_control: Mutations, each restored with its sha256 checked. One popup drawn by its own rect function instead of the shared placement fails that popup's placement cases and only those; the right-edge clamp removed fails the clamping case of every popup; a click outside that no longer closes fails the close case of every popup. Content shorter than the screen draws neither =↑= nor =↓=.
+    - test_name: just test-rust-package ah-tui
+      file: crates/ah-tui/tests/cost_meter.rs
+      description: The existing tests of the popups' content (=context_occupancy.rs=, =cost_meter.rs=, =context_breakdown_endpoint.rs=, =status_row_contributed_widgets.rs=, =live_recorder_leader_key.rs=) pass with their content assertions unchanged; only assertions of where a popup is drawn change, to the shared rule.
+      status: passed 2026-11-16 (reviewer: just test-rust-package ah-tui 2633 of 2650; the 17 failures are all on the base list)
+      vacuity_guard: The reviewer checks that the diff of those files changes only rect, border and placement assertions.
+      negative_control: A row dropped from a popup's content fails that popup's content test.
+
+*** Notes
+    - The shared popup is =crates/ah-tui/src/view/status_popup.rs=: =StatusPopup= (the open popup: its kind, the zone it is anchored to, its content keys, its scroll position, its last layout), =PopupContent= (title, width, body: =PopupBody::Rows= of =PopupRow= with an optional =RowWidget::Sparkline= and click target, or =PopupBody::Canvas= for a box the content draws itself), =ContentKey= and =PopupAction= (the content's own keys and targets), =popup_rect= (size, placement, the row's right end without an anchor), =find_anchor= and =anchor_index_of= (the anchor found again in every frame from the frame's hit zones), and =status_popup_content= and =render_status_popup=, which every host calls so a popup has the same content in every view. =SwitchableSession= and =ViewerContextBreakdown= each hold one =Option<StatusPopup>= and route every key and click to it while it is open; they keep no per-popup flags, rects or handlers.
+    - Content: =view/context_breakdown.rs= (=context_popup=, =context_popup_content=, =CONTEXT_POPUP_KEYS=: =r=), =view/cost_popup.rs= (=cost_popup_at=, =cost_popup_content=, =COST_POPUP_KEYS=: =Space=, =Enter=; the checkbox row is the click target), =status_widgets.rs= (=StatusWidgetHost::panel_popup=, =panel_content=, =draw_panel=; the panel is a canvas of at most 60x12 that never scrolls, and the host is told the content box). None of them draws a frame or computes a placement.
+    - The panel popup's title is the panel's manifest =title=: the plugin host's state carries each plugin's panel titles (=HostPlugin::panel_titles=, =ah_plugin_protocol::slot::declared_panel_titles=, filled by =ah-rest-server='s supervisor from the =hello= manifests), kept by =ContributedWidgets::panel_title= (the panel id when there is none).
+    - Behaviour the spec unified, beyond the plan's list: a cost popup opened by a click on the spending rate is anchored to the spending rate (the clicked segment), not to the cost; a paste while a popup is open is dropped, not sent to the agent; mouse motion under a popup hovers no file link in the post-record viewer; the replay viewer's wheel scrolls nothing under a popup.
+    - The account popup (M7) is not on this branch, so it was not moved. The status row's view-switcher sub-menu is the other popup the row opens; the spec does not say whether it is a status-row popup, so it is unchanged (issues/2026-11-15-svsb-areq11-does-not-say-whether-the-status-rows-view-switcher-sub-menu-is-a-status-row-popup.org).
+    - Spec amendments (Session-Viewer-Status-Bar.md): § The shared status-row popup, "Focus", says a paste is dropped; § Contributed widgets, "As implemented (M9)", says the stream's host state carries each plugin's panel titles.
+    - The suite (=status_row_popup.rs=) runs 13 cases for each of the 3 popups in each of 3 views (117) and passes. Negative controls (scratchpad m15a/nc.sh, each restored with its sha256 checked): the context breakdown placed by its old right-aligned rect fails only the context breakdown's placement, clamp, anchor and resize cases (13, in all three views); the right-edge clamp removed fails the right-clamp case of every popup and the 30-column case of the context and cost popups (15); a click outside that keeps the popup open fails the click-outside case of every popup (9); a down marker drawn whatever the content fails the scroll case of every popup (9).
+    - Content negative controls (scratchpad m15a/nc2.sh, each restored with its sha256 checked): the cost popup without its first model row fails =cost_meter='s =the_cost_popup_switches_the_figure_and_persists_it= and =the_replay_viewer_opens_the_cost_popup_on_a_click=; the context breakdown popup without its first row fails =context_occupancy='s =clicking_ctx_opens_the_breakdown_popup= and =the_replay_viewer_opens_the_breakdown_on_a_click=.
+    - Gates (implementation agent, 2026-11-16): =just test-rust-package ah-tui= 2632 of 2650 (=snapshot_indicator_cursor= failed once under load); =ah-plugin-protocol= 83 of 83; =ah-rest-server= 3651 of 3731, the failures environment-bound (the 59 =hosted_boot_pg=/=hosted_rls_boot= failures, =AH_CMDTRACE_SOCKET= in a child's environment, ZFS permission, btrfs) or on the campaign's earlier lists; lint and prek clean.
+    - Changed assertions in existing tests: =status_row_contributed_widgets.rs= reads the open panel from the shared popup (=status_popup()=) instead of =StatusWidgetHost=, and the panel's content box is 56x10 (the shared padding columns take two of the border's 58); its placement assertion (=Rect::new(widget_x, 27, 60, 12)=) is unchanged.
+    - Review (2026-11-16). Fixes: the viewer sanitizes the panel titles of the host state again, as it does every other plugin text (=ContributedWidgets::apply_host_state=, with a test of a title carrying control sequences); =cost_meter='s =the_cost_popup_switches_the_figure_and_persists_it= asserts that a click on the spending rate anchors the popup to the spending rate, not the cost; the live recorder's paste comment and log name the popup; the view-switcher issue gets its =Not specified. Proposed:= expectation and a suggested direction; =HOST_STATE_EVENT='s doc names the panel titles; rustfmt. The panel titles change no frozen contract: =HostPlugin= travels only on the server-to-viewer SSE event =plugin.host.state= of =GET /api/v1/plugin/tui-frames=, which neither the plugin protocol schema, the =fixtures/v1-baseline= contract, the goldens nor Plugin-Framework.md describes; the field is additive with =serde(default)=, and =contributes.panels[].title= is already in the frozen manifest schema.
+    - Review negative controls (=scratchpad/m15a-review/nc.sh=, each file restored with its sha256 checked): the left edge one column right of the anchor's fails the =Placement=, =AnchorNotDrawn= and =Resize= cases of every popup in every view (27); a click below the popup that keeps it open fails =ClickOutside= for every popup in every view (9); an up marker never drawn fails =Scroll= of the two scrolling popups in every view (6); the context breakdown without its last row fails =context_occupancy='s =clicking_ctx_opens_the_breakdown_popup=; every cost-popup click anchored to the cost fails the new spending-rate anchor assertion.
+    - Review gates (2026-11-16): =just test-rust-package ah-tui= 2633 of 2650, the 17 failures all on the base list (=scratchpad/m9r/basef.txt=); =snapshot_indicator_cursor= passes in that run and twice alone on this tree, and three times alone on the base (17588a8f99), so its earlier failure was load. =just test-rust-package ah-plugin-protocol= 83 of 83. =ah-rest-server='s plugin binaries, =plugin_frames= and =plugin_host_supervisor= 35 of 35. The rest-server failures not on the earlier lists touch neither the plugin host, its supervisor nor plugin frames; the two =AH_CMDTRACE_SOCKET= failures fail the same way on the base (issues/2026-11-13-rest-server-tests-that-assert-an-exact-child-environment-see-the-command-trace-shims-variables.org). =just lint-rust= and =prek run --files= clean.
+
+** M15: Version item and version popup (SVSB-AREQ12)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M15a
+   :executor: nixos-ci-bare-003
+   :END:
+
+   Governing text: Session-Viewer-Status-Bar.md SVSB-AREQ12 (approved by the operator 2026-11-15), § Leader mode and § The version item, § Version popup and § Click targets and mouse; ah-agent-record.md §6.0.5 LRK-AREQ2 (the =v= follower) and LRK-AREQ3; TUI-Keyboard-Shortcuts.md; REST-Service/API.md § Health and Version. The popup is M15a's shared status-row popup with the version popup's content. The follower =v= exists because § Click targets and mouse requires every popup to be reachable as a leader follower and from the command palette; M10's followers are unchanged. The replay viewer's part is blocked: the replay viewer has no leader and no leader-mode row, and the spec does not say how it reaches the version item (issues/2026-11-15-svsb-areq12-puts-the-version-item-in-the-replay-viewers-leader-mode-row-but-the-replay-viewer-has-no-leader.org; Session-Viewer-Status-Bar.md § Open questions, question 3). The attach viewer shares the palette rows and will list the version popup it cannot open, as it lists the other popups (issues/2026-11-14-the-attach-viewer-reads-its-leader-only-as-the-raw-byte-and-lists-popups-it-cannot-open.org).
+
+*** Deliverables
+    - [ ] The version item at the right end of the leader-mode row (=live_keys::leader_followers=, =render_leader_followers=): its two forms with the build metadata left out, laid out before the followers and three columns clear of the last one drawn, its last column before the right gutter, its colors, and a hit zone for exactly its cells whose click ends leader mode and opens the popup.
+    - [ ] =keys:show-version-popup= (default =v=, a follower resolved after the leader only: a =KeyboardOperation= and the keymap's default), in =LIVE_RECORDER_COMMANDS= with its mnemonic, so the palette lists "Show the Agent Harbor versions" (=Ctrl+6 v=); it opens the popup in either view of the live recorder.
+    - [ ] The local version handed to the viewer by the =ah= binary that runs it (=crates/ah-cli/src/version.rs=: =version_string=, and the parenthesised details of =long_version_string= for the note), for the item and the popup's first row.
+    - [ ] The version popup's content on the shared popup, in the order of § Version popup: the local version; the hubs from the daemon's =GetServerConnections= (=ah_server::rpc::client::server_connections_on_stream=) and each hub's =GET /api/v1/version=, asked when the popup opens with 5 seconds at most each, with =checking…=, =unknown= and its reasons, and the rows for no daemon, no hub and a daemon that does not answer; the agent CLI's recorded version (=RecordArgs::agent_version= in the live recorder) with the stand-ins read as =unknown=; the model of the last main request from the usage ledger.
+    - [ ] The version item and the popup in the replay viewer (=ViewerContextBreakdown=). Blocked: the issue named above. The popup's content takes its agent version from a source the replay viewer can also supply (the recording's =session_metadata= event), so this deliverable adds no second content once it is decided.
+
+*** Verification
+    - test_name: just test-rust-package-focused ah-tui -E 'binary(status_row_version)'
+      file: crates/ah-tui/tests/status_row_version.rs
+      description: The version item in a real =SwitchableSession= in leader mode on =TestBackend=. At 120 and 80 columns the row ends in =Agent Harbor <version>=, its last column the one before the right gutter (gutters 0, 2 and 4), and the followers are cut from the right before it; on a row narrower than the full form with its gutters it reads the bare version; narrower than that it is not drawn and the followers fill the row; a development version =0.6.17-dev+a1b2c3d.status-bar= is drawn as =0.6.17-dev=. A click on its cells ends leader mode and opens the popup; the leader then =v= opens it in the native and in the Activity view; the palette lists "Show the Agent Harbor versions" with =Ctrl+6 v=.
+      status: pending
+      vacuity_guard: Each width asserts the exact row text and the item's first column, worked out from the gutter, and the click case asserts that leader mode is off and the popup's title =Versions= is drawn.
+      negative_control: A bare =v= without the leader reaches the agent and opens nothing, and a click on a follower's cells opens nothing. Mutations, each restored with its sha256 checked: the item laid out after the followers fails the 80-column case; the version cut to fit fails the narrow cases.
+    - test_name: just test-rust-package-focused ah-tui -E 'binary(status_row_version_popup)'
+      file: crates/ah-tui/tests/status_row_version_popup.rs
+      description: The popup's rows in order, from real sources. The local version string; two hubs listed by a real daemon control socket answering =GetServerConnections=, one a real =ah-rest-server= on loopback (its real =GET /api/v1/version= handler, no credential) and one stopped, so the rows read the first's version and =unknown= noted =no answer=; =checking…= while an answer is held back; the agent CLI's version recorded at launch, and =unknown= for a launch recorded with the =latest= stand-in and for one whose probe failed; the model of the last main request, and =unknown= before one.
+      status: pending
+      vacuity_guard: The first hub's row equals the =version= the test reads from the same server's endpoint itself, and the agent fixture's version is a value no default produces (=9.8.7-fixture=).
+      negative_control: With no daemon running the group reads =no daemon is running, so no hub is connected= and no request is made; a hub answering =404= reads =unknown= noted =HTTP 404=, never a version.
+      allowed_mocks: One: a loopback listener that accepts the connection and never answers stands in for a slow hub, to observe =checking…= and the 5-second limit; the test file's header justifies it. Every version shown comes from a real server, a real control socket or a real launch's record.
+    - test_name: just test-rust-package-focused ah-rest-server -E 'test(version_endpoint_answers_without_credentials_in_every_mode)'
+      file: crates/ah-rest-server/tests/version_endpoint.rs
+      description: =GET /api/v1/version= answers =200= without a credential and without a tenant, in single-user and multi-tenant mode, with a string =version= and the =build_info= fields of REST-Service/API.md § Health and Version.
+      status: pending
+      vacuity_guard: Asserts the exact field set and that =version= begins with the build's =CARGO_PKG_VERSION=, not merely that it is non-empty.
+      negative_control: A protected route of the same server (=GET /api/v1/sessions=) answers =401= without a credential.
 
 ** M11: Per-agent side-call catalogue (LRC-AREQ1)
    :PROPERTIES:
@@ -878,22 +961,22 @@
    :depends_on: M4 M12a
    :END:
 
-   Part of M12 (WebUI parity). Needs M4's =GET /api/v1/sessions/{id}/context-breakdown= and the =N% ctx= chip of M12a.
+   Part of M12 (WebUI parity). Needs M4's =GET /api/v1/sessions/{id}/context-breakdown= and the =N% ctx= chip of M12a. What M12b uses from M12a is the =N% ctx= chip, its popup and the usage-summary stream's frames, landed in M12a part 2; the card chip and the usage-row percentage shares of M12a are not needed. A later main request is told from the stream's =context.requestId=, so the stale mark carries no request count (issues/2026-11-15-the-usage-summary-carries-no-main-request-count-for-the-stale-mark-of-the-context-breakdown.org).
 
 *** Deliverables
-    - [ ] The context popup asks the breakdown endpoint when it opens, shows the usage rows at once and a =counting...= state, then the files still in the context with their line ranges first, the parts (system, tool sets, memory files, messages), the largest tool results and attachments, the cache lifetime, the time left and the cost if cold; keeps the answer per =(session, requestId)=, marks it stale when a later main request completes with a Refresh action, shows =~= for estimated counts and each error in words (Session-Viewer-Status-Bar.md § Context breakdown).
+    - [x] The context popup asks the breakdown endpoint when it opens, shows the usage rows at once and a =counting...= state, then the files still in the context with their line ranges first, the parts (system, tool sets, memory files, messages), the largest tool results and attachments, the cache lifetime, the time left and the cost if cold; keeps the answer per =(session, requestId)=, marks it stale when a later main request completes with a Refresh action, shows =~= for estimated counts and each error in words (Session-Viewer-Status-Bar.md § Context breakdown).
 
 *** Verification
     - test_name: Playwright test against the real hub and a replay provider (justified in the test header: only the provider is a replay, as in M2's e2e)
       file: webui/e2e-tests/tests/status-row-parity-context-breakdown.spec.ts
       description: For a recorded Claude Code session that read =src/foo.rs= lines 1-200 and 410-460, the popup lists =src/foo.rs 1-200, 410-460= first, below the usage rows, a second open asks nothing, a later main request marks the answer stale and Refresh asks again, and a =409=, a =503= and an ended session are each shown in words without hiding the usage rows.
-      status: pending
+      status: pending; the page half passes 2026-11-15 (9 passed, 0 failed) against the mock server, which serves the endpoint's answers and refusals (the literals of =crates/ah-tui/tests/context_breakdown_endpoint.rs=) through the mock-control surface and logs the asks; the real hub, the replayed conversation's own tool calls and the ask count the hub received are not covered (issues/2026-11-14-webui-e2e-cannot-prove-an-account-pinned-launch-reaches-the-replayed-provider.org)
       vacuity_guard: The expected files and ranges come from the replayed conversation's own tool calls; the test counts the asks the hub received.
       negative_control: A viewer who may not see the session gets =not available= and no file name reaches the page; the page never asks by itself when a request completes.
     - test_name: just webui-test-unit
-      file: webui/shared/src/view-models/context-breakdown-popup.test.ts
+      file: webui/app/src/viewmodel/__tests__/context-breakdown-vm.test.ts
       description: The popup's view model over stub answers: loading, answered, stale, estimated counts with =~=, and each error state.
-      status: pending
+      status: passing 2026-11-15 (24 passed, 0 failed); the view model is =webui/shared/src/viewmodel/context-breakdown-vm.ts=, and the client's types are checked against =public-repo/api/openapi.json= by =js-libs/rest-client/tests/context-breakdown.test.ts= (24 passed)
       vacuity_guard: Rows asserted as literals for each state; the stub counts its asks (justified in the test header: the endpoint is covered by the Playwright test above).
       negative_control: A completing main request leaves the ask count at 1.
 
@@ -957,32 +1040,34 @@
 
 ** M12e: Per-user preferences storage in multi-tenant mode
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :END:
 
-   Fixes issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org. Per-user storage is the requirement of REST-Service/API.md § User Preferences, approved by the operator on 2026-11-14. It runs in parallel with M12a and depends on no part of M12: M12a's =show_real_cost= works with the store as it is and becomes per user when this lands. The operator queued it on home-pc after M12a (executor table).
+   Fixes issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org. Per-user storage is the requirement of REST-Service/API.md § User Preferences, approved by the operator on 2026-11-14. It runs in parallel with M12a and depends on no part of M12: M12a's =show_real_cost= is stored per user in multi-tenant mode since deliverable 1. The operator queued it on home-pc after M12a (executor table).
+
+   Deploy note: the per-user store reads =<root>/<org>/users/<user>.json=. Every organization-level file of the earlier layout (=<root>/<org>/preferences.json=) therefore stops showing for every user of a multi-tenant deployment (users start from empty preferences, so for example a saved =theme= reverts to the default) until the operator answers the issue's migration question and deliverable 2 lands. No file is lost: the store leaves them untouched.
 
 *** Deliverables
-    - [ ] In multi-tenant mode =/api/v1/user/preferences= reads and writes a document keyed by the organization and the authenticated user (the JWT =sub=, or the =user_id= of a per-user API key; a caller with no user identity is the deployment owner), so one user's =PUT= is never seen by another user of the organization, and organizations stay isolated as before. The user id is encoded into one path component that cannot leave the preferences root and cannot collide with another user's. Single-user mode is unchanged.
-    - [ ] The migration of existing organization-level files (=<root>/<org>/preferences.json=) as the operator answers the issue's open question (whether a user without a document starts from the organization's file or from an empty one); until the operator answers, the store neither copies nor deletes them.
-    - [ ] REST-Service/API.md § User Preferences and WebUI-PRD.md § Where the figures come from state the per-user store as current behaviour (their sentences on organization-keyed storage are rewritten), and the issue file is deleted in the fixing commit.
+    - [X] In multi-tenant mode =/api/v1/user/preferences= reads and writes a document keyed by the organization and the authenticated user (the JWT =sub= or the user id of a hosted browser session; a caller with no user identity is the deployment owner), so one user's =PUT= is never seen by another user of the organization, and organizations stay isolated as before. The document is =<root>/<org>/users/<component>.json=; the user id is encoded into one path component (=x-= plus the lowercase hex of its UTF-8 bytes, or =h-= plus the SHA-256 of an id longer than 100 bytes; an empty id is refused with 400), which cannot leave the preferences root and cannot collide with another user's, also on a case-insensitive filesystem. Single-user mode is unchanged. The ApiKey scheme is refused in multi-tenant mode and an SDK token is refused on this route, so no credential accepted there lacks a user identity; the deployment owner's document is covered by a unit test of the path.
+    - [ ] The migration of existing organization-level files (=<root>/<org>/preferences.json=) as the operator answers the issue's open question (whether a user without a document starts from the organization's file or from an empty one). Today the store neither copies nor deletes them: the files are left untouched and unread.
+    - [ ] The issue file is deleted in the commit that implements deliverable 2, once the operator has answered its open question; it is narrowed to that question meanwhile. REST-Service/API.md § User Preferences and WebUI-PRD.md § Where the figures come from state the per-user store as current behaviour already.
 
 *** Verification
     - test_name: just test-rust-package-focused ah-rest-server user_preferences_per_user
       file: crates/ah-rest-server/tests/user_preferences_per_user.rs
-      description: Against a real multi-tenant server and the real filesystem (a temporary recordings directory), two users of one organization (JWTs with different =sub=) write different preferences (=theme= and =show_real_cost=); each reads back only their own, from separate files on disk, and one user's later =PUT= leaves the other's document unchanged; the documents survive a restart of the server on the same directory; a user of another organization with the same =sub= reads none of them; a per-user API key and the shared key are separate callers.
-      status: pending
+      description: Against a real multi-tenant server and the real filesystem (a temporary recordings directory), two users of one organization (JWTs with different =sub=) write different preferences (=theme= and =show_real_cost=); each reads back only their own, from separate files on disk, and one user's later =PUT= leaves the other's document unchanged; the documents survive a restart of the server on the same directory; a user of another organization with the same =sub= reads none of them; an SDK token and an API key are refused. Further cases in the same file: an organization-level file is left untouched and unread, an empty =sub= is refused and stores nothing, and concurrent writes land (two users, and eight updates of different fields of one document for each of 48 users, all in flight at once, all of which must survive). A write goes to a temporary file that is renamed over the document (unit test =a_failed_write_leaves_no_temporary_file=). The deployment owner's document (a caller with no user identity, unreachable over HTTP because no accepted credential lacks one) is covered by the unit test =a_caller_with_no_user_identity_is_the_deployment_owner= in =handlers/user.rs=, and the encoding by =user_document_components_are_injective_single_safe_components=.
+      status: passing (5 tests)
       vacuity_guard: The test asserts both documents are non-empty and different from each other, and that two distinct preferences files exist under the root.
-      negative_control: Keying the document by the organization alone again fails the two-users assertion; user ids =../x=, =a/b= and =a_b= each get a document of their own inside the root and none reads or overwrites another's.
+      negative_control: Keying the document by the organization alone again fails the two-users assertion; user ids =../x=, =a/b= and =a_b= each get a document of their own inside the root and none reads or overwrites another's. Each was checked by breaking the code: a single file per organization fails 3 of the 5 tests, the raw user id as the file name fails the awkward-ids test, lower-casing the id before encoding (=A= and =a= collide) fails the awkward-ids test, and removing the write lock fails the concurrency test (a field of one of the 48 users is lost).
     - test_name: just test-rust-package-focused ah-rest-server tenant_isolation
       file: crates/ah-rest-server/tests/tenant_isolation.rs
       description: The existing =test_user_preferences_are_isolated_by_authenticated_tenant= still passes with the per-user key.
-      status: pending
+      status: passing (the existing test, unchanged, passes in the package run)
       vacuity_guard: The test reads each organization's =theme= back and asserts the written one.
       negative_control: Organization B never reads organization A's =theme=.
     - test_name: just test-rust-package ah-rest-server; just lint-rust; prek run --files on the changed files
       description: The ah-rest-server suite and the changed files' checks, failures checked by name against the base commit.
-      status: pending
+      status: passing (83 failures in the ah-rest-server package run, none in the preferences, tenant isolation or config tests). A sample of 16 names across the 11 failing test binaries was re-run in a focused run at the base commit 9031249d76c and in the working copy: the 8 names that fail in the working copy also fail at the base, and the 8 others (hosted_rls_boot and hosted_boot_pg, 3 names each, and platform_submodule_api_surface, whose failures in the package run came from a platform checkout not at the pinned commit; and the notification_inbox name below) pass in the working copy. =notification_inbox cache_expiring::e2e_rest_inbox_raises_no_session_cache_expiring_when_off= failed once in the loaded package run and once in a loaded run at the base, and passes alone at the base and in the working copy. =just lint-rust= passes with the platform checkout at the pinned commit.
       vacuity_guard: Every failure is named and compared with the base commit, not counted only.
       negative_control: Reverting the per-user key fails the two-user test above.

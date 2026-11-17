@@ -328,15 +328,16 @@ async fn the_binary_refuses_bad_command_lines_and_unknown_connectors_without_wri
             2,
             "unexpected argument",
         ),
-        // A connector this build does not serve (a legal connector is
-        // M6's); the error lists what the test build serves: the finance and
-        // marketing connectors and the fixture.
+        // A connector this build does not serve (no built-in connector is
+        // called `netsuite`); the error lists what the test build serves: the
+        // finance, marketing and legal connectors and the fixture.
         (
-            &["notion", "--mode", "write-gated"],
+            &["netsuite", "--mode", "write-gated"],
             &[],
             2,
-            "unknown connector `notion`; this build serves: stripe, quickbooks, xero, mercury-brex, \
-             hubspot, salesforce, google-analytics, cms-social, fixture",
+            "unknown connector `netsuite`; this build serves: stripe, quickbooks, xero, mercury-brex, \
+             hubspot, salesforce, google-analytics, cms-social, google-workspace, notion, \
+             docusign-pandadoc, fixture",
         ),
         (
             &["fixture", "--mode", "read-only"],

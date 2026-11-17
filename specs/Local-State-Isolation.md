@@ -566,7 +566,7 @@ Planned (none exist yet):
 ## Key Integration Tests
 
 - [`build_channel.rs`](../crates/ah-domain-types/tests/build_channel.rs): a build without `AH_BUILD_CHANNEL` is `dev` with its checkout id, and the build script refuses any other value (DBISO-M1).
-- [`release_channel_ancestry_contract.py`](../tests/release_channel_ancestry_contract.py): `release.yml` builds the release channel only after the ancestry and clean-checkout check (DBISO-M1).
+- [`release_channel_ancestry_contract.py`](../tests/release_channel_ancestry_contract.py): `release.yml` builds the release channel only after the ancestry and clean-checkout check (DBISO-M1); the check job first removes submodule worktrees a reused persistent-runner workspace kept from an earlier job (`scripts/deinit-unrequested-submodules.sh`), so the clean-checkout verdict does not depend on the previous job, while a modified file or a moved submodule pin still fails.
 - [`nix-package-channel-test`](../tests/nix-package-channel-test) (`just test-nix-package-channel`): the Nix outputs' channels (`ah`, `agent-harbor` and `agent-harbor-macos-app` and their `-release` counterparts) and the dirty-tree refusal of the release outputs (DBISO-M1).
 
 The rest are planned; listed with their milestones in the milestone file (DBISO-M9 holds

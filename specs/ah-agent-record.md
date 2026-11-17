@@ -507,7 +507,7 @@ session shows the passive `<agent> (ACP)` label in the affordance's place
 
 The SessionViewer detects file paths in the terminal grid and makes them
 clickable. Clicking a path opens the file per
-[`Click-To-Open-File.md`](Click-To-Open-File.md): in the configured `$EDITOR`
+[`Clickable-Identifiers.md`](Clickable-Identifiers.md): in the configured `$EDITOR`
 through the active terminal multiplexer (new pane / new window / existing editor
 per config), or — when Agent Harbor runs under its own multiplexer or under no
 multiplexer — as a **third view** inside the session viewer, a split pane
@@ -523,7 +523,7 @@ mechanism. The Agent Harbor server/daemon brokers but does not resolve. The view
 only consumes the map to draw the clickable overlay, hit-test the mouse, and open
 on click (no per-click round-trip). Links with multiple candidate targets open a disambiguation
 popup rendered by Agent Harbor's own multiplexer. See
-[`Click-To-Open-File.md`](Click-To-Open-File.md).
+[`Clickable-Identifiers.md`](Clickable-Identifiers.md).
 
 ### 6.0.4 View Composition — one compositor, no duplicated overlay code
 
@@ -567,8 +567,8 @@ z-order and clipping. This works the same whether the session viewer runs direct
 in a terminal or, when Agent Harbor is launched under an **outer multiplexer**, as
 a single sub-window (pane) of that outer mux: the whole viewer occupies one pane and
 still splits and overlays _inside_ it. The outer multiplexer therefore only matters
-as a **destination for new top-level panes/windows** (the `editor.placement`
-new-pane/new-window file-open path, a sibling of the viewer's pane); it never hosts
+as a **destination for new top-level panes/windows** (the `new-window`
+placement of `open.<kind>.placement`, a sibling of the viewer's pane); it never hosts
 the viewer's internal splits or overlays. There is no case where Agent Harbor needs
 to composite an overlay over an external multiplexer, and no overlay fallback.
 
@@ -695,11 +695,12 @@ file); the leader pressed twice writes one leader to the agent (LRK-AREQ3).
 | `c`      | `keys:show-context-breakdown` | opens the [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown) popup                                              |
 | `$`      | `keys:show-cost-breakdown`    | opens the [cost popup](Session-Viewer-Status-Bar.md#cost-popup)                                                                  |
 | `a`      | `keys:show-account-popup`     | opens the [account popup](Session-Viewer-Status-Bar.md#account-popup)                                                            |
+| `v`      | `keys:show-version-popup`     | opens the [version popup](Session-Viewer-Status-Bar.md#version-popup)                                                            |
 | `t`      | `keys:switch-to-ah-tui`       | runs `keys:toggle-agent-activity-ui`: switches to the AH TUI (the Agent Activity view), and from it back to the agent's terminal |
 
 They are bindings of the session viewer's keymap like every other `keys:*`
-binding, resolved after the leader only, so a bare `h`, `c`, `$`, `a` or `t` is
-still the agent's in the native view and the view's own key elsewhere. The
+binding, resolved after the leader only, so a bare `h`, `c`, `$`, `a`, `v` or
+`t` is still the agent's in the native view and the view's own key elsewhere. The
 context breakdown's follower is `c` only: `keys:toggle-context-sidebar` (`F2`)
 is a bare key of the Agent Activity view, where it toggles the context sidebar,
 and is not a follower in the native view or a key of the post-record and
@@ -716,8 +717,8 @@ The leader is not written to the agent. It puts the viewer in **leader mode**
 until the next key press, which is resolved against the session viewer's
 keymap (the same `keys:*` bindings, with user overrides):
 
-- a mnemonic follower (LRK-AREQ2) runs its command: `c`, `$` and `a` open
-  their popups, `t` switches to the AH TUI;
+- a mnemonic follower (LRK-AREQ2) runs its command: `c`, `$`, `a` and `v`
+  open their popups, `t` switches to the AH TUI;
 - a key bound to an Agent Harbor command runs that command, exactly as the
   bare key did before LRK-AREQ1 (e.g. leader `F4` switches views, leader `F10`
   closes the session, leader `PgUp` scrolls Agent Harbor's scrollback);
@@ -1388,10 +1389,10 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 
 ### 7.7 Line Numbering and the Scrollback Cap
 
-`TerminalState` keeps a bounded scrollback above the screen (1,000,000 lines in
-the live recorder). Once it is full, every new line drops the oldest one off
-the top, so the number of lines **held** stops growing while the session keeps
-producing output. Lines therefore have two numberings:
+`TerminalState` keeps a bounded scrollback above the screen (10,000 lines in
+the live recorder, `LIVE_SCROLLBACK_LINES`). Once it is full, every new line
+drops the oldest one off the top, so the number of lines **held** stops growing
+while the session keeps producing output. Lines therefore have two numberings:
 
 - the **absolute** `LineIndex`, counting every line the session has output
   since the terminal was created; it never shifts, and moments (§6.0.1) are
@@ -1400,6 +1401,26 @@ producing output. Lines therefore have two numberings:
   held. An absolute index is the in-memory index plus the number of lines that
   have dropped off the top; an absolute line older than the oldest held one has
   no content.
+
+The cap bounds the recorder's memory, not only its line count. The parser keeps
+every cell of a held line with its attributes, a few kilobytes per line at a
+wide terminal: under the former cap of 1,000,000 lines a session printing 500
+lines a second grew by about a gigabyte in seven minutes, toward several
+gigabytes per session. At 10,000 lines what the cap holds is tens of megabytes.
+The same cap holds wherever a live session is held in memory for as long as it
+runs: the live recorder, the scrollback it prints when the agent exits (so a
+dead pane scrolls back through the last 10,000 lines), and a viewer following
+or sharing a session. The follower recording RPCs replay with it too (below),
+so a follower agrees with the leader on which lines are held.
+
+The lines that drop off are not lost: the recording keeps every byte of output.
+A replay that shows or prints a finished recording (the replay viewer,
+`ah agent replay --fast`, the LLM traffic view's Terminal tab, branch points,
+the session's terminal logs) holds up to 1,000,000 lines,
+`REPLAY_SCROLLBACK_LINES`: it runs on demand and ends when its output is
+produced, so it can afford the larger cap, and it is where a long session's
+older output is read. The absolute numbering does not depend on the cap, so a
+moment has the same line in every replay as in the live recorder.
 
 The frames a full-screen agent leaves in the frame scrollback (7.2, "Alternate
 screen") are lines above the screen too, and the same cap holds them together
@@ -1454,7 +1475,7 @@ viewer keeps following the agent's screen, scrolling and `End` keep working,
 and input that reaches the agent shows on screen for the life of the session.
 
 Replay for `branch-points` (3) follows the same rule: it replays the
-recording through a `TerminalState` with the live recorder's cap, walks the
+recording through a `TerminalState` with the replay cap, walks the
 held lines in the absolute numbering, and prints each moment immediately
 before the line it was recorded at, so a moment recorded after the cap is
 printed next to its own line's text. A moment whose line has dropped off the

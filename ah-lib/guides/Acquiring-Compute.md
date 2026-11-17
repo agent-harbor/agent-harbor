@@ -120,6 +120,35 @@ What agents may do without asking, and what they prepare for a person:
   and who retires and wipes old machines.
 - **How often the document itself is reviewed.**
 
+### Delivery and hosting details
+
+When a review recommends buying, colocating or leasing a machine, Agent Harbor
+prepares the order itself and raises it as an approval request
+([Compute-Remedies.md → Prepared orders](../../specs/Fleet-Balance/Compute-Remedies.md#7-prepared-orders)).
+A person completes it, unless the operator granted the session the payment
+capability and, for a contract, a lease or colocation, the signing capability
+too, and the order fits within both grants' limits; with payment alone such an
+order still waits for a person. Retiring a machine is always a person's step
+([Fleet-Economics.md](../../specs/Fleet-Balance/Fleet-Economics.md)).
+Where the machine goes comes from this document, never from the agent, so a
+section headed `Delivery details` (for a purchase) and one headed
+`Hosting details` (for colocation or a lease) list it as `- Label: value`
+bullets:
+
+```markdown
+## Delivery details
+
+- Recipient: Example Receiving Desk
+- Address: 1 Example Street, Example City
+
+## Hosting details
+
+- Facility: Example Colo Hall 1
+```
+
+Without the section an order needs, no order is prepared and the answer says
+which section to add.
+
 ## Where the document lives
 
 Anywhere the agents can read it. A team keeps it in the workspace's repository.
