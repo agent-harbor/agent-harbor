@@ -498,7 +498,8 @@
 
 ** M6: Plan-cost oracle and plan-worth listing (Credentials-Management.md § Plan cost, AL-AREQ12)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :landed: b006b34dedfa (agents, 2026-11-17, through land_queue.py)
    :depends_on: M2 M5
    :END:
 
@@ -957,7 +958,8 @@
 
 ** M12b: WebUI parity, context breakdown with files and line ranges (WPAR-AREQ2)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :implemented_by: e558c86c8ed (agents, feat(webui): context breakdown in the context popup)
    :depends_on: M4 M12a
    :END:
 
@@ -1009,7 +1011,8 @@
 
 ** M12d: WebUI parity, the account picker at task launch (WPAR-AREQ4, ACCP-AREQ2)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :implemented_by: 1651be09b2c (agents, feat(webui): account picker in the task entry card's launch options)
    :depends_on: M13
    :END:
 
