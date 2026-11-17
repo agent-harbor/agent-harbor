@@ -189,10 +189,23 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
 - **Unregistered branch (direct push, today's flow).** Push to `agents`
   (`git push origin HEAD:agents`). The full pre-push gate runs on your host. A
   push the remote moved past fails in seconds; fetch, rebase or merge, and push
-  again.
+  again. While the landing queue gates, it holds `agents` (at most 30
+  minutes) and a direct push fails in seconds with "the landing queue is
+  landing on agents; retry in N min": wait, and push again.
 
 The queue runs as a service on the gate host (`scripts/land_queue.py run`, unit
 `scripts/land-queue.service`). Its tests are `just test-land-queue`.
+
+It is a **user** unit, `agent-harbor-land-queue.service` in the gate host
+user's service manager, not a system unit. On the gate host check it with
+`systemctl --user status agent-harbor-land-queue.service` and
+`journalctl --user -u agent-harbor-land-queue.service`: the system-level
+`systemctl is-active agent-harbor-land-queue` answers `inactive` while the
+queue runs. From any host, `just land-status` (without `--branch`) prints the
+queue's own health first, from the lease it publishes in the record store: the
+gate host, the unit and the `systemctl` level that shows it, since when it
+runs, its last heartbeat (`STALE` when the queue may be down), its depth and
+the last landing.
 
 ## 🧪 Testing Tips
 

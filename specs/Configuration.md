@@ -1121,7 +1121,7 @@ Examples:
 - `cloud.aws`: table — the AWS EC2 adapter's launch parameters, each left out of `RunInstances` when unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)): `instance-type` (string), `subnet-id` (string), `security-group-ids` (array of strings), `key-name` (string), `iam-instance-profile` (string, a name or an ARN), `root-volume-size-gb` (positive integer), `root-volume-encrypted` (boolean), `architecture` (`"x86_64"` or `"arm64"`, used to resolve the base image), `require-imdsv2` (boolean) and `associate-public-ip` (boolean). A launch's own options override them field by field. An unknown key or a value of the wrong type fails the adapter's construction with the key named. Read from the host's own layers (system, user, environment), never a workspace's, when the adapter is built.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
-- `terminal-local-echo`: `boolean` (default `true`) — WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Off in read-only views, recorded replays and ended sessions whatever the value. A viewer can also turn it off in the panel for that browser only. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2). Delivery to the browser is an open question there.
+- `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
 - `editor`: string — editor command.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
@@ -3556,7 +3556,10 @@ connectors bring their own `shield_patterns` (financial identifiers, contact and
 signatory PII). The launch passes their union to the session's LLM proxy as
 `--shield-department-pattern <name>` flags, separate from the `patterns` backstop
 toggle; with any of them the proxy shields in `strict` mode even when `mode` is
-`off`, and a launch whose LLM traffic would not pass through the proxy is refused
+`off`, and a launch whose LLM traffic would not pass through the proxy is refused,
+which today includes every task the REST server launches and every launch on a
+remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
+patterns to a proxy
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 
 #### Trust-tiered secret-shielding sources

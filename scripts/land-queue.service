@@ -27,6 +27,16 @@ WorkingDirectory=%h/ah/land-queue/agent-harbor
 ExecStart=/usr/bin/env direnv exec . python3 scripts/land_queue.py run --checkout . --store ../.repro/records --state-dir %h/.local/state/agent-harbor-land-queue --metrics %h/.local/state/node-exporter-textfile/agent_harbor_landing_queue.prom
 # The dedicated gate host (nixos-ci-bare-004, 32 cores, policy §8).
 Environment=CARGO_BUILD_JOBS=32
+# Bounce and landing notices go to each session by its handle, through the
+# fleet hub (`ah session prompt --server <hub>`, policy §5.1). The queue takes
+# $AH_LANDING_HUB as its --hub: the gate host's `ah` server-catalog name for
+# the hub, whose credential it uses. The queue holds no SSH key.
+Environment=AH_LANDING_HUB=macbook-2012
+# A session on this host is told through the host's own daemon, else through
+# its tmux window (`fleet-campaign send`). The tmux socket is in the user's
+# runtime directory, which a service does not inherit (without it, tmux looks
+# in /tmp and finds none).
+Environment=TMUX_TMPDIR=%t
 # The landing-queue GitHub App's private key (metacraft-dev-guidelines
 # policies/agents-landing-queue.md §6), from the hub's vault; the queue reads
 # $CREDENTIALS_DIRECTORY/github-app.pem. Only needed in queue mode.

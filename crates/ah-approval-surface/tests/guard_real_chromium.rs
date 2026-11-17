@@ -17,7 +17,9 @@
 
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
-use ah_approval_surface::testkit::{Browser, FixtureShop, SHOP_HOST};
+use ah_approval_surface::testkit::{
+    Browser, FixtureShop, SHOP_HOST, START_PAGE_WAIT, wait_for_start_page,
+};
 use ah_approval_surface::{
     CdpPageDriver, DriverError, FieldClass, GuardedSurface, PageDriver, PaymentAuthority,
     PaymentDetails, PaymentMethod, PaymentRefusal, SurfaceError,
@@ -51,15 +53,14 @@ struct Page {
 async fn open(path: &str, extra: &[&str]) -> Page {
     let shop = FixtureShop::start();
     let browser = Browser::launch(&shop.url(path), extra).expect("launch Chromium");
-    let mut driver = CdpPageDriver::connect(browser.port).await.expect("connect");
-    // The start page is loading: wait until it has an address of the shop.
-    for _ in 0..100 {
-        if driver.url().await.is_ok_and(|u| u.contains(&format!(":{}", shop_port(&shop)))) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let peek = CdpPageDriver::connect(browser.port).await.expect("connect");
+    let mut driver = browser.driver().await.expect("attach to the page");
+    // The start page is loading: wait until it is the shop's page.
+    let port = format!(":{}", shop_port(&shop));
+    wait_for_start_page(&mut driver, &port, &shop, START_PAGE_WAIT)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The test's own view of the page, over the same pipe.
+    let peek = driver.clone();
     Page {
         _shop: shop,
         _browser: browser,
@@ -301,13 +302,10 @@ async fn the_vault_fill_refuses_the_wrong_site_an_insecure_origin_and_a_form_tha
         &[&rule],
     )
     .unwrap();
-    let mut driver = CdpPageDriver::connect(browser.port).await.unwrap();
-    for _ in 0..100 {
-        if driver.url().await.is_ok_and(|u| u.contains("insecure.example.test")) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let mut driver = browser.driver().await.unwrap();
+    wait_for_start_page(&mut driver, "insecure.example.test", &shop, START_PAGE_WAIT)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
     let mut guard = GuardedSurface::new(driver);
     let authority = PaymentAuthority::for_site("insecure.example.test").unwrap();
     match guard.fill_payment(&authority, &card()).await.unwrap_err() {
@@ -324,4 +322,26 @@ async fn the_vault_fill_needs_a_field_for_the_methods_principal_detail() {
         SurfaceError::PaymentRefused(PaymentRefusal::NoPaymentField(_)) => {}
         other => panic!("{other:?}"),
     }
+}
+
+/// A page that never loads is reported as that, naming what the browser shows
+/// and that the shop was never asked, instead of surfacing later as a missing
+/// element or an insecure origin (as on home-pc in November 2026, where a
+/// locked desktop keyring held every request of the browser).
+#[tokio::test]
+async fn a_start_page_that_never_loads_is_reported_as_such() {
+    let shop = FixtureShop::start();
+    // The browser opens a page that is not the shop's, so the shop is never
+    // asked for anything: what the keyring-blocked browser looked like.
+    let browser = Browser::launch("about:blank", &[]).expect("launch Chromium");
+    let mut driver = browser.driver().await.expect("attach to the page");
+    let port = format!(":{}", shop_port(&shop));
+    let error = wait_for_start_page(&mut driver, &port, &shop, std::time::Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(error.contains("the start page did not load"), "{error}");
+    assert!(error.contains("is at about:blank"), "{error}");
+    assert!(error.contains("received no request at all"), "{error}");
+    assert!(error.contains("--password-store=basic"), "{error}");
+    assert!(shop.received().is_empty());
 }

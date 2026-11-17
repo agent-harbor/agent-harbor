@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `marketing-suite` Department Preset
+# (specs/Department-SaaS-Connectors.md, "Department Preset Bundles";
+# milestone M5, operator decision K).
+#
+# `--with marketing-suite` enables the three connectors the spec names for the
+# preset and the `marketing-operations` practice whose loop their skills are
+# steps of. `salesforce-crm` is not a member: the preset bundle the spec
+# defines does not name it. A launch with this preset is refused while
+# credential brokering is missing (operator decision C, until M7d):
+# `hubspot-crm` and `cms-social-publisher` are credentialed and write-gated.
+name = "marketing-suite"
+version = "1.0.0"
+title = "Marketing, Growth & CRM Department Connectors"
+description = "Enables the HubSpot CRM, Google Analytics & Search Console and CMS & social publishing connectors together with the marketing-operations practice."
+readme = "README.md"
+categories = ["department-preset"]
+depends_on = [
+  "hubspot-crm",
+  "google-analytics-search-console",
+  "cms-social-publisher",
+  "marketing-operations",
+]

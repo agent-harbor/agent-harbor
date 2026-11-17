@@ -469,7 +469,9 @@ Serves: SVSB-AREQ12.
   (the `+` and what follows it, [SemVer §10](https://semver.org/#spec-item-10)):
   `0.6.17` for a release build, `0.6.17-dev` for a development build whose
   version is `0.6.17-dev+a1b2c3d.status-bar`. The popup shows the whole
-  version. `Agent Harbor` is `color:muted`, the version `color:text`.
+  version. A viewer no `ah` binary handed its version reads `unknown`
+  there (`Agent Harbor unknown`), as the popup's first row does.
+  `Agent Harbor` is `color:muted`, the version `color:text`.
 - **Place.** Its last column is the last one before the row's right gutter
   (SVSB-AREQ5, § Gutters), the column the ordinary row's rightmost widget ends
   in. At least three blank columns separate it from the last follower drawn.
@@ -598,7 +600,8 @@ for every popup.
   again in every frame, so the popup follows its item when the row is laid out
   again.
 - **Focus.** While a popup is open it takes every key, the leader included,
-  and no key reaches the agent; the hardware cursor is hidden
+  and no key reaches the agent; a paste is dropped; the hardware cursor is
+  hidden
   ([ah-agent-record.md §6.0.6](ah-agent-record.md)). At most one status-row
   popup is open: while one is, a click outside only closes it and every key is
   the popup's, so nothing can open a second.
@@ -815,24 +818,33 @@ never a guess.
      prints: `name`, `url`, `state`). Every row is listed, whatever its state.
    - Each hub's version is the `version` of its `GET /api/v1/version` answer
      ([REST API § Health and Version](REST-Service/API.md#health-and-version)),
-     which needs no credential. The viewer asks every listed hub when the
-     popup opens, at most 5 seconds each, and draws each answer as it
-     arrives; reopening the popup asks again, and nothing is asked while the
-     popup stays open or is closed.
-   - While a hub's answer is awaited its value is `checking…`. When the
-     request fails the value is `unknown` and the note gives the reason after
-     the URL: `no answer` (refused, unreachable or out of time),
-     `HTTP <status>`, or `not a version answer` (a body without a string
-     `version`). A reported version is shown with its control characters
-     removed and at most 64 characters, a longer one cut with `…`.
+     which needs no credential. When the popup opens the viewer asks the
+     daemon for its hubs, at most 5 seconds for connecting to its control
+     socket and its answer together, then asks every listed hub at once, at
+     most 5 seconds each, and draws each answer as it arrives; reopening the
+     popup asks again, and nothing is asked while the popup stays open or is
+     closed: closing it drops the requests still awaited.
+   - While the daemon's list is awaited the group is one row `Hubs` whose
+     value is `checking…`. While a hub's answer is awaited its value is
+     `checking…`. When the request fails the value is `unknown` and the note
+     gives the reason after the URL: `no answer` (refused, unreachable or out
+     of time), `HTTP <status>` (a redirect among them: none is followed), or
+     `not a version answer` (a body without a non-empty string `version`, or
+     one longer than 64 KiB, which is not read past that). The note's parts,
+     the URL, the state and the reason, are joined by a middle dot with a
+     space on each side
+     (`http://10.0.0.5:8080 · offline · no answer`). A reported version is
+     shown with its control characters and escape sequences removed and at
+     most 64 characters, a longer one cut with `…`.
    - With no daemon running the group is one note, `no daemon is running, so
 no hub is connected`; when the daemon is running and has no enabled
      server, `no hub is connected`; when the daemon does not answer the
-     request, one row `Hubs` whose value is `unknown`, noted `the daemon did
-not answer`.
+     request (its control socket refuses the connection, it answers with an
+     error, or it takes more than the 5 seconds), one row `Hubs` whose value
+     is `unknown`, noted `the daemon did not answer`.
 3. **Agentic software.** Two rows:
-   - The third-party agent CLI, labelled with its concise name (`Claude
-Code`, `Codex`, the names of the switch affordance), its value the
+   - The third-party agent CLI, labelled with its name (`Claude Code`,
+     `Codex`; `Agent` when the launch does not name its agent), its value the
      version the session recorded: the launcher's probe of the agent's
      `--version` at launch (`recorded_agent_version` in
      `crates/ah-cli/src/agent_launchers.rs`), which the recording keeps as the
@@ -962,8 +974,10 @@ As implemented (M9): the viewer reads the stream the dashboard reads
 (`GET /api/v1/plugin/tui-frames`, behind `experimental.plugins`, at the
 address `AH_PLUGIN_TUI_FRAMES_ADDR` names). The plugin host says `hello` with
 the manifests of the plugins it runs for the viewer's tenant, which declare
-their widgets as `contributes.slots[]` of location `session-viewer.status-bar`;
-an upsert for a widget no manifest declares is dropped. The cap is applied per
+their widgets as `contributes.slots[]` of location `session-viewer.status-bar`
+and their panels as `contributes.panels[]`; the stream's host state carries
+each plugin's widget ids and its panels' titles, sanitized as plugin text.
+An upsert for a widget no manifest declares is dropped. The cap is applied per
 plugin over any one-second window. A plugin is unhealthy while the host
 process that runs it is down (crashed, or restarting): its widgets take no
 space until it upserts them again. The panel popup is the
@@ -1027,8 +1041,12 @@ the panel for it, so the panel popup never scrolls.
 - `crates/ah-tui/src/view_model/version_popup.rs` and
   `view/version_popup.rs`: the version popup's rows, its request for the
   daemon's hub connections and its `GET /api/v1/version` requests;
+  `crates/ah-server/src/rpc/client.rs` (`connect_running_daemon`): the
+  running daemon found through its PID file, never started, as
+  `ah servers status` finds it;
   `crates/ah-cli/src/version.rs` (`version_string`, `long_version_string`):
-  the local version, which the `ah` binary hands to the viewer it runs.
+  the local version, which the `ah` binary hands to the viewer it runs
+  (`RecordArgs::ah_version`).
 - `crates/ah-tui/src/live_keys.rs`: the leader-mode row's followers
   (`leader_followers`) and the version item's forms;
   `crates/ah-tui/src/view/session_viewer.rs` (`render_leader_followers`): the

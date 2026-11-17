@@ -1971,6 +1971,9 @@ impl Server {
                 "/sessions/:id/resume",
                 post(handlers::sessions::resume_session),
             )
+            // Spend Circuit-Breakers M5: raise a tripped ceiling and resume
+            // the sessions it paused. See `budget_approval.rs`.
+            .merge(budget_approval_routes())
             .route(
                 "/sessions/:id/prompt",
                 post(handlers::sessions::prompt_session),
@@ -3524,6 +3527,7 @@ impl Server {
         }
 
         let webui_state = state.clone();
+        let novnc_state = state.clone();
         let mut app = router.with_state(state);
 
         // Notification-Routing A.1: merge the fully-stated sub-router onto
@@ -3539,18 +3543,20 @@ impl Server {
         // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
         // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
         // card iframe and its VNC WebSocket are same-origin and pass the WebUI
-        // CSP. The router is stateless (`Router<()>`) and resolves the live
-        // upstream noVNC bind from the request's own surface-registry entry at
-        // request time (enforcing the request `owner`), so it is merged here —
+        // CSP. It resolves the live upstream noVNC bind from the request's own
+        // surface-registry entry at request time (enforcing the request
+        // `owner`, and for an approval request's surface the person credential
+        // of APR-AREQ6, which is why it carries the state), so it is merged here —
         // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
         // so `/novnc/*` is handled by the proxy rather than swallowed by the
         // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
         // See `crate::handlers::novnc_proxy`.
-        let novnc =
-            crate::handlers::novnc_proxy::router().layer(axum::middleware::from_fn_with_state(
+        let novnc = crate::handlers::novnc_proxy::router(novnc_state).layer(
+            axum::middleware::from_fn_with_state(
                 create_tenant_layer(novnc_tenant_config),
                 tenant_middleware,
-            ));
+            ),
+        );
         app = app.merge(novnc);
 
         // When webui serving is enabled, merge the static asset router as a
@@ -4593,6 +4599,24 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The budget-approval routes, relative to `/api/v1`
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+/// Built here, not in `build_app`'s route chain, whose frame in an
+/// unoptimized build is already close to a test thread's stack (see
+/// [`ServerFuture`]).
+#[inline(never)]
+fn budget_approval_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/approve-budget",
+            post(crate::budget_approval::approve_session_budget),
+        )
+        .route(
+            "/tasks/:id/approve-budget",
+            post(crate::budget_approval::approve_task_budget),
+        )
+}
+
 /// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
 /// Summary): the one-shot read and its own SSE stream, which is never part of
 /// the session event stream. Built in a function of its own, like
@@ -4735,6 +4759,12 @@ fn account_limits_routes() -> Router<AppState> {
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the
         // ingest's segment names no account (see the handler).
+        // The plan-worth listing (AL-AREQ12). Static, so it is matched before
+        // the `{account_id}` pattern below.
+        .route(
+            "/account-limits/plan-worth",
+            get(handlers::account_limits::get_plan_worth),
+        )
         .route(
             "/account-limits/:account_id",
             get(handlers::account_limits::get_account_limits)

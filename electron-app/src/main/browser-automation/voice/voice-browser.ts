@@ -93,7 +93,12 @@ import {
   speechBounds,
 } from './fake-microphone.js';
 import type { VoiceLoginStatus } from './provider-login.js';
-import { type SideChannelResult, typeDuringVoice } from './side-channel.js';
+import {
+  type SideChannelResult,
+  type TextBox,
+  describeTextBoxes,
+  typeDuringVoice,
+} from './side-channel.js';
 import {
   PageVoiceSession,
   type VoiceModeControls,
@@ -709,6 +714,9 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
   let clicked: number | null = null;
   let login: VoiceTurnReport['login'] = null;
   let sideChannel: SideChannelResult | null = null;
+  // For the side channel: the page's text boxes while the reply plays (a
+  // composer may be shown only then, or only after it).
+  let textBoxesDuringReply: TextBox[] | null = null;
   try {
     await browser.page.goto(url, { waitUntil: 'domcontentloaded' });
     if (options.loginCheck) {
@@ -738,6 +746,11 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
           deadline = onsetAt + speechMs + replyTimeoutMs;
         }
         if (ev.type === 'degraded') problems.push(ev.reason);
+        if (ev.type === 'assistant_audio_started' && options.sideChannelText) {
+          textBoxesDuringReply = await describeTextBoxes(browser.page.mainFrame()).catch(
+            () => null,
+          );
+        }
         if (ev.type === 'assistant_audio_ended') break;
       }
     } finally {
@@ -760,6 +773,7 @@ export async function runVoiceTurn(options: VoiceTurnOptions): Promise<VoiceTurn
           options.sideChannelText,
           { audibleRms },
         );
+        sideChannel.text_boxes_during_reply = textBoxesDuringReply;
       } catch (err) {
         problems.push(`side channel: ${String((err as Error).message ?? err).split('\n')[0]}`);
       }

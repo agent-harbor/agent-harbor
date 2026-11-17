@@ -45,7 +45,9 @@ readonly STAGE_DIR="$REPO_ROOT/target/$TRIPLE/release"
 # ah-background is the Background Process (tray icon, global shortcuts);
 # afterPack.cjs moves it into Contents/Library/LoginItems. Dropping it is the
 # same silent loss as dropping `ah`: an app with no tray and no hotkeys.
-readonly BINARIES=(ah ah-background ah-fs-snapshots-daemon llm-api-proxy)
+# oq is the bundled Org query/schema CLI `ah` names in AH_OQ_BIN, built by
+# scripts/build-oq-from-cargo-lock.py at Cargo.lock's oq-core pin.
+readonly BINARIES=(ah ah-background ah-fs-snapshots-daemon llm-api-proxy oq)
 
 missing=()
 for binary in "${BINARIES[@]}"; do
@@ -64,6 +66,7 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   echo "    cargo build --release --target $TRIPLE --package ah-background" >&2
   echo "  (ah-background on its own, so it does not link ONNX Runtime; see the" >&2
   echo "  build-cli-darwin-* recipes in the Justfile)" >&2
+  echo "    python3 scripts/build-oq-from-cargo-lock.py --target $TRIPLE" >&2
   exit 1
 fi
 

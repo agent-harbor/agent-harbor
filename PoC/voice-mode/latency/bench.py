@@ -59,7 +59,7 @@ UTTERANCES = {
 }
 
 # Each preset: a base config, the variants (overrides) and the utterances.
-# Config keys: path (gpu|local), prefill, partials, ctx (tokens, in the
+# Config keys: path (gpu|local, or a cloud talker of guard.CLOUD_TALKERS: gemini), prefill, partials, ctx (tokens, in the
 # instructions), ctx_update (tokens, a mid-session system item), vad, smart,
 # brain (bool: ask the brain), early (bool: --brain-early).
 BASE = {"path": "gpu", "prefill": "commit", "partials": 0.0, "ctx": 0, "ctx_update": 0, "vad": 0.2,
@@ -110,12 +110,58 @@ PRESETS = {
         "variants": {f"{p}-ctx{c}": {"prefill": p, "ctx": c} for p in ("commit", "incremental") for c in (2000, 8000)},
         "utts": ["question"],
     },
+    # The local talker (LFM2.5-Audio on MLX, ../talker) on the conductor host.
+    # Three utterances, as the operator's Q-local decision of 2026-11-17 (by
+    # Zahary Karadjov) asks: "3 utterances x 3 runs", each also in the gpu
+    # exports, so the local row compares like with like. STT still goes to
+    # --stt (gpu-server-002), whose load the run records as the talker host's.
     "local": {
         "about": "the talker on this Mac (skipped when nothing listens on :8770)",
         "variants": {"": {"path": "local"}},
-        "utts": ["smalltalk", "question"],
+        "utts": ["smalltalk", "question", "long"],
+    },
+    # VMP-M8: the cloud talker path. Runs only when named (never in `all`),
+    # under ../keys/with-gemini-key, which puts the dev-credentials key in the
+    # environment (../keys/README.md); the conductor reads it from there.
+    "gemini": {
+        "about": "Gemini Live through the conductor's GeminiTalker (a cloud talker: no talker host or client "
+                 "count to record; the key from ../keys/with-gemini-key); runs only when named",
+        "variants": {"": {"path": "gemini"}},
+        "utts": ["smalltalk", "question", "long", "bargein"],
     },
 }
+
+
+def cloud_spec(cfg):
+    """The conductor --talker spec of a cloud talker path (guard.CLOUD_TALKERS), else None."""
+    return cfg["path"] if cfg["path"] in guard.CLOUD_TALKERS else None
+
+
+def is_cloud_preset(name):
+    """A preset whose runs go to a cloud talker: it needs an API key and spends its quota,
+    so `--preset all` leaves it out."""
+    return any(cloud_spec(dict(BASE, **over)) for over in PRESETS[name]["variants"].values())
+
+
+def talker_of(cfg, args):
+    """The conductor --talker of a run: the gpu or local talker's URL, or a cloud spec (gemini)."""
+    return cloud_spec(cfg) or (args.gpu_talker if cfg["path"] == "gpu" else args.local_talker)
+
+
+# A cloud talker refusing for quota or rate (Gemini's free tier: HTTP 429,
+# RESOURCE_EXHAUSTED; https://ai.google.dev/gemini-api/docs/rate-limits) shows
+# in the conductor's log as a failed connect ("talker gemini:...") or a
+# "talker error:" line. The bench stops there instead of running the next case
+# into the same refusal.
+CLOUD_REFUSAL = re.compile(r"quota|RESOURCE_EXHAUSTED|\b429\b|rate.?limit", re.I)
+
+
+def cloud_refusal(log_text):
+    """The first talker failure line of a conductor log that is a quota or rate refusal, else None."""
+    for line in log_text.splitlines():
+        if ("talker error" in line or "talker gemini" in line) and CLOUD_REFUSAL.search(line):
+            return line.strip()[:300]
+    return None
 
 # Stages in the summary, all in seconds from the true end of speech
 # (barge_in_stop: from the true start of the interrupting speech).
@@ -252,17 +298,23 @@ def wait_for_talker(url, indent=""):
 
 def wait_until_idle(args, talker, threshold):
     """Wait until guard.IdleThreshold says a run may start; returns the three
-    snapshots it decided on. Raises HostsBusy after --idle-wait seconds."""
+    snapshots it decided on. Raises HostsBusy after --idle-wait seconds. A
+    cloud talker has no host or health to read: guard.cloud_talker() stands
+    for both."""
     started = time.time()
     last_print = None
     while True:
         host = guard.host_load()
-        server = guard.server_load(args.talker_ssh)
-        health = guard.talker_health(talker)
+        if talker in guard.CLOUD_TALKERS:
+            server = health = guard.cloud_talker(talker)
+        else:
+            server = guard.server_load(args.talker_ssh)
+            health = guard.talker_health(talker)
         stop = threshold.stop_reasons(host)
         if stop:
             raise HostsBusy("; ".join(stop))
-        reasons = threshold.ready_reasons(host, server, health)
+        reasons = threshold.ready_reasons(host, server, health,
+                                          cloud=talker if talker in guard.CLOUD_TALKERS else None)
         if not reasons:
             return host, server, health
         waited = time.time() - started
@@ -305,7 +357,7 @@ def probe_prefill(python, talker, mode):
 # --------------------------------------------------------------------------
 
 def conductor_argv(cfg, utt, report, args):
-    talker = args.gpu_talker if cfg["path"] == "gpu" else args.local_talker
+    talker = talker_of(cfg, args)
     argv = ["conductor.py", "--talker", talker, "--stt", args.stt, "--stt-model", args.stt_model,
             "--report-json", str(report), "--output-wav", str(report.with_suffix(".wav")),
             "--talker-prefill", cfg["prefill"], "--vad-stop-secs", str(cfg["vad"]),
@@ -348,7 +400,9 @@ def run_one(python, name, cfg, utt, k, args, env, ready=None, threshold=None):
     result = {"name": name, "config": cfg, "utt": utt, "repeat": k, "rc": rc, "wall": time.time() - started,
               "load_before": before, "load_after": guard.host_load(), "log": str(log),
               "server_before": server_before, "talker_health_before": health_before}
-    if server_before is not None:
+    if guard.is_cloud(server_before):
+        result["server_after"] = guard.cloud_talker(server_before["cloud"])
+    elif server_before is not None:
         result["server_after"] = guard.server_load(args.talker_ssh)
     wav = report.with_suffix(".wav")
     if wav.exists() and not args.keep_wav:
@@ -590,7 +644,7 @@ def compact_run(r):
         "accepted": b.get("accepted"), "rejected": b.get("rejected"), "config": b.get("config"),
         "load_before": b.get("load_before"), "load_after": b.get("load_after"),
         "server_before": b.get("server_before"), "server_after": b.get("server_after"),
-        "talker_health_before": b.get("talker_health_before"),
+        "talker_health_before": b.get("talker_health_before"), "talker": meta.get("talker"),
         "talker_clients_max": meta.get("talker_clients_max"), "feed_lag_max": meta.get("feed_lag_max"),
         "prefill_echo": meta.get("prefill_echo"),
         "from_true_end": u.get("from_true_end", {}),
@@ -656,7 +710,7 @@ def per_run_load_table(benches: list[dict]) -> list[str]:
 
     lines = [PER_RUN_LOAD_HEADING, "",
              "Each accepted run's 1-minute load average, the conductor host's beside the talker host's "
-             "(gpu-server-002, no limit in this mode):", "",
+             "(gpu-server-002, no limit in this mode; – for a cloud talker, which has no host of ours):", "",
              "| run | conductor load before | after | memory pressure before / after | talker host load before "
              "| after |", "|---|---|---|---|---|---|"]
     for b in sorted(benches, key=lambda b: ((b.get("load_before") or {}).get("at") or 0, b.get("name") or "")):
@@ -699,10 +753,16 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
             "steps_total": round(total, 4),
         }
     first = accepted[0]["bench"] if accepted else {}
+    # A local-talker session (every accepted run on the `local` path): the
+    # talker runs on the conductor host, and the host whose load the runs
+    # record as the talker host's (--talker-ssh) serves only STT.
+    local = bool(accepted) and all((r["bench"].get("config") or {}).get("path") == "local" for r in accepted)
+    server_host = (first.get("server_before") or {}).get("host")
     doc = {
         "schema": RESULTS_SCHEMA, "stamp": stamp, "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "conductor_host": (first.get("load_before") or {}).get("host"),
-        "talker_host": (first.get("server_before") or {}).get("host"),
+        "talker_host": (first.get("load_before") or {}).get("host") if local else server_host,
+        **({"talker_path": "local", "stt_host": server_host} if local else {}),
         "threshold": threshold.as_dict(), "chain": [label for label, _, _ in CHAIN],
         "host_mode": host_mode_of(threshold),
         "excluded": {"cases": ["/".join(k or "base" for k in c) for c in excluded or []], "why": why}
@@ -715,7 +775,9 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
 
     t = threshold
     everyday = isinstance(t, guard.EverydayThreshold)
-    lines = [f"# Latency bench: {doc['conductor_host']} conductor, {doc['talker_host']} talker", "",
+    title = (f"{doc['conductor_host']} conductor, local talker on {doc['talker_host']}, STT on {doc['stt_host']}"
+             if local else f"{doc['conductor_host']} conductor, {doc['talker_host']} talker")
+    lines = [f"# Latency bench: {title}", "",
              "<!-- cspell:ignore bargein nosmart minicpm -->", "",
              f"Bench session `{stamp}`, exported {doc['generated']}. Every run, accepted or rejected, with the "
              f"load of both hosts: [{js.name}]({js.name}) (validated by `check_results.py`"
@@ -738,6 +800,19 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
              "- talker: not still recovering from an earlier run's GPU out-of-memory (no `oom_recovery` or "
              "`replay` during the run, unless one of the run's own replies ran out of memory).", "",
              f"{len(accepted)} accepted runs, {len(rejected)} rejected attempts (run again).", ""]
+    clouds = sorted({r["bench"]["server_before"]["cloud"] for r in accepted
+                     if guard.is_cloud(r["bench"].get("server_before"))})
+    if clouds:
+        lines += [f"Cloud talker ({', '.join(clouds)}): the talker-host, GPU and client conditions above do not "
+                  "apply to its runs; it has no host of ours and reports no client count (`guard.CLOUD_TALKERS`). "
+                  "Its protocol has no commit acknowledgement, so \"commit sent → committed\" and \"committed → "
+                  "response.created\" are empty below and the wait between them is outside the steps' sum: "
+                  "end → audible is the measure.", ""]
+    if local:
+        lines += [f"Local talker: the talker runs on the conductor host ({doc['talker_host']}), whose load is the "
+                  "conductor host's above. The \"talker host\" columns below are the STT host's "
+                  f"({doc['stt_host']}, `--stt`), which the conductor still uses; its GPU-idle condition applies "
+                  "to it, and the talker's client count is the local talker's own (GET /health).", ""]
     oom = [r for r in accepted if guard.talker_recovery(r)["oom_failures"]]
     if oom:
         answered = sum(1 for r in oom if "audible_playback" in ((r.get("utterances") or [{}])[-1]
@@ -760,9 +835,16 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
                   + ", ".join("/".join(k or "base" for k in c) for c in excluded) + f". Why: {why}", ""]
     deploys = {}
     for r in accepted:
-        deploys.setdefault(talker_deploy(r["bench"].get("talker_health_before")), []).append(r)
+        health = r["bench"].get("talker_health_before")
+        key = (json.dumps({"cloud": health["cloud"], "talker": (r.get("meta") or {}).get("talker")})
+               if guard.is_cloud(health) else talker_deploy(health))
+        deploys.setdefault(key, []).append(r)
     lines += ["Talker deploys the accepted runs used (GET /health before each run):", ""]
     for key, rs in deploys.items():
+        if key is not None and "cloud" in json.loads(key):
+            d = json.loads(key)
+            lines.append(f"- cloud talker {d['cloud']} ({d['talker']}; no /health, no talker host): {len(rs)} runs")
+            continue
         if key is None:
             lines.append(f"- not reported (a talker older than VMP-M3): {len(rs)} runs")
             continue
@@ -920,7 +1002,7 @@ def excluded_cases(args, names):
 
 
 def names_of(args):
-    names = list(PRESETS) if args.preset == "all" else args.preset.split(",")
+    names = [n for n in PRESETS if not is_cloud_preset(n)] if args.preset == "all" else args.preset.split(",")
     for n in names:
         if n not in PRESETS:
             raise SystemExit(f"unknown preset {n!r}; --list shows them")
@@ -951,8 +1033,20 @@ def bench(args, names):
     env = dict(os.environ, CONDUCTOR_CACHE=str(CACHE), HF_HOME=str(CACHE / "hf"), HF_HUB_DISABLE_TELEMETRY="1",
                PYTHONUNBUFFERED="1")
 
+    # Only the talker paths the plan uses are probed (a cloud-only bench does
+    # not wait for the gpu talker).
+    paths = {dict(BASE, **over)["path"] for n in names for v, over in PRESETS[n]["variants"].items()
+             if wanted(args, v)}
     support = {}
+    for spec in sorted(p for p in paths if p in guard.CLOUD_TALKERS):
+        if spec == "gemini" and not (os.environ.get("GEMINI_API_KEY") or "").strip():
+            raise SystemExit("the gemini preset needs the Gemini key in the environment: run the bench under "
+                             "../keys/with-gemini-key -- (../keys/README.md)")
+        support[spec] = {"up": True, "incremental": False, "cloud": True}
+        print(f"talker {spec}: a cloud talker (guard.CLOUD_TALKERS), not probed", flush=True)
     for path, url in (("gpu", args.gpu_talker), ("local", args.local_talker)):
+        if path not in paths:
+            continue
         if path == "gpu":
             wait_for_talker(url)
         if not talker_up(url):
@@ -999,7 +1093,7 @@ def bench(args, names):
             if done.exists() and json.loads(done.read_text()).get("bench", {}).get("accepted"):
                 if still_accepted(args.out, run_name, threshold):
                     continue
-            talker = args.gpu_talker if cfg["path"] == "gpu" else args.local_talker
+            talker = talker_of(cfg, args)
             try:
                 blocked = run_until_accepted(args, env, threshold, run_name, name, variant, cfg, utt, k, talker,
                                              f"[{i}/{total}]")
@@ -1069,12 +1163,14 @@ def run_until_accepted(args, env, threshold, run_name, name, variant, cfg, utt, 
     (numbered after the attempts already there, so a resumed case keeps its
     earlier rejections). Returns a reason to stop the bench, or None."""
     first = last_attempt(args.out, run_name) + 1
+    cloud = talker in guard.CLOUD_TALKERS
     for attempt in range(first, first + args.attempts):
-        if not wait_for_talker(talker, "    "):
+        if not cloud and not wait_for_talker(talker, "    "):
             return f"the talker at {talker} did not come back"
         ready = wait_until_idle(args, talker, threshold)
+        where = (f"cloud talker {talker}" if cloud else f"{args.talker_ssh} load {ready[1]['loadavg'][0]:.2f}")
         print(f"{label} {run_name} attempt {attempt} (load {ready[0]['loadavg'][0]:.2f}, "
-              f"{args.talker_ssh} load {ready[1]['loadavg'][0]:.2f})", flush=True)
+              f"memory pressure {ready[0].get('memory_pressure')}, {where})", flush=True)
         report = run_one(args.python, run_name, cfg, utt, k, args, env, ready, threshold)
         data = json.loads(report.read_text())
         data["bench"].update(preset=name, variant=variant, attempt=attempt, stamp=args.stamp_used)
@@ -1084,10 +1180,16 @@ def run_until_accepted(args, env, threshold, run_name, name, variant, cfg, utt, 
         print(f"    rc={data['bench']['rc']} turn complete {fmt(fte.get('turn_complete'))} | "
               f"audible {fmt(fte.get('audible_playback'))} | STT {fmt(fte.get('stt_result'))} | "
               f"brain done {fmt(fte.get('brain_done'))}", flush=True)
-        if data["bench"]["accepted"]:
+        log = args.out / "runs" / f"{run_name}.log"
+        refusal = cloud_refusal(log.read_text(errors="replace")) if cloud and log.exists() else None
+        if data["bench"]["accepted"] and not refusal:
             return None
-        print(f"    rejected: {'; '.join(data['bench']['rejected'])}", flush=True)
-        reject(args.out, run_name, attempt)
+        if not data["bench"]["accepted"]:
+            print(f"    rejected: {'; '.join(data['bench']['rejected'])}", flush=True)
+            reject(args.out, run_name, attempt)
+        if refusal:
+            # Kept as it is (a refused accepted run stays for the record); the bench stops.
+            return f"the cloud talker {talker} refused for quota or rate: {refusal}"
     print(f"    {run_name}: no accepted run in {args.attempts} attempts", flush=True)
     return None
 

@@ -37,6 +37,10 @@
 //!   the credential check itself is tested in ah-rest-server's
 //!   `notification_person_answer` suite).
 //! - **The person** is the thread described above.
+//! - **The console** of `real_site_suite_console_class_after_person_login`
+//!   (the real-site suite's hosting-console class, `ah browser real-sites
+//!   sign-in` then the suite) is a fixture behind a fixture login; no real
+//!   console is signed in.
 //! - **Inside a session** (the last two tests) a real daemon serves in the
 //!   test process (`Server::with_state` over a real SQLite file) with the
 //!   browser hosts `ah daemon` installs, so its helpers are this test's
@@ -53,7 +57,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1977,6 +1981,34 @@ fn electron_processes() -> Vec<(String, Vec<String>)> {
     found
 }
 
+/// Whether a process command line is the agent's side of the launch: `ah
+/// claude` (a `claude` argument) or the stand-in agent program
+/// (`browser-agent`, `prober`, run by path). Whole arguments are compared,
+/// by file name, so a checkout or target directory whose path merely
+/// contains one of these names (say `.../acq-browser-agent-harbor/...`) is
+/// not taken for the agent.
+fn is_agent_launch(command: &str) -> bool {
+    command.split_whitespace().any(|arg| {
+        let name = arg.rsplit('/').next().unwrap_or(arg);
+        arg == "claude" || name == "browser-agent" || name == "prober"
+    })
+}
+
+/// [`is_agent_launch`] matches whole arguments only.
+#[test]
+fn an_agent_launch_is_told_by_its_arguments_not_by_paths_containing_the_names() {
+    assert!(is_agent_launch("/x/target/debug/ah claude --no-sandbox"));
+    assert!(is_agent_launch("/bin/sh /tmp/run/browser-agent --flag"));
+    assert!(is_agent_launch("/tmp/run/prober"));
+    assert!(!is_agent_launch(
+        "/tmp/acq-browser-agent-harbor/target/debug/ah browser internal-run"
+    ));
+    assert!(!is_agent_launch(
+        "/tmp/claude-1/target/debug/ah browser internal-host"
+    ));
+    assert!(!is_agent_launch("/tmp/proberx/ah browser internal-run"));
+}
+
 /// The handoff's Chromium runs with its sandbox on, in the daemon's helper,
 /// not in the agent's launch: some renderer is sandboxed (on macOS a
 /// Seatbelt client), none has `--no-sandbox`, and every Electron process
@@ -2007,9 +2039,7 @@ fn check_chromium_sandbox(person: &Person) {
         let from_helper = ancestors
             .iter()
             .any(|a| a.contains("browser internal-run") || a.contains("browser internal-host"));
-        let from_agent = ancestors
-            .iter()
-            .any(|a| a.contains(" claude ") || a.contains("prober") || a.contains("browser-agent"));
+        let from_agent = ancestors.iter().any(|a| is_agent_launch(a));
         if !from_helper || from_agent {
             person.fail(format!(
                 "an Electron process does not run in the daemon's helper: {command} <- {ancestors:?}"
@@ -3989,5 +4019,902 @@ fn captcha_solver_used_only_with_capability() {
     );
     if everything.contains(SOLVER_SECRET) {
         world.fail("the solver's secret leaked into the run's outputs");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The real-site suite's console class: the person signs in once, the suite
+// then only reads (BRW-AREQ1; Browser-Command.md § The real-site suite)
+// ---------------------------------------------------------------------------
+
+/// The price every console server page shows; only the private capture may
+/// hold it.
+const CONSOLE_PRICE: &str = "1234.56";
+
+/// Holds the response to the first GET of a fixture's sign-in page until the
+/// test opens it, so a test can act while `ah browser real-sites sign-in` is
+/// between starting its browser and handing the page to the person.
+#[derive(Default)]
+struct Gate {
+    /// (the first request has arrived and waits, the gate is open)
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    /// The fixture's side: the first caller waits (at most `MAX_HOLD`)
+    /// until the gate opens; every later one passes at once.
+    fn pass(&self) {
+        const MAX_HOLD: Duration = Duration::from_secs(40);
+        let mut state = self.state.lock().unwrap();
+        if state.0 {
+            return;
+        }
+        state.0 = true;
+        self.changed.notify_all();
+        let deadline = Instant::now() + MAX_HOLD;
+        while !state.1 && Instant::now() < deadline {
+            state = self.changed.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
+        }
+    }
+
+    /// Whether the first request is waiting (or has waited) at the gate.
+    fn held(&self) -> bool {
+        self.state.lock().unwrap().0
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+/// A hosting console: every page but the sign-in page redirects to it until
+/// the sign-in form posts the fixture credentials, which set a persistent
+/// session cookie. Signed in, it has a server list (`/console/servers`) and a
+/// page per server with its price and state, and a POST-only cancel form the
+/// suite must never use. The sign-in page posts a beacon (`/beacon`) as it
+/// loads, as consoles' telemetry does: a request the person did not make,
+/// which no mode the page loads under lets through.
+fn console_site() -> FixtureSite {
+    console_site_with(None)
+}
+
+/// [`console_site`] whose first GET of the sign-in page waits at `gate`.
+fn console_site_with(gate: Option<Arc<Gate>>) -> FixtureSite {
+    FixtureSite::start(Arc::new(move |method, target, cookie, body| {
+        if method == "POST" && target == "/login" {
+            if !(body.contains(&format!("user={FIXTURE_USER}"))
+                && body.contains(&format!("pass={FIXTURE_PASSWORD}")))
+            {
+                return html("<h1 id=\"state\">Wrong credentials</h1>");
+            }
+            return (
+                303,
+                vec![
+                    (
+                        "Set-Cookie".into(),
+                        "console=ok; Path=/; Max-Age=3600; HttpOnly".into(),
+                    ),
+                    ("Location".into(), "/console".into()),
+                ],
+                String::new(),
+            );
+        }
+        if method != "GET" {
+            return html("<h1>CHANGED</h1>");
+        }
+        if target.starts_with("/login") {
+            if let Some(gate) = gate.as_deref() {
+                gate.pass();
+            }
+            return html(
+                "<script>navigator.sendBeacon('/beacon', 'loaded')</script>\
+                 <h1 id=\"state\">Sign in to the console</h1>\
+                 <form id=\"login\" method=\"post\" action=\"/login\">\
+                   <input id=\"user\" name=\"user\" autocomplete=\"off\" \
+                     style=\"position:absolute;left:40px;top:100px;width:200px;height:30px\">\
+                   <input id=\"pass\" name=\"pass\" type=\"password\" \
+                     style=\"position:absolute;left:40px;top:160px;width:200px;height:30px\">\
+                   <button id=\"submit\" type=\"submit\" \
+                     style=\"position:absolute;left:40px;top:220px;width:120px;height:40px\">Sign in</button>\
+                 </form>",
+            );
+        }
+        if !cookie.contains("console=ok") {
+            return (
+                302,
+                vec![("Location".into(), "/login?next=/console".into())],
+                String::new(),
+            );
+        }
+        if target.starts_with("/console/servers") {
+            let mut list = String::from("<nav><a href=\"/logout\">Sign out</a></nav><main>");
+            for n in 1..=3 {
+                list.push_str(&format!("<a href=\"/console/server/{n}\">server {n}</a> "));
+            }
+            list.push_str("</main>");
+            return html(&list);
+        }
+        if let Some(n) = target.strip_prefix("/console/server/") {
+            return html(&format!(
+                "<h1 class=\"srv-head\">Server {n}</h1>\
+                 <p class=\"srv-price\">{CONSOLE_PRICE} EUR / month</p>\
+                 <p class=\"srv-state\">Available</p>\
+                 <form method=\"post\" action=\"/console/server/{n}/cancel\"><button>Cancel</button></form>"
+            ));
+        }
+        html("<h1 id=\"state\">Console</h1>")
+    }))
+}
+
+/// `ah browser real-sites ARGS` in this world, with the suite file under
+/// `ah_home`.
+fn real_sites(world: &World, ah_home: &Path, label: &str, args: &[&str]) -> Output {
+    let mut command = world.command();
+    command
+        .env("AH_HOME", ah_home)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("AH_USER_CONFIG_LOCATION")
+        .args(["browser", "real-sites"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = ah_process_output::ReliableOutput::reliable_output(&mut command)
+        .unwrap_or_else(|err| world.fail(format!("spawn ah: {err}")));
+    world.log(format!(
+        "\n== {label}: ah browser real-sites {} ==\nstatus={}\n-- stdout --\n{}\n-- stderr --\n{}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    output
+}
+
+/// The suite profile of the fixture console, `real-sites-console`.
+const CONSOLE_PROFILE: &str = "real-sites-console";
+
+/// Whether the console profile's `metadata.json`, as it is on disk now,
+/// holds the console to its configured `read-only` mode with no sign-in
+/// record (a missing or half-written file is not a widened one).
+fn console_read_only_on_disk(world: &World) -> Result<(), Value> {
+    let path = world.profiles_dir.join(CONSOLE_PROFILE).join("metadata.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(metadata) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    let widened = metadata["siteModes"]["default"] != "read-only"
+        || metadata["siteModes"]["sites"]
+            .as_array()
+            .is_none_or(|sites| sites.iter().any(|s| s["mode"] != "read-only"))
+        || metadata.get("realSitesSignInPending").is_some();
+    if widened { Err(metadata) } else { Ok(()) }
+}
+
+/// An agent script on the console profile that loads the sign-in page and
+/// posts the sign-in form's fields with `fetch`, reporting the outcome.
+fn agent_post_script(site: &FixtureSite) -> String {
+    format!(
+        "await browser.goto('http://console.localhost:{port}/login', {{ waitUntil: 'domcontentloaded' }});\n\
+         const status = await browser.evaluate(\"fetch('/login', {{ method: 'POST', headers: {{ 'content-type': 'application/x-www-form-urlencoded' }}, body: 'user={FIXTURE_USER}&pass={FIXTURE_PASSWORD}' }}).then(r => r.status, e => 'refused: ' + e)\");\n\
+         return {{ status }};",
+        port = site.port
+    )
+}
+
+/// `ah browser real-sites sign-in --site console` as a child of the test,
+/// with nobody answering it yet; its output goes to its own log file.
+fn spawn_console_sign_in(world: &World, ah_home: &Path, label: &str) -> std::process::Child {
+    let sign_in_log = world.log_path.with_extension(format!("{label}.log"));
+    let log_file = || OpenOptions::new().create(true).append(true).open(&sign_in_log).unwrap();
+    world.log(format!("{label}: sign-in log {}", sign_in_log.display()));
+    world
+        .command()
+        .env("AH_HOME", ah_home)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("AH_USER_CONFIG_LOCATION")
+        .args([
+            "browser",
+            "real-sites",
+            "sign-in",
+            "--site",
+            "console",
+            "--timeout",
+            "120",
+        ])
+        .stdin(Stdio::null())
+        .stdout(log_file())
+        .stderr(log_file())
+        .spawn()
+        .unwrap_or_else(|err| world.fail(format!("spawn the sign-in: {err}")))
+}
+
+/// `AH_HOME` of a world with a suite file of one site, the fixture console
+/// `site` (read-only, `retries = 2`).
+fn write_console_suite(world: &World, site: &FixtureSite) -> PathBuf {
+    let base = format!("http://console.localhost:{}", site.port);
+    let ah_home = world.tmp.path().join("ah-home");
+    fs::create_dir_all(&ah_home).unwrap();
+    fs::write(
+        ah_home.join("browser-real-sites.toml"),
+        format!(
+            "[defaults]\nquery = \"server\"\nresults = 2\n\
+             [pacing]\nmin_delay_ms = 50\nmax_delay_ms = 150\nretry_delay_ms = 100\nsettle_ms = 200\n\
+             [[sites]]\nid = \"console\"\nclass = \"hosting-console\"\nstart_url = \"{base}/console\"\n\
+             mode = \"read-only\"\nsearch_url = \"{base}/console/servers?q={{query}}\"\n\
+             sign_in_url = \"{base}/login\"\nlisting_selector = \".srv-head\"\n\
+             price_selector = \".srv-price\"\navailability_selector = \".srv-state\"\n\
+             timeout_secs = 120\nretries = 2\n"
+        ),
+    )
+    .unwrap();
+    ah_home
+}
+
+/// The hosting-console class of the real-site suite, end to end on a
+/// fixture console: before anyone signs in, the suite reports
+/// `sign_in_required` (it never signs in); `ah browser real-sites sign-in`
+/// hands the console's sign-in page to the person, who signs in through the
+/// remote view; the suite then reads the signed-in console on the persisted
+/// profile with GETs only, and captures a server page whose price and
+/// availability are readable. No real console is touched.
+#[test]
+fn real_site_suite_console_class_after_person_login() {
+    let world = World::new("real_site_suite_console_class_after_person_login");
+    require_automation_host(&world);
+    let site = console_site();
+    let ah_home = write_console_suite(&world, &site);
+    let report_of = |label: &str, expect_exit: i32| -> Value {
+        let dir = world.tmp.path().join(format!("report-{label}"));
+        let output = real_sites(
+            &world,
+            &ah_home,
+            label,
+            &["--output-dir", dir.to_str().unwrap()],
+        );
+        if output.status.code() != Some(expect_exit) {
+            world.fail(format!(
+                "{label}: expected exit {expect_exit}, got {}",
+                output.status
+            ));
+        }
+        let text = fs::read_to_string(dir.join("report.json"))
+            .unwrap_or_else(|err| world.fail(format!("{label}: no report: {err}")));
+        world.log(format!("{label} report.json:\n{text}"));
+        serde_json::from_str(&text).unwrap()
+    };
+    let posts =
+        |site: &FixtureSite| site.requests().into_iter().filter(|r| r.method != "GET").count();
+
+    // Signed out: the suite reports it, does not retry it, and never signs in.
+    let report = report_of("signed-out", 3);
+    let entry = &report["sites"][0];
+    if entry["class"] != "hosting-console"
+        || entry["outcome"] != "error"
+        || entry["reason"] != "sign_in_required"
+        || entry["attempts"].as_array().map(Vec::len) != Some(1)
+    {
+        world.fail(format!(
+            "a signed-out console should be sign_in_required, once: {entry}"
+        ));
+    }
+    if posts(&site) != 0 {
+        world.fail(format!(
+            "the suite posted to the console: {:?}",
+            site.requests()
+        ));
+    }
+
+    // The person signs in once, through the handoff's remote view.
+    let metadata_path = world.profiles_dir.join("real-sites-console/metadata.json");
+    let person = {
+        let world = world.person();
+        let site_requests = site.requests.clone();
+        let metadata_path = metadata_path.clone();
+        thread::spawn(move || {
+            let request = wait_for_request(&world, 1);
+            // Once the page waits on the person, the profile on disk is back
+            // to the configured mode (only the open page keeps the widened
+            // one), and the person's form must still post through it.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let metadata = fs::read_to_string(&metadata_path).unwrap_or_default();
+                let metadata: Value = serde_json::from_str(&metadata).unwrap_or(Value::Null);
+                if metadata["siteModes"]["sites"][0]["mode"] == "read-only"
+                    && metadata.get("realSitesSignInPending").is_none()
+                {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    world.fail(format!(
+                        "the profile stayed widened while the person signed in: {metadata}"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let view_url = request.payload.extras["visual_handoff_url"]
+                .as_str()
+                .expect("visual_handoff_url")
+                .to_string();
+            fetch_control_page(&world, &view_url);
+            let mut view = ViewSocket::open(&view_url);
+            view.wait_for_frame(&world);
+            view.click(USER_FIELD);
+            view.type_text(FIXTURE_USER);
+            view.click(PASS_FIELD);
+            view.type_text(FIXTURE_PASSWORD);
+            view.click(SUBMIT_BUTTON);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !site_requests.lock().unwrap().iter().any(|r| r.method == "POST") {
+                if Instant::now() > deadline {
+                    world.fail("the person's sign-in never reached the console");
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            thread::sleep(Duration::from_millis(1500));
+            view.send(json!({ "type": "done" }));
+            request
+        })
+    };
+    let output = real_sites(
+        &world,
+        &ah_home,
+        "sign-in",
+        &["sign-in", "--site", "console", "--timeout", "300", "--json"],
+    );
+    let request = person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if !output.status.success() || answer["signed_in"] != true {
+        world.fail(format!(
+            "the sign-in did not succeed: {} {answer}",
+            output.status
+        ));
+    }
+    if request.kind != NotificationKind::AutomationLoginExpired {
+        world.fail(format!(
+            "the sign-in raised {:?}, not a login handoff",
+            request.kind
+        ));
+    }
+    // Only the person's form posted: the sign-in page's own beacon, sent as
+    // it loaded and before the handoff, was refused (the page loads under
+    // the configured read-only mode; only the handoff widens it).
+    if !site.saw("POST", "/login") || posts(&site) != 1 || site.saw("POST", "/beacon") {
+        world.fail(format!(
+            "expected the person's one sign-in POST: {:?}",
+            site.requests()
+        ));
+    }
+    // The site's configured mode is back on the profile.
+    let metadata: Value =
+        serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    if metadata["siteModes"]["sites"][0]["mode"] != "read-only"
+        || metadata.get("realSitesSignInPending").is_some()
+    {
+        world.fail(format!("the sign-in left the console writable: {metadata}"));
+    }
+
+    // Signed in on the persisted profile: the suite reads, captures, passes.
+    let before = site.requests().len();
+    let report = report_of("signed-in", 0);
+    let during: Vec<SeenRequest> = site.requests().split_off(before);
+    let entry = &report["sites"][0];
+    let listings = entry["attempts"][0]["listings"].as_array().cloned().unwrap_or_default();
+    if entry["outcome"] != "pass"
+        || listings.len() != 2
+        || listings.iter().any(|l| {
+            l["detected_by"] != "selector"
+                || l["price_readable"] != true
+                || l["availability_readable"] != true
+                || l["availability"] != "in_stock"
+                || l["captured"] != true
+        })
+    {
+        world.fail(format!(
+            "the signed-in console was not read and captured: {entry}"
+        ));
+    }
+    if during.is_empty()
+        || during.iter().any(|r| {
+            r.method != "GET" || r.target.starts_with("/logout") || r.target.starts_with("/login")
+        })
+    {
+        world.fail(format!(
+            "the suite wrote to, signed out of or was sent to the sign-in of the console: {during:?}"
+        ));
+    }
+    let captures = ah_home.join("browser-real-sites/captures");
+    let run = fs::read_dir(&captures)
+        .unwrap_or_else(|err| world.fail(format!("no captures: {err}")))
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("console/attempt-1/listing-0.json").is_file())
+        .unwrap_or_else(|| world.fail("no capture of the console's server page"));
+    let snapshot = fs::read_to_string(run.join("console/attempt-1/listing-0.json")).unwrap();
+    if !snapshot.contains(CONSOLE_PRICE) || !run.join("console/attempt-1/listing-0.png").is_file() {
+        world.fail(format!("the capture lacks the server page: {snapshot}"));
+    }
+    let report_text = report.to_string();
+    if report_text.contains(CONSOLE_PRICE) || report_text.contains("/console/server") {
+        world.fail("the shareable report holds console content");
+    }
+}
+
+/// A killed sign-in leaves nothing widened. `ah browser real-sites sign-in`
+/// is killed (SIGKILL) while its browser is loading the sign-in page,
+/// before the person has it; the profile on disk never held anything but
+/// the configured mode, and an agent script that then tries to post the
+/// console's sign-in form on that profile never reaches the console. The
+/// sign-in's widening lived only in its own browser's memory, so there is
+/// nothing to put back; the profile is read-only with no record left.
+#[test]
+fn real_site_sign_in_killed_mid_window_leaves_the_site_read_only() {
+    let world = World::new("real_site_sign_in_killed_mid_window_leaves_the_site_read_only");
+    require_automation_host(&world);
+    let gate = Arc::new(Gate::default());
+    let site = console_site_with(Some(gate.clone()));
+    let ah_home = write_console_suite(&world, &site);
+
+    // The sign-in, as its own process, with nobody to answer it. Its page
+    // load waits at the gate: the sign-in is between starting its browser
+    // and the handoff, the window a widened profile would be open in.
+    let mut sign_in = spawn_console_sign_in(&world, &ah_home, "sign-in");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !gate.held() {
+        if let Err(metadata) = console_read_only_on_disk(&world) {
+            let _ = sign_in.kill();
+            world.fail(format!(
+                "the sign-in widened the profile on disk: {metadata}"
+            ));
+        }
+        if Instant::now() > deadline {
+            let _ = sign_in.kill();
+            world.fail("the sign-in never loaded the sign-in page");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Killed outright (our own child, by handle): nothing of it runs on.
+    sign_in.kill().unwrap();
+    let status = sign_in.wait().unwrap();
+    gate.open();
+    world.log(format!("sign-in killed: {status}"));
+    if let Err(metadata) = console_read_only_on_disk(&world) {
+        world.fail(format!(
+            "the killed sign-in left the profile widened: {metadata}"
+        ));
+    }
+
+    // An agent script on the profile now tries to post the sign-in form.
+    let output = world.run(
+        "agent-after-kill",
+        &[
+            "browser",
+            "run-script",
+            "--profile",
+            CONSOLE_PROFILE,
+            "--json",
+            "--timeout",
+            "120",
+        ],
+        &agent_post_script(&site),
+    );
+    world.log(format!("agent script: {}", output.status));
+    if site.requests().iter().any(|r| r.method != "GET") {
+        world.fail(format!(
+            "an agent script posted to the console after the sign-in was killed: {:?}",
+            site.requests()
+        ));
+    }
+    if let Err(after) = console_read_only_on_disk(&world) {
+        world.fail(format!(
+            "the profile was not left in its configured mode: {after}"
+        ));
+    }
+    let after: Value = serde_json::from_str(
+        &fs::read_to_string(world.profiles_dir.join(CONSOLE_PROFILE).join("metadata.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    if after["siteModes"]["sites"][0]["mode"] != "read-only"
+        || after.get("realSitesSignInPending").is_some()
+    {
+        world.fail(format!(
+            "the profile was not put back to its configured mode: {after}"
+        ));
+    }
+}
+
+/// Whether an agent script's envelope shows its post refused by the site
+/// modes: the script's own `fetch` failed, or the run ended with
+/// `SITE_MODE_REFUSED`.
+fn post_was_refused(envelope: &Value) -> bool {
+    envelope["error"]["code"] == "SITE_MODE_REFUSED"
+        || envelope["result"]["payload"]["status"]
+            .as_str()
+            .is_some_and(|status| status.starts_with("refused"))
+}
+
+/// The window the sign-in of commit 1737e24c94 left open: between starting
+/// its browser and handing the page to the person, its profile on disk
+/// said `agent`, so another `ah browser` command on the profile could post.
+/// Here the sign-in's page load waits at a gate (so the window lasts as
+/// long as the test needs), and an agent script runs on the same profile
+/// in it: the profile on disk stays read-only throughout, the script's post
+/// is refused by the site modes and never reaches the console, though its
+/// GET of the same page does. The sign-in then goes on to its handoff
+/// (proving it was alive in the window) and the person declines it.
+#[test]
+fn real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode() {
+    let world = World::new("real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode");
+    require_automation_host(&world);
+    let gate = Arc::new(Gate::default());
+    let site = console_site_with(Some(gate.clone()));
+    let ah_home = write_console_suite(&world, &site);
+    let mut sign_in = spawn_console_sign_in(&world, &ah_home, "sign-in");
+    let stop = |sign_in: &mut std::process::Child, message: String| -> ! {
+        let _ = sign_in.kill();
+        let _ = sign_in.wait();
+        gate.open();
+        world.fail(message)
+    };
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !gate.held() {
+        if let Err(metadata) = console_read_only_on_disk(&world) {
+            stop(
+                &mut sign_in,
+                format!("the sign-in widened the profile on disk: {metadata}"),
+            );
+        }
+        if Instant::now() > deadline {
+            stop(
+                &mut sign_in,
+                "the sign-in never loaded the sign-in page".into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if let Err(metadata) = console_read_only_on_disk(&world) {
+        stop(
+            &mut sign_in,
+            format!("the profile is widened in the window: {metadata}"),
+        );
+    }
+
+    // In the window: an agent script on the sign-in's profile.
+    let output = world.run(
+        "agent-in-window",
+        &[
+            "browser",
+            "run-script",
+            "--profile",
+            CONSOLE_PROFILE,
+            "--json",
+            "--timeout",
+            "120",
+        ],
+        &agent_post_script(&site),
+    );
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if !matches!(sign_in.try_wait(), Ok(None)) {
+        stop(
+            &mut sign_in,
+            "the sign-in ended before the agent script did".into(),
+        );
+    }
+    if let Err(metadata) = console_read_only_on_disk(&world) {
+        stop(
+            &mut sign_in,
+            format!("the profile is widened in the window: {metadata}"),
+        );
+    }
+    let login_gets = site
+        .requests()
+        .iter()
+        .filter(|r| r.method == "GET" && r.target.starts_with("/login"))
+        .count();
+    if site.requests().iter().any(|r| r.method != "GET") {
+        stop(
+            &mut sign_in,
+            format!(
+                "an agent script posted in the sign-in's window: {:?}",
+                site.requests()
+            ),
+        );
+    }
+    if login_gets < 2 || !post_was_refused(&envelope) {
+        stop(
+            &mut sign_in,
+            format!(
+                "the agent script should have loaded the page and been refused its post \
+                 ({login_gets} GETs of the sign-in page): {envelope}"
+            ),
+        );
+    }
+
+    // The sign-in goes on: its page loads, it reaches the person, who
+    // declines.
+    gate.open();
+    let person = world.person();
+    let request = wait_for_request(&person, 1);
+    answer_in_inbox(&world.database, request.id, "decline");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = sign_in.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            stop(&mut sign_in, "the declined sign-in never ended".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    world.log(format!("declined sign-in: {status}"));
+    if status.success() {
+        world.fail("a declined sign-in reported success");
+    }
+    if site.requests().iter().any(|r| r.method != "GET") {
+        world.fail(format!(
+            "something posted to the console: {:?}",
+            site.requests()
+        ));
+    }
+    if let Err(metadata) = console_read_only_on_disk(&world) {
+        world.fail(format!("the sign-in left the profile widened: {metadata}"));
+    }
+}
+
+/// The console's suite profile as the suite writes it: the console's own
+/// entry and the default `read-only`.
+const CONSOLE_SITE_MODES: &str = r#"{ "default": "read-only", "sites": [{ "site": "console.localhost", "mode": "read-only" }] }"#;
+
+/// Write the console's suite profile (no cookies, [`CONSOLE_SITE_MODES`]).
+fn write_read_only_console_profile(world: &World) {
+    let profile_dir = world.profiles_dir.join(CONSOLE_PROFILE);
+    fs::create_dir_all(profile_dir.join("browsers/chromium")).unwrap();
+    let now = Utc::now().to_rfc3339();
+    let modes: Value = serde_json::from_str(CONSOLE_SITE_MODES).unwrap();
+    fs::write(
+        profile_dir.join("metadata.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 2,
+            "profileName": CONSOLE_PROFILE,
+            "createdAt": now,
+            "updatedAt": now,
+            "createdBy": ["ah-cli-test"],
+            "loginExpectations": [],
+            "siteModes": modes,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// A durable instance's host never passes the sign-in widening on. Any
+/// process that reads the instance's host file (its port and token) can
+/// send it an eval, so the widening (`personSignIn`) travels only over the
+/// stdio link of the Electron host the sign-in starts itself. Here an eval
+/// that asks for it, sent straight to the host with the instance's token
+/// and every other field right (the profile's own site modes, a caller that
+/// answers handoffs), is refused with `INVALID_ARGUMENT` before anything
+/// runs; the same eval without it runs.
+#[test]
+fn a_durable_instance_host_refuses_the_sign_in_widening() {
+    let world = World::new("a_durable_instance_host_refuses_the_sign_in_widening");
+    require_automation_host(&world);
+    write_read_only_console_profile(&world);
+    let created = world.run(
+        "instance-new",
+        &[
+            "browser",
+            "instance",
+            "new",
+            "--profile",
+            CONSOLE_PROFILE,
+            "--json",
+        ],
+        "",
+    );
+    let created: Value = serde_json::from_slice(&created.stdout).unwrap_or(Value::Null);
+    let id = created["id"].as_str().unwrap_or_default().to_string();
+    if id.is_empty() {
+        world.fail(format!("instance new: {created}"));
+    }
+    let host_file = world.runtime_dir.join("browser-entities").join(format!("{id}.host"));
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(&host_file).unwrap_or_else(|err| {
+            world.fail(format!("no host file {}: {err}", host_file.display()))
+        }))
+        .unwrap();
+    if state["state"]["status"] != "ready" {
+        world.fail(format!("the instance's host is not ready: {state}"));
+    }
+    let port = state["state"]["port"].as_u64().unwrap() as u16;
+    let token = state["state"]["token"].as_str().unwrap().to_string();
+    let eval = |options: Value| -> Value {
+        let request = json!({
+            "schema": state["schema"],
+            "token": token,
+            "request": {
+                "method": "eval",
+                "script": "return 'ran';",
+                "profile": { "name": CONSOLE_PROFILE },
+                "options": options,
+                "site_modes": serde_json::from_str::<Value>(CONSOLE_SITE_MODES).unwrap(),
+                "timeout_ms": 20000,
+                "host_calls": true,
+            },
+        });
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        writeln!(stream, "{request}").unwrap();
+        // The final answer is the line with `ok`; a forwarded call (none is
+        // expected) would come before it.
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                world.fail("the host closed the connection without answering");
+            }
+            let value: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            if value.get("ok").is_some() {
+                world.log(format!("host answer: {value}"));
+                return value;
+            }
+        }
+    };
+    let asked =
+        eval(json!({ "timeoutMs": 20000, "personSignIn": { "site": "console.localhost" } }));
+    if asked["ok"] != false
+        || asked["error"]["code"] != "INVALID_ARGUMENT"
+        || !asked["error"]["message"].as_str().unwrap_or_default().contains("personSignIn")
+    {
+        world.fail(format!("the host passed the sign-in widening on: {asked}"));
+    }
+    let plain = eval(json!({ "timeoutMs": 20000 }));
+    if plain["ok"] != true || plain["value"]["result"] != "ran" {
+        world.fail(format!("a plain eval should run on the instance: {plain}"));
+    }
+}
+
+/// An agent script cannot ask for the sign-in's widening. On the console
+/// profile (the console `read-only`), a script hands the sign-in page to
+/// the person with every option a sign-in widening could be named by
+/// (`personSignIn`, `siteModes`, `driver`); the person signs in through
+/// the remote view, and the form's post is refused by the site modes and
+/// never reaches the console. Only `ah browser real-sites sign-in` widens,
+/// through its own browser
+/// (`real_site_suite_console_class_after_person_login`).
+#[test]
+fn an_agent_handoff_cannot_ask_for_the_sign_in_widening() {
+    let world = World::new("an_agent_handoff_cannot_ask_for_the_sign_in_widening");
+    require_automation_host(&world);
+    let site = console_site();
+    write_read_only_console_profile(&world);
+
+    let person = {
+        let world = world.person();
+        let site_requests = site.requests.clone();
+        thread::spawn(move || {
+            let request = wait_for_request(&world, 1);
+            let view_url = request.payload.extras["visual_handoff_url"]
+                .as_str()
+                .expect("visual_handoff_url")
+                .to_string();
+            fetch_control_page(&world, &view_url);
+            let mut view = ViewSocket::open(&view_url);
+            view.wait_for_frame(&world);
+            view.click(USER_FIELD);
+            view.type_text(FIXTURE_USER);
+            view.click(PASS_FIELD);
+            view.type_text(FIXTURE_PASSWORD);
+            view.click(SUBMIT_BUTTON);
+            // Long enough for a post the modes let through to arrive (it
+            // does within a second in the sign-in test).
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline
+                && !site_requests.lock().unwrap().iter().any(|r| r.method == "POST")
+            {
+                thread::sleep(Duration::from_millis(100));
+            }
+            view.send(json!({ "type": "done" }));
+        })
+    };
+    let script = format!(
+        "await browser.goto('http://console.localhost:{port}/login', {{ waitUntil: 'domcontentloaded' }});\n\
+         await ah.requestHumanAttention({{ kind: 'login_expired', title: 'Sign in', expect_response: false, \
+           expires_in_secs: 120, personSignIn: {{ site: 'console.localhost' }}, \
+           siteModes: {{ default: 'agent', sites: [] }}, driver: 'person' }});\n\
+         return {{ path: await browser.evaluate('location.pathname') }};",
+        port = site.port
+    );
+    let output = world.run(
+        "agent-handoff",
+        &[
+            "browser",
+            "run-script",
+            "--profile",
+            CONSOLE_PROFILE,
+            "--json",
+            "--timeout",
+            "180",
+        ],
+        &script,
+    );
+    person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if site.requests().iter().any(|r| r.method != "GET") {
+        world.fail(format!(
+            "an agent script's handoff let the person's form post: {:?}",
+            site.requests()
+        ));
+    }
+    // The person's submit happened and was refused (not merely lost).
+    if envelope["error"]["code"] != "SITE_MODE_REFUSED" {
+        world.fail(format!(
+            "the person's sign-in post should have been refused by the site modes: {envelope}"
+        ));
+    }
+}
+
+/// A sign-in whose page never reaches the person (the automation host does
+/// not start) fails, and the profile keeps the site's configured mode with
+/// no pending record: nothing was ever widened on disk.
+#[test]
+fn real_site_sign_in_that_never_hands_off_restores_the_mode() {
+    let world = World::new("real_site_sign_in_that_never_hands_off_restores_the_mode");
+    let site = console_site();
+    let ah_home = write_console_suite(&world, &site);
+    // The automation host cannot start (its Electron is a program that
+    // exits at once), so the page never loads and nothing waits on a person.
+    let mut command = world.command();
+    command
+        .env("AH_HOME", &ah_home)
+        .env("AH_ELECTRON_PATH", "/usr/bin/false")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("AH_USER_CONFIG_LOCATION")
+        .args([
+            "browser",
+            "real-sites",
+            "sign-in",
+            "--site",
+            "console",
+            "--timeout",
+            "60",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = ah_process_output::ReliableOutput::reliable_output(&mut command)
+        .unwrap_or_else(|err| world.fail(format!("spawn ah: {err}")));
+    world.log(format!(
+        "sign-in without a host: {}\n-- stdout --\n{}\n-- stderr --\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    if output.status.success() {
+        world.fail("a sign-in whose page never loaded reported success");
+    }
+    let metadata: Value = serde_json::from_str(
+        &fs::read_to_string(world.profiles_dir.join("real-sites-console/metadata.json")).unwrap(),
+    )
+    .unwrap();
+    if metadata["siteModes"]["sites"][0]["mode"] != "read-only"
+        || metadata.get("realSitesSignInPending").is_some()
+    {
+        world.fail(format!("the sign-in left the console widened: {metadata}"));
+    }
+    if site.requests().iter().any(|r| r.method != "GET") {
+        world.fail(format!(
+            "something posted to the console: {:?}",
+            site.requests()
+        ));
     }
 }

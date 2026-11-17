@@ -5,8 +5,8 @@
 //! selection sites (`specs/Credentials-Management.md` § Five-hour admission,
 //! § Integration into selection; `specs/Remote-LLM-Proxy-Account-Selection.md`
 //! step 4; `specs/Account-Selection-Test-Strategy.md` SEL-P-S10, SEL-P-S13,
-//! SEL-T-108, SEL-T-110, SEL-T-112, SEL-T-113, SEL-T-114, SEL-T-601 and
-//! SEL-T-606, mutation MUT-20).
+//! SEL-T-108, SEL-T-110, SEL-T-112, SEL-T-113, SEL-T-114, SEL-T-125, SEL-T-601
+//! and SEL-T-606, mutations MUT-20 and MUT-106).
 //!
 //! # Test doubles
 //!
@@ -344,7 +344,11 @@ fn check_cap_semantics() {
     }
 
     // A fresh percent-only window, 5 hours left: 24 live, the 25th is
-    // admitted at both sites; 25 live is the fail-safe cap.
+    // admitted at both sites; 25 live is the fail-safe cap, and the 26th
+    // session does not fit the window either, so the gate denies the account
+    // at its cap. That is a denial (the manager decision of 2026-11-16, which
+    // replaced the reading that left such an account to the proxy's load
+    // fallback): the scheduled opening waits at both sites, the same wait.
     let fleet = fresh(24);
     let proxy = fleet.proxy(&weights, &admission, None);
     assert_eq!(proxy.ranked[0].reason, SelectionReason::OnlyAccount);
@@ -357,11 +361,136 @@ fn check_cap_semantics() {
         [SlotAdmission::Admitted { .. }]
     ));
     let fleet = fresh(25);
+    let proxy = fleet.proxy(&weights, &admission, None);
+    assert!(proxy.ranked.is_empty(), "{:?}", names(&proxy.ranked));
+    let local = fleet.local(&weights, &admission, 1);
+    assert!(local.assignments.is_empty());
+    assert_eq!(proxy.deferred, local.deferred);
     assert_eq!(
-        fleet.proxy(&weights, &admission, None).ranked[0].reason,
-        SelectionReason::LoadFallback
+        proxy.deferred.as_ref().map(|wait| wait.account_name.as_str()),
+        Some("u")
     );
-    assert!(fleet.local(&weights, &admission, 1).assignments.is_empty());
+}
+
+/// SEL-T-125 at both sites (`MAS-INV2`, `MAS-CON3`; the manager decision of
+/// 2026-11-16; MUT-106): two accounts at a configured cap of 3, the
+/// fail-safe while their gates decide. `full` (95 % of its 5-hour window
+/// spent, 4 hours left, the earliest weekly reset, which the load fallback
+/// would rank first) is also denied by the gate; `capped` (a fresh window
+/// resetting in 30 minutes) is admitted by it and only at its cap. The gate's
+/// denial of the at-cap account counts: no fallback ever chooses it, a
+/// scheduled opening waits at both sites with the same wait, and an
+/// interactive one reaches it only by the override. An account that is only
+/// at its cap keeps the shipped fallbacks (the proxy's load fallback; the
+/// local site places nothing and does not wait).
+fn check_a_denied_account_at_its_cap_is_never_a_fallback() {
+    let full = Spec {
+        name: "full",
+        five_used: 95,
+        five_reset_secs: 4 * HOUR,
+        weekly_reset_hours: 1,
+        live: 3,
+    };
+    let capped = Spec {
+        name: "capped",
+        five_used: 0,
+        five_reset_secs: 30 * 60,
+        weekly_reset_hours: 5 * 24,
+        live: 3,
+    };
+    let weights = PolicyWeights {
+        max_concurrent_per_account: 3,
+        ..fleet_weights(PolicyWeights::default().w_overdue)
+    };
+    let fleet = Fleet::record(&[capped, full]);
+    let no_fallback_onto_full = |order: &AdmittedOrder| {
+        assert!(
+            !order.ranked.iter().any(|ranked| ranked.name == "full"
+                && ranked.reason != SelectionReason::FiveHourOverride),
+            "a fallback chose the denied account: {:?}",
+            order.ranked
+        );
+    };
+
+    let scheduled = site_inputs(LaunchClass::Scheduled);
+    let proxy = fleet.proxy(&weights, &scheduled, None);
+    no_fallback_onto_full(&proxy);
+    assert!(proxy.ranked.is_empty(), "{:?}", names(&proxy.ranked));
+    let local = fleet.local(&weights, &scheduled, 1);
+    assert!(local.assignments.is_empty(), "{local:?}");
+    assert_eq!(
+        local.denied.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        ["full"]
+    );
+    assert!(proxy.deferred.is_some());
+    assert_eq!(proxy.deferred, local.deferred, "site parity (SEL-P-S13)");
+
+    let interactive = site_inputs(LaunchClass::Interactive);
+    let proxy = fleet.proxy(&weights, &interactive, None);
+    no_fallback_onto_full(&proxy);
+    assert_eq!(names(&proxy.ranked), ["full", "capped"]);
+    assert_eq!(proxy.ranked[0].reason, SelectionReason::FiveHourOverride);
+    assert_eq!(proxy.ranked[1].reason, SelectionReason::LoadFallback);
+    let local = fleet.local(&weights, &interactive, 1);
+    assert_eq!(local.assignments[0].account_name, "full");
+    assert_eq!(
+        local.admissions,
+        [proxy.ranked[0].admission.expect("overridden")]
+    );
+
+    // With an admitted account the proxy's order goes on past it: the
+    // later passes find nothing admitted, and the step-5 load fallback over
+    // the rest ranks the capped account but never the denied one (the
+    // proxy's own filter of the first pass's denied list).
+    let with_free = Fleet::record(&[
+        Spec {
+            name: "free",
+            five_used: 0,
+            five_reset_secs: 4 * HOUR,
+            weekly_reset_hours: 6 * 24,
+            live: 0,
+        },
+        Spec {
+            name: "capped",
+            five_used: 0,
+            five_reset_secs: 30 * 60,
+            weekly_reset_hours: 5 * 24,
+            live: 3,
+        },
+        Spec {
+            name: "full",
+            five_used: 95,
+            five_reset_secs: 4 * HOUR,
+            weekly_reset_hours: 1,
+            live: 3,
+        },
+    ]);
+    for class in [LaunchClass::Interactive, LaunchClass::Scheduled] {
+        let proxy = with_free.proxy(&weights, &site_inputs(class), None);
+        no_fallback_onto_full(&proxy);
+        assert_eq!(names(&proxy.ranked), ["free", "capped"], "{class:?}");
+        assert_eq!(proxy.ranked[1].reason, SelectionReason::LoadFallback);
+        let local = with_free.local(&weights, &site_inputs(class), 1);
+        assert_eq!(local.assignments[0].account_name, "free");
+        assert_eq!(
+            local.denied.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["full"]
+        );
+    }
+
+    let only_capped = Fleet::record(&[Spec {
+        name: "capped",
+        five_used: 0,
+        five_reset_secs: 30 * 60,
+        weekly_reset_hours: 5 * 24,
+        live: 3,
+    }]);
+    let proxy = only_capped.proxy(&weights, &scheduled, None);
+    assert_eq!(names(&proxy.ranked), ["capped"]);
+    assert_eq!(proxy.ranked[0].reason, SelectionReason::LoadFallback);
+    assert!(proxy.deferred.is_none());
+    let local = only_capped.local(&weights, &scheduled, 1);
+    assert!(local.assignments.is_empty() && local.deferred.is_none() && local.denied.is_empty());
 }
 
 /// The no-pass fixture of SEL-T-110: every account is denied.
@@ -640,6 +769,7 @@ async fn check_proxy_answers_409() {
 #[tokio::test]
 async fn test_admission_filters_before_the_boost_at_both_sites() {
     check_denied_boost_is_never_selected();
+    check_a_denied_account_at_its_cap_is_never_a_fallback();
     check_cap_semantics();
     check_no_pass();
     check_ungated_bindings_join_the_live_set();

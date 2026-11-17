@@ -48,6 +48,10 @@ pub enum WriterLoss {
     /// into the turn's one model message, ahead of its tool calls, so the
     /// target sees it before the tool output it answered.
     TextAfterToolResult,
+    /// A dangling tool call (a call whose result was never recorded,
+    /// `ToolResult::no_result`) is left out
+    /// ([`DanglingCallHandling::Dropped`]).
+    DanglingToolCall,
 }
 
 impl WriterLoss {
@@ -60,13 +64,16 @@ impl WriterLoss {
             Self::SubAgentBoundary => "sub_agent_boundary",
             Self::LlmRequest => "llm_request",
             Self::TextAfterToolResult => "text_after_tool_result",
+            Self::DanglingToolCall => "dangling_tool_call",
         }
     }
 
     /// Each event of `timeline` that a writer with `losses` loses, by loss.
     /// A turn starts at a user message; within it, assistant text after a
     /// tool call (whose result the call carries) is
-    /// [`Self::TextAfterToolResult`].
+    /// [`Self::TextAfterToolResult`]. A dangling call is
+    /// [`Self::DanglingToolCall`]; one the writer drops is no tool result
+    /// that later text could follow.
     pub fn count_in(
         losses: &[WriterLoss],
         timeline: &ObservedEventTimeline,
@@ -84,6 +91,11 @@ impl WriterLoss {
                 ObservedEventKind::UserMessage { .. } => {
                     after_tool_result = false;
                     None
+                }
+                ObservedEventKind::ToolExecution { result, .. } if result.is_no_result() => {
+                    let dropped = losses.contains(&Self::DanglingToolCall);
+                    after_tool_result |= !dropped;
+                    Some(Self::DanglingToolCall)
                 }
                 ObservedEventKind::ToolExecution { .. } => {
                     after_tool_result = true;
@@ -118,6 +130,65 @@ pub enum ToolNameMapping {
     TargetTools,
 }
 
+/// How a production writer handles a dangling tool call: a call whose
+/// result was never recorded, which the AHR reader marks with the reserved
+/// "no result" marker (`ah_core::ToolResult::no_result`;
+/// `specs/Agent-Session-Supervision.md` §7.3, "Dangling tool calls"). The
+/// handling follows the target agent's `dangling_tool_calls` declaration in
+/// the recovery capability registry, which
+/// [`DanglingCallHandling::follows`] checks. A writer never writes a
+/// successful result for such a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DanglingCallHandling {
+    /// The call is left out of the session, as the agent itself drops a
+    /// dangling call on resume (`DropDanglingCall`). The history loses it
+    /// ([`WriterLoss::DanglingToolCall`]).
+    Dropped,
+    /// The call is written with the result the agent itself gives an
+    /// interrupted call, in its own session format: `native_form` names
+    /// that form and its source.
+    ClosedAsInterrupted {
+        /// The agent's own form of an interrupted call, and where it is
+        /// established.
+        native_form: &'static str,
+    },
+}
+
+impl DanglingCallHandling {
+    /// The stable snake-case name, as serialized in an import's coverage.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dropped => "dropped",
+            Self::ClosedAsInterrupted { .. } => "closed_as_interrupted",
+        }
+    }
+
+    /// Whether this handling follows the agent's declared behavior:
+    /// - `DropDanglingCall`: the agent drops the call, so the writer drops it;
+    /// - `SynthesizeAbortedResult`: the agent closes it with an aborted
+    ///   result, so the writer writes that result;
+    /// - `SessionCorrupts`: the agent cannot resume a session holding one, so
+    ///   the writer closes it in the form the agent itself records for an
+    ///   interrupted call;
+    /// - `NotApplicable`: no behavior is declared, so the writer may close it
+    ///   in a native form a source establishes, or else drops it and reports
+    ///   the loss.
+    pub fn follows(
+        self,
+        declared: ah_recovery_capability::InterruptedSubAgentResumeBehaviorData,
+    ) -> bool {
+        use ah_recovery_capability::InterruptedSubAgentResumeBehaviorData as Declared;
+        match declared {
+            Declared::DropDanglingCall => self == Self::Dropped,
+            Declared::SynthesizeAbortedResult | Declared::SessionCorrupts => {
+                matches!(self, Self::ClosedAsInterrupted { .. })
+            }
+            Declared::NotApplicable => true,
+        }
+    }
+}
+
 /// The fidelity of one production writer: what it loses and how it names
 /// tools.
 #[derive(Debug, Clone, Copy)]
@@ -128,6 +199,8 @@ pub struct WriterFidelity {
     pub tool_names: ToolNameMapping,
     /// The tool name it writes for a source tool name.
     pub tool_name: fn(&str) -> String,
+    /// How it handles a dangling tool call.
+    pub dangling_tool_calls: DanglingCallHandling,
 }
 
 impl WriterFidelity {
@@ -156,29 +229,59 @@ fn same_tool_name(name: &str) -> String {
 /// The fidelity of the production writer of `agent`, or `None` when it has
 /// no production writer in this build.
 pub fn production_writer_fidelity(agent_type: &AgentType) -> Option<WriterFidelity> {
-    let kept = |losses: &'static [WriterLoss]| WriterFidelity {
-        losses,
-        tool_names: ToolNameMapping::Identity,
-        tool_name: same_tool_name,
-    };
-    let renamed = |losses: &'static [WriterLoss], tool_name: fn(&str) -> String| WriterFidelity {
+    let kept =
+        |losses: &'static [WriterLoss], dangling_tool_calls: DanglingCallHandling| WriterFidelity {
+            losses,
+            tool_names: ToolNameMapping::Identity,
+            tool_name: same_tool_name,
+            dangling_tool_calls,
+        };
+    let renamed = |losses: &'static [WriterLoss],
+                   dangling_tool_calls: DanglingCallHandling,
+                   tool_name: fn(&str) -> String| WriterFidelity {
         losses,
         tool_names: ToolNameMapping::TargetTools,
         tool_name,
+        dangling_tool_calls,
     };
     Some(match agent_type {
-        AgentType::ClaudeCode => kept(ClaudeCodeSessionWriter::HISTORY_LOSSES),
-        AgentType::Codex => kept(CodexSessionWriter::HISTORY_LOSSES),
-        AgentType::AntiGravity => kept(AntiGravitySessionWriter::HISTORY_LOSSES),
+        AgentType::ClaudeCode => kept(
+            ClaudeCodeSessionWriter::HISTORY_LOSSES,
+            ClaudeCodeSessionWriter::DANGLING_TOOL_CALLS,
+        ),
+        AgentType::Codex => kept(
+            CodexSessionWriter::HISTORY_LOSSES,
+            CodexSessionWriter::DANGLING_TOOL_CALLS,
+        ),
+        AgentType::AntiGravity => kept(
+            AntiGravitySessionWriter::HISTORY_LOSSES,
+            AntiGravitySessionWriter::DANGLING_TOOL_CALLS,
+        ),
         #[cfg(feature = "grok-build")]
-        AgentType::Grok => kept(GrokSessionWriter::HISTORY_LOSSES),
-        AgentType::Goose => renamed(GooseSessionWriter::HISTORY_LOSSES, map_tool_name_to_goose),
+        AgentType::Grok => kept(
+            GrokSessionWriter::HISTORY_LOSSES,
+            GrokSessionWriter::DANGLING_TOOL_CALLS,
+        ),
+        AgentType::Goose => renamed(
+            GooseSessionWriter::HISTORY_LOSSES,
+            GooseSessionWriter::DANGLING_TOOL_CALLS,
+            map_tool_name_to_goose,
+        ),
         AgentType::OpenCode => renamed(
             OpenCodeSessionWriter::HISTORY_LOSSES,
+            OpenCodeSessionWriter::DANGLING_TOOL_CALLS,
             map_tool_name_to_opencode,
         ),
-        AgentType::Gemini => renamed(GeminiSessionWriter::HISTORY_LOSSES, map_tool_name_to_gemini),
-        AgentType::Qwen => renamed(QwenSessionWriter::HISTORY_LOSSES, map_tool_name_to_gemini),
+        AgentType::Gemini => renamed(
+            GeminiSessionWriter::HISTORY_LOSSES,
+            GeminiSessionWriter::DANGLING_TOOL_CALLS,
+            map_tool_name_to_gemini,
+        ),
+        AgentType::Qwen => renamed(
+            QwenSessionWriter::HISTORY_LOSSES,
+            QwenSessionWriter::DANGLING_TOOL_CALLS,
+            map_tool_name_to_gemini,
+        ),
         _ => return None,
     })
 }
@@ -354,10 +457,7 @@ mod tests {
         let tool = || ObservedEventKind::ToolExecution {
             tool_name: "Bash".to_string(),
             args: serde_json::json!({"command": "ls"}),
-            result: ToolResult {
-                content: "a.txt".to_string(),
-                is_error: false,
-            },
+            result: ToolResult::success("a.txt"),
             duration_ms: 1,
         };
         let text = |content: &str| ObservedEventKind::AgentMessage {
@@ -786,5 +886,227 @@ mod tests {
             !temp.path().join("home").join(".claude").exists(),
             "nothing written"
         );
+    }
+
+    /// The marker in the arguments of the dangling call of
+    /// [`writers_handle_a_dangling_call_as_declared`].
+    const DANGLING_MARKER: &str = "DANGLING-CALL-MARKER-4e1b";
+    /// The marker in the arguments of the completed call beside it.
+    const COMPLETED_MARKER: &str = "COMPLETED-CALL-MARKER-77a0";
+
+    /// A turn with a completed call and, last, a dangling one
+    /// (`ToolResult::no_result`, as the AHR reader marks it).
+    fn timeline_with_a_dangling_call() -> ObservedEventTimeline {
+        use ah_core::{ObservedEvent, SessionMetadata, ToolResult};
+        let metadata = SessionMetadata::new(
+            "0198a3c1-2f4e-7a10-9c3b-1d2e3f4a5b6c".to_string(),
+            PathBuf::from("/w"),
+        )
+        .with_agent_version("1.0.0");
+        let mut timeline = ObservedEventTimeline::new(AgentType::Unknown("t".into()), metadata);
+        let call = |marker: &str, result: ToolResult| ObservedEventKind::ToolExecution {
+            tool_name: "Bash".to_string(),
+            args: serde_json::json!({ "command": format!("echo {marker}") }),
+            result,
+            duration_ms: 1,
+        };
+        for (index, kind) in [
+            ObservedEventKind::UserMessage {
+                content: "go".to_string(),
+            },
+            call(COMPLETED_MARKER, ToolResult::success("done")),
+            ObservedEventKind::AgentMessage {
+                content: "next".to_string(),
+                is_thinking: false,
+            },
+            call(DANGLING_MARKER, ToolResult::no_result()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            timeline.push_event(ObservedEvent::new(format!("e{index}"), kind, index as u64));
+        }
+        timeline
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
+    }
+
+    /// The JSON values of a JSONL session.
+    fn jsonl(bytes: &[u8]) -> Vec<serde_json::Value> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
+            .collect()
+    }
+
+    /// The result a closing writer wrote for the dangling call, read back
+    /// from the session in the writer's own format.
+    fn closed_result(agent_type: &AgentType, bytes: &[u8]) -> serde_json::Value {
+        match agent_type {
+            AgentType::Codex => {
+                let lines = jsonl(bytes);
+                let call_id = lines
+                    .iter()
+                    .map(|line| &line["payload"])
+                    .find(|payload| {
+                        payload["type"] == "function_call"
+                            && payload["arguments"]
+                                .as_str()
+                                .is_some_and(|args| args.contains(DANGLING_MARKER))
+                    })
+                    .and_then(|payload| payload["call_id"].as_str())
+                    .expect("the dangling call is written")
+                    .to_string();
+                lines
+                    .iter()
+                    .map(|line| &line["payload"])
+                    .find(|payload| {
+                        payload["type"] == "function_call_output" && payload["call_id"] == call_id
+                    })
+                    .cloned()
+                    .expect("the dangling call is closed")
+            }
+            AgentType::Gemini => jsonl(bytes)
+                .iter()
+                .flat_map(|line| line["toolCalls"].as_array().cloned().unwrap_or_default())
+                .find(|call| call["args"].to_string().contains(DANGLING_MARKER))
+                .expect("the dangling call is written"),
+            AgentType::Qwen => {
+                let records = jsonl(bytes);
+                let parts = |record: &serde_json::Value| {
+                    record["message"]["parts"].as_array().cloned().unwrap_or_default()
+                };
+                let call_id = records
+                    .iter()
+                    .flat_map(parts)
+                    .find(|part| part["functionCall"]["args"].to_string().contains(DANGLING_MARKER))
+                    .and_then(|part| part["functionCall"]["id"].as_str().map(str::to_string))
+                    .expect("the dangling call is written");
+                let answers: Vec<serde_json::Value> = records
+                    .iter()
+                    .filter(|record| record["type"] == "tool_result")
+                    .flat_map(parts)
+                    .filter(|part| part["functionResponse"]["id"] == call_id.as_str())
+                    .map(|part| part["functionResponse"].clone())
+                    .collect();
+                assert_eq!(answers.len(), 1, "{answers:?}");
+                answers.into_iter().next().expect("the dangling call is closed")
+            }
+            AgentType::OpenCode => {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let db = dir.path().join("opencode.db");
+                std::fs::write(&db, bytes).expect("write the store");
+                let conn = rusqlite::Connection::open(&db).expect("open the store");
+                let mut statement = conn.prepare("SELECT data FROM part").expect("parts");
+                let parts: Vec<String> = statement
+                    .query_map([], |row| row.get(0))
+                    .expect("query parts")
+                    .collect::<Result<_, _>>()
+                    .expect("read parts");
+                parts
+                    .iter()
+                    .map(|data| serde_json::from_str::<serde_json::Value>(data).expect("part"))
+                    .find(|part| part["state"]["input"].to_string().contains(DANGLING_MARKER))
+                    .expect("the dangling call is written")
+            }
+            other => panic!("{other:?} has no closed form in this test"),
+        }
+    }
+
+    /// Every production writer handles a dangling call as its agent's
+    /// registry entry declares (`DanglingCallHandling::follows`), declares a
+    /// [`WriterLoss::DanglingToolCall`] exactly when it drops one, and does
+    /// what it declares: a dropping writer leaves the call out, and a closing
+    /// one writes the agent's own interrupted form, never a successful
+    /// result. The completed call beside it is written by every writer.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn writers_handle_a_dangling_call_as_declared() {
+        use ah_recovery_capability::{Backend, registry};
+        let timeline = timeline_with_a_dangling_call();
+        let writers = production_session_writers();
+        assert!(writers.len() >= 7, "{} writers", writers.len());
+        let mut closed = Vec::new();
+        for (agent_type, writer) in writers {
+            let fidelity = production_writer_fidelity(&agent_type).expect("fidelity");
+            let software = agent_type.software().expect("a canonical software");
+            let declared = registry()
+                .classification(software, Backend::NativeCli)
+                .expect("a native-CLI classification")
+                .dangling_tool_calls
+                .behavior;
+            let handling = fidelity.dangling_tool_calls;
+            assert!(
+                handling.follows(declared),
+                "{agent_type:?} handles a dangling call as {handling:?}, but its registry entry \
+                 declares {declared:?}"
+            );
+            assert_eq!(
+                fidelity.losses.contains(&WriterLoss::DanglingToolCall),
+                handling == DanglingCallHandling::Dropped,
+                "{agent_type:?}: a dropped dangling call is a declared loss, a closed one is not"
+            );
+            let counted = WriterLoss::count_in(fidelity.losses, &timeline);
+            assert_eq!(
+                counted.get(&WriterLoss::DanglingToolCall).copied(),
+                (handling == DanglingCallHandling::Dropped).then_some(1),
+                "{agent_type:?}"
+            );
+            let content = writer
+                .generate_session_file(&timeline, timeline.len(), &timeline.session)
+                .unwrap_or_else(|error| panic!("{agent_type:?}: {error}"));
+            assert!(
+                contains(&content.bytes, COMPLETED_MARKER),
+                "{agent_type:?} wrote no completed call"
+            );
+            match handling {
+                DanglingCallHandling::Dropped => assert!(
+                    !contains(&content.bytes, DANGLING_MARKER),
+                    "{agent_type:?} declares that it drops a dangling call, and wrote it"
+                ),
+                DanglingCallHandling::ClosedAsInterrupted { .. } => {
+                    let result = closed_result(&agent_type, &content.bytes);
+                    match &agent_type {
+                        AgentType::Codex => assert_eq!(
+                            result["output"],
+                            crate::CodexSessionWriter::ABORTED_CALL_OUTPUT,
+                            "{result}"
+                        ),
+                        AgentType::Gemini => {
+                            assert_eq!(result["status"], "cancelled", "{result}");
+                            assert_eq!(
+                                result["result"][0]["functionResponse"]["response"]["error"],
+                                crate::gemini_session::GeminiSessionWriter::CANCELLED_CALL_ERROR,
+                                "{result}"
+                            );
+                        }
+                        AgentType::Qwen => assert_eq!(
+                            result["response"],
+                            serde_json::json!({
+                                "error": crate::qwen_session::QwenSessionWriter::ORPHANED_CALL_ERROR
+                            }),
+                            "{result}"
+                        ),
+                        AgentType::OpenCode => {
+                            assert_eq!(result["state"]["status"], "error", "{result}");
+                            assert_eq!(
+                                result["state"]["error"],
+                                crate::OpenCodeSessionWriter::ABORTED_TOOL_ERROR,
+                                "{result}"
+                            );
+                            assert_eq!(result["state"]["metadata"]["interrupted"], true);
+                            assert!(result["state"].get("output").is_none(), "{result}");
+                        }
+                        other => panic!("{other:?} closes a dangling call in no tested form"),
+                    }
+                    closed.push(agent_type);
+                }
+            }
+        }
+        // Both handlings are exercised.
+        assert!(!closed.is_empty(), "no writer closes a dangling call");
     }
 }

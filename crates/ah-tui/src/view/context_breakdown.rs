@@ -3,19 +3,21 @@
 
 //! Drawing the context breakdown (`specs/Session-Viewer-Status-Bar.md`
 //! § Context breakdown, SVSB-AREQ3): the rows of
-//! [`ContextBreakdownViewModel::rows`] as styled lines, which the native
-//! views' popup ([`render_context_popup`]) and the Agent Activity view's `F2`
-//! context sidebar both draw, so the two show the same content.
+//! [`ContextBreakdownViewModel::rows`] as styled lines, which the context
+//! breakdown popup ([`context_popup_content`], drawn by the shared status-row
+//! popup) and the Agent Activity view's `F2` context sidebar both draw, so the
+//! two show the same content.
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
 use crate::view::status_bar::context_color;
+use crate::view::status_popup::{
+    ContentKey, PopupAction, PopupBody, PopupContent, PopupRow, StatusPopup, StatusPopupKind,
+};
 use crate::view_model::context_breakdown::{BreakdownRowKind, SessionUsage};
 
 /// The popup's width, borders included, when the area allows it.
@@ -102,44 +104,46 @@ pub fn breakdown_lines(usage: &SessionUsage, width: usize, theme: &Theme) -> Vec
         .collect()
 }
 
-/// Draw the context breakdown popup expanding upward from `anchor` (the
-/// cells of `N% ctx`; `None` anchors it at the bottom-right of `area`), and
-/// return the rect it occupies (§ Popups).
-pub fn render_context_popup(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    anchor: Option<Rect>,
+/// The context breakdown's title in the popup's top border.
+pub const CONTEXT_POPUP_TITLE: &str = "Context";
+
+/// The context breakdown's own key besides the shared popup's: `r` asks the
+/// endpoint again (§ Context breakdown; the viewer never asks by itself).
+pub const CONTEXT_POPUP_KEYS: &[ContentKey] = &[
+    ContentKey {
+        code: KeyCode::Char('r'),
+        action: PopupAction::RefreshContextBreakdown,
+    },
+    ContentKey {
+        code: KeyCode::Char('R'),
+        action: PopupAction::RefreshContextBreakdown,
+    },
+];
+
+/// The context breakdown as a status-row popup (SVSB-AREQ11), opened from
+/// the keyboard or from `N% ctx`.
+pub fn context_popup() -> StatusPopup {
+    StatusPopup::open(StatusPopupKind::ContextBreakdown, CONTEXT_POPUP_KEYS)
+}
+
+/// The context breakdown popup's content on a screen `screen_width` columns
+/// wide: its title, its width and the breakdown's rows laid out for the
+/// popup's row width. The shared status-row popup draws it
+/// ([`crate::view::status_popup`]).
+pub fn context_popup_content(
     usage: &SessionUsage,
+    screen_width: u16,
     theme: &Theme,
-) -> Rect {
-    let width = POPUP_WIDTH.min(area.width);
-    let inner_width = usize::from(width.saturating_sub(4));
-    let lines = breakdown_lines(usage, inner_width, theme);
-    // The popup ends on the row above its segment's.
-    let bottom = anchor.map_or(area.y + area.height.saturating_sub(1), |a| a.y).max(area.y);
-    let height = (lines.len() as u16 + 2).min(bottom - area.y);
-    let right = anchor.map_or(area.x + area.width, |a| a.x + a.width).min(area.x + area.width);
-    let rect = Rect {
-        x: right.saturating_sub(width).max(area.x),
-        y: bottom - height,
-        width,
-        height,
-    };
-    let spec = ah_mux_ah::overlay::OverlayBoxSpec {
-        border_style: Some(Style::default().fg(theme.accent)),
-        background: Style::default().bg(theme.bg).fg(theme.text),
-        title: Some(Line::from(" Context ")),
-        fill_background: true,
-        ..ah_mux_ah::overlay::OverlayBoxSpec::new(rect)
-    };
-    let inner = ah_mux_ah::overlay::render_overlay_box(&spec, frame.buffer_mut());
-    if inner.width > 2 && inner.height > 0 {
-        let body = Rect {
-            x: inner.x + 1,
-            width: inner.width - 2,
-            ..inner
-        };
-        frame.render_widget(Paragraph::new(lines), body);
+) -> PopupContent {
+    let row_width = PopupContent::row_width_on(POPUP_WIDTH, screen_width);
+    PopupContent {
+        title: CONTEXT_POPUP_TITLE.to_string(),
+        width: POPUP_WIDTH,
+        body: PopupBody::Rows(
+            breakdown_lines(usage, row_width, theme)
+                .into_iter()
+                .map(PopupRow::text)
+                .collect(),
+        ),
     }
-    rect
 }

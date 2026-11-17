@@ -62,6 +62,71 @@ monthly cap has room; otherwise it hands the page to the person as
 `ah.requestHumanAttention` does, and those handoffs are listed here too. See
 [Browser-Command.md § Solving a captcha](../Browser-Automation/Browser-Command.md#solving-a-captcha).
 
+#### ah browser real-sites
+
+```text
+ah browser real-sites [--site ID]... [--output-dir DIR] [--capture-dir DIR] [--json]
+ah browser real-sites schedule install --every <DUR> [--ah-bin PATH] [--working-dir DIR]
+ah browser real-sites schedule remove
+ah browser real-sites schedule status [--json]
+ah browser real-sites sign-in --site ID [--timeout SECS] [--json]
+just browser-real-sites [ARGS...]
+
+DESCRIPTION
+  The live real-site suite (BRW-AREQ1): a read-only flow (start page, a GET
+  search, N result pages) against each site of the operator's suite file,
+  each site classified pass, challenge or block, with a per-site report that
+  holds statuses, timings, booleans and counts but no page content. Each
+  result page that is a listing (the site's selectors, schema.org
+  Product/Offer markup, or its listing-link pattern) is captured (a
+  screenshot and a snapshot of its title, URL, price and availability text)
+  into a private, owner-only capture directory; the report records only
+  whether its price and availability were readable. A pass needs one
+  listing with both. Opt-in; never run in CI: refused when CI or
+  GITHUB_ACTIONS is set, and inside an agent session.
+
+  `schedule install` installs a per-user recurring run (a launchd
+  LaunchAgent on macOS, a systemd user timer on Linux) every DUR (1h to 30d,
+  e.g. 6h or 1d); nothing is scheduled unless it is installed, and install
+  is refused under CI and in an agent session. `remove` unloads and deletes
+  it; `status` shows whether it is installed and loaded.
+
+  `sign-in` hands a site's `sign_in_url` to the person (an inbox request
+  with a remote view, as `ah.requestHumanAttention`) on the site's suite
+  profile, once, for a hosting console; the suite never signs in and reports
+  a site that sends it to a sign-in page as error `sign_in_required`. Only
+  the person's form on that page may post to the site, and only while the
+  page waits on them: the run's own browser widens the site in memory, and
+  the profile's modes on disk stay as configured, so every other
+  `ah browser` command on the profile is held to them throughout. Exit 0
+  when the page left the sign-in page.
+
+  The site list is read from browser-real-sites.toml in the user's
+  configuration only: $AH_HOME/ when AH_HOME is set, else the directory of
+  the user configuration file, else $XDG_CONFIG_HOME/agent-harbor/ (or
+  ~/.config/agent-harbor/). There is no repository default; a missing file is
+  an error naming the paths looked at.
+
+OPTIONS
+  --site <ID>          Only this site of the suite file (repeatable)
+  --output-dir <DIR>   Report directory (default: $AH_HOME/browser-real-sites/
+                       reports/<time>/, or <local data dir>/agent-harbor/
+                       browser-real-sites/reports/<time>/)
+  --capture-dir <DIR>  Private capture directory (default: beside the reports,
+                       .../browser-real-sites/captures/<time>/); refused inside
+                       a git work tree or inside the report directory
+  --json               Print the report as JSON instead of the summary
+
+EXIT STATUS
+  0  every site was classified (a challenge or a block is a valid outcome)
+  3  a site's outcome is error (the report is still written)
+  1  refused (CI, agent session, no suite file, an invalid file)
+```
+
+The file format, the flow, the classification rules and the report are
+specified in
+[Browser-Command.md § The real-site suite](../Browser-Automation/Browser-Command.md#the-real-site-suite).
+
 ### ah browser-profiles
 
 ```text

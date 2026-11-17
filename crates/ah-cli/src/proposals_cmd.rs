@@ -128,7 +128,10 @@ fn same_server(a: &Url, b: &Url) -> bool {
 /// A target that is this daemon with no credential readable is an error,
 /// unless the caller authenticates explicitly (`--api-key`/`--bearer-token`),
 /// in which case the server checks that principal instead.
-fn approver_token_for(target: &RestTarget, rest: &RestTargetArgs) -> Result<Option<String>> {
+pub(crate) fn approver_token_for(
+    target: &RestTarget,
+    rest: &RestTargetArgs,
+) -> Result<Option<String>> {
     let Some((daemon_url, proposal_dir)) = local_daemon() else {
         return Ok(None);
     };

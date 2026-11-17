@@ -49,7 +49,12 @@ import {
   launchVoiceBrowser,
   loginRefusal,
 } from './voice-browser.js';
-import { type VoiceModeControls, dismissOverlays } from './web-voice-session.js';
+import {
+  type VoiceModeControls,
+  dismissOverlays,
+  firstVisible,
+  visibleMatch,
+} from './web-voice-session.js';
 
 /** Words that mark a control as a voice control (attributes or text). */
 export const VOICE_WORDS = /voice|live|speak|speech|audio|micro|dictat|talk|listen|mute|end\b/i;
@@ -189,13 +194,7 @@ export async function describePage(frame: Frame, controls: VoiceModeControls): P
   const challenge = (await showsChallengePage(frame)) ? 'bot challenge interstitial' : null;
   const visibleOf = async (cands: string[]) => {
     const found: string[] = [];
-    for (const sel of cands) {
-      try {
-        if (await frame.locator(sel).first().isVisible()) found.push(sel);
-      } catch {
-        // An invalid selector for this engine is just not a match.
-      }
-    }
+    for (const sel of cands) if (await firstVisible(frame, [sel])) found.push(sel);
     return found;
   };
   return {
@@ -292,7 +291,7 @@ export async function probeProviderPage(
           report.errors.push('no start candidate is visible; nothing clicked');
         } else {
           report.dismissed = await dismissOverlays(frame, options.controls.dismiss ?? []);
-          await frame.locator(sel).first().click({ timeout: 10_000 });
+          await visibleMatch(frame, sel).click({ timeout: 10_000 });
           report.clicked = sel;
           await browser.page.waitForTimeout(settleMs);
           report.after = await describePage(frame, options.controls);
@@ -305,9 +304,7 @@ export async function probeProviderPage(
           }
           const stop = report.after.stopCandidatesVisible[0];
           if (stop)
-            await frame
-              .locator(stop)
-              .first()
+            await visibleMatch(frame, stop)
               .click({ timeout: 10_000 })
               .catch(() => {});
         }

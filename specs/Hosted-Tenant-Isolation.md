@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-11-16
+last_updated: 2026-11-17
 ---
 
 # Hosted Tenant Isolation
@@ -13,6 +13,12 @@ executor gateway shares one PostgreSQL database. The organization is the
 isolation boundary, and the database enforces it: every relation that holds
 tenant rows is under **forced row-level security** keyed on its tenant column,
 and each database principal holds exactly the privileges its accessors need.
+
+☐ An operator requirement of 2026-11-17 replaces the shared database with
+one PostgreSQL database per tenant. It is not implemented. See
+[One PostgreSQL database per tenant](#-planned-one-postgresql-database-per-tenant)
+for the requirement and for every point where it conflicts with the design
+below.
 
 This spec is the **tenant isolation registry** for the whole hosted catalog. For
 every relation that carries a tenant column it states the column, the class,
@@ -328,6 +334,92 @@ ah-migrate converges the role (`badge_service_role_sql`) and the relations
 and `validate_real_hosted_badge_relation`, and the cross-path negative test is
 `hosted_badge_relations_are_reachable_only_through_the_badge_service_role`
 (`crates/ah-rest-server/tests/hosted_rls_boot.rs`).
+
+### ☐ Planned: tenant-scoped history (FSA12)
+
+Under today's posture `chat_sessions` and `chat_blind_index` hold the
+session index, and a multi-tenant server answers the personal history
+routes `501`. FSA12 makes the history tenant-scoped, and each member's
+chats visible to that member alone
+([Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12)).
+
+✓ The seven sync-state relations below landed with migration
+`20261117000100_chat_history_sync_state_tenancy` (FSA12's SDS3-independent
+part) and are converged by a `full-current` migration:
+
+- `REQUEST_SIGNED_TENANT_TABLES` (`crates/ah-migrate/src/lib.rs`) gives each
+  the floor and the request grant, and `converge_history_owner_policy` its
+  owner policy, named `ah_history_owner`
+  (`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`), for every command, `USING`
+  and `WITH CHECK` alike;
+- `REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`
+  (`crates/ah-rest-server/src/dependencies.rs`) checks each at boot; the
+  owner policy is checked exactly (`RelationAccess::member_owner`): dropped,
+  PERMISSIVE, scoped to another role or with another predicate, it refuses
+  the boot;
+- the platform guardrail
+  (`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap` in
+  `platform/crates/ah-migrate-hosted/tests/migration_pg.rs`) classifies them
+  as forced from the catalog, with no list to extend;
+- the negative tests through the real request login are
+  `hosted_rls_boot::hosted_chat_history_sync_state_is_isolated_per_tenant_and_member`
+  and `chat_history_sync_state_tenant_pg`.
+
+They are listed below rather than in the registry above until the content
+relations join them after SDS3.
+
+They are shaped for [a database per tenant](#-planned-one-postgresql-database-per-tenant)
+but land first in today's shared database. Each relation:
+
+- has `org_id` and `owner_user_id`, the first two columns of every key.
+  `owner_user_id` is never `''` (a CHECK);
+- carries the forced tenant floor on `org_id`;
+- carries a RESTRICTIVE owner policy for the request role,
+  `owner_user_id = current_user_id()`, so that a transaction signed for the
+  organization and the member (`begin_vault_tx`, as the organization vault
+  does) reaches only that member's rows;
+- needs no worker authority and no definer. The delivery worker, the
+  gateway and the badge service hold nothing on it;
+- is reached only in a transaction signed for the organization and the
+  member, `Database::begin_tenant_member_tx`: the tenant-context provider
+  signs the organization, then the member (`establish_member`, the
+  platform's signed user context). A provider that cannot sign a member
+  refuses, so no member transaction silently runs unsigned for the member;
+- ships with the four items that
+  [What counts as a tenant table](#what-counts-as-a-tenant-table) requires:
+  its convergence (`REQUEST_SIGNED_TENANT_TABLES`, plus the owner policy),
+  a boot posture check (`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`), its
+  guardrail classification, and a cross-tenant and cross-member negative
+  test through the real request login.
+
+| Table                        | Tenant column | Class | Forced RLS | `ah_request` | Writers and readers                                                                                                                        |
+| ---------------------------- | ------------- | ----- | ---------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `chat_backfill_cursors`      | `org_id`      | R     | yes        | S/I/U/D      | a member's backfill cursors: written by a tenant data move's import, read by `GET /api/v1/chat-history/status` once that route is served   |
+| `chat_sync_conversations`    | `org_id`      | R     | yes        | S/I/U/D      | a member's per-conversation sync state (Chat-History-Sync-State.md): written by a move's import                                            |
+| `chat_sync_listings`         | `org_id`      | R     | yes        | S/I/U/D      | as above                                                                                                                                   |
+| `chat_sync_accounts`         | `org_id`      | R     | yes        | S/I/U/D      | as above                                                                                                                                   |
+| `chat_sync_account_throttle` | `org_id`      | R     | yes        | S/I/U/D      | as above                                                                                                                                   |
+| `chat_accounts`              | `org_id`      | R     | yes        | S/I/U/D      | a member's provider accounts and their labels: written by a move's import, read by `GET /api/v1/history/sources` once that route is served |
+| `chat_session_aliases`       | `org_id`      | R     | yes        | S/I/U/D      | a member's merged chat ids: written by a move's import, read when a chat id is resolved                                                    |
+
+`ah_maintenance` has the gated SELECT on every relation above, as on every
+forced relation.
+
+Two more groups join the registry later:
+
+- **After SDS3.** The content relations, which replace `chat_sessions` and
+  `chat_blind_index`: `conversations` and `history_sync_cursors`. They are
+  searched with PostgreSQL full-text search, as the operator decided on
+  2026-11-17. They are class R in the same way, with one difference: their
+  owner policy is `owner_user_id = '' OR owner_user_id = current_user_id()`,
+  because a coding session belongs to the tenant (`''`) and the team filter
+  scopes it.
+- **With moves.** The relations of a tenant data move (`tenant_moves`,
+  `tenant_move_items`, [Tenant-Data-Moves.md](Tenant-Data-Moves.md), a
+  draft) would be class R as well. They arrive with the per-tenant
+  database: by the operator's decision of 2026-11-17, moves from OSS into
+  the commercial platform wait for it, and no import path is built into
+  today's shared tables.
 
 ## SECURITY DEFINER resolvers
 
@@ -1605,8 +1697,236 @@ in the registry: the forced floor keyed on `org_id`, no request access, the
 gateway through its constant-`true` policy, and signed requests through the
 presence resolver.
 
+## ☐ Planned: one PostgreSQL database per tenant
+
+**Operator requirement (2026-11-17, Zahary Karadjov):** each tenant of the
+commercial platform gets its own PostgreSQL database, instead of shared
+tables under row-level security. The requirement applies to hosted and
+on-premise deployments alike. The operator gave two reasons:
+
+- Moving a tenant to an on-premise PostgreSQL stays simple.
+- It keeps open the option of encrypting a tenant's database with keys the
+  Agent Harbor team cannot read, for example a database inside an
+  AgentHarborOS confidential VM
+  ([Sensitive-Store-Key-Custody.md § "An AgentHarborOS confidential VM as holder"](Sensitive-Store-Key-Custody.md#an-agentharboros-confidential-vm-as-holder)).
+
+_Observed by:_ no relation that holds one tenant's rows is reachable
+through a connection to another tenant's database.
+
+**Earlier statements.** A database per organization was proposed before,
+for confidential organizations only:
+
+- On 2026-10-09 a decision record proposed a database per organization,
+  run inside a per-organization TEE, to give both operator-zero-knowledge
+  and easy on-premise migration (`platform` repo,
+  `specs/Confidential-Per-Org-Databases.decisions.md`, status "Draft"; and
+  its plan `specs/Confidential-Per-Org-Databases.milestones.org`, CPO.M0 to
+  CPO.M9).
+- In this repo it appeared as milestone M25 of
+  `milestones/Credential-Automation.milestones.org` (commit `e72f3290f23d`),
+  which was then moved to the platform repo (`7782da47769d`).
+- The decision record asks this spec to "note the per-org-DB option". This
+  spec did not do so until now.
+- The 2026-11-17 requirement differs in scope: it covers every tenant, not
+  only confidential ones.
+
+It is not implemented. Everything else in this spec describes the shared
+database that runs today. The plan below is what changes, and where the
+current design conflicts with the requirement.
+
+**The two planes.** The relations divide by what they hold:
+
+- **Tenant databases.** Each holds every relation whose rows belong to one
+  organization: today's classes R and L, the organization's part of P, and
+  its slices of G.
+- **A shared-plane database.** It holds everything that spans
+  organizations or must be read before an organization is known: users,
+  organizations and memberships, invitations, the personal vault (class S),
+  the badge relations (class B), the org→cell directory (class U),
+  the replica registry (`server_nodes`) and routing indexes.
+
+The decision record calls these the confidential per-org plane and the
+content-free shared plane. Inside a tenant database `org_id` stays as a
+constant column. The forced floor stays as defense in depth, with every
+connection signed for that database's tenant
+([Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12),
+"`org_id` in a tenant's own database", gives the reasons).
+
+### Conflicts with the shared-table design
+
+Each item names a part of this spec, or of the code it describes, that
+assumes one shared database:
+
+1. **The premise.** The [Summary](#summary) says every replica, worker and
+   gateway shares one database, and that the database enforces isolation
+   by forced row-level security. Under the requirement, the physical
+   database is the primary boundary, and row security is defense in depth.
+   The platform's invariants that rest on the forced-RLS floor (the
+   `platform` repo's Platform-Threat-Model.md §4, AC-1 and AC-2; its
+   Enterprise-Control-Plane.md, "What this spec preserves (do not weaken)")
+   must be restated: the floor moves from a row predicate to a
+   database boundary, and stays as a predicate inside each database.
+2. **The signed org context.**
+   - Today a request selects its tenant's rows inside one database with
+     `ah_security.set_org_context` / `current_org_id()`
+     (`Database::begin_tenant_tx`, 297 call sites in `crates/`; the
+     platform's `security::begin_org_tx`).
+   - Under the requirement the tenant chooses a database, and so a
+     connection pool, before any transaction begins. `TenantContext`
+     (about 2,800 references in `crates/`) becomes a database selector
+     first and a signed context second.
+   - The signing key and the GUC protocol remain, with one constant tenant
+     per database.
+3. **The forced tenant floor.** `converge_forced_tenant_isolation` and the
+   platform's `rls.sql` apply `ah_tenant_isolation` in one catalog. Under
+   the requirement:
+   - they run in every tenant database, where the floor admits one
+     constant tenant;
+   - they run in the shared-plane database for its remaining tenant-keyed
+     relations;
+   - the boot assertion `assert_hosted_db_safe_with_user_storage_in` and
+     `ah-migrate`'s checks run against each database.
+4. **What counts as a tenant table.** The catalog guardrail
+   (`TENANT_SCOPE_COLUMNS` in `platform/crates/ah-migrate-hosted/tests/migration_pg.rs`)
+   classifies relations by column name in one catalog. It must also assign
+   each relation to a plane. In the shared-plane database, a relation with
+   a tenant column becomes an exception that needs a stated reason.
+5. **The class registry.** The [Registry](#registry) assumes one catalog
+   where principals cross organizations through policies:
+   - Class L lets the delivery worker cross organizations through named
+     policies: the orphan sweep and the progress driver's scans of
+     `task_operations` and `workflow_runs`, and the workspace feed's commit
+     sweep.
+   - Class G gives the executor gateway constant-`true` policies across
+     organizations.
+   - Class B gives the badge service one user's sessions in every
+     organization.
+   - `ah_maintenance` reads across tenants through the gated policy.
+
+   Under the requirement each of these becomes either iteration over
+   tenant databases or a projection in the shared plane. The registry
+   splits into a tenant-database registry and a shared-plane registry.
+
+6. **Principals.** PostgreSQL roles are per cluster, but grants, policies
+   and connections are per database:
+   - `ah_request`, `ah_worker`, `ah_session_delivery_worker`,
+     `ah_executor_gateway`, `ah_maintenance`, `ah_badge_service` and
+     `ah_schema_owner` need their grants converged in every tenant database;
+   - a database a tenant encrypts with keys the team cannot read is out of
+     the maintenance role's reach entirely, which changes the audited
+     support path (Customer Lockbox).
+7. **SECURITY DEFINER resolvers.**
+   - `user_memberships`, `user_team_memberships` and `invitation_by_token`
+     read before an organization is known, so they move to the shared
+     plane.
+   - `share_grant_for_session_token(p_session_id, p_token)` resolves a
+     permalink with no organization in hand. It needs a shared-plane
+     routing index (token to organization) or the organization in the
+     permalink.
+   - `executor_gateway_presence`, `executor_session_placement_is_live`,
+     `compute_orders_for_enrollment`, `compute_order_record_enrollment` and
+     `org_resource_ledger_clear` move into each tenant database.
+8. **Cross-database references.** PostgreSQL has no foreign keys or joins
+   across databases. Several tenant relations join or cascade from
+   shared-plane relations: memberships and teams (`org_members`, the team
+   directory), `users` (the vault directory cascades), and `orgs`. Each
+   such join becomes two queries, and each such cascade becomes an
+   explicit step of user or organization deletion.
+9. **Lookups by id alone.**
+   - Several paths find the tenant from an id: the gateway resolves an
+     SVID's tenant (`authoritative_executor_tenant`, `issued_svids.tenant`);
+     executor ids are cloud instance ids and are not unique across
+     organizations; session-scoped tokens and permalinks are looked up by
+     id.
+   - Each of these needs a shared-plane index from the id to the tenant
+     before the tenant's database can be opened.
+   - Ids that are unique today only because one table holds every tenant
+     (`sessions.id`, `chat_sessions.session_id`) become unique per tenant
+     only. A tenant data move writes only into the target tenant's own
+     database, so it resolves ids within that tenant
+     ([Tenant-Data-Moves.md](Tenant-Data-Moves.md#identity-mapping)).
+10. **Migration posture.**
+    - Today `ah-migrate run --phase full-current` migrates and converges
+      one database, before and after the platform pass, under one advisory
+      lock.
+    - Under the requirement it migrates the shared-plane database and every
+      tenant database. A rollout then runs with tenants at different
+      versions, a failed tenant must be retried without blocking the rest,
+      and a new organization's database is created and migrated when the
+      organization is created.
+    - The single PostgreSQL migration set
+      (`crates/ah-local-db/migrations/postgres/`) splits into a tenant set
+      and a shared-plane set. Each set needs its own tracking table
+      ([Database-Migrations.md § Tracking-table rule](../docs/Database-Migrations.md#tracking-table-rule-for-shared-databases)).
+    - The data steps of `migrate_postgres_to_current` run in each tenant
+      database.
+    - The `dev` gate's fixture tests need both sets.
+11. **`ah-migrate`'s convergence order.** The post-platform pass exists to
+    narrow the platform's schema-wide grant
+    (`GRANT … ON ALL TABLES IN SCHEMA public TO ah_request`, `rls.sql`).
+    With tenant databases, the platform pass must either run in each tenant
+    database or not touch them; the order of the two passes is decided
+    again per plane.
+12. **Pooling.** A server holds one serving pool (`state.db.pool()`).
+    - PostgreSQL connections belong to one database, so a server needs one
+      pool per tenant database it serves, or a pooler that routes by
+      database.
+    - Connections then scale with tenants times replicas, against
+      `max_connections`. Idle tenants' pools must be closed, and a tenant's
+      first request pays for connecting.
+    - In-process caches keyed by store identity become per tenant: the
+      session index's single store slot (`state.session_index.store`) and
+      `ChatModelFacetCache`.
+13. **Cross-organization background work.** Each of these iterates tenant
+    databases, or reads a shared-plane projection, instead of one scan:
+    - the delivery worker's sweeps;
+    - the instance-lease reaper;
+    - the organization deletion saga (`org_deletion_jobs`; deletion itself
+      becomes simpler, because it can drop the tenant's database);
+    - scheduled tasks;
+    - per-tenant catch-up indexing;
+    - usage metering (`usage_ledger`).
+14. **The org→cell directory.** A tenant database becomes the unit of
+    placement, and moving an organization between cells becomes moving its
+    database
+    ([Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)).
+    This fits the requirement, but the versioned org-move record must name
+    the database.
+15. **Single-tenant PostgreSQL deployments.** The single-tenant open path
+    (`migrate_postgres_to_current` on a single-tenant deployment) is today
+    the shared schema with one tenant. It becomes one tenant database plus
+    a shared plane of one organization. Whether those two may be one
+    physical database on-premise is open.
+16. **The vault.** The organization vault (`vault_*`, class R) moves into
+    the tenant database. The personal vault (class S, keyed by user across
+    organizations) stays in the shared plane.
+17. **Tests.** `hosted_rls_boot.rs` and every cross-tenant negative test
+    run two organizations through one request login in one database. They
+    remain valid for the shared plane and as defense in depth. Each also
+    needs the case where two tenants are two databases, in a harness that
+    creates several databases.
+
+The plan this conflicts with most is the platform's
+`Confidential-Per-Org-Databases.milestones.org`: CPO.M3 ("Per-org physical
+database + TenantContext refactor") and CPO.M8 ("On-prem migration as
+sealed-DB lift"). Those milestones assume confidential organizations only.
+Under the 2026-11-17 requirement they apply to every tenant. By the
+operator's decision of 2026-11-17, lifting a tenant's database between
+commercial deployments is specified in the platform repo's
+`specs/Platform-On-Prem-Migration.md`, not in
+[Tenant-Data-Moves.md](Tenant-Data-Moves.md), which covers only moves
+between OSS and commercial deployments. At the platform checkout's
+`8ec8983a` (2026-11-15) that spec describes an export bundle and no lift,
+so widening CPO.M8 to every tenant is an amendment made in the platform
+repo.
+
 ## Open decisions
 
+- **How the shared database becomes tenant databases.** See
+  [One PostgreSQL database per tenant](#-planned-one-postgresql-database-per-tenant).
+  Still open: how today's shared tenants migrate (a copy per tenant, or
+  dual writes); whether an on-premise single-tenant install may keep both
+  planes in one database; and pooling at scale.
 - **Where `access_epoch` lives and who bumps it.** See
   [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md#open-decision-where-access_epoch-lives).
 - **Classification of `auth_sessions.acting_org_id`** and of the untenanted
