@@ -1466,6 +1466,33 @@
 *** Verification
     - Story and view-model tests for the card and the tree; a TUI snapshot of a session with one fork sub-agent; a REST test that a fork sub-session's relation round-trips.
 
+** M15: The long-lived ACP agent host, in production
+   :PROPERTIES:
+   :status: in_progress
+   :complexity: high
+   :END:
+
+   The host that runs claude-code-acp or agy as one long-lived process holding
+   the Manager's baseline (specs/Manager-Agent.md § The long-lived ACP agent
+   host; FM-AREQ37). Its lifecycle is built against test doubles; its
+   production seams and the install wiring are not.
+
+*** Deliverables
+    - [x] LongLivedAcpHost (crates/ah-rest-server/src/manager_acp_host.rs): one process, one baseline, one Manager session; feeds, forks, health, retirement waiting for the forks, shutdown; two adversarial reviews' defects fixed.
+    - [x] ah agent start --acp-stdio, through ah tui acp-client --stdio-bridge (specs/CLI/server.md, "ACP stdio"); command lines in notes/manager-acp-host-launch.md.
+    - [ ] A --manager-feed of role host needs --acp-stdio: once proxy-acp-feed's role host lands.
+    - [ ] Production ManagerAcpAgent over AcpForkHost for claude-code-acp: session/new and session/fork carry _meta.claudeCode.options.strictMcpConfig; is_alive from the peer's closed output; a turn's updates for the recorder (AcpForkHost::prompt keeps only the text).
+    - [ ] The same for agy: ForkConversation through its language server, then session/load (AcpForkHost has no session/set_model).
+    - [ ] Production ManagerAcpAgentStarter: ah agent start --acp-stdio under the Manager session's row (--session-id), on manager.account.
+    - [ ] Production ManagerSessionRecorder over the session store: the fork as a sub-session of the Manager session (register_parent_session), its prompt, turn and end.
+    - [ ] Production HostSessionRegistry: once ah_domain_types::manager_feed::register_host_session lands.
+    - [ ] Production FeedLedger: CaptureDirLedger reads the "claude" capture directory; an --agent acp launch writes under "acp".
+    - [ ] Install wiring: manager_fresh_spawn::install takes manager.acp-command (not read anywhere yet) and installs the host for ClaudeCodeAcp and Agy.
+    - [ ] Review findings left open (second review of the host, 2026-11-17): a fork that is never ended keeps its retired process alive until shutdown; the ledger check assumes the proxy writes its record before the turn's response ends, and a record not flushed yet reads as unanswered; shutdown queues behind a spawn that holds the baseline's lock, up to several feed limits.
+
+*** Verification
+    - crates/ah-rest-server/src/manager_acp_host_tests.rs (the host against doubles); crates/ah-cli/tests/acp_stdio_bridge.rs (the stdio hand-over, captured); ☐ a live e2e: the Manager session and a fork recorded from claude-code-acp through the capture proxy.
+
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index
   - docs/contributors/Designing-Automated-Tests.md - test layering and mocking rules
