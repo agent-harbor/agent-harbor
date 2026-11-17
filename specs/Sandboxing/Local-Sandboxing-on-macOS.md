@@ -217,6 +217,34 @@ Differences from Linux that Seatbelt leaves:
   SDS10 endpoint brokers, the AL2c limit-ingest listener) are not admitted on
   macOS.
 
+### MACSB-AREQ3: `~/Library/Logs` stays read-write in the sandbox; Agent Harbor's logs are not sensitive `[status:approved]`
+
+✓ Holds today for `ah <agent>`: `configure_macos_launcher`
+([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)) grants
+writes on all of `~/Library/Logs`. Operator decision of 2026-11-17, settling
+the "Logs" item of
+`issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org`.
+
+Under the macOS default sandbox, `~/Library/Logs` stays readable and writable
+by the workload, Agent Harbor's own log files there included
+(`~/Library/Logs/agent-harbor.log` and the per-binary logs of
+[Logging-Guidelines.md](../Logging-Guidelines.md) § Platform-Specific Log
+Locations). Agent Harbor's logs are not classified as sensitive, so they are
+not part of the hidden set of §5.2, and a workload may read and rewrite them.
+
+Rationale: the Agent Harbor processes a workload runs (a nested `ah`, the
+capture wrapper) log to their standard location, `$HOME/Library/Logs`, and an
+`ah` that cannot open its log refuses to run. The logs carry no secret by the
+logging rules ([Logging-Guidelines.md](../Logging-Guidelines.md)), so hiding
+them would cost the nested tools their logging and protect nothing the
+specs count as sensitive. A log a workload rewrote is not trusted evidence of
+what that workload did; the session's recording is.
+
+Observed when it holds: a default sandboxed `ah <agent>` workload can create,
+read and append to a file under `~/Library/Logs`, including
+`agent-harbor.log`, without a Seatbelt `deny(1) file-write*`, and a nested
+`ah` inside the session starts and logs there. The paths of §5.2 stay hidden.
+
 ---
 
 ## 1) Scope & goals (macOS‑specific)

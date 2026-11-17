@@ -17,45 +17,66 @@ This document describes how agents‑workflow integrates with tmux to create/foc
 - Start commands per pane: `new-window -c <cwd> 'cmd'`, `split-window -c <cwd> 'cmd'`, or `send-keys` + Enter.
 - Focus/activate: `select-window`, `select-pane`.
 - Send keys / scripted answers: `send-keys` supports key names and strings.
-- Startup layout: combine new-window + split-window to match TUI PRD.
+- Startup layout: one `new-window` running the session TUI; workspace tools via `new-window` or `split-window` beside it, per TUI PRD.
 
 References: tmux(1) manual: windows/panes, `split-window`, `send-keys`, `-c` for working directory. See man7.org and OpenBSD man pages. [1][2]
 
-## Creating a New Tab With Split Layout
+## Creating a Task Window
 
-Example creates a window titled `ah-task-<id>` with editor (top‑left), TUI follower (top‑right), and logs (bottom):
+Per the TUI PRD ([Task Window and Workspace Tools](../TUI-PRD.md#task-window-and-workspace-tools)),
+a task window holds one pane, running the session TUI in the task's workspace:
 
 ```
 SESSION=${SESSION:-ah}
 TASK_ID=$1
-TITLE="ah-task-${TASK_ID}"
+WORKSPACE=$2
 
-# Ensure session exists (detached)
-(tmux has-session -t "$SESSION" 2>/dev/null) || tmux new-session -d -s "$SESSION" -c "$PWD"
-
-# Create window and layout
-WIN=$(tmux new-window -P -t "$SESSION" -n "$TITLE" -c "$PWD")
-tmux split-window -h -t "$WIN" -c "$PWD"            # right split
-tmux select-pane -t "$WIN".1 && tmux split-window -v -t "$WIN" -c "$PWD"  # bottom split on left
-
-# Launch commands
-tmux send-keys -t "$WIN".1 "nvim ." C-m
-tmux send-keys -t "$WIN".2 "ah tui --follow ${TASK_ID}" C-m
-tmux send-keys -t "$WIN".3 "ah session logs ${TASK_ID} -f" C-m
-
-# Focus TUI pane
-tmux select-window -t "$WIN" && tmux select-pane -t "$WIN".2
+(tmux has-session -t "$SESSION" 2>/dev/null) || tmux new-session -d -s "$SESSION" -c "$WORKSPACE"
+PANE=$(tmux new-window -P -F '#{pane_id}' -t "$SESSION" -n "ah-task-${TASK_ID}" -c "$WORKSPACE" \
+  "ah session attach ${TASK_ID}")
+tmux set-option -p -t "$PANE" @ah_attach_session "${TASK_ID}"
+tmux set-option -p -t "$PANE" remain-on-exit on
 ```
+
+## Opening a Workspace Tool
+
+The session TUI opens a terminal, the changes viewer or the editor beside its own pane.
+`new-window` placement (the default):
+
+```
+TOOL=changes                      # terminal | changes | editor
+CMD="lazygit"                     # workspace-tools.<tool>, expanded
+MARK="${TASK_ID}:${TOOL}"
+
+# Focus an already-open tool for this session, if there is one
+EXISTING=$(tmux list-panes -a -F '#{pane_id} #{@ah_workspace_tool}' | awk -v m="$MARK" '$2==m{print $1; exit}')
+if [ -n "$EXISTING" ]; then
+  tmux switch-client -t "$EXISTING" && tmux select-pane -t "$EXISTING"
+else
+  TOOL_PANE=$(tmux new-window -P -F '#{pane_id}' -n "ah-${TASK_ID}-${TOOL}" -c "$WORKSPACE" "$CMD")
+  tmux set-option -p -t "$TOOL_PANE" @ah_workspace_tool "$MARK"
+  # A zero exit closes the pane; a non-zero exit keeps it, showing the status
+  tmux set-option -p -t "$TOOL_PANE" remain-on-exit failed
+fi
+```
+
+`split` placement does not run these commands: it goes through the viewer's one split
+routine ([Clickable-Identifiers.md § Split routine](../Clickable-Identifiers.md#split-routine)),
+which calls `split_pane` on the session's window.
 
 Notes
 
 - `-c <cwd>` sets per‑pane working directory. [1]
-- You can start programs directly in `new-window`/`split-window` by passing a command after options. [2]
+- `remain-on-exit failed` (tmux 3.4+) keeps only a pane whose command failed. On older tmux
+  the adapter sets `remain-on-exit on` and closes the pane itself after a zero exit.
+- The tool command is wrapped in the session's runtime entry
+  (`ah session run <id> -- <cmd>`), so for a devcontainer, VM or remote session the pane is
+  local while the tool runs where the workspace is.
 
 ## Launching Commands in Each Pane
 
 - Prefer starting the command as part of `new-window`/`split-window`:
-  - `tmux split-window -v -c "$PWD" "ah tui --follow ${TASK_ID}"`
+  - `tmux split-window -v -c "$WORKSPACE" "lazygit"`
 - Alternatively use `send-keys 'cmd' C-m` to simulate Enter. [2]
 
 ## Replacing a Pane's Process (Respawn)
@@ -96,9 +117,10 @@ WIN=$(tmux list-windows -a -F '#S:#I:#W' | awk -F: -v t="ah-task-${TASK_ID}" '$3
 - macOS: Homebrew tmux uses system `login` shell; `-c` sets cwd per pane. [1]
 - Windows: Use within WSL; native Windows console not supported.
 
-## Example: TUI Follow Flow
+## Example: Focus or Create Flow
 
-Combine the creation script above with the TUI control index to either focus an existing `ah-task-<id>` window or create it and then run `ah tui --follow <id>`.
+Combine the scripts above to focus an existing `ah-task-<id>` window (found by its
+`@ah_attach_session` pane marker) or create it.
 
 ## The AH View Button
 

@@ -2891,22 +2891,9 @@ fn egress_agent_software(
     if agent_software != AgentSoftware::Acp {
         return agent_software;
     }
-    let Some(program) = acp_agent_cmd.and_then(|cmd| cmd.split_whitespace().next()) else {
-        return agent_software;
-    };
-    let binary = Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or(program);
-    match binary {
-        b if b.starts_with("claude") => AgentSoftware::Claude,
-        b if b.starts_with("codex") => AgentSoftware::Codex,
-        b if b.starts_with("gemini") => AgentSoftware::Gemini,
-        b if b.starts_with("opencode") => AgentSoftware::Opencode,
-        b if b.starts_with("goose") => AgentSoftware::Goose,
-        b if b.starts_with("grok") => AgentSoftware::Grok,
-        b if b.starts_with("qwen") => AgentSoftware::Qwen,
-        // `agy acp`, the Antigravity CLI's ACP mode.
-        b if b.starts_with("agy") => AgentSoftware::AntiGravity,
-        _ => agent_software,
-    }
+    acp_agent_cmd
+        .and_then(crate::agent_launchers::acp_adapter_agent_software)
+        .unwrap_or(agent_software)
 }
 
 /// EG3: assemble the sandbox's deny-by-default base egress allowlist.
@@ -8903,34 +8890,7 @@ impl AgentStartArgs {
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
-        if let Some(given) = self.account.take() {
-            let account = super::account_resolution::LaunchAccount::parse(&given)?;
-            // The ACP client's bridged agent, and a placed session's agent
-            // (a server's executor runs `self.agent`, and the projection reads
-            // the label's account), must be the label's: checked here, before
-            // the Direct API dispatch builds its REST client.
-            // A launch whose agent is named (`pinned_account_agent`) takes
-            // only that agent's accounts: a label of another agent is
-            // refused here, and a bare name is narrowed to that agent's
-            // accounts as a label is, so an account of another agent is never
-            // found for it (the account's agent would otherwise replace the
-            // launched one, `effective_agent_for_account`). The ACP client's
-            // bridged agent and a placed session's agent (a server's executor
-            // runs `self.agent`, and the projection reads the label's account)
-            // must be the label's too, checked before the Direct API dispatch
-            // builds its REST client.
-            let pinned = self.pinned_account_agent();
-            let account = if self.agent == AgentSoftware::Acp
-                || self.direct_remote_base_url().is_some()
-                || pinned.is_some()
-            {
-                account.for_agent(&given, self.credential_agent())?
-            } else {
-                account
-            };
-            self.launch_affinity.explicit_account_agent = account.agent.or(pinned);
-            self.account = Some(account.name);
-        }
+        self.bind_explicit_account()?;
         // FC10: what a re-made launch needs if the agent meets a usage limit at
         // start (`crate::agent::limit_rollover`): the moves made so far, and
         // the environment before the scrub below and anything the launch sets
@@ -15120,6 +15080,42 @@ impl AgentStartArgs {
                         | AgentSoftware::CloudJules
                 )
         })
+    }
+
+    /// Reduce `--account` as `ah accounts list` prints it (`<agent>:<name>`)
+    /// or bare to the bare name every later reader takes, keeping the label's
+    /// agent in `LaunchAffinityState::explicit_account_agent`, or refuse it
+    /// with the reason, before any side effect. Shared by [`Self::run`] and an
+    /// ACP server's operator pin ([`super::launch_credentials`], `specs/ACP.md`
+    /// § "An operator's account pin"), which selects for its adapter without
+    /// running a launcher.
+    pub(super) fn bind_explicit_account(&mut self) -> anyhow::Result<()> {
+        let Some(given) = self.account.take() else {
+            return Ok(());
+        };
+        let account = super::account_resolution::LaunchAccount::parse(&given)?;
+        // A launch whose agent is named (`pinned_account_agent`) takes
+        // only that agent's accounts: a label of another agent is
+        // refused here, and a bare name is narrowed to that agent's
+        // accounts as a label is, so an account of another agent is never
+        // found for it (the account's agent would otherwise replace the
+        // launched one, `effective_agent_for_account`). The ACP client's
+        // bridged agent and a placed session's agent (a server's executor
+        // runs `self.agent`, and the projection reads the label's account)
+        // must be the label's too, checked before the Direct API dispatch
+        // builds its REST client.
+        let pinned = self.pinned_account_agent();
+        let account = if self.agent == AgentSoftware::Acp
+            || self.direct_remote_base_url().is_some()
+            || pinned.is_some()
+        {
+            account.for_agent(&given, self.credential_agent())?
+        } else {
+            account
+        };
+        self.launch_affinity.explicit_account_agent = account.agent.or(pinned);
+        self.account = Some(account.name);
+        Ok(())
     }
 
     /// The agent whose stored accounts this launch selects among: the

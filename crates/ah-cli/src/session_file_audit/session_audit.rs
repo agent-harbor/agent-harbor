@@ -70,7 +70,9 @@ use crate::session_file_cmd::{
     NativeReadError, NativeReadOptions, NativeSessionRead, SessionFileAgent, read_ahr_events,
     read_native_session, reads_jsonl,
 };
-use crate::session_import::{EmptySession, convert_native_read, write_frames_to_ahr};
+use crate::session_import::{
+    EmptySession, NoConversationEvents, convert_native_read, write_frames_to_ahr,
+};
 
 /// One session to audit: a file, or one session of a SQLite store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,6 +950,11 @@ pub(crate) fn error_class(error: &anyhow::Error) -> String {
         if let Some(read) = cause.downcast_ref::<NativeReadError>() {
             return format!("read:{}", read.failure.as_str());
         }
+        // The conversion's R2 refusal (FSA2m, m1-mini: it was `other`, which
+        // told nothing about the 228 sessions it refused).
+        if let Some(refusal) = cause.downcast_ref::<NoConversationEvents>() {
+            return format!("convert:{}", refusal.class());
+        }
     }
     for cause in error.chain() {
         if let Some(watcher) = cause.downcast_ref::<SessionWatcherError>() {
@@ -1701,6 +1708,25 @@ mod tests {
         .context("reading /home/u/SECRET");
         assert_eq!(error_class(&error), "io:PermissionDenied");
         assert_eq!(error_class(&anyhow::anyhow!("SECRET")), "other");
+        // The conversion's refusal of a session without conversation events
+        // is classed by structure, never by its message, which names the
+        // path.
+        let refusal = |unrecognized_records| {
+            anyhow::Error::new(NoConversationEvents {
+                agent: SessionFileAgent::Grok,
+                path: PathBuf::from("/home/u/SECRET/chat_history.jsonl"),
+                native_records: 2,
+                unrecognized_records,
+            })
+        };
+        assert_eq!(
+            error_class(&refusal(1)),
+            "convert:no-conversation-events:unrecognized-records"
+        );
+        assert_eq!(
+            error_class(&refusal(0).context("converting /home/u/SECRET")),
+            "convert:no-conversation-events:all-known-records"
+        );
     }
 
     /// Muse campaign M5: the dry-run import of the real-binary Muse fixtures

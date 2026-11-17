@@ -216,6 +216,10 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // Name the `oq` this package ships beside `ah` in `AH_OQ_BIN` for every
+    // process `ah` starts (the TypeScript plan readers run it), unless the
+    // operator set the variable. Still the only thread, as `set_var` requires.
+    ah_cli::bundled_oq::export_bundled_oq_at_process_start();
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
     // installed. Dispatched before the runtime, Clap, configuration and
@@ -254,6 +258,17 @@ fn main() -> Result<()> {
         // A runner whose hand-over to a new runner did not complete ends with
         // `EX_TEMPFAIL` (`specs/Live-Upgrades.md` § Stop and resume, step 6).
         if let Some(exit) = error.downcast_ref::<ah_tui::runner_handover::RunnerExit>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
+        // A recorder whose agent ended because it was asked to stop it over
+        // its task-manager connection (`ah session stop`) reports the run
+        // interrupted and exits with the stop signal's conventional code,
+        // `128 + N` (`specs/CLI/server.md` § Signals and exit status,
+        // REC-AREQ1). The launch's settlement, which ran before this, read it
+        // as no failure of its own.
+        if let Some(exit) = error.downcast_ref::<ah_tui::record::RequestedStopExit>() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(exit.code);
@@ -937,6 +952,9 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
+                // The live viewer's version item and popup name this binary's
+                // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
+                args.ah_version = Some(ah_cli::long_version_string());
                 args.resume_launch = Some(ah_cli::resume_launch::resume_args);
                 args.launch_sandbox = Some(ah_cli::resume_launch::launch_sandbox);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization

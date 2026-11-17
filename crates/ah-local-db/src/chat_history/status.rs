@@ -17,7 +17,9 @@
 //! - the accounts (`chat_accounts`), the per-account counts, the account
 //!   throttle windows, the session counts and the conversations stored under
 //!   two accounts come from plaintext columns only: nothing here decrypts a
-//!   payload.
+//!   payload;
+//! - every statement over the sync-state tables names the store's tenant and
+//!   member (FSA12, [`super::HistoryScope`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use super::sync::{BARE_CONVERSATION_ID_SQL, SYNC_PROVIDERS_SQL};
-use super::{ChatHistoryResult, EncryptedChatHistoryStore};
+use super::{BindHistoryScope as _, ChatHistoryResult, EncryptedChatHistoryStore};
 
 /// The six §7.1 columns, added to `chat_backfill_cursors` by `ensure_schema`'s
 /// `ALTER TABLE … ADD COLUMN` guards (a column that exists makes its guard
@@ -324,8 +326,8 @@ impl EncryptedChatHistoryStore {
             r#"
             INSERT INTO chat_backfill_cursors (
                 provider, profile_name, last_outcome_at, last_reason, last_timeout_secs,
-                last_error_detail, last_success_at, last_account_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                last_error_detail, last_success_at, last_account_key, org_id, owner_user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider, profile_name) DO UPDATE SET
                 last_outcome_at   = excluded.last_outcome_at,
                 last_reason       = excluded.last_reason,
@@ -343,6 +345,7 @@ impl EncryptedChatHistoryStore {
         .bind(detail)
         .bind(success_at)
         .bind(key)
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -358,10 +361,11 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<Option<String>> {
         let row = sqlx::query(
             "SELECT last_account_key FROM chat_backfill_cursors \
-             WHERE provider = ? AND profile_name = ?",
+             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
         )
         .bind(provider)
         .bind(profile_name)
+        .bind_scope(&self.scope)
         .fetch_optional(&self.pool)
         .await?;
         Ok(match row {
@@ -381,9 +385,11 @@ impl EncryptedChatHistoryStore {
                    last_outcome_at, last_reason, last_timeout_secs, last_error_detail,
                    last_success_at, last_account_key
             FROM chat_backfill_cursors
+            WHERE org_id = ? AND owner_user_id = ?
             ORDER BY provider ASC, profile_name ASC
             "#,
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -410,8 +416,10 @@ impl EncryptedChatHistoryStore {
     pub async fn list_chat_accounts(&self) -> ChatHistoryResult<Vec<ChatAccountRow>> {
         let rows = sqlx::query(
             "SELECT provider, account_key, provider_account_id, email, email_reported_at, \
-             first_seen_at, archived_at FROM chat_accounts ORDER BY provider, account_key",
+             first_seen_at, archived_at FROM chat_accounts WHERE org_id = ? AND owner_user_id = ? \
+             ORDER BY provider, account_key",
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -484,9 +492,12 @@ impl EncryptedChatHistoryStore {
              c.gone_at AS gone_at, c.next_attempt_at AS next_attempt_at, c.fetched_at AS fetched_at, \
              CASE WHEN EXISTS (SELECT 1 FROM chat_sync_listings l WHERE l.provider = c.provider \
                AND l.account_key = c.account_key \
-               AND l.provider_conversation_id = c.provider_conversation_id) THEN 1 ELSE 0 END AS listed \
-             FROM chat_sync_conversations c ORDER BY c.provider, c.account_key",
+               AND l.provider_conversation_id = c.provider_conversation_id \
+               AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id) THEN 1 ELSE 0 END AS listed \
+             FROM chat_sync_conversations c WHERE c.org_id = ? AND c.owner_user_id = ? \
+             ORDER BY c.provider, c.account_key",
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut out: BTreeMap<(String, String), AccountSyncSummary> = BTreeMap::new();
@@ -543,8 +554,10 @@ impl EncryptedChatHistoryStore {
     pub async fn list_account_throttles(&self) -> ChatHistoryResult<Vec<AccountThrottleRow>> {
         let rows = sqlx::query(
             "SELECT provider, account_key, throttled_until, deferred_count \
-             FROM chat_sync_account_throttle ORDER BY provider, account_key",
+             FROM chat_sync_account_throttle WHERE org_id = ? AND owner_user_id = ? \
+             ORDER BY provider, account_key",
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());

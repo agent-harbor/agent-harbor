@@ -1,0 +1,120 @@
+#+TITLE: The hub's inbox reads as empty for minutes: its first read decodes every session's history one at a time
+
+* Issue
+  :PROPERTIES:
+  :status: open (2026-11-17): the clients and single-flight hydration are fixed; the cold replay is not
+  :recorded: 2026-11-17
+  :observed_in: the fleet hub on pin 22 (agent-harbor 5176e8f358), 4.6k sessions, up 11 h
+  :area: crates/ah-rest-server/src/inbox.rs (InboxTracker::waiting, ranked_inbox), webui/app/src/contexts/InboxContext.tsx, webui/app/src/components/common/InboxNavigation.tsx, crates/ah-cli/src/inbox_cmd.rs
+  :evidence: crates/ah-rest-server/src/inbox_tests.rs test_two_cold_reads_hydrate_a_session_once, test_a_legacy_park_store_session_is_an_inbox_item; webui/app/src/components/common/__tests__/InboxNavigation.loading.test.tsx; crates/ah-cli/src/inbox_cmd.rs a_slow_inbox_read_says_it_is_still_loading
+  :END:
+
+* Observed
+
+  2026-11-17, about 15:40 EET. Signed in to the hub's WebUI, the operator
+  saw no inbox items. The hub's session list (=ah session list --server
+  <hub> --json=, first page of 50 of 4629) showed 15 sessions with
+  =awaiting_input: true= and =state: waiting_on_operator=, some with
+  =state_source: legacy-park=. =ah inbox list --server <hub>= printed
+  nothing.
+
+  Measured from a fleet host, read-only:
+  - =GET /api/v1/sessions?per_page=1= answered in 1.7 s, and
+    =GET /api/v1/inbox?project_id=<none>= (an empty scope) in 8.3 s.
+  - =GET /api/v1/inbox= (unscoped) answered *200 after 276 s* with *346
+    items* (241 =blocked_question=, 105 =ended_turn=), no =degraded=. Of the
+    11 sessions on the list's first page that waited, 10 were items. The
+    11th changed state between the two reads.
+  - =ah inbox list --server <hub> --json=, started 7 minutes earlier and
+    overlapping that read, returned 347 items after *11 min 28 s*. Earlier
+    runs of it, stopped after 60 s and 300 s, had printed nothing: the
+    command prints only when the response arrives.
+  - The next =GET /api/v1/inbox=, right after, answered in *6.5 s*.
+
+  So the inbox was not empty and agreed with the list. Its first read was
+  minutes long, and the clients show nothing while it is pending.
+
+* Cause
+
+  =ranked_inbox= asks the inbox tracker what each session waits on. The
+  tracker keeps a fold per session, *hydrated from the session's whole
+  history (store events and the decoded =events.ahr=) the first time the
+  inbox reads it*, and then fed live events
+  (=specs/Inbox-Prioritization.md= § How the server serves it). That is
+  correct, and cheap once warm. But:
+
+  1. *One session at a time.* The loop awaited each hydration before
+     starting the next. The hub holds about 4.6k sessions, and the inbox
+     reads every one whose status is not =cancelled= or =reclaimed=,
+     because a question outlives its agent. A cold read therefore decoded
+     about 4.6k recordings serially: 276 s.
+  2. *Nothing warmed the tracker.* Only an inbox read hydrates. A hub that
+     restarted (or just rarely had its inbox read to completion) stays cold,
+     so the operator's first read pays the whole cost.
+  3. *Concurrent cold reads duplicated the work.* Two reads that found the
+     same session cold each loaded its history, so overlapping reads (the
+     WebUI and the CLI) each took longer than one alone: 11.5 min.
+  4. *The clients show "empty" while waiting.* The WebUI's =InboxContext=
+     starts from an empty order and keeps it until a read succeeds (a failed
+     read is swallowed), and =ah inbox list= prints nothing until the
+     response. A minutes-long read is indistinguishable from an empty
+     inbox.
+
+  The brief's two suspects were ruled out. The served inbox did *not* drop
+  sessions whose wait is known only from their park (=legacy-park=): the
+  fold reads the park from the recording, and those sessions were items.
+  =openable_fleet_sessions= filters only a daemon's merge of its servers'
+  inboxes, and the WebUI talked to the hub directly. The list and the inbox run the same fold *code*
+  (=WaitFold=) over different inputs kept in different places:
+  - the list reads the persisted =recording_summaries= fold (the recording
+    only), which is why it answered in about 2 s;
+  - the session detail replays the store events and the recording on every
+    request;
+  - the inbox keeps an in-memory fold hydrated from both.
+  They can disagree (store-only events, the row's status against the
+  recording's, freshness, fold version). On the hub they agreed on 10 of
+  11 waiting sessions. The design note replaces the three copies with one
+  persisted row.
+
+* Fix
+
+  Landed:
+  - =InboxTracker::waiting= is single-flight per session. A read that
+    finds another read hydrating the session waits for that load instead of
+    decoding the recording again. A cancelled read releases the session to
+    the next one and withdraws its in-flight load. Only the wait fold is
+    single-flight: the cache-warmth tracker hydrates on its own, so when two
+    reads overlap, a waiting session's history may be loaded once more for
+    its estimate.
+
+  Written and held (operator, 2026-11-17: a bandaid for an architectural
+  problem):
+  - a background read of the default inbox at start-up;
+  - hydrating 8 sessions at a time.
+
+  The architectural fix: the wait state lives only in the server's memory
+  and is rebuilt by replaying each session's history on demand. Proposed
+  instead: keep it per session at ingest, from live signals, persisted. See
+  =DESIGN-persisted-wait-state.md= (under review by the agent-upgrades
+  manager).
+
+  The clients no longer show a pending or failed read as an empty inbox
+  (cause 4):
+  - The WebUI's bell says "Loading the inbox… N s" until the first order
+    arrives, and while a re-read takes longer than 3 s. After 10 s it adds
+    what the wait is.
+  - A failed read shows its reason and a Retry button
+    (=InboxContext.readStatus=, =InboxNavigation=).
+  - =ah inbox list= prints =still loading the inbox (N s)= on stderr after
+    3 s, and again every 10 s.
+
+  The spec's section "How the server serves it" and =specs/CLI/inbox.md=
+  record these.
+
+* Not fixed here
+
+  - Once warm, the hub's inbox read still took 6.5 s, about as long as
+    other reads on that hub (a session detail took 8.8 s). The hub ran at
+    about 130 % CPU with 216 REST connections open, so this is the hub's
+    general latency, not the inbox's.
+  - The cold replay itself (causes 1 and 2): see the design note above.

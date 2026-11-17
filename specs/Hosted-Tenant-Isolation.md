@@ -337,13 +337,36 @@ and `validate_real_hosted_badge_relation`, and the cross-path negative test is
 
 ### ☐ Planned: tenant-scoped history (FSA12)
 
-The registry above lists only what a `full-current` migration converges
-today. Under that posture `chat_sessions` and `chat_blind_index` hold the
+Under today's posture `chat_sessions` and `chat_blind_index` hold the
 session index, and a multi-tenant server answers the personal history
 routes `501`. FSA12 makes the history tenant-scoped, and each member's
 chats visible to that member alone
 ([Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12)).
-The relations below join the registry when their migration lands.
+
+✓ The seven sync-state relations below landed with migration
+`20261117000100_chat_history_sync_state_tenancy` (FSA12's SDS3-independent
+part) and are converged by a `full-current` migration:
+
+- `REQUEST_SIGNED_TENANT_TABLES` (`crates/ah-migrate/src/lib.rs`) gives each
+  the floor and the request grant, and `converge_history_owner_policy` its
+  owner policy, named `ah_history_owner`
+  (`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`), for every command, `USING`
+  and `WITH CHECK` alike;
+- `REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`
+  (`crates/ah-rest-server/src/dependencies.rs`) checks each at boot; the
+  owner policy is checked exactly (`RelationAccess::member_owner`): dropped,
+  PERMISSIVE, scoped to another role or with another predicate, it refuses
+  the boot;
+- the platform guardrail
+  (`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap` in
+  `platform/crates/ah-migrate-hosted/tests/migration_pg.rs`) classifies them
+  as forced from the catalog, with no list to extend;
+- the negative tests through the real request login are
+  `hosted_rls_boot::hosted_chat_history_sync_state_is_isolated_per_tenant_and_member`
+  and `chat_history_sync_state_tenant_pg`.
+
+They are listed below rather than in the registry above until the content
+relations join them after SDS3.
 
 They are shaped for [a database per tenant](#-planned-one-postgresql-database-per-tenant)
 but land first in today's shared database. Each relation:
@@ -357,6 +380,11 @@ but land first in today's shared database. Each relation:
   does) reaches only that member's rows;
 - needs no worker authority and no definer. The delivery worker, the
   gateway and the badge service hold nothing on it;
+- is reached only in a transaction signed for the organization and the
+  member, `Database::begin_tenant_member_tx`: the tenant-context provider
+  signs the organization, then the member (`establish_member`, the
+  platform's signed user context). A provider that cannot sign a member
+  refuses, so no member transaction silently runs unsigned for the member;
 - ships with the four items that
   [What counts as a tenant table](#what-counts-as-a-tenant-table) requires:
   its convergence (`REQUEST_SIGNED_TENANT_TABLES`, plus the owner policy),
@@ -388,7 +416,10 @@ Two more groups join the registry later:
   scopes it.
 - **With moves.** The relations of a tenant data move (`tenant_moves`,
   `tenant_move_items`, [Tenant-Data-Moves.md](Tenant-Data-Moves.md), a
-  draft) would be class R as well.
+  draft) would be class R as well. They arrive with the per-tenant
+  database: by the operator's decision of 2026-11-17, moves from OSS into
+  the commercial platform wait for it, and no import path is built into
+  today's shared tables.
 
 ## SECURITY DEFINER resolvers
 
@@ -1811,8 +1842,9 @@ assumes one shared database:
      before the tenant's database can be opened.
    - Ids that are unique today only because one table holds every tenant
      (`sessions.id`, `chat_sessions.session_id`) become unique per tenant
-     only. A move must check for collisions
-     ([Tenant-Data-Moves.md](Tenant-Data-Moves.md)).
+     only. A tenant data move writes only into the target tenant's own
+     database, so it resolves ids within that tenant
+     ([Tenant-Data-Moves.md](Tenant-Data-Moves.md#identity-mapping)).
 10. **Migration posture.**
     - Today `ah-migrate run --phase full-current` migrates and converges
       one database, before and after the platform pass, under one advisory
@@ -1878,7 +1910,15 @@ The plan this conflicts with most is the platform's
 `Confidential-Per-Org-Databases.milestones.org`: CPO.M3 ("Per-org physical
 database + TenantContext refactor") and CPO.M8 ("On-prem migration as
 sealed-DB lift"). Those milestones assume confidential organizations only.
-Under the 2026-11-17 requirement they apply to every tenant.
+Under the 2026-11-17 requirement they apply to every tenant. By the
+operator's decision of 2026-11-17, lifting a tenant's database between
+commercial deployments is specified in the platform repo's
+`specs/Platform-On-Prem-Migration.md`, not in
+[Tenant-Data-Moves.md](Tenant-Data-Moves.md), which covers only moves
+between OSS and commercial deployments. At the platform checkout's
+`8ec8983a` (2026-11-15) that spec describes an export bundle and no lift,
+so widening CPO.M8 to every tenant is an amendment made in the platform
+repo.
 
 ## Open decisions
 

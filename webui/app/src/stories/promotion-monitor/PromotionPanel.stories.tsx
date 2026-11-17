@@ -6,8 +6,8 @@
  * the operator chose (round 2, direction A). Each story mounts the plugin's own
  * `renderWeb` frame for one fixture state in the panel grid of
  * `LivePluginPanels` (see PromotionPanelBox), its box stretched over the grid
- * row (a placement a panel cannot ask for yet); one story keeps today's
- * one-cell placement to show the table inside a narrow box. Stories over the
+ * row by the `span: "row"` its manifest declares; one story leaves `span` off
+ * to show the table inside a narrow box, one grid cell. Stories over the
  * real 2026-11-04 snapshot say "Real"; the others say "Hand-made". Switch the
  * theme with the toolbar's paintbrush.
  */
@@ -52,7 +52,7 @@ export const RealFilteredPrGreen: Story = {
 };
 
 export const RealOneCell: Story = {
-  name: "Real: in one grid cell (today's placement)",
+  name: 'Real: in one grid cell (a panel without span)',
   args: { state: REAL, span: 'cell' },
 };
 

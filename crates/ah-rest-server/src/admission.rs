@@ -437,6 +437,11 @@ fn workspace_ref(found: &CatalogWorkspace) -> WorkspaceRef {
                 revision,
             },
         ),
+        materializer: found
+            .enrollment
+            .source
+            .as_ref()
+            .and_then(|source| source.materializer.clone()),
     }
 }
 

@@ -59,6 +59,20 @@
   Not otherwise specified. Until then, the =engines= fields should say
   =>=20.19.0= so the requirement is visible.
 
+* Decision (operator, 2026-11-17)
+
+  The first option is taken: the shipped macOS app (the DMG and the
+  Nix-built app) is upgraded to Electron 35 or newer (Node.js 22.14+, which
+  can =require()= ES modules), so the probe
+  (=process.features.require_module=) passes unchanged and a Mac with only
+  the app and no system Node.js runs =ah review= and =ah exec=. Explicitly
+  rejected: a CommonJS entry for the SDK packages, and =import()= in
+  ah-lib. Recorded as PKG-AREQ5 in
+  [[file:../specs/Packaging.md][specs/Packaging.md]], which
+  supersedes the Electron 33 pin of § Nix-Built macOS App.
+
+  The issue stays open until the upgrade lands.
+
 * Evidence
 
   - =ELECTRON_RUN_AS_NODE=1 "/Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor" -e

@@ -130,12 +130,25 @@ fn recorded_1_0_schema_path() -> PathBuf {
         .join("fixtures/v1-baseline/plugin-protocol-1.0.schema.json")
 }
 
-/// The 1.0 contract's golden packets: every golden but the 1.1 additions.
+/// The 1.0 contract's golden packets: the goldens the recorded 1.0 baseline
+/// (`fixtures/v1-baseline/contract-v1.0.json`) froze. That excludes the 1.1
+/// additions and every later minor's (1.2's `span` goldens).
 fn goldens_1_0() -> BTreeMap<String, serde_json::Value> {
-    conformance::load_goldens()
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/v1-baseline/contract-v1.0.json");
+    let frozen_1_0: conformance::FrozenBaseline =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read 1.0 baseline")).unwrap();
+    let goldens: BTreeMap<String, serde_json::Value> = conformance::load_goldens()
         .into_iter()
-        .filter(|(name, _)| !SLOT_GOLDENS.contains(&name.as_str()))
-        .collect()
+        .filter(|(name, _)| frozen_1_0.goldens.contains_key(name))
+        .collect();
+    assert_eq!(
+        goldens.len(),
+        frozen_1_0.goldens.len(),
+        "every 1.0 golden is in the tree"
+    );
+    assert!(SLOT_GOLDENS.iter().all(|name| !goldens.contains_key(*name)));
+    goldens
 }
 
 /// Protocol 1.1 is an additive minor of the frozen 1.0 contract: the kit's
@@ -169,7 +182,10 @@ fn protocol_1_1_is_an_additive_minor_of_1_0() {
         hello["params"]["protocol"] = json!("1.0");
         hello["params"]["plugins"][0]["contributes"]["slots"] = slots.clone();
         assert!(validator_1_0.is_valid(&hello), "valid in 1.0: {slots}");
-        assert!(schema::validate(&hello).is_ok(), "rejected by 1.1: {slots}");
+        assert!(
+            schema::validate(&hello).is_ok(),
+            "rejected by 1.1 and later: {slots}"
+        );
     }
 
     // Negative control: the same check flags a 1.1 that added a required

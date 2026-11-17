@@ -286,11 +286,15 @@ export const chatGptVoiceModeSelectors = {
     'button[aria-label="End"]',
   ],
   /**
-   * The text box voice mode shows in place of the composer (observed
-   * 2026-11-17 just after voice mode started: labelled "Type"; the composer
-   * "Ask ChatGPT" is replaced). Unverified for the side channel: after a
-   * spoken reply the same day, neither it nor any composer candidate was
-   * visible within 5 s.
+   * The text box voice mode shows in place of the composer "Ask ChatGPT"
+   * (observed 2026-11-17: labelled "Type", a contenteditable
+   * `div[role="textbox"]`). The page keeps a hidden twin of it ahead of the
+   * shown one (0x0, both during and after the spoken reply), so it is matched
+   * by visibility, never by position (voice/web-voice-session.ts
+   * `visibleMatch`); the first side-channel check missed it for that reason.
+   * Verified for the side channel on 2026-11-17 (m1-mini, the second check):
+   * typed into during voice mode, voice mode stayed on and the question was
+   * answered aloud.
    */
   composer: ['[role="textbox"][aria-label="Type"]'],
 };

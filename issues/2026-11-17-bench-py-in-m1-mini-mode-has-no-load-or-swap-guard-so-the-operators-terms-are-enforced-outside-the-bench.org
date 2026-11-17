@@ -1,0 +1,46 @@
+#+TITLE: bench.py in m1-mini mode has no load, free-memory or swap guard, so the operator's run terms for the desktop are enforced outside the bench
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ 6aba758d0, PoC/voice-mode/latency/bench.py and guard.py (=EverydayThreshold=), the Q-local run on m1-mini, 2026-11-17
+  :area: PoC/voice-mode/latency/guard.py (=EverydayThreshold.stop_reasons=, =ready_reasons=), PoC/voice-mode/latency/bench.py (=wait_until_idle=), PoC/voice-mode/latency/browser_bench.py (=--max-load=)
+  :END:
+
+* Observed
+
+  - The operator's terms for the 2026-11-17 m1-mini runs (the VMP-M7 Grok
+    rerun and the Q-local local-talker run, decided 2026-11-17 by Zahary
+    Karadjov) are: 1-minute load ≤ 16, a pause while memory pressure is
+    warning with under 20 % free or swap is more than 1 GB over its
+    baseline, and a stop when pressure is critical or swap is exhausted.
+  - =browser_bench.py= got =--max-load= for the load part of these terms
+    (latency/README.md, "Browser voice (VMP-M7)": "=--max-load L= adds one
+    load limit to m1-mini mode"). =bench.py= has none of them: in
+    =--host-mode m1-mini= =EverydayThreshold= records the load and stops
+    only on critical memory pressure (latency/README.md, "m1-mini:
+    everyday-use figures"); it never pauses, and it does not read swap
+    growth (=host_load()= records =swap_used_mb= but not the swap total).
+  - So the Q-local run enforced the terms from outside: one bench
+    invocation per case (=--utts U --repeat K=), with a separate guard
+    script reading =uptime=, =memory_pressure -Q= and =vm.swapusage= before
+    and after each. The bench itself would have carried on after macOS
+    added a swap file, which is where the run stopped
+    (latency/README.md, "Local talker on m1-mini (Q-local): not
+    measured").
+
+* Expected
+
+  - The terms the operator sets for an m1-mini run can be given to the
+    bench that runs it, as =browser_bench.py --max-load= already allows
+    for the load part, and are applied before every run and recorded with
+    it, as the load is now: the pause conditions, and the stop conditions
+    including a growing swap total. Then no agent has to re-implement them
+    in a per-run script, and the export shows which terms applied.
+
+* Next steps
+
+  - A spec or plan decision on whether these terms become the m1-mini
+    mode's rule for every bench (=guard.py=, shared by the benches) or stay
+    per-run options; until then they stay per-run operator terms.

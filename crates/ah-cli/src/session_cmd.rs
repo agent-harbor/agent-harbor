@@ -338,6 +338,15 @@ pub struct SessionListArgs {
     /// one page.
     #[arg(long = "upgrade-pending", conflicts_with = "status")]
     pub upgrade_pending: bool,
+    /// Only the sessions shown with this handle: a full handle
+    /// `<qualifier>:<name>`, or a name (`@<name>` or bare) in any scope
+    /// (`specs/Session-Handles.md`).
+    #[arg(long, value_name = "HANDLE")]
+    pub handle: Option<String>,
+    /// Only the sessions whose handle's name ends in `@<MANAGER>`: the
+    /// manager that launched them on a home fleet.
+    #[arg(long, value_name = "MANAGER")]
+    pub manager: Option<String>,
 }
 
 #[derive(Args, Clone)]
@@ -1194,6 +1203,7 @@ pub async fn handle_session_command(
             let filters = session_list_filters(&args);
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let mut response = target.rest_client().list_sessions(Some(&filters)).await?;
+            ensure_identity_filters_applied(&response, &filters)?;
             keep_listed_sessions(&mut response, &args);
             if json {
                 print_json(&response)
@@ -1227,19 +1237,25 @@ pub async fn handle_session_command(
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target.rest_client().get_session_view(&args.session_id).await?;
+            // The session's own id: the argument may be a handle the server
+            // resolved (`specs/Session-Handles.md` SH-AREQ7), which no
+            // child's `parentSessionIds` names.
+            let session_id = response.session.id.clone();
             // Milestone M2's second deliverable: a reader who did not know to
             // ask still learns the session fanned out. Never fatal — a session
             // that resolves must still render when the child listing does not,
             // and the count then reads `unknown` rather than `0`.
-            let children = match fetch_all_sessions(&target).await {
-                Ok(sessions) => {
-                    resolve_session_children(&sessions, &args.session_id, false, None).ok()
+            let children = match fetch_direct_child_ids(&target, &session_id).await {
+                Ok(Some(ids)) => Some(ids),
+                Ok(None) => {
+                    tracing::warn!(
+                        "the server did not filter its session list by parent, so {session_id}'s \
+                         children were not counted"
+                    );
+                    None
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        "could not list sessions to count {}'s children: {error:#}",
-                        args.session_id
-                    );
+                    tracing::warn!("could not list {session_id}'s children: {error:#}");
                     None
                 }
             };
@@ -1271,14 +1287,9 @@ pub async fn handle_session_command(
                         }
                     }
                     match &children {
-                        Some(rows) => {
-                            object.insert("childCount".to_string(), serde_json::json!(rows.len()));
-                            object.insert(
-                                "childSessionIds".to_string(),
-                                serde_json::json!(
-                                    rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>()
-                                ),
-                            );
+                        Some(ids) => {
+                            object.insert("childCount".to_string(), serde_json::json!(ids.len()));
+                            object.insert("childSessionIds".to_string(), serde_json::json!(ids));
                         }
                         // Absent rather than zero: see
                         // `format_session_child_count`.
@@ -2167,10 +2178,14 @@ fn report_store_ids() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Resolve one REST-backed slot: probe the argument as given, and only on a
-/// 404 list candidates — the target's sessions, plus the local report store
-/// when the target is this machine's daemon (a remote server's sessions are
-/// not described by this machine's reports).
+/// Resolve one REST-backed slot through the target's resolver
+/// (`GET /api/v1/sessions/resolve`, `specs/Session-Handles.md` SH-AREQ7),
+/// which reads ids, handles and id prefixes in the server's own store. Only
+/// when it names nothing, and only when the target is this machine's daemon,
+/// are client-side candidates listed: the daemon's sessions (its connected
+/// servers' among them) and the local report store, which the resolver does
+/// not search. A remote server's resolver has already searched everything
+/// that server holds, and its sessions are not described by local reports.
 async fn resolve_rest_slot(
     id: &str,
     rest: &RestTargetArgs,
@@ -2178,17 +2193,18 @@ async fn resolve_rest_slot(
     spawn: bool,
 ) -> Result<String> {
     use crate::session_id_resolve::{
-        expand_unless_resolvable, list_rest_target, probe_rest_target,
+        CandidateListing, expand_through_server, list_rest_target, resolve_rest_target,
     };
     let Some(target) = slot_rest_target(rest, config, spawn).await else {
         return Ok(id.to_string());
     };
     let local = !rest.has_configured_base_url(config);
-    let resolved = expand_unless_resolvable(id, probe_rest_target(&target, id), async {
-        let mut candidates = list_rest_target(&target).await;
-        if local {
-            candidates.ids.extend(report_store_ids());
+    let resolved = expand_through_server(id, resolve_rest_target(&target, id), async {
+        if !local {
+            return CandidateListing::answered(Vec::new());
         }
+        let mut candidates = list_rest_target(&target).await;
+        candidates.ids.extend(report_store_ids());
         candidates
     })
     .await?;
@@ -2198,10 +2214,10 @@ async fn resolve_rest_slot(
 /// Expand every session-id prefix in `cmd` to the full id, in place
 /// (`specs/CLI/session.md` § "Session id prefixes").
 ///
-/// An argument that names a session as given is never rewritten, and one that
-/// cannot be checked (no target, network failure, timeout) is kept, so the
-/// command behaves exactly as it did before prefixes existed. A full id is left
-/// alone without any lookup.
+/// A REST-backed argument is read by the target's resolver; one it cannot
+/// check (no target, network failure, an error answer) is kept, so the
+/// command meets the server on its own path. A full id is left alone without
+/// any lookup.
 async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config) -> Result<()> {
     use crate::session_id_resolve::{
         OriginalLookup, is_full_session_id, list_rest_target, match_session_id, probe_report_store,
@@ -5481,20 +5497,60 @@ pub(crate) async fn list_all_session_ids(target: &RestTarget) -> Result<Vec<Stri
         .collect())
 }
 
+/// How many sessions one page of [`fetch_direct_child_ids`] asks for: well
+/// under the server's page limit, and more than a run's children.
+const CHILD_PAGE_SIZE: u32 = 500;
+
+/// The ids of `session_id`'s direct children, in id order, from the server's
+/// parent filter (`GET /api/v1/sessions?parentSessionId=`,
+/// `specs/REST-Service/API.md` § List Sessions): pages of
+/// [`CHILD_PAGE_SIZE`] until the total is read, never the whole table.
+///
+/// `Ok(None)` when the server listed a session that is not a child: a server
+/// older than the filter ignores it and answers the unfiltered list, whose
+/// count would be wrong.
+async fn fetch_direct_child_ids(
+    target: &RestTarget,
+    session_id: &str,
+) -> Result<Option<Vec<String>>> {
+    let mut ids = Vec::new();
+    let mut page = 1u32;
+    loop {
+        let filters = FilterQuery {
+            parent_session_id: Some(session_id.to_string()),
+            page: Some(page),
+            per_page: Some(CHILD_PAGE_SIZE),
+            ..FilterQuery::default()
+        };
+        let response = target.rest_client().list_sessions(Some(&filters)).await?;
+        if response
+            .items
+            .iter()
+            .any(|session| !session.parent_session_ids.iter().any(|id| id == session_id))
+        {
+            return Ok(None);
+        }
+        let listed = response.items.len();
+        ids.extend(response.items.into_iter().map(|session| session.id));
+        let total = response.total.map_or(ids.len(), |total| total as usize);
+        if listed == 0 || ids.len() >= total {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(Some(ids))
+}
+
 /// Every session the target can see, in one unbounded request.
 ///
 /// `perPage: 0` is the REST surface's own spelling of "the full list"
 /// (`FilterQuery::per_page`), and it is what `ah session list --all` sends.
 async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
     let filters = FilterQuery {
-        status: None,
-        agent: None,
-        project_id: None,
-        org_id: None,
-        task_id: None,
-        page: None,
         per_page: Some(0),
-        offset: None,
+        ..FilterQuery::default()
     };
     Ok(target.rest_client().list_sessions(Some(&filters)).await?.items)
 }
@@ -5780,8 +5836,47 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
         task_id: args.task_id.clone(),
         page,
         per_page,
-        offset: None,
+        handle: args.handle.clone(),
+        manager: args.manager.clone(),
+        ..FilterQuery::default()
     }
+}
+
+/// Refuse a list that the server answered without applying `--handle` or
+/// `--manager`: a server older than those filters ignores them and sends
+/// the unfiltered page, which must not be printed as the filtered one.
+/// Every item carries the handle the server shows it with, so a row that
+/// does not match proves the filter was ignored.
+fn ensure_identity_filters_applied(
+    response: &ah_rest_api_contract::SessionListResponse,
+    filters: &FilterQuery,
+) -> Result<()> {
+    if filters.handle.is_none() && filters.manager.is_none() {
+        return Ok(());
+    }
+    let only_identity = FilterQuery {
+        handle: filters.handle.clone(),
+        manager: filters.manager.clone(),
+        ..FilterQuery::default()
+    };
+    if let Some(stray) = response.items.iter().find(|session| {
+        !ah_rest_server::session_list_filters::passes_identity_filters(session, &only_identity)
+    }) {
+        let flags: Vec<&str> = [
+            filters.handle.as_ref().map(|_| "--handle"),
+            filters.manager.as_ref().map(|_| "--manager"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        anyhow::bail!(
+            "the server did not apply {}: it listed session {} that does not match \
+             (a server older than these filters ignores them)",
+            flags.join(" and "),
+            stray.id
+        );
+    }
+    Ok(())
 }
 
 /// Keep the rows selected by the filters `ah session list` applies itself:
@@ -5827,6 +5922,8 @@ fn empty_session_list_note(
         ("--project-id", &args.project_id),
         ("--tenant-id", &args.org_id),
         ("--task", &args.task_id),
+        ("--handle", &args.handle),
+        ("--manager", &args.manager),
     ]
     .into_iter()
     .filter_map(|(flag, value)| value.as_ref().map(|value| format!("{flag} {value}")))
@@ -6967,6 +7064,8 @@ pub(crate) mod tests {
             all: false,
             runner_behind: false,
             upgrade_pending: false,
+            handle: None,
+            manager: None,
         }
     }
 

@@ -1139,7 +1139,10 @@ stores, searches and excerpts entries).
       runs in its signed tenant transaction;
     - each member sees only their own chats, and coding sessions follow
       this index's team filter;
-    - the daemon-only sync-state tables gain PostgreSQL versions;
+    - the daemon-only sync-state tables gain PostgreSQL versions (✓
+      migration `20261117000100_chat_history_sync_state_tenancy`, with the
+      tenant and the member leading every key; the history routes open the
+      store for the request's tenant and member, `open_store_for_tenant`);
     - each commercial tenant will have its own PostgreSQL database
       ([Hosted-Tenant-Isolation.md § One PostgreSQL database per tenant](Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant));
     - on PostgreSQL, after SDS3, this index and the tenants' history move

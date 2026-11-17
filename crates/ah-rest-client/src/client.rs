@@ -1980,6 +1980,47 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// The session a reference names (`GET /api/v1/sessions/resolve`,
+    /// `specs/Session-Handles.md` SH-AREQ7): an exact id, a full or short
+    /// handle, or an id prefix, read by the server.
+    ///
+    /// A `404` is [`SessionResolution::NotFound`] and a `409` with the
+    /// ambiguity body is [`SessionResolution::Ambiguous`]; every other
+    /// failure is an error.
+    pub async fn resolve_session_reference(
+        &self,
+        reference: &str,
+    ) -> RestClientResult<SessionResolution> {
+        let mut url = self.base_url.join("/api/v1/sessions/resolve")?;
+        url.query_pairs_mut().append_pair("ref", reference);
+        let response = self.send_authenticated(self.http_client.get(url.as_str())).await?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(SessionResolution::NotFound);
+        }
+        let text = response.text().await?;
+        if status == StatusCode::CONFLICT {
+            // The ambiguity body is not a problem document, so it is read
+            // here whole rather than through the error path, which keeps
+            // only a bounded excerpt of a body it cannot parse.
+            if let Ok(ambiguous) =
+                serde_json::from_str::<ah_rest_api_contract::AmbiguousSessionReference>(&text)
+            {
+                return Ok(SessionResolution::Ambiguous(ambiguous.candidates));
+            }
+        }
+        if !status.is_success() {
+            return Err(error_for_status(status, text));
+        }
+        let resolved: ah_rest_api_contract::ResolvedSession =
+            serde_json::from_str(&text).map_err(|error| {
+                RestClientError::UnexpectedResponse(format!(
+                    "the session resolver answered a body that is not a session: {error}"
+                ))
+            })?;
+        Ok(SessionResolution::Found(Box::new(resolved)))
+    }
+
     /// Get a specific session together with its lifecycle liveness state.
     pub async fn get_session_view(&self, session_id: &str) -> RestClientResult<SessionView> {
         let url = format!("/api/v1/sessions/{}", session_id);
@@ -3536,11 +3577,13 @@ impl RestClient {
         }
     }
 
+    /// `params` as a query string, each value form-encoded
+    /// (<https://url.spec.whatwg.org/#urlencoded-serializing>), so a value
+    /// holding `&`, `#`, `+` or a space (a handle filter, a status with
+    /// spaces) reaches the server as one value.
     fn build_query_params<T: serde::Serialize>(&self, params: &T) -> String {
-        let mut pairs = Vec::new();
-        let value = serde_json::to_value(params).unwrap();
-
-        if let serde_json::Value::Object(map) = value {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(params) {
             for (key, val) in map {
                 if !val.is_null() {
                     let val_str = match val {
@@ -3549,13 +3592,24 @@ impl RestClient {
                         serde_json::Value::Bool(b) => b.to_string(),
                         _ => val.to_string().trim_matches('"').to_string(),
                     };
-                    pairs.push(format!("{}={}", key, val_str));
+                    query.append_pair(&key, &val_str);
                 }
             }
         }
-
-        pairs.join("&")
+        query.finish()
     }
+}
+
+/// What the server's resolver answered for a session reference
+/// ([`RestClient::resolve_session_reference`]).
+#[derive(Debug, Clone)]
+pub enum SessionResolution {
+    /// The one session it names, as `GET /api/v1/sessions/{id}` shows it.
+    Found(Box<ah_rest_api_contract::ResolvedSession>),
+    /// It names several sessions (`409`): each candidate's id and handle.
+    Ambiguous(Vec<ah_rest_api_contract::SessionReferenceCandidate>),
+    /// It names no session the caller may address (`404`).
+    NotFound,
 }
 
 /// Why [`RestClient::get_context_breakdown`] failed: the server refused (its
@@ -3996,12 +4050,12 @@ mod tests {
         let filters = FilterQuery {
             status: Some("running".to_string()),
             agent: Some("claude-code".to_string()),
-            project_id: None,
-            org_id: None,
-            task_id: None,
             page: Some(2),
             per_page: Some(25),
-            offset: None,
+            handle: Some("host-a:term@mgr".to_string()),
+            manager: Some("a&b c".to_string()),
+            parent_session_id: Some("s-1".to_string()),
+            ..FilterQuery::default()
         };
 
         let params = client.build_query_params(&filters);
@@ -4009,6 +4063,14 @@ mod tests {
         assert!(params.contains("agent=claude-code"));
         assert!(params.contains("page=2"));
         assert!(params.contains("perPage=25"));
+        assert!(params.contains("parentSessionId=s-1"), "{params}");
+        let decoded: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(params.as_bytes()).into_owned().collect();
+        assert_eq!(
+            decoded.get("handle").map(String::as_str),
+            Some("host-a:term@mgr")
+        );
+        assert_eq!(decoded.get("manager").map(String::as_str), Some("a&b c"));
     }
 
     #[derive(Clone, Debug)]

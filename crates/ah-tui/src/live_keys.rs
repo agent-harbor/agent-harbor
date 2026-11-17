@@ -8,7 +8,8 @@
 //! In the live recorder's native view every key is the agent's; Agent
 //! Harbor's commands are reached as `keys:ah-leader` followed by the
 //! command's mnemonic follower (`h` the palette, `c` the context breakdown,
-//! `$` the session cost, `t` the switch to the AH TUI) or its own key (`F10`).
+//! `$` the session cost, `v` the Agent Harbor versions, `t` the switch to the
+//! AH TUI) or its own key (`F10`).
 //! [`LIVE_RECORDER_COMMANDS`] is the one table of those commands: the command
 //! palette lists it ([`palette_entries`]), the leader-mode status row names its
 //! prominent members ([`leader_followers`]) and the follower resolution walks it
@@ -81,7 +82,9 @@ const fn mnemonic(operation: KeyboardOperation, follower: KeyboardOperation) -> 
 /// which cancels leader mode; and the popups of the status row: the context
 /// breakdown (`keys:show-context-breakdown`, `c`,
 /// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3) and the session cost
-/// (`keys:show-cost-breakdown`, `$`, SVSB-AREQ6) with its checkbox. A
+/// (`keys:show-cost-breakdown`, `$`, SVSB-AREQ6) with its checkbox; and the
+/// version popup the leader-mode row's version item opens
+/// (`keys:show-version-popup`, `v`, SVSB-AREQ12). A
 /// follower is resolved against this table only, so a command missing here
 /// is unreachable in the live recorder.
 ///
@@ -119,6 +122,10 @@ pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
         KeyboardOperation::ShowCostBreakdown,
     ),
     command(KeyboardOperation::ToggleRealCost),
+    mnemonic(
+        KeyboardOperation::ShowVersionPopup,
+        KeyboardOperation::ShowVersionPopup,
+    ),
 ];
 
 /// One item of the leader-mode status row (LRK-AREQ5): a command, named by
@@ -301,6 +308,22 @@ pub fn leader_followers(keymap: &KeymapConfig) -> Vec<String> {
     }
     items.push("Esc Cancel".to_string());
     items
+}
+
+/// The leader-mode row's version item in its two forms, widest first
+/// (`specs/Session-Viewer-Status-Bar.md` § The version item):
+/// `Agent Harbor <version>`, then `<version>` alone. `version` is the local
+/// version without its build metadata. The item never cuts the version: it
+/// drops the prefix, then drops whole.
+pub const VERSION_ITEM_PREFIX: &str = "Agent Harbor ";
+
+/// See [`VERSION_ITEM_PREFIX`]: the item's forms for `version`, as
+/// (prefix, version) pairs, widest first.
+pub fn version_item_forms(version: &str) -> [(&'static str, String); 2] {
+    [
+        (VERSION_ITEM_PREFIX, version.to_string()),
+        ("", version.to_string()),
+    ]
 }
 
 /// One row of the command palette (LRK-AREQ4).
@@ -656,6 +679,7 @@ mod tests {
         };
         assert_eq!(keys_of(KeyboardOperation::ShowContextBreakdown), "Ctrl+6 c");
         assert_eq!(keys_of(KeyboardOperation::ShowCostBreakdown), "Ctrl+6 $");
+        assert_eq!(keys_of(KeyboardOperation::ShowVersionPopup), "Ctrl+6 v");
         assert_eq!(
             keys_of(KeyboardOperation::ToggleAgentActivityUi),
             "Ctrl+6 t"

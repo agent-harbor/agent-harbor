@@ -40,9 +40,12 @@ pub struct ServeArgs {
     #[arg(long)]
     pub idle_timeout: Option<u64>,
 
-    /// Internal: marks the process as a detached daemon child spawned by
-    /// the auto-daemonize path. Currently a placeholder; M3 wires the
-    /// auto-spawn integration.
+    /// Internal: marks the process as a daemon Agent Harbor spawned itself
+    /// (the on-demand spawn, `specs/Auto-Daemonization.md` § On-demand spawn),
+    /// not one a person started. Every internal spawner passes it; it
+    /// suppresses the deprecation banner, which is addressed to a person who
+    /// typed `ah daemon serve` (`specs/Auto-Daemonization.md` AD-AREQ7,
+    /// `specs/CLI/server.md` § Planned Changes).
     #[arg(long, hide = true)]
     pub daemon_child: bool,
 
@@ -132,11 +135,15 @@ impl ServeArgs {
 }
 
 async fn run_serve(args: ServeArgs) -> Result<()> {
-    // SC2 (C): `ah daemon serve` is now a deprecation alias for
-    // `ah server start --no-access-point-loop`. Surface that
-    // prominently before doing anything else so operators see the
-    // notice even when the daemon's own logs are not being tailed.
-    emit_daemon_serve_deprecation_banner();
+    // A person who runs `ah daemon serve` is told it is deprecated, before
+    // anything else, so the notice is seen even when the daemon's own log is
+    // not being tailed. The on-demand spawn (`--daemon-child`) is Agent
+    // Harbor's own use of the hidden command, the argv every internal spawner
+    // runs (AD-AREQ7): nobody can act on the notice there, and it would be
+    // written into every spawned daemon's log.
+    if deprecation_banner_applies(&args) {
+        emit_daemon_serve_deprecation_banner();
+    }
 
     // Translate the legacy `ServeArgs` into the SC2
     // `AccessPointArgs` shape and delegate. The daemon-mode flags
@@ -207,7 +214,12 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // a router. The unified runtime mints its own private
         // `StaticExecutorRouter`.
         executor_session_router: None,
-        token_signing_key: None,
+        // Signed as `ah server start --no-access-point-loop` signs: the
+        // on-demand spawn moved here from that command (AD-AREQ7), and an
+        // API-key daemon's exchanged sessions keep surviving its restarts.
+        token_signing_key: crate::agent::access_point::per_user_daemon_token_signing_key().await?,
+        // Derived by the REST stack from its session secret, as with no
+        // fleet listener `ah server start --no-access-point-loop` does.
         recording_upload_tokens: None,
         // A device daemon: it runs the account limits refresh scheduler (AL10).
         account_limits_scheduler: true,
@@ -217,6 +229,12 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     };
 
     run_unified_server(config).await
+}
+
+/// Whether `ah daemon serve` was run by a person (who is told it is
+/// deprecated) rather than spawned by Agent Harbor (`--daemon-child`).
+fn deprecation_banner_applies(args: &ServeArgs) -> bool {
+    !args.daemon_child
 }
 
 fn emit_daemon_serve_deprecation_banner() {
