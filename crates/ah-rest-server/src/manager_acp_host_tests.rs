@@ -1091,3 +1091,40 @@ async fn shutdown_waits_for_a_retired_process_being_stopped() {
             .contains(&("manager-0".to_string(), SessionStatus::Completed))
     );
 }
+
+/// An evaluation's end dropped before it stopped the retired process its
+/// fork kept (a cancelled caller) does not hold the shutdown up: the stop
+/// was counted when the fork was taken, and uncounted when it was dropped.
+#[tokio::test]
+async fn a_dropped_end_does_not_hold_up_the_shutdown() {
+    let f = fixture();
+    let gate = Arc::new(Mutex::new(None::<Arc<tokio::sync::Notify>>));
+    let slot = gate.clone();
+    *f.starter.prepare.lock().unwrap() = Some(Box::new(move |agent: &ScriptedAgent| {
+        if agent.number == 0 {
+            *slot.lock().unwrap() = Some(agent.hold("event A"));
+        }
+    }));
+    let host = f.host.with_timeouts(Duration::from_millis(300), Duration::from_secs(10));
+    let first = host.spawn(&spawn_of("role", 1, "event A")).await.expect("first");
+    // A rolling restart retires process 0; fork A keeps it running.
+    host.spawn(&spawn_of("new role", 1, "event B")).await.expect("second");
+    // The end is polled once (it takes the fork and the retired process,
+    // then waits for the aborted turn) and dropped.
+    // Boxed, not `tokio::pin!`ed: that shadows the future with a pinned
+    // reference, whose drop would leave the future itself alive.
+    let mut end = Box::pin(host.end(&first));
+    assert!(
+        futures::poll!(end.as_mut()).is_pending(),
+        "the aborted turn is awaited"
+    );
+    drop(end);
+    tokio::time::timeout(Duration::from_secs(5), host.shutdown())
+        .await
+        .expect("the shutdown is not held up by the dropped end");
+    assert!(
+        f.starter.agent(0).shut_down(),
+        "the shutdown stopped what the end did not"
+    );
+    drop(gate);
+}

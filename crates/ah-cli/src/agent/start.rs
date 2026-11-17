@@ -9264,11 +9264,14 @@ impl AgentStartArgs {
         // the standard path instead, whose `ah tui acp-client` runs under the
         // relay and carries the same direct route itself
         // (`ah_agents::acp::AcpAgent::prepare_launch`).
+        // Never for `--acp-stdio`: in-process forwarding drives the agent
+        // itself, and the caller must be handed its stdio.
         let is_acp_with_socket = should_use_acp_socket_forwarding(
             agent_software,
             self.task_manager_socket.is_some(),
             self.sandbox,
-        ) && self.remote_llm_proxy.is_none();
+        ) && self.remote_llm_proxy.is_none()
+            && !self.acp_stdio;
 
         let phase_clock = std::time::Instant::now();
         tracing::info!(
@@ -12881,7 +12884,19 @@ impl AgentStartArgs {
         }
 
         // Inject the privileged-commands preamble (sudo) and the network-access
-        // preamble (domain), each gated on its own vertical being armed.
+        // preamble (domain), each gated on its own vertical being armed. Not
+        // under `--acp-stdio`: that launch has no prompt of its own (the
+        // caller is the agent's ACP client and sends its prompts), and a
+        // prompt would be refused next to `ah tui acp-client --stdio-bridge`.
+        if self.acp_stdio {
+            if armed.prompt_preamble().is_some() || armed.domain_preamble().is_some() {
+                tracing::info!(
+                    "--acp-stdio: the broker is armed, but its prompt preamble is left to the \
+                     ACP client"
+                );
+            }
+            return Ok(Some(armed));
+        }
         if let Some(preamble) = armed.prompt_preamble() {
             config.prompt = Some(match config.prompt.take() {
                 Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),

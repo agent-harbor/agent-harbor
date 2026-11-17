@@ -144,7 +144,9 @@ impl ManagerAcpAgentStarter for AhAgentStartStarter {
         if self.kind == ManagerAcpAgentKind::ClaudeCodeAcp {
             create_private_dir(&self.feed_state_dir(&session))?;
         }
-        create_private_dir(&self.log_dir)?;
+        std::fs::create_dir_all(&self.log_dir).map_err(|error| {
+            anyhow::anyhow!("could not create {}: {error}", self.log_dir.display())
+        })?;
         let config = AcpHostConfig {
             program: self.ah.clone(),
             args: self.args(&session),
@@ -231,7 +233,8 @@ impl HostSessionRegistry for StateDirRegistry {
     }
 }
 
-/// Make `dir`, and its parents, readable by this user only.
+/// Make `dir` (and any missing parents), and restrict `dir` itself to this
+/// user.
 fn create_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)
         .map_err(|error| anyhow::anyhow!("could not create {}: {error}", dir.display()))?;
