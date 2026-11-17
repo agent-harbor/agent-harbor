@@ -115,6 +115,11 @@ esac
 case "${1:-}" in
   test|t)
     if [[ "${AH_TEST_RESOURCE_GUARD:-}" = "1" ]]; then
+      # A test run selects the checkout's test snapshots daemon itself; the
+      # dev shell does not (specs/FS-Snapshots/FS-Snapshots-Overview.md
+      # § "Development Mode"). `cargo test` runs no nextest setup script, so
+      # this is where a hand-typed `cargo test` selects it.
+      export AH_DEV_MODE=1
       exec "$REAL_CARGO" "$@"
     fi
     echo ""
