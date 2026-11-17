@@ -1,0 +1,89 @@
+#+TITLE: The voice test worker's event loop still stalls under load, and the turns whose page hears no microphone audio are unexplained
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: m4 on 2026-11-17 and 2026-11-18, Playwright 1.59.1, the dev shell's =chromium-1217= from =PLAYWRIGHT_BROWSERS_PATH=, Node 24.14.1, =--workers=1=, an 80-82-entry PATH (not the dev shell's 222); agent-harbor =agents= =18abdc3579= unchanged and with the VMP-M7 end-to-end fix, and =3414b60b93= with the fix (the landed tree)
+  :area: =electron-app/src/main/browser-automation/voice/__tests__/browser-voice-backend.test.ts= (the =turn()= harness, which shares its Node process with Playwright, the local test page's server and the audio monitor), =voice/voice-browser.ts= (=runVoiceTurn='s deadline), =voice/web-voice-session.ts= (the event stream)
+  :END:
+
+* Observed
+
+  Two things are left over after the VMP-M7 end-to-end fix. That fix removed
+  the stalls that came from bare-name spawns (=pmset=, =ps=, =sqlite3=) and
+  stopped the tap dating windows early. Each turn of the patched tree now
+  records the worker's event-loop delay (=perf_hooks.monitorEventLoopDelay=,
+  10 ms resolution) as the annotation "worker event loop delay".
+
+  1. *Stalls that are not spawns.* The largest event-loop delay per turn, in
+     the patched runs:
+
+     | Runs | Load | Local-page turns (6 per run) | =end-user= offscreen turn |
+     |---+---+---+---|
+     | 2026-11-17, 3 full runs (v3-r1..r3) | 63-91 | 0.43-1.36 s | 9.3-21.8 s |
+     | 2026-11-17, before the reply preload (final-r2) | 87-122 | 0.93-1.21 s | 19.5 s |
+     | 2026-11-18, the landed tree | 67-68 | 0.31-0.81 s | 8.9 s |
+
+     The 99th percentile stayed at 0.13-0.37 s, so these are a few long
+     blocks per turn, not a slow loop. Every one of these turns passed except
+     one. In final-r2 the media-element reply came 0.30 s past its bound in a
+     turn whose loop stalled up to 1.17 s. At that time the page still
+     fetched its reply from the stalled worker's server at play time; it now
+     loads the reply before the turn. What blocks the loop is not known. The
+     audio monitor no longer spawns by name, the harness runs =pgrep= and
+     =ps= by absolute path, and nothing was profiled. The =end-user= turn's
+     9-22 s block is in a test that passes. Whether it is one synchronous
+     call (the harness's =execFileSync= reads, the headed browser's launch
+     or close) or something else is not established.
+  2. *"The page never received audible microphone audio".* =runVoiceTurn=
+     reports this when its deadline (the click + lead + tail + the speech +
+     the reply timeout, measured with =Date.now()= and checked every 100 ms)
+     passes before the event stream yields =user_speech_started=. Seen:
+     - 2026-11-16, before the fix: 2 of 15 turns on each tree in the
+       interleaved runs, and the =end-user= Web Audio turn in 2 of its last
+       3 runs.
+     - 2026-11-17, unpatched tree, run base-r5 (load 86-99): once, in the
+       media-element turn, together with "no audible microphone audio
+       reached the page" and "no audible reply was captured". The same run
+       also had two 60 s timeouts (the ScriptProcessor and muted-reply
+       turns), which reported nothing.
+     - Not seen in any patched turn: 3 full runs on 2026-11-17 and the
+       2026-11-18 run, 7 end-to-end turns each.
+
+* Expected
+
+  milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org, VMP-M7,
+  verification =browser voice backend=: every end-to-end test passes. That
+  holds now. What is not specified is how long the worker that drives the
+  browser may block. Not specified. Proposed: find what blocks the worker
+  for more than about 0.5 s in a turn, for example with a CPU profile of the
+  worker (=node --cpu-prof=) during a run on a loaded m4. Then either remove
+  the block or record why it cannot affect a measured interval.
+
+  The likeliest cause of the missing microphone audio is that the deadline
+  ran out while the worker was blocked for seconds by the old bare-name
+  spawns, so the event stream could not deliver =user_speech_started= in
+  time. Nothing has shown this: no run captured both the symptom and the
+  stalls, and the symptom has not recurred since the fix. One other cause
+  of the same message is known and filed separately: Chromium's sandbox
+  turned on silences the fake microphone. That cause does not apply to
+  these runs, which launch without the sandbox.
+
+* Evidence
+
+  Scratch only:
+  - The 2026-11-17 runs:
+    =/private/tmp/claude-501/-Users-zahary-ah-voice-campaign/a0d0a21a-6f4f-4ae5-8696-3f712b95d84c/scratchpad/vmp-m7-e2e/logs/=
+    (=*-full-v3-r*.json=, =*-full-final-r2.json=, =*-full-base-r5.{log,json}=,
+    =failures-summary.txt=).
+  - The 2026-11-18 run: =…/scratchpad/vmp-m7land/logs/001357-e2e-bvb-r1.json=.
+  - The annotations were read with =…/scratchpad/vmp-m7land/annots.py=.
+
+* Related
+
+  - =issues/2026-11-16-the-voice-browser-runs-provider-pages-without-chromiums-sandbox-because-its-fake-microphone-reads-nothing-inside-it.org=
+    (the same message, with the sandbox on).
+  - The commit that closed
+    =issues/2026-11-16-the-browser-voice-backends-end-to-end-timing-tests-fail-on-a-loaded-m4-with-the-dev-shells-chromium-1217.org=:
+    its body records the spawn stalls and the other root causes.

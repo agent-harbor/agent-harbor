@@ -44,6 +44,7 @@
  */
 
 import { execFileSync } from 'child_process';
+import { findExecutable } from './executable-path.js';
 import {
   copyFileSync,
   cpSync,
@@ -276,8 +277,13 @@ export interface ManagedSessionCopy {
 /** Rows of a copied cookie database's `cookies` table, or null when it cannot be read. */
 function countCookieRows(dbPath: string): number | null {
   if (!existsSync(dbPath)) return null;
+  // By absolute path: a bare name makes libuv try PATH entry by entry, which
+  // in the dev shell on a loaded m4 alone outlasted the 5 s timeout
+  // (executable-path.ts).
+  const sqlite3 = findExecutable('sqlite3');
+  if (!sqlite3) return null;
   try {
-    const out = execFileSync('sqlite3', ['-readonly', dbPath, 'SELECT COUNT(*) FROM cookies'], {
+    const out = execFileSync(sqlite3, ['-readonly', dbPath, 'SELECT COUNT(*) FROM cookies'], {
       encoding: 'utf8',
       timeout: 5000,
     }).trim();

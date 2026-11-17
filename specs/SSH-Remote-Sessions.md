@@ -46,12 +46,14 @@ sample that could not be taken. It polls, so a connection
 opened and closed between two samples is not seen, nor is the destination of
 an unconnected UDP `sendto(2)`: the fail-closed redirect is the primary guard
 and the poller a backstop. Its Linux path is covered by unit tests on fixture
-text only (not run on Linux yet; SRS-AREQ3 names the host). Not yet done: the
-refusal for processes outside both shims (the static grok, and images that
-drop the preload, such as SIP-protected macOS binaries), the macOS trust path
-for platform-verifier agents (SRS-AREQ4 decides its route), and the per-agent
-runs that would extend
-`real_agent_launch_is_hermetic`. Each `remote_agent_matrix` cell that runs a real
+text only (not run on Linux yet; SRS-AREQ3 names the host). The macOS trust
+path for the platform-verifier agents is in place (SRS-AREQ4), and the goose
+and codex ACP cells pass on macOS through the capture (m3, 2026-11-17), so
+`real_agent_launch_is_hermetic` now lists the grok, cursor, goose and codex
+ACP launches on macOS. Not yet done: the refusal for processes outside both
+shims (the static grok, and images that drop the preload, such as
+SIP-protected macOS binaries), and the per-agent runs that would extend
+`real_agent_launch_is_hermetic` to the other agents and to Linux. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its
 TLS MITM with the per-session CA
@@ -156,7 +158,34 @@ this host.
 
 ### SRS-AREQ4: On macOS, goose and codex reach the capture through an explicit proxy and a CA file before any SecTrust hook `[status:approved]`
 
-☐ Not yet implemented. Operator decision of 2026-11-17, on the macOS trust
+◐ Implemented on macOS through the CA-file route; Linux not run. **No `SecTrust`
+hook was built**: the CA files were enough for every goose and codex cell,
+so nothing was left for a hook to cover. Each agent gets its own CA-file
+variable naming the per-session CA, because neither platform verifier reads
+`SSL_CERT_FILE` on macOS: `GOOSE_CA_CERT_PATH` for goose (decision Q53) and
+`CODEX_CA_CERTIFICATE` for codex. The production capture wrapper sets them
+(`llm_api_proxy::trust_env::TrustEnvFlags::for_agent`, `raw-tls-mitm-launch
+--inject-goose-ca` / `--inject-codex-ca`), for a native launch of the agent
+and for an `--agent acp` launch whose `--acp-agent-cmd` names it; the matrix
+sets neither, so its cells pass only through that production setting.
+Before this, a production capture of goose on macOS, and of codex behind
+the ACP client, did not set the variable and would have failed TLS. The
+goose and codex ACP cells pass on m3 (2026-11-17) with their model requests
+to `api.openai.com` in the capture log, answered by the scripted backend,
+the fail-closed redirect on and a clean socket watcher.
+
+**Chosen route: the CA file over the transparent capture.** Manager
+decision of 2026-11-17 22:50, under the operator's instruction below ("no
+SecTrust hook if a proven trust route works"): each agent's own CA-file
+variable, set over SRS-AREQ1's transparent capture, is the route for goose
+and codex, so neither a `SecTrust` hook nor `HTTPS_PROXY` is needed. Both
+agents are dynamic executables the native shim loads into, so the
+transparent connect redirect already carries their connections to the
+capture, and proxy variables would not change which CA a verifier trusts.
+The explicit proxy described below remains only a fallback, for a goose or
+codex build the connect redirect cannot carry. Linux not run (SRS-AREQ3).
+
+Operator decision of 2026-11-17, on the macOS trust
 path that SRS-AREQ1 leaves open for the agents that verify TLS with the
 platform verifier (goose and codex): "A SecTrust shim hook is acceptable,
 BUT ... If the matrix cells can use the proven explicit-proxy + CA-file
